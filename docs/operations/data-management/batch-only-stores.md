@@ -14,28 +14,24 @@ A batch-only store is written exclusively by pushes from an upstream batch job. 
 
 ## Recommendations
 
-- Rebuild the dataset upstream and **full push on a schedule** matching your freshness needs. A periodic push also
-  refreshes data, applies new store configs, and keeps the store healthy (see [Repush](repush.md)).
+- Rebuild the dataset from a replayable upstream source and **full push on a schedule** matching your freshness needs.
+  Periodic pushes refresh data, apply new store configs, and keep the store healthy (see [Repush](repush.md)).
 - A batch-only store is written by full pushes only. Incremental pushes write through the RT topic, so they require a
   [hybrid store](hybrid-stores.md) (enabling incremental push on a batch store implicitly converts it to hybrid with
   default settings). Even then, use them only for limited changes; they are not a substitute for rebuilding the source
   dataset.
-- Validate before swapping reads (for example, record-count and schema checks in the push job).
+- Validate before swapping reads (for example, record-count and schema checks in the push job). Confirm the current
+  version will remain available for rollback.
+- Keep schema changes backward and forward compatible with clients and retained data.
+- Plan capacity for the current and future versions to coexist during a push. If capacity is limited to two versions,
+  confirm the retention policy removes the previous backup before the future version needs that space.
 - Start at **5-10 GB of data per Venice partition**; see
   [partition sizing](hybrid-stores.md#choosing-and-changing-the-partition-count). Repartitioning with a full push or
   repush is easier before the store becomes hybrid.
+- Monitor push failures and the time since the last successful push.
 
 ## Converting to Hybrid
 
 Directly converting a batch-only store to hybrid requires setting a rewind time (and a lag threshold) explicitly.
 Enabling incremental push also converts it implicitly with default hybrid settings, if cluster prerequisites allow.
 Either way it becomes a hybrid store; follow [Hybrid stores](hybrid-stores.md#converting-from-batch-only).
-
-## Checklist
-
-- [ ] Dataset is rebuilt from a replayable upstream on a schedule.
-- [ ] Push validation and version-swap behavior are understood, and a backup version exists for rollback.
-- [ ] Schema changes are backward and forward compatible with clients and retained data.
-- [ ] Capacity covers the current and incoming versions during a push. If capacity is limited to two versions, confirm
-      the retention policy removes the previous backup before the new version needs that space.
-- [ ] Push failures and stale-data (time since last successful push) are monitored.

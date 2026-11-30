@@ -6,6 +6,9 @@ See [Store Usage Patterns](../../getting-started/learn-venice/usage-patterns.md)
 [Merging Batch & Real-Time Data](../../getting-started/learn-venice/merging-batch-and-rt-data.md) for the architecture,
 and [Push types](repush.md#push-types) for definitions.
 
+Refresh the batch baseline with periodic full pushes and keep a replayable upstream source of truth. Keep schema changes
+backward and forward compatible, and bound the growth of collection fields.
+
 ## Active-Active Writes
 
 Avoid hybrid stores without active-active replication. Common hybrid workflows assume it is enabled, and incremental
@@ -74,6 +77,9 @@ A longer rewind costs:
 - more **replayed records** per push,
 - longer **bootstrap time** for new versions and replicas, and
 - more transient **server and pub-sub capacity** during replay.
+
+Use the chosen rewind to estimate RT retention, storage, and bootstrap time. Monitor ingestion lag, bootstrap time, and
+replay volume.
 
 If you need more history than a short rewind provides, **rebuild the offline/batch baseline** instead of stretching the
 rewind. Replaying history from upstream into the RT topic is slow and operationally expensive.
@@ -202,13 +208,3 @@ Choose this path while the original store is still hybrid and accepting writes.
 4. Compare the stores after both have caught up through the same point in the source stream, then migrate readers
    gradually (for example, behind a flag).
 5. After readers are fully moved, stop writes to the old store and retire it.
-
-## Checklist
-
-- [ ] Settings (active-active, incremental push) are recorded before disabling hybrid.
-- [ ] Rewind time is the shortest value that safely covers batch/catch-up overlap, at most 23 days.
-- [ ] RT retention, storage, and bootstrap time are forecast from the rewind time.
-- [ ] Full pushes run periodically (see [Repush](repush.md) and [TTL](ttl.md)).
-- [ ] Source of truth is replayable upstream.
-- [ ] Schema changes are backward and forward compatible; collection fields have bounded growth.
-- [ ] Lag, bootstrap time, and replay volume are monitored.
