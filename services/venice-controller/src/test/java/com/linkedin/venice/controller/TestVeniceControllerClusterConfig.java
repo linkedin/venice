@@ -101,6 +101,15 @@ public class TestVeniceControllerClusterConfig {
   private static final Set<String> REGION_ALLOW_LIST = Utils.setOf("dc1", "dc2");
 
   @Test
+  public void testRejectNonPositiveOrphanTopicCleanupBudget() {
+    Properties props = getBaseSingleRegionProperties(false);
+    for (int limit: new int[] { 0, -1 }) {
+      props.put(ConfigKeys.TOPIC_CLEANUP_MAX_ORPHAN_RT_TOPICS_PER_CYCLE, limit);
+      assertThrows(VeniceException.class, () -> new VeniceControllerClusterConfig(new VeniceProperties(props)));
+    }
+  }
+
+  @Test
   public void testDeprecatedRealTimeTopicRetention() {
     Properties props = getBaseSingleRegionProperties(false);
     VeniceControllerMultiClusterConfig config =

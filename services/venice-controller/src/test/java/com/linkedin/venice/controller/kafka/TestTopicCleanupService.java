@@ -45,6 +45,7 @@ import com.linkedin.venice.pubsub.api.PubSubAdminAdapter;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.PubSubTopicType;
 import com.linkedin.venice.pubsub.manager.TopicManager;
+import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.VeniceProperties;
@@ -90,6 +91,7 @@ public class TestTopicCleanupService {
     veniceControllerMultiClusterConfig = mock(VeniceControllerMultiClusterConfig.class);
     doReturn(0L).when(veniceControllerMultiClusterConfig).getTopicCleanupSleepIntervalBetweenTopicListFetchMs();
     doReturn(1).when(veniceControllerMultiClusterConfig).getMinNumberOfUnusedKafkaTopicsToPreserve();
+    doReturn(10).when(veniceControllerMultiClusterConfig).getTopicCleanupMaxOrphanRTTopicsPerCycle();
     doReturn(new ApacheKafkaAdminAdapterFactory()).when(veniceControllerMultiClusterConfig)
         .getSourceOfTruthAdminAdapterFactory();
     doReturn(1).when(admin).getMinNumberOfUnusedKafkaTopicsToPreserve();
@@ -141,12 +143,14 @@ public class TestTopicCleanupService {
     storeTopics.put(getPubSubTopic("store2_v11", ""), Long.MAX_VALUE);
     storeTopics.put(getPubSubTopic("venice_admin_orders_rt", ""), Long.MAX_VALUE);
     storeTopics.put(getPubSubTopic("venice_admin_orders_rt_v1", ""), 1000L);
+    storeTopics.put(getPubSubTopic("venice_admin_orders_v1", ""), 1000L);
 
     Map<String, Map<PubSubTopic, Long>> filteredStoreTopics =
         TopicCleanupService.getAllVeniceStoreTopicsRetentions(storeTopics);
-    Assert.assertEquals(filteredStoreTopics.size(), 2);
+    Assert.assertEquals(filteredStoreTopics.size(), 3);
     Assert.assertEquals(filteredStoreTopics.get("store1").size(), 4);
     Assert.assertEquals(filteredStoreTopics.get("store2").size(), 2);
+    Assert.assertEquals(filteredStoreTopics.get("venice_admin_orders").size(), 3);
   }
 
   @Test
@@ -577,7 +581,7 @@ public class TestTopicCleanupService {
         new VeniceControllerClusterConfig(new VeniceProperties(getBaseSingleRegionProperties(false)));
     long marker = config.getDeprecatedRealTimeTopicRetentionMs();
     long retention = legacy ? config.getDeprecatedJobTopicRetentionMs() : marker;
-    String storeName = Utils.getUniqueString("testStore");
+    String storeName = Utils.getUniqueString("venice_admin_testStore");
     PubSubTopic rt = getPubSubTopic(storeName, "_rt");
     PubSubTopic healthyRT = getPubSubTopic(storeName, "_rt_v2");
     PubSubTopic healthyVT = getPubSubTopic(storeName, "_v1");
@@ -656,7 +660,7 @@ public class TestTopicCleanupService {
     doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(failedTopic.getName(), 1000L);
     doThrow(new VeniceNoStoreException(storeName)).when(admin).discoverCluster(storeName);
     doThrow(new VeniceException("Cannot verify orphan deletion")).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(Optional.empty(), failedTopic.getName());
+        .isRTTopicDeletionPermittedByAllControllers(Optional.empty(), failedTopic.getName(), true);
 
     topicCleanupService.cleanupVeniceTopics();
 
@@ -706,13 +710,17 @@ public class TestTopicCleanupService {
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(rt);
   }
 
-  @Test
-  public void testParentBackendFailureDoesNotStarveOtherBackends() {
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testParentBackendFailureDoesNotStarveOtherBackends(boolean initializationFailure) {
     PubSubTopic rt = getPubSubTopic("healthy_remote_store", "_rt");
     doReturn(true).when(admin).isParent();
     doReturn(Utils.setOf("local", "remote")).when(veniceControllerMultiClusterConfig).getParentFabrics();
     doReturn(topicManager).when(admin).getTopicManager("local");
-    doThrow(new VeniceException("Local broker unavailable")).when(topicManager).getAllTopicRetentions();
+    if (initializationFailure) {
+      doThrow(new VeniceException("Local broker initialization failed")).when(admin).getTopicManager("local");
+    } else {
+      doThrow(new VeniceException("Local broker unavailable")).when(topicManager).getAllTopicRetentions();
+    }
     doReturn(Collections.singletonMap(rt, 1000L)).when(remoteTopicManager).getAllTopicRetentions();
     doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(rt.getName(), 1000L);
     doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(Optional.of("cluster0"), rt.getName());
@@ -721,6 +729,32 @@ public class TestTopicCleanupService {
 
     verify(remoteTopicManager).ensureTopicIsDeletedAndBlockWithRetry(rt);
     verify(topicCleanupServiceStats).recordTopicDeletionError();
+  }
+
+  @Test
+  public void testOrphanCheckBudgetIsFairAndDoesNotStarveMarkedCleanup() {
+    PubSubTopic first = getPubSubTopic("first_orphan", "_rt");
+    PubSubTopic second = getPubSubTopic("second_orphan", "_rt");
+    PubSubTopic healthy = configureHealthyMarkedTopicAlongside(first, Long.MAX_VALUE);
+    doReturn(Optional.of(new StoreConfig(healthy.getStoreName()))).when(storeConfigRepository)
+        .getStoreConfig(healthy.getStoreName());
+    Map<PubSubTopic, Long> retentions = new HashMap<>();
+    retentions.put(first, Long.MAX_VALUE);
+    retentions.put(second, Long.MAX_VALUE);
+    retentions.put(healthy, 1000L);
+    doReturn(retentions).when(topicManager).getAllTopicRetentions();
+    doReturn(1).when(veniceControllerMultiClusterConfig).getTopicCleanupMaxOrphanRTTopicsPerCycle();
+
+    topicCleanupService.cleanupVeniceTopics();
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(eq(Optional.empty()), anyString());
+    verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(healthy);
+
+    topicCleanupService.cleanupVeniceTopics();
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), first.getName());
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), second.getName());
+    verify(topicManager, never()).updateTopicRetention(any(), anyLong());
+    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(first);
+    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(second);
   }
 
   @Test

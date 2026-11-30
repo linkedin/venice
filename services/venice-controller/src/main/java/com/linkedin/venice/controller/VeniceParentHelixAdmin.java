@@ -4065,6 +4065,21 @@ public class VeniceParentHelixAdmin implements Admin {
   }
 
   @Override
+  public boolean isAdminTopic(String topicName) {
+    return getVeniceHelixAdmin().isAdminTopic(topicName);
+  }
+
+  @Override
+  public boolean isRTTopicDeletionPermittedByAllControllers(
+      Optional<String> clusterName,
+      String rtTopicName,
+      boolean alreadyDeprecated) {
+    return clusterName.isPresent()
+        ? isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName)
+        : getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName, alreadyDeprecated);
+  }
+
+  @Override
   public boolean isRTTopicDeletionPermittedByAllControllers(Optional<String> clusterName, String rtTopicName) {
     if (!clusterName.isPresent()) {
       return getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName);

@@ -1403,6 +1403,14 @@ public class ControllerClient implements Closeable {
     return request(ControllerRoute.GET_STORES_IN_CLUSTER, params, MultiStoreInfoResponse.class);
   }
 
+  public MultiStoreInfoResponse getClusterStoresWithTimeout(String clusterName, int timeoutMs) {
+    return requestWithTimeout(
+        ControllerRoute.GET_STORES_IN_CLUSTER,
+        newParams().add(CLUSTER, clusterName),
+        MultiStoreInfoResponse.class,
+        timeoutMs);
+  }
+
   /**
    * This method gets a list of store names that are ready for compaction.
    * @param clusterName, the name of the cluster to query for compaction eligible stores
@@ -1486,6 +1494,14 @@ public class ControllerClient implements Closeable {
     try (ControllerClient client = ControllerClientFactory.getControllerClient("*", discoveryUrls, sslFactory)) {
       return retryableRequest(client, retryAttempts, c -> c.discoverCluster(storeName));
     }
+  }
+
+  public D2ServiceDiscoveryResponse discoverClusterWithTimeout(String storeName, int timeoutMs) {
+    return requestWithTimeout(
+        ControllerRoute.CLUSTER_DISCOVERY,
+        getQueryParamsToDiscoverCluster(storeName),
+        D2ServiceDiscoveryResponse.class,
+        timeoutMs);
   }
 
   public D2ServiceDiscoveryResponse discoverCluster(String storeName) {

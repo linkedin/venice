@@ -11,11 +11,15 @@ import static org.testng.Assert.assertTrue;
 import com.linkedin.venice.controller.HelixVeniceClusterResources;
 import com.linkedin.venice.controller.VeniceHelixAdmin;
 import com.linkedin.venice.controller.stats.TopicCleanupServiceStats;
+import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.MultiStoreInfoResponse;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
+import com.linkedin.venice.exceptions.ErrorType;
 import com.linkedin.venice.integration.utils.ServiceFactory;
 import com.linkedin.venice.integration.utils.VeniceClusterCreateOptions;
 import com.linkedin.venice.integration.utils.VeniceClusterWrapper;
 import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.StoreConfig;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.meta.VersionImpl;
 import com.linkedin.venice.pubsub.PubSubTopicRepository;
@@ -79,8 +83,8 @@ public class TopicCleanupServiceIntegrationTest {
           new TopicCleanupServiceStats(new MetricsRepository()),
           cluster.getPubSubBrokerWrapper().getPubSubClientsFactory());
       // A graveyard record must not override live metadata or StoreConfig protection.
-      childAdmin.getStoreGraveyard()
-          .putStoreIntoGraveyard(clusterName, resources.getStoreMetadataRepository().getStore(storeName));
+      Store deletedStore = resources.getStoreMetadataRepository().getStore(storeName).cloneStore();
+      childAdmin.getStoreGraveyard().putStoreIntoGraveyard(clusterName, deletedStore);
       resources.getStoreConfigAccessor().deleteConfig(storeName);
       TestUtils.waitForNonDeterministicAssertion(
           30,
@@ -111,7 +115,7 @@ public class TopicCleanupServiceIntegrationTest {
           TimeUnit.SECONDS,
           () -> assertFalse(childAdmin.getStoreConfigRepo().getStoreConfig(storeName).isPresent()));
 
-      String customOwner = Utils.getUniqueString("custom-rt-owner");
+      String customOwner = "Stores";
       childAdmin.createStore(clusterName, customOwner, "test-owner", "\"string\"", "\"string\"");
       childAdmin.updateStore(
           clusterName,
@@ -128,11 +132,31 @@ public class TopicCleanupServiceIntegrationTest {
       assertEquals(
           childAdmin.getZkClient().exists("/" + clusterName + "/Stores/" + customOwner + "/versions/1"),
           splitVersionMetadata);
+      try (ControllerClient client =
+          new ControllerClient(clusterName, cluster.getLeaderVeniceController().getControllerUrl())) {
+        assertEquals(client.discoverClusterWithTimeout(storeName, 5_000).getErrorType(), ErrorType.STORE_NOT_FOUND);
+        MultiStoreInfoResponse inventory = client.getClusterStoresWithTimeout(clusterName, 5_000);
+        assertFalse(inventory.isError(), inventory.getError());
+        assertTrue(
+            inventory.getStoreInfoList()
+                .stream()
+                .anyMatch(
+                    info -> info.getName().equals(customOwner) && info.getVersions()
+                        .stream()
+                        .anyMatch(
+                            version -> version.getHybridStoreConfig() != null && realTimeTopic.getName()
+                                .equals(version.getHybridStoreConfig().getRealTimeTopicName()))));
+      }
       cleanup.cleanupVeniceTopics(topicManager);
       assertEquals(
           topicManager.getTopicRetention(realTimeTopic),
           ordinaryRetentionMs,
           "A remaining hybrid version must protect its custom RT even after the store becomes batch-only");
+      StoreConfig customOwnerConfig = childAdmin.getZkClient().readData("/storeConfigs/" + customOwner, true);
+      assertEquals(
+          customOwnerConfig.getCluster(),
+          clusterName,
+          "Metadata scans must not corrupt StoreConfig serializers");
       resources.getStoreMetadataRepository().deleteStore(customOwner);
       resources.getStoreConfigAccessor().deleteConfig(customOwner);
 
@@ -146,8 +170,28 @@ public class TopicCleanupServiceIntegrationTest {
           () -> assertEquals(
               topicManager.getTopicRetention(realTimeTopic),
               childAdmin.getMultiClusterConfigs().getDeprecatedRealTimeTopicRetentionMs()));
+
+      resources.getStoreConfigAccessor().createConfig(storeName, clusterName);
+      TestUtils.waitForNonDeterministicAssertion(
+          30,
+          TimeUnit.SECONDS,
+          () -> assertTrue(childAdmin.getStoreConfigRepo().getStoreConfig(storeName).isPresent()));
       cleanup.cleanupVeniceTopics(topicManager);
-      assertFalse(topicManager.containsTopic(realTimeTopic), "A later cleanup scan must delete the marked orphan RT");
+      assertTrue(topicManager.containsTopic(realTimeTopic), "Restored StoreConfig must protect a marked RT");
+      resources.getStoreMetadataRepository().addStore(deletedStore);
+      cleanup.cleanupVeniceTopics(topicManager);
+      assertTrue(topicManager.containsTopic(realTimeTopic), "Restored hybrid metadata must protect a marked RT");
+      resources.getStoreMetadataRepository().deleteStore(storeName);
+      resources.getStoreConfigAccessor().deleteConfig(storeName);
+      TestUtils.waitForNonDeterministicAssertion(
+          30,
+          TimeUnit.SECONDS,
+          () -> assertFalse(childAdmin.getStoreConfigRepo().getStoreConfig(storeName).isPresent()));
+      childAdmin.getStoreGraveyard().removeStoreFromGraveyard(clusterName, storeName);
+      cleanup.cleanupVeniceTopics(topicManager);
+      assertFalse(
+          topicManager.containsTopic(realTimeTopic),
+          "A later scan must delete a marked orphan RT even if the graveyard was removed");
     }
   }
 }

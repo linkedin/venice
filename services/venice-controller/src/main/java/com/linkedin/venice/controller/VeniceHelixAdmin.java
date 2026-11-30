@@ -68,6 +68,7 @@ import com.linkedin.venice.controller.init.ClusterLeaderInitializationManager;
 import com.linkedin.venice.controller.init.ClusterLeaderInitializationRoutine;
 import com.linkedin.venice.controller.init.PerClusterInternalRTStoreInitializationRoutine;
 import com.linkedin.venice.controller.init.SystemSchemaInitializationRoutine;
+import com.linkedin.venice.controller.kafka.AdminTopicUtils;
 import com.linkedin.venice.controller.kafka.StoreStatusDecider;
 import com.linkedin.venice.controller.kafka.consumer.AdminConsumerService;
 import com.linkedin.venice.controller.kafka.consumer.AdminMetadata;
@@ -131,6 +132,7 @@ import com.linkedin.venice.helix.HelixReadWriteDarkClusterConfigRepository;
 import com.linkedin.venice.helix.HelixReadWriteLiveClusterConfigRepository;
 import com.linkedin.venice.helix.HelixState;
 import com.linkedin.venice.helix.HelixStoreGraveyard;
+import com.linkedin.venice.helix.HelixStoreVersionAccessor;
 import com.linkedin.venice.helix.Replica;
 import com.linkedin.venice.helix.ResourceAssignment;
 import com.linkedin.venice.helix.SafeHelixDataAccessor;
@@ -4686,25 +4688,53 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   }
 
   @Override
+  public boolean isAdminTopic(String topicName) {
+    if (!PubSubTopicType.isAdminTopic(topicName)) {
+      return false;
+    }
+    String clusterName = AdminTopicUtils.getClusterNameFromTopicName(topicName);
+    return getMultiClusterConfigs().getClusters().contains(clusterName)
+        || getZkClient().exists(HelixUtils.getHelixClusterZkPath(clusterName));
+  }
+
+  @Override
   public boolean isRTTopicDeletionPermittedByAllControllers(Optional<String> clusterName, String rtTopicName) {
-    if (PubSubTopicType.isAdminTopic(rtTopicName) || !Version.isRealTimeTopic(rtTopicName)) {
+    return isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName, false);
+  }
+
+  @Override
+  public boolean isRTTopicDeletionPermittedByAllControllers(
+      Optional<String> clusterName,
+      String rtTopicName,
+      boolean alreadyDeprecated) {
+    if (isAdminTopic(rtTopicName) || !Version.isRealTimeTopic(rtTopicName)) {
       return false;
     }
     String storeName = Version.parseStoreFromRealTimeTopic(rtTopicName);
     boolean orphanCleanup = !clusterName.isPresent();
     Set<String> clusters = orphanCleanup
-        ? getOrphanRealTimeTopicClusters(storeName, rtTopicName)
+        ? (alreadyDeprecated
+            ? getMultiClusterConfigs().getClusters()
+            : getOrphanRealTimeTopicClusters(storeName, rtTopicName))
         : Collections.singleton(clusterName.get());
-    if (clusters.isEmpty() || (orphanCleanup && !isOrphanRealTimeTopicInLocalRegion(storeName, rtTopicName))) {
+    if (clusters.isEmpty()) {
       return false;
+    }
+    if (orphanCleanup && alreadyDeprecated) {
+      return isRealTimeTopicUnusedInLocalRegion(storeName, rtTopicName, true);
     }
 
     for (String cluster: clusters) {
       Map<String, ControllerClient> controllerClientMap = getControllerClientMap(cluster);
       if (orphanCleanup) {
+        controllerClientMap = new HashMap<>(controllerClientMap);
         VeniceControllerClusterConfig config = getMultiClusterConfigs().getControllerConfig(cluster);
         Set<String> expectedFabrics = new HashSet<>(config.getChildDatacenters());
-        if (config.isMultiRegion() && expectedFabrics.isEmpty()) {
+        Set<String> sourceFabrics = config.getNativeReplicationSourceFabricAllowlist();
+        if (!isParent()) {
+          expectedFabrics.addAll(sourceFabrics);
+        }
+        if (config.isMultiRegion() && (expectedFabrics.isEmpty() || (!isParent() && sourceFabrics.isEmpty()))) {
           LOGGER.warn(
               "Cannot establish cross-fabric coverage for orphan RT topic {} in cluster {}",
               rtTopicName,
@@ -4714,7 +4744,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         if (!isParent()) {
           expectedFabrics.remove(getMultiClusterConfigs().getRegionName());
         }
-        if (!controllerClientMap.keySet().containsAll(expectedFabrics)) {
+        if (config.isMultiRegion() && !isParent() && expectedFabrics.isEmpty()) {
           LOGGER.warn(
               "Incomplete controller coverage for orphan RT topic {} in cluster {}: expected {}, available {}",
               rtTopicName,
@@ -4723,11 +4753,42 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
               controllerClientMap.keySet());
           return false;
         }
+        for (String fabric: expectedFabrics) {
+          if (!controllerClientMap.containsKey(fabric)) {
+            try {
+              controllerClientMap
+                  .put(fabric, getFabricControllerClientProvider().getFabricBuildoutControllerClient(cluster, fabric));
+            } catch (VeniceException e) {
+              checkRTTopicCleanupInterrupted();
+              LOGGER.warn(
+                  "Cannot establish controller coverage for orphan RT topic {} in cluster {} in fabric {}",
+                  rtTopicName,
+                  cluster,
+                  fabric,
+                  e);
+              return false;
+            }
+          }
+        }
       }
 
       for (Map.Entry<String, ControllerClient> controllerClientEntry: controllerClientMap.entrySet()) {
+        checkRTTopicCleanupInterrupted();
         if (orphanCleanup) {
-          MultiStoreInfoResponse response = controllerClientEntry.getValue().getClusterStores(cluster);
+          ControllerResponse discovery = controllerClientEntry.getValue()
+              .discoverClusterWithTimeout(getMetadataStoreNameForRealTimeTopic(storeName), 5_000);
+          checkRTTopicCleanupInterrupted();
+          if (discovery == null || (discovery.isError() && discovery.getErrorType() != ErrorType.STORE_NOT_FOUND)) {
+            throw new VeniceException(
+                "Cannot establish StoreConfig absence for orphan RT topic " + rtTopicName + " in fabric "
+                    + controllerClientEntry.getKey() + ": " + discovery);
+          }
+          if (!discovery.isError()) {
+            return false;
+          }
+          MultiStoreInfoResponse response =
+              controllerClientEntry.getValue().getClusterStoresWithTimeout(cluster, 5_000);
+          checkRTTopicCleanupInterrupted();
           if (response == null || response.isError() || response.getStoreInfoList() == null) {
             throw new VeniceException(
                 "Cannot read complete store metadata for orphan RT topic " + rtTopicName + " in cluster " + cluster
@@ -4755,6 +4816,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
               Duration.ofMillis(500),
               Duration.ofSeconds(5),
               Collections.singletonList(VeniceNoStoreException.class));
+          checkRTTopicCleanupInterrupted();
           if (storeResponse.isError()) {
             if (storeResponse.getError().contains(DOES_NOT_EXISTS)) {
               LOGGER.warn(
@@ -4780,6 +4842,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
               controllerClientEntry.getKey());
           continue;
         } catch (VeniceException e) {
+          checkRTTopicCleanupInterrupted();
           LOGGER.warn(
               "Unable to establish RT deletion eligibility for topic {} in cluster {} in fabric {}.",
               rtTopicName,
@@ -4797,7 +4860,13 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         }
       }
     }
-    return !orphanCleanup || isOrphanRealTimeTopicInLocalRegion(storeName, rtTopicName);
+    return isRealTimeTopicUnusedInLocalRegion(storeName, rtTopicName, orphanCleanup);
+  }
+
+  private static void checkRTTopicCleanupInterrupted() {
+    if (Thread.currentThread().isInterrupted()) {
+      throw new VeniceException("RT topic cleanup interrupted", new InterruptedException());
+    }
   }
 
   private Set<String> getOrphanRealTimeTopicClusters(String storeName, String rtTopicName) {
@@ -4820,13 +4889,16 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         }
       } else if (referencesRealTimeTopic(StoreInfo.fromStore(deletedStore), rtTopicName)) {
         return clusters;
+      } else if (matchesRealTimeTopic(rtTopicName, Utils.composeRealTimeTopic(storeName))) {
+        return clusters;
       } else {
         String baseTopic = rtTopicName.endsWith(Utils.SEPARATE_TOPIC_SUFFIX)
             ? rtTopicName.substring(0, rtTopicName.length() - Utils.SEPARATE_TOPIC_SUFFIX.length())
             : rtTopicName;
         if (!baseTopic.equals(Version.removeRTVersionSuffix(baseTopic))) {
           int rtVersion = Version.parseVersionFromKafkaTopicName(baseTopic);
-          if (rtVersion > 0 && rtVersion <= deletedStore.getLargestUsedRTVersionNumber()) {
+          if (rtVersion > 0 && rtVersion <= deletedStore.getLargestUsedRTVersionNumber()
+              && baseTopic.equals(Utils.composeRealTimeTopic(storeName, rtVersion))) {
             return clusters;
           }
         }
@@ -4838,41 +4910,81 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     return Collections.emptySet();
   }
 
-  private boolean isOrphanRealTimeTopicInLocalRegion(String storeName, String rtTopicName) {
+  private boolean isRealTimeTopicUnusedInLocalRegion(
+      String storeName,
+      String rtTopicName,
+      boolean requireMetadataAbsence) {
     String metadataStoreName = getMetadataStoreNameForRealTimeTopic(storeName);
     String storeConfigPath = "/" + STORE_CONFIGS + "/" + metadataStoreName;
     ZkClient zkClient = getZkClient();
-    if (getStoreConfigRepo().getStoreConfig(metadataStoreName).isPresent() || zkClient.exists(storeConfigPath)) {
+    StoreConfig storeConfig = zkClient.readData(storeConfigPath, true);
+    if (requireMetadataAbsence && (getStoreConfigRepo().getStoreConfig(metadataStoreName).isPresent()
+        || storeConfig != null || zkClient.exists(storeConfigPath))) {
       return false;
     }
+    boolean ownStoreFound = false;
     // The cleanup controller need not lead every cluster. Read fresh metadata, including split version znodes,
     // without attaching repository watches or relying on another cluster's leadership-local cache.
     for (String cluster: zkClient.getChildren("/")) {
+      if (STORE_CONFIGS.equals(cluster)) {
+        continue;
+      }
       String storeRoot = HelixUtils.getHelixClusterZkPath(cluster) + STORE_REPOSITORY_PATH;
-      if (zkClient.exists(storeRoot + "/" + metadataStoreName) || zkClient.exists(storeRoot + "/" + storeName)) {
+      if (requireMetadataAbsence
+          && (zkClient.exists(storeRoot + "/" + metadataStoreName) || zkClient.exists(storeRoot + "/" + storeName))) {
         return false;
       }
       if (zkClient.exists(storeRoot)) {
-        CachedReadOnlyStoreRepository repository = new CachedReadOnlyStoreRepository(
-            zkClient,
-            cluster,
-            getAdapterSerializer(),
-            new ClusterLockManager(cluster));
-        repository.refresh();
-        List<Store> stores = repository.getAllStores();
-        Set<String> loadedStoreNames = stores.stream().map(Store::getName).collect(Collectors.toSet());
-        if (!loadedStoreNames.containsAll(zkClient.getChildren(storeRoot))) {
-          throw new VeniceException(
-              "Incomplete store metadata snapshot in cluster " + cluster + " for RT topic " + rtTopicName);
-        }
-        for (Store store: stores) {
-          if (isStoreOrRealTimeTopicReference(StoreInfo.fromStore(store), storeName, rtTopicName)) {
+        for (Store store: readFreshClusterStores(cluster)) {
+          boolean ownStore = storeName.equals(store.getName()) || metadataStoreName.equals(store.getName());
+          ownStoreFound |= ownStore;
+          if (ownStore && requireMetadataAbsence) {
+            return false;
+          }
+          boolean deletingStore = ownStore && storeConfig != null && storeConfig.isDeleting() && !store.isMigrating()
+              && store.getVersions().isEmpty() && (VeniceSystemStoreUtils.isUserSystemStore(store.getName())
+                  || (!store.isEnableReads() && !store.isEnableWrites()));
+          if (!deletingStore && referencesRealTimeTopic(StoreInfo.fromStore(store), rtTopicName)) {
             return false;
           }
         }
       }
     }
-    return !zkClient.exists(storeConfigPath);
+    StoreConfig latestConfig = zkClient.readData(storeConfigPath, true);
+    if (requireMetadataAbsence) {
+      return latestConfig == null && !zkClient.exists(storeConfigPath);
+    }
+    if (latestConfig == null && zkClient.exists(storeConfigPath)) {
+      throw new VeniceException("Cannot read StoreConfig metadata at " + storeConfigPath);
+    }
+    return latestConfig == null || latestConfig.isDeleting()
+        || (ownStoreFound && (storeConfig == null || !storeConfig.isDeleting()));
+  }
+
+  private List<Store> readFreshClusterStores(String cluster) {
+    ZkClient zkClient = getZkClient();
+    CachedReadOnlyStoreRepository repository =
+        new CachedReadOnlyStoreRepository(zkClient, cluster, getAdapterSerializer(), new ClusterLockManager(cluster));
+    repository.refresh();
+    List<Store> stores = repository.getAllStores();
+    Set<String> loadedStoreNames = stores.stream().map(Store::getName).collect(Collectors.toSet());
+    String storeRoot = HelixUtils.getHelixClusterZkPath(cluster) + STORE_REPOSITORY_PATH;
+    if (!loadedStoreNames.containsAll(zkClient.getChildren(storeRoot))) {
+      throw new VeniceException("Incomplete store metadata snapshot in cluster " + cluster);
+    }
+    HelixStoreVersionAccessor versionAccessor =
+        new HelixStoreVersionAccessor(zkClient, getAdapterSerializer(), cluster);
+    for (Store store: stores) {
+      Set<String> loadedVersions = store.getVersions()
+          .stream()
+          .map(version -> Integer.toString(version.getNumber()))
+          .collect(Collectors.toSet());
+      if (!loadedVersions.containsAll(versionAccessor.getVersionNumbersForStore(store.getName()))) {
+        throw new VeniceException(
+            "Incomplete version metadata snapshot for store " + store.getName() + " in " + cluster);
+      }
+    }
+    return stores;
   }
 
   private static String getMetadataStoreNameForRealTimeTopic(String storeName) {
@@ -8601,7 +8713,10 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    */
   @Override
   public String discoverCluster(String storeName) {
-    StoreConfig config = storeConfigRepo.getStoreConfigOrThrow(storeName);
+    StoreConfig config = getStoreConfigRepo().getStoreConfig(storeName)
+        .orElseGet(
+            () -> getZkClient()
+                .readData("/" + STORE_CONFIGS + "/" + getMetadataStoreNameForRealTimeTopic(storeName), true));
     if (config == null || StringUtils.isEmpty(config.getCluster())) {
       throw new VeniceNoStoreException(
           storeName,
@@ -8897,15 +9012,10 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    */
   @Override
   public ArrayList<StoreInfo> getClusterStores(String clusterName) {
-    // Return all stores at this step in the process
-    return (ArrayList<StoreInfo>) getAllStores(clusterName).stream()
-        /**
-         * This filtering should not be needed because {@link #getAllStores(String)} should not return any null items,
-         * but just in case, we have it here as defensive code...
-         */
-        .filter(Objects::nonNull)
+    checkControllerLeadershipFor(clusterName);
+    return readFreshClusterStores(clusterName).stream()
         .map(StoreInfo::fromStore)
-        .collect(Collectors.toList());
+        .collect(Collectors.toCollection(ArrayList::new));
   }
 
   @Override
