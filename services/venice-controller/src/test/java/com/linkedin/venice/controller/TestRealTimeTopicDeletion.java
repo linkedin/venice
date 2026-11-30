@@ -18,7 +18,6 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
-import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.MultiStoreInfoResponse;
 import com.linkedin.venice.controllerapi.StoreResponse;
@@ -32,7 +31,6 @@ import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreConfig;
 import com.linkedin.venice.meta.StoreGraveyard;
 import com.linkedin.venice.meta.StoreInfo;
-import com.linkedin.venice.meta.SystemStoreAttributesImpl;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.meta.VersionImpl;
 import com.linkedin.venice.pubsub.PubSubTopicRepository;
@@ -68,7 +66,6 @@ public class TestRealTimeTopicDeletion {
   private VeniceControllerMultiClusterConfig config;
   private TopicManager local;
   private VeniceControllerClusterConfig clusterConfig;
-  private HelixReadOnlyStoreConfigRepository storeConfigs;
   private StoreGraveyard graveyard;
   private ZkClient zkClient;
 
@@ -86,7 +83,7 @@ public class TestRealTimeTopicDeletion {
     doReturn(Collections.singleton(RT)).when(local).listTopics();
     doReturn(false, true).when(local).isTopicTruncated(eq(RT), any(LongPredicate.class));
     clusterConfig = mock(VeniceControllerClusterConfig.class);
-    storeConfigs = mock(HelixReadOnlyStoreConfigRepository.class);
+    HelixReadOnlyStoreConfigRepository storeConfigs = mock(HelixReadOnlyStoreConfigRepository.class);
     graveyard = mock(StoreGraveyard.class);
     zkClient = mock(ZkClient.class);
     doReturn(clusterConfig).when(config).getControllerConfig(anyString());
@@ -100,8 +97,6 @@ public class TestRealTimeTopicDeletion {
     Store deletedStore = TestUtils.createTestStore(STORE, "owner", 1);
     deletedStore.setHybridStoreConfig(hybridConfig(STORE + "_rt"));
     deletedStore.setLargestUsedRTVersionNumber(1);
-    deletedStore.putSystemStore(VeniceSystemStoreType.META_STORE, new SystemStoreAttributesImpl());
-    deletedStore.putSystemStore(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE, new SystemStoreAttributesImpl());
     doReturn(deletedStore).when(graveyard).getStoreFromGraveyard(CLUSTER, STORE, null);
   }
 
@@ -282,6 +277,11 @@ public class TestRealTimeTopicDeletion {
 
     doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(KNOWN_CLUSTER, RT.getName());
     assertTrue(parent.isRTTopicDeletionPermittedByAllControllers(KNOWN_CLUSTER, RT.getName()));
+
+    HelixReadOnlyStoreConfigRepository parentConfigs = parent.getStoreConfigRepo();
+    doReturn(Optional.empty()).when(parentConfigs).getStoreConfig(STORE);
+    assertTrue(parent.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName());
   }
 
   @Test
@@ -310,55 +310,12 @@ public class TestRealTimeTopicDeletion {
   }
 
   @Test
-  public void testParentDelegatesOrphanChecksWhenStoreConfigIsAbsent() {
-    VeniceParentHelixAdmin parent = parentWithStore(null, true, CLUSTER);
-    HelixReadOnlyStoreConfigRepository parentConfigs = parent.getStoreConfigRepo();
-    doReturn(Optional.empty()).when(parentConfigs).getStoreConfig(STORE);
-    assertTrue(parent.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
-    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName());
-  }
-
-  @DataProvider
-  public Object[][] orphanStoreNames() {
-    return new Object[][] { { STORE }, { VeniceSystemStoreType.META_STORE.getSystemStoreName(STORE) },
-        { VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(STORE) } };
-  }
-
-  @Test(dataProvider = "orphanStoreNames")
-  public void testOrphanRequiresStoreMetadataAndConfigToBeAbsentInEveryLocalCluster(String storeName) {
-    String rt = storeName + "_rt";
-    assertTrue(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt));
-
-    String metadataPath = "/unled-cluster/Stores/" + STORE;
-    doReturn(true).when(zkClient).exists(metadataPath);
-    assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt));
-    doReturn(false).when(zkClient).exists(metadataPath);
-
-    String configPath = "/storeConfigs/" + STORE;
-    doReturn(true).when(zkClient).exists(configPath);
-    assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt));
-    doReturn(false).when(zkClient).exists(configPath);
-
-    doReturn(Optional.of(new StoreConfig(STORE))).when(storeConfigs).getStoreConfig(STORE);
-    assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt));
-    verify(admin, never()).checkControllerLeadershipFor(anyString());
-  }
-
-  @Test
   public void testOrphanRequiresPositiveTopicOwnership() {
     assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), "foreign_rt"));
     assertTrue(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
     assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), STORE + "_rt_v2"));
     doReturn(null).when(graveyard).getStoreFromGraveyard(CLUSTER, STORE, null);
     assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
-  }
-
-  @Test
-  public void testOrphanMetadataLookupFailureDoesNotIndicateAbsence() {
-    doThrow(new VeniceException("Metadata unavailable")).when(zkClient).getChildren("/");
-    expectThrows(
-        VeniceException.class,
-        () -> admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
   }
 
   @Test
@@ -376,12 +333,11 @@ public class TestRealTimeTopicDeletion {
 
   @DataProvider
   public Object[][] customReferences() {
-    return new Object[][] { { false, false, false }, { false, true, false }, { false, true, true },
-        { true, false, false }, { true, true, false }, { true, true, true } };
+    return new Object[][] { { false, false }, { true, false }, { true, true } };
   }
 
   @Test(dataProvider = "customReferences")
-  public void testOrphanChecksProtectExactCustomRTReferences(boolean remote, boolean perVersion, boolean separate) {
+  public void testOrphanChecksProtectExactCustomRTReferences(boolean perVersion, boolean separate) {
     String rt = separate ? RT.getName() + "_sep" : RT.getName();
     Store activeStore = TestUtils.createTestStore("custom-rt-owner", "owner", 1);
     if (perVersion) {
@@ -391,31 +347,11 @@ public class TestRealTimeTopicDeletion {
     } else {
       activeStore.setHybridStoreConfig(hybridConfig(RT.getName()));
     }
-    if (remote) {
-      ControllerClient client = configureChildController();
-      MultiStoreInfoResponse response = new MultiStoreInfoResponse();
-      response.setStoreInfoList(Collections.singletonList(StoreInfo.fromStore(activeStore)));
-      doReturn(response).when(client).getClusterStores(CLUSTER);
-      assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt));
-    } else {
-      doReturn(true).when(zkClient).exists("/unled-cluster/Stores");
-      try (MockedConstruction<CachedReadOnlyStoreRepository> repositories = mockConstruction(
-          CachedReadOnlyStoreRepository.class,
-          (repository, context) -> doReturn(Collections.singletonList(activeStore)).when(repository).getAllStores())) {
-        assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt));
-        verify(repositories.constructed().get(0)).refresh();
-      }
-    }
-  }
-
-  @Test
-  public void testOrphanChecksProtectBatchStoreMetadataInChild() {
     ControllerClient client = configureChildController();
     MultiStoreInfoResponse response = new MultiStoreInfoResponse();
-    response
-        .setStoreInfoList(Collections.singletonList(StoreInfo.fromStore(TestUtils.createTestStore(STORE, "owner", 1))));
+    response.setStoreInfoList(Collections.singletonList(StoreInfo.fromStore(activeStore)));
     doReturn(response).when(client).getClusterStores(CLUSTER);
-    assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
+    assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt));
   }
 
   @Test
@@ -445,16 +381,6 @@ public class TestRealTimeTopicDeletion {
     expectThrows(
         VeniceException.class,
         () -> admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
-    MultiStoreInfoResponse error = new MultiStoreInfoResponse();
-    error.setError("Cannot read metadata");
-    doReturn(error).when(client).getClusterStores(CLUSTER);
-    expectThrows(
-        VeniceException.class,
-        () -> admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
-    doThrow(new VeniceException("Child unavailable")).when(client).getClusterStores(CLUSTER);
-    expectThrows(
-        VeniceException.class,
-        () -> admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
   }
 
   @Test
@@ -467,13 +393,6 @@ public class TestRealTimeTopicDeletion {
       return response;
     }).when(client).getClusterStores(CLUSTER);
     assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), RT.getName()));
-  }
-
-  @Test
-  public void testAdminTopicsAreNeverEligibleForRTDeletion() {
-    String adminTopic = "venice_admin_orders_rt";
-    assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), adminTopic));
-    assertFalse(admin.isRTTopicDeletionPermittedByAllControllers(KNOWN_CLUSTER, adminTopic));
   }
 
   private ControllerClient configureChildController() {

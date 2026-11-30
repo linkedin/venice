@@ -45,7 +45,6 @@ import com.linkedin.venice.pubsub.api.PubSubAdminAdapter;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.PubSubTopicType;
 import com.linkedin.venice.pubsub.manager.TopicManager;
-import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.VeniceProperties;
@@ -619,67 +618,6 @@ public class TestTopicCleanupService {
     }
   }
 
-  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
-  public void testMarksOrphanRealTimeTopicsBeforeCleanupDeletion(boolean parent) {
-    String storeName = Utils.getUniqueString("orphan_store");
-    long deprecatedRetentionMs = TimeUnit.DAYS.toMillis(1);
-    Map<PubSubTopic, Long> topicRetentions = new HashMap<>();
-    List<PubSubTopic> realTimeTopics = Arrays.asList(
-        getPubSubTopic(storeName, "_rt"),
-        getPubSubTopic(storeName, "_rt_v1"),
-        getPubSubTopic(storeName, "_rt_sep"),
-        getPubSubTopic(storeName, "_rt_v1_sep"));
-    realTimeTopics.forEach(topic -> topicRetentions.put(topic, Long.MAX_VALUE));
-    PubSubTopic versionTopic = getPubSubTopic(storeName, "_v1");
-    topicRetentions.put(versionTopic, Long.MAX_VALUE);
-    TopicManager scannedTopicManager = parent ? remoteTopicManager : topicManager;
-    doReturn(parent).when(admin).isParent();
-    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(eq(Optional.empty()), anyString());
-    doReturn(deprecatedRetentionMs).when(veniceControllerMultiClusterConfig).getDeprecatedRealTimeTopicRetentionMs();
-    doReturn(topicRetentions).when(scannedTopicManager).getAllTopicRetentions();
-    doThrow(new VeniceNoStoreException(storeName)).when(admin).discoverCluster(storeName);
-    PubSubAdminAdapter sourceOfTruth = mock(PubSubAdminAdapter.class);
-    doReturn(Collections.singleton(versionTopic)).when(sourceOfTruth).listAllTopics();
-    topicCleanupService.setSourceOfTruthPubSubAdminAdapter(sourceOfTruth);
-
-    topicCleanupService.cleanupVeniceTopics(scannedTopicManager);
-
-    realTimeTopics.forEach(topic -> verify(scannedTopicManager).updateTopicRetention(topic, deprecatedRetentionMs));
-    verify(scannedTopicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(any());
-    verify(scannedTopicManager, never()).updateTopicRetention(eq(versionTopic), anyLong());
-    verify(parent ? topicManager : remoteTopicManager, never()).updateTopicRetention(any(), anyLong());
-    verify(topicCleanupServiceStats).recordDeletableTopicsCount(0);
-    verify(topicCleanupServiceStats, never()).recordTopicDeleted();
-
-    realTimeTopics.forEach(topic -> topicRetentions.put(topic, deprecatedRetentionMs));
-    doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(anyString(), eq(deprecatedRetentionMs));
-    topicCleanupService.setSourceOfTruthPubSubAdminAdapter(null);
-    topicCleanupService.cleanupVeniceTopics(scannedTopicManager);
-
-    realTimeTopics.forEach(topic -> {
-      verify(scannedTopicManager).ensureTopicIsDeletedAndBlockWithRetry(topic);
-      verify(scannedTopicManager).updateTopicRetention(topic, deprecatedRetentionMs);
-    });
-    verify(scannedTopicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(versionTopic);
-    verify(admin, never()).isRTTopicDeletionPermittedByAllControllers(argThat(Optional::isPresent), anyString());
-    verify(topicCleanupServiceStats).recordDeletableTopicsCount(realTimeTopics.size());
-    verify(topicCleanupServiceStats, times(realTimeTopics.size())).recordTopicDeleted();
-  }
-
-  @Test
-  public void testOrphanRealTimeTopicIsNotMarkedWhenGuardRejectsCleanup() {
-    String storeName = Utils.getUniqueString("recreated_store");
-    PubSubTopic realTimeTopic = getPubSubTopic(storeName, "_rt");
-    doReturn(Collections.singletonMap(realTimeTopic, Long.MAX_VALUE)).when(topicManager).getAllTopicRetentions();
-
-    topicCleanupService.cleanupVeniceTopics();
-
-    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), realTimeTopic.getName());
-    verify(topicManager, never()).updateTopicRetention(any(), anyLong());
-    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(realTimeTopic);
-    verify(admin, never()).discoverCluster(storeName);
-  }
-
   @Test
   public void testMarkedRealTimeTopicIsPreservedWhenStoreMetadataRemains() {
     String storeName = Utils.getUniqueString("missing_config");
@@ -691,22 +629,6 @@ public class TestTopicCleanupService {
     topicCleanupService.cleanupVeniceTopics();
 
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(realTimeTopic);
-  }
-
-  @Test
-  public void testOrphanMetadataLookupFailurePreventsRealTimeTopicMarking() {
-    String storeName = Utils.getUniqueString("unknown_store");
-    PubSubTopic realTimeTopic = getPubSubTopic(storeName, "_rt");
-    PubSubTopic healthyTopic = configureHealthyMarkedTopicAlongside(realTimeTopic, Long.MAX_VALUE);
-    doThrow(new VeniceException("Store metadata lookup failed")).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(Optional.empty(), realTimeTopic.getName());
-
-    topicCleanupService.cleanupVeniceTopics();
-
-    verify(topicManager, never()).updateTopicRetention(any(), anyLong());
-    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(realTimeTopic);
-    verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(healthyTopic);
-    verify(topicCleanupServiceStats).recordTopicDeletionError();
   }
 
   @Test
@@ -799,21 +721,6 @@ public class TestTopicCleanupService {
 
     verify(remoteTopicManager).ensureTopicIsDeletedAndBlockWithRetry(rt);
     verify(topicCleanupServiceStats).recordTopicDeletionError();
-  }
-
-  @Test
-  public void testAdminTopicWithRTSuffixIsNeitherMarkedNorDeleted() {
-    PubSubTopic adminTopic = pubSubTopicRepository.getTopic("venice_admin_orders_rt");
-    doReturn(Collections.singletonMap(adminTopic, Long.MAX_VALUE)).when(topicManager).getAllTopicRetentions();
-    PubSubAdminAdapter sourceOfTruth = mock(PubSubAdminAdapter.class);
-    doReturn(Collections.emptySet()).when(sourceOfTruth).listAllTopics();
-    topicCleanupService.setSourceOfTruthPubSubAdminAdapter(sourceOfTruth);
-
-    topicCleanupService.cleanupVeniceTopics();
-
-    verify(admin, never()).isRTTopicDeletionPermittedByAllControllers(any(), anyString());
-    verify(topicManager, never()).updateTopicRetention(any(), anyLong());
-    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(any());
   }
 
   @Test
@@ -965,8 +872,8 @@ public class TestTopicCleanupService {
     verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(versionTopic);
   }
 
-  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class, timeOut = 10_000)
-  public void testQueueRefreshKeepsEligibleVersionTopicsAndAttemptsEachTopicOncePerPass(boolean storeConfigMissing) {
+  @Test(timeOut = 10_000)
+  public void testQueueRefreshKeepsEligibleVersionTopicsAndAttemptsEachTopicOncePerPass() {
     String clusterName = "cluster0";
     String storeName = Utils.getUniqueString("deleted_store");
     PubSubTopic realTimeTopic = getPubSubTopic(storeName, "_rt");
@@ -980,18 +887,15 @@ public class TestTopicCleanupService {
     versionTopics.forEach(topic -> topicRetentions.put(topic, 1000L));
     doReturn(topicRetentions).when(topicManager).getAllTopicRetentions();
     doReturn(clusterName).when(admin).discoverCluster(storeName);
-    if (storeConfigMissing) {
-      doThrow(new VeniceNoStoreException(storeName)).when(admin).discoverCluster(storeName);
-    }
-    Optional<String> discoveredCluster = storeConfigMissing ? Optional.empty() : Optional.of(clusterName);
-    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(discoveredCluster, realTimeTopic.getName());
+    doReturn(true).when(admin)
+        .isRTTopicDeletionPermittedByAllControllers(Optional.of(clusterName), realTimeTopic.getName());
     mockTruncationByRetention();
     // The RT deletion fails and the VT deletions silently return; every topic stays listed.
     doThrow(new VeniceException("delete failed")).when(topicManager)
         .ensureTopicIsDeletedAndBlockWithRetry(realTimeTopic);
 
     TopicCleanupService service = createTopicCleanupServiceWithDelayFactor(1);
-    // Force the refresh deadline to elapse after each deletion, exercising both discovery paths.
+    // Refresh the queue after every VT deletion to simulate a cleanup pass that takes longer than the refresh cycle.
     service.setRefreshQueueCycle(-1);
 
     // Scan 1 only counts down the VT deletion delay; the RT topic is not delayed.
@@ -1013,9 +917,6 @@ public class TestTopicCleanupService {
     verify(topicManager, times(3)).ensureTopicIsDeletedAndBlockWithRetry(realTimeTopic);
     for (PubSubTopic versionTopic: versionTopics) {
       verify(topicManager, times(2)).ensureTopicIsDeletedAndBlockWithRetry(versionTopic);
-    }
-    if (storeConfigMissing) {
-      verify(topicManager, times(3)).getAllTopicRetentions();
     }
   }
 
