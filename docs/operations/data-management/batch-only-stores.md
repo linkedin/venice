@@ -23,8 +23,8 @@ A batch-only store is written exclusively by pushes from an upstream batch job. 
 - Validate before swapping reads (for example, record-count and schema checks in the push job). Confirm the current
   version will remain available for rollback.
 - Keep schema changes backward and forward compatible with clients and retained data.
-- Plan capacity for the current and incoming versions to coexist during a push. If capacity is limited to two versions,
-  confirm the retention policy removes the previous backup before the incoming version needs that space.
+- Plan capacity for the current and future versions to coexist during a push. If capacity is limited to two versions,
+  confirm the retention policy removes the previous backup before the future version needs that space.
 - Start at **5-10 GB of data per Venice partition**; see
   [partition sizing](hybrid-stores.md#choosing-and-changing-the-partition-count). Repartitioning with a full push or
   repush is easier before the store becomes hybrid.
