@@ -225,14 +225,15 @@ public class SystemStoreRepairTask implements Runnable {
 
   /**
    * Pre-filter system stores to identify candidates for health checking:
-   * 1. Check user stores and add non-created system stores directly to unhealthySet.
+   * 1. Check user stores and add disabled DaVinci push-status stores directly to unhealthySet.
+   *    Disabled metadata system stores are intentionally absent and are not repair candidates.
    * 2. For created system stores, check if version needs refresh; stale versions go directly to unhealthySet.
    * 3. Remaining stores become candidates for health checking (heartbeat or metrics).
    *
    * @param clusterName cluster being filtered.
    * @param unhealthySystemStoreSet [IN/OUT] mutated as a side effect: any system store identified as already
-   *     unhealthy during pre-filtering (missing system store flag, stale or missing version) is added to this set
-   *     and is NOT included in the returned candidate set.
+   *     unhealthy during pre-filtering (disabled DaVinci push-status store, stale or missing version) is added
+   *     to this set and is NOT included in the returned candidate set.
    * @return the set of candidate system store names that passed pre-filtering and need further health checking.
    */
   Set<String> preFilterSystemStores(String clusterName, Set<String> unhealthySystemStoreSet) {
@@ -263,9 +264,7 @@ public class SystemStoreRepairTask implements Runnable {
           unhealthySystemStoreSet
               .add(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(store.getName()));
         }
-        if (!store.isStoreMetaSystemStoreEnabled()) {
-          unhealthySystemStoreSet.add(VeniceSystemStoreType.META_STORE.getSystemStoreName(store.getName()));
-        }
+        // A disabled metadata system store is intentionally absent and must not be recreated by the repair task.
       }
     }
 

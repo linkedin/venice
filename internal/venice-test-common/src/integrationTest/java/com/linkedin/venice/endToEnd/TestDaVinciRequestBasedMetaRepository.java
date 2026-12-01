@@ -3,6 +3,7 @@ package com.linkedin.venice.endToEnd;
 import static com.linkedin.davinci.store.rocksdb.RocksDBServerConfig.ROCKSDB_BLOCK_CACHE_SIZE_IN_BYTES;
 import static com.linkedin.venice.ConfigKeys.CLIENT_SYSTEM_STORE_REPOSITORY_REFRESH_INTERVAL_SECONDS;
 import static com.linkedin.venice.ConfigKeys.CLIENT_USE_REQUEST_BASED_METADATA_REPOSITORY;
+import static com.linkedin.venice.ConfigKeys.CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE;
 import static com.linkedin.venice.ConfigKeys.DATA_BASE_PATH;
 import static com.linkedin.venice.ConfigKeys.PERSISTENCE_TYPE;
 import static com.linkedin.venice.integration.utils.DaVinciTestContext.getCachingDaVinciClientFactory;
@@ -15,6 +16,7 @@ import com.linkedin.davinci.client.DaVinciClient;
 import com.linkedin.davinci.client.DaVinciConfig;
 import com.linkedin.davinci.client.factory.CachingDaVinciClientFactory;
 import com.linkedin.venice.D2.D2ClientUtils;
+import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.SchemaResponse;
 import com.linkedin.venice.integration.utils.D2TestUtils;
@@ -23,6 +25,7 @@ import com.linkedin.venice.integration.utils.VeniceClusterCreateOptions;
 import com.linkedin.venice.integration.utils.VeniceClusterWrapper;
 import com.linkedin.venice.integration.utils.VeniceRouterWrapper;
 import com.linkedin.venice.meta.PersistenceType;
+import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.utils.IntegrationTestPushUtils;
 import com.linkedin.venice.utils.PropertyBuilder;
 import com.linkedin.venice.utils.TestUtils;
@@ -66,11 +69,14 @@ public class TestDaVinciRequestBasedMetaRepository {
   @BeforeClass(alwaysRun = true)
   public void setUp() throws IOException {
 
+    Properties controllerProperties = new Properties();
+    controllerProperties.setProperty(CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE, Boolean.FALSE.toString());
     VeniceClusterCreateOptions.Builder options = new VeniceClusterCreateOptions.Builder().clusterName(CLUSTER_NAME)
         .numberOfRouters(1)
         .numberOfServers(2)
         .numberOfControllers(2)
         .replicationFactor(2)
+        .extraProperties(controllerProperties)
         .forkServer(false);
     clusterWrapper = ServiceFactory.getVeniceCluster(options.build());
 
@@ -109,6 +115,40 @@ public class TestDaVinciRequestBasedMetaRepository {
 
     // Close cluster wrapper
     clusterWrapper.close();
+  }
+
+  @Test(timeOut = TEST_TIMEOUT)
+  public void testDVCRequestBasedMetaRepositoryWithoutMetaStore()
+      throws IOException, ExecutionException, InterruptedException {
+    String storeName = Utils.getUniqueString("venice-store");
+    runPushJob(
+        storeName,
+        TestWriteUtils.writeSimpleAvroFileWithStringToStringSchema(getPushJobAvroFileDirectory(storeName)));
+
+    try {
+      Store regularStore =
+          clusterWrapper.getLeaderVeniceController().getVeniceAdmin().getStore(CLUSTER_NAME, storeName);
+      Assert.assertNotNull(regularStore);
+      Assert.assertFalse(
+          regularStore.isStoreMetaSystemStoreEnabled(),
+          "The integration fixture must keep metadata system-store support disabled");
+      String metaStoreName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+      Assert.assertFalse(
+          clusterWrapper.getLeaderVeniceController()
+              .getVeniceAdmin()
+              .getAllStores(CLUSTER_NAME)
+              .stream()
+              .anyMatch(store -> metaStoreName.equals(store.getName())),
+          "The per-user metadata system store must be absent from the controller's store list");
+
+      try (DaVinciClient<String, Object> storeClient =
+          daVinciClientFactory.getAndStartGenericAvroClient(storeName, daVinciConfig)) {
+        storeClient.subscribeAll().get();
+        Assert.assertEquals(storeClient.get("1").get().toString(), TestWriteUtils.DEFAULT_USER_DATA_VALUE_PREFIX + 1);
+      }
+    } finally {
+      deleteStore(storeName);
+    }
   }
 
   @Test(timeOut = TEST_TIMEOUT)

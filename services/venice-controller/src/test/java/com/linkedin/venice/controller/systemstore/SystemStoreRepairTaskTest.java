@@ -70,7 +70,9 @@ public class SystemStoreRepairTaskTest {
         LogContext.newBuilder()
             .setComponentName(VeniceComponent.CONTROLLER.name())
             .setRegionName("test-region")
-            .build()).when(parentHelixAdmin).getLogContext();
+            .build())
+        .when(parentHelixAdmin)
+        .getLogContext();
     doReturn(parentHelixAdmin).when(systemStoreRepairTask).getParentAdmin();
 
     doCallRealMethod().when(systemStoreRepairTask).run();
@@ -173,16 +175,22 @@ public class SystemStoreRepairTaskTest {
     unhealthySet = new HashSet<>();
     candidates = systemStoreRepairTask.preFilterSystemStores(cluster, unhealthySet);
 
-    // testStore3 has system store flags disabled -> 2 unhealthy
+    // testStore3's disabled push-status store remains unhealthy, while its disabled meta store is intentional.
     // metaStore1 has no version -> 1 more unhealthy (stale)
     // pushStatusStore2 has stale version -> 1 more unhealthy (stale)
-    // Total unhealthy: 4
-    Assert.assertEquals(unhealthySet.size(), 4);
-    Assert.assertTrue(unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(testStore3)));
+    // Total unhealthy: 3
+    Assert.assertEquals(unhealthySet.size(), 3);
+    Assert.assertFalse(unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(testStore3)));
     Assert.assertTrue(
         unhealthySet.contains(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(testStore3)));
+    Assert.assertTrue(
+        unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(testStore1)),
+        "enabled meta stores with no version should remain repair candidates");
+    Assert.assertTrue(
+        unhealthySet.contains(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(testStore2)),
+        "enabled push-status stores with stale versions should remain repair candidates");
 
-    // Candidates should be stores that passed all filters (pushStatusStore1 and metaStore2)
+    // Enabled system stores that passed all filters (pushStatusStore1 and metaStore2) remain candidates.
     Assert.assertEquals(candidates.size(), 2);
     Assert.assertTrue(
         candidates.contains(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(testStore1)));
