@@ -806,6 +806,7 @@ public class DispatchingAvroGenericStoreClientTest {
   @Test(dataProvider = "Two-True-and-False", dataProviderClass = DataProviderUtils.class, timeOut = TEST_TIMEOUT)
   public void testExpiredHybridResponseIsDeliveredWithoutCaching(boolean batchGet, boolean deferredWrite)
       throws Exception {
+    AtomicLong nanos = new AtomicLong();
     D2TransportClient metadataTransport = RequestBasedMetadataTestUtils.getMockD2TransportClient(
         STORE_NAME,
         false,
@@ -821,7 +822,7 @@ public class DispatchingAvroGenericStoreClientTest {
           TimeUnit.SECONDS.toMillis(30),
           1024 * 1024,
           metadataTransport,
-          Ticker.systemTicker(),
+          nanos::get,
           null);
       byte[] compressed = storeMetadata.getCompressor(CompressionStrategy.ZSTD_WITH_DICT, 1)
           .compress(VALUE_SERIALIZER.serialize(SINGLE_GET_VALUE_RESPONSE));
@@ -847,7 +848,7 @@ public class DispatchingAvroGenericStoreClientTest {
         completion = statsAvroGenericStoreClient.get(getContext, key);
       }
       if (!deferredWrite) {
-        context.requestSentTimestampNS = System.nanoTime() - TimeUnit.SECONDS.toNanos(121);
+        nanos.set(TimeUnit.SECONDS.toNanos(121));
       }
       response.complete(
           new TransportClientResponse(
@@ -857,7 +858,7 @@ public class DispatchingAvroGenericStoreClientTest {
       Object value = completion.get(5, TimeUnit.SECONDS);
       assertEquals(batchGet ? callback.values.get(key) : value, SINGLE_GET_VALUE_RESPONSE);
       if (deferredWrite) {
-        context.requestSentTimestampNS = System.nanoTime() - TimeUnit.SECONDS.toNanos(121);
+        nanos.set(TimeUnit.SECONDS.toNanos(121));
         Runnable write = batchGet
             ? ((BatchGetRequestContext<String, GenericRecord>) context).cacheWrites.remove(key)
             : ((GetRequestContext<String>) context).cacheWrite;

@@ -91,6 +91,7 @@ public class DispatchingAvroGenericStoreClient<K, V> extends InternalAvroStoreCl
   protected StoreDeserializerCache<V> storeDeserializerCache;
   /** Null unless a positive cache budget is configured. */
   private final FastClientRecordCache recordCache;
+  private final Ticker cacheTicker;
 
   private static final RecordSerializer<MultiGetRouterRequestKeyV1> MULTI_GET_REQUEST_SERIALIZER =
       FastSerializerDeserializerFactory.getAvroGenericSerializer(MultiGetRouterRequestKeyV1.SCHEMA$);
@@ -129,6 +130,7 @@ public class DispatchingAvroGenericStoreClient<K, V> extends InternalAvroStoreCl
       TransportClient transportClient,
       Ticker ticker) {
     this.metadata = metadata;
+    this.cacheTicker = ticker;
     this.config = config;
     this.transportClient = transportClient;
     this.deserializationExecutor = Optional.ofNullable(config.getDeserializationExecutor())
@@ -270,6 +272,9 @@ public class DispatchingAvroGenericStoreClient<K, V> extends InternalAvroStoreCl
     CompletableFuture<Integer> routeRequestFuture = null;
     try {
       requestContext.requestSentTimestampNS = System.nanoTime();
+      if (recordCache != null) {
+        requestContext.cacheRequestTimestampNS = cacheTicker.read();
+      }
       String url = requestContext.route + composeURIForSingleGet(requestContext);
       CompletableFuture<TransportClientResponse> transportFuture = transportClient.get(url);
       routeRequestFuture =
@@ -316,7 +321,7 @@ public class DispatchingAvroGenericStoreClient<K, V> extends InternalAvroStoreCl
                   compressedValue,
                   response.getSchemaId(),
                   requestContext.currentVersion,
-                  System.nanoTime() - requestContext.requestSentTimestampNS);
+                  requestContext.cacheRequestTimestampNS);
               if (requestContext.deferCacheWrite) {
                 requestContext.cacheWrite = cacheWrite;
               } else {
@@ -557,6 +562,9 @@ public class DispatchingAvroGenericStoreClient<K, V> extends InternalAvroStoreCl
 
     String routeForMultiKeyRequest = composeURIForMultiKeyRequest(requestContext);
     int routeIndex = 0;
+    if (recordCache != null) {
+      requestContext.cacheRequestTimestampNS = cacheTicker.read();
+    }
     // Start the request and invoke handler for response
     for (String route: requestContext.getRoutes()) {
       String url = route + routeForMultiKeyRequest;
@@ -737,7 +745,7 @@ public class DispatchingAvroGenericStoreClient<K, V> extends InternalAvroStoreCl
             compressedValue,
             schemaId,
             requestContext.currentVersion,
-            System.nanoTime() - requestContext.requestSentTimestampNS);
+            requestContext.cacheRequestTimestampNS);
         if (requestContext.cacheWrites == null) {
           cacheWrite.run();
         } else {

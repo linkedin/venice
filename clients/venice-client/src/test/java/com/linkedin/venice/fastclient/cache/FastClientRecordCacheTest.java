@@ -53,14 +53,15 @@ public class FastClientRecordCacheTest {
     FastClientRecordCache cache =
         new FastClientRecordCache("cache_store", 1024, () -> CurrentVersionType.HYBRID, nanos::get);
     cache.onMetadataRefresh();
-    cache.put(key(1), new byte[] { 1 }, 1, 1, TimeUnit.SECONDS.toNanos(ageInSeconds));
+    nanos.set(TimeUnit.SECONDS.toNanos(ageInSeconds));
+    cache.put(key(1), new byte[] { 1 }, 1, 1, 0);
     if (ageInSeconds >= 120) {
       assertNull(cache.get(key(1), 1));
       assertEquals(cache.getEntryCount(), 0);
       return;
     }
     assertNotNull(cache.get(key(1), 1));
-    nanos.set(TimeUnit.SECONDS.toNanos(120 - ageInSeconds) - 1);
+    nanos.set(TimeUnit.SECONDS.toNanos(120) - 1);
     assertNotNull(cache.get(key(1), 1));
     nanos.incrementAndGet();
     assertNull(cache.get(key(1), 1));
@@ -74,10 +75,49 @@ public class FastClientRecordCacheTest {
     cache.onMetadataRefresh();
     cache.put(key(1), new byte[] { 1 }, 1, 1);
     nanos.set(TimeUnit.SECONDS.toNanos(119));
-    cache.put(key(1), new byte[] { 2 }, 1, 1, TimeUnit.SECONDS.toNanos(30));
+    cache.put(key(1), new byte[] { 2 }, 1, 1, TimeUnit.SECONDS.toNanos(89));
     nanos.set(TimeUnit.SECONDS.toNanos(120));
     assertEquals(cache.get(key(1), 1).getValue().get(), (byte) 2);
     nanos.set(TimeUnit.SECONDS.toNanos(209));
+    assertNull(cache.get(key(1), 1));
+  }
+
+  @Test
+  public void testMaintenanceReclaimsUntouchedRequestExpiredEntries() {
+    AtomicLong nanos = new AtomicLong(TimeUnit.SECONDS.toNanos(30));
+    FastClientRecordCache cache =
+        new FastClientRecordCache("cache_store", 1024, () -> CurrentVersionType.HYBRID, nanos::get);
+    cache.onMetadataRefresh();
+    cache.put(key(1), new byte[] { 1 }, 1, 1, 0);
+    cache.cleanUp();
+    assertEquals(cache.getEntryCount(), 1);
+    nanos.set(TimeUnit.SECONDS.toNanos(122));
+    cache.cleanUp();
+    assertEquals(cache.getEntryCount(), 0);
+    assertEquals(cache.getEstimatedWeightInBytes(), 0);
+  }
+
+  @Test
+  public void testTypeChangeDuringLookupDoesNotExtendHybridLifetime() {
+    AtomicLong nanos = new AtomicLong(TimeUnit.SECONDS.toNanos(30));
+    AtomicReference<CurrentVersionType> type = new AtomicReference<>(CurrentVersionType.HYBRID);
+    ThreadLocal<Runnable> duringLookup = new ThreadLocal<>();
+    FastClientRecordCache cache = new FastClientRecordCache("cache_store", 1024, type::get, () -> {
+      Runnable callback = duringLookup.get();
+      if (callback != null) {
+        duringLookup.remove();
+        callback.run();
+      }
+      return nanos.get();
+    });
+    cache.onMetadataRefresh();
+    cache.put(key(1), new byte[] { 1 }, 1, 1, 0);
+    nanos.set(TimeUnit.SECONDS.toNanos(121));
+    // Change metadata after the lookup validates its type, while Caffeine reads the clock.
+    duringLookup.set(() -> {
+      type.set(CurrentVersionType.BATCH_ONLY);
+      cache.onMetadataRefresh();
+    });
     assertNull(cache.get(key(1), 1));
   }
 
@@ -87,7 +127,8 @@ public class FastClientRecordCacheTest {
     AtomicReference<CurrentVersionType> versionType = new AtomicReference<>(CurrentVersionType.BATCH_ONLY);
     FastClientRecordCache cache = new FastClientRecordCache("cache_store", 1024, versionType::get, nanos::get);
     cache.onMetadataRefresh();
-    cache.put(key(1), new byte[] { 1 }, 1, 1, TimeUnit.SECONDS.toNanos(121));
+    nanos.set(TimeUnit.SECONDS.toNanos(121));
+    cache.put(key(1), new byte[] { 1 }, 1, 1, 0);
     nanos.set(TimeUnit.DAYS.toNanos(1));
     cache.onMetadataRefresh();
     assertNotNull(cache.get(key(1), 1));

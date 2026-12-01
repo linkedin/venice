@@ -2,6 +2,7 @@ package com.linkedin.venice.fastclient.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Ticker;
 import com.linkedin.venice.meta.CurrentVersionType;
 import com.linkedin.venice.utils.RedundantExceptionFilter;
@@ -72,9 +73,22 @@ public class FastClientRecordCache {
     this.unknownTypeFilterKey = "Record cache bypass unknown_version_type for " + storeName;
     this.typeMismatchFilterKey = "Record cache bypass version_type_mismatch for " + storeName;
     this.currentVersionTypeSupplier = Objects.requireNonNull(currentVersionTypeSupplier);
-    this.cache = Caffeine.newBuilder()
-        .ticker(ticker)
-        .expireAfterWrite(HYBRID_ENTRY_AGE_IN_SECONDS, TimeUnit.SECONDS)
+    this.cache = Caffeine.newBuilder().ticker(ticker).expireAfter(new Expiry<CacheKey, CachedValue>() {
+      @Override
+      public long expireAfterCreate(CacheKey key, CachedValue value, long currentTime) {
+        return value.remainingLifetime(currentTime);
+      }
+
+      @Override
+      public long expireAfterUpdate(CacheKey key, CachedValue value, long currentTime, long currentDuration) {
+        return value.remainingLifetime(currentTime);
+      }
+
+      @Override
+      public long expireAfterRead(CacheKey key, CachedValue value, long currentTime, long currentDuration) {
+        return currentDuration;
+      }
+    })
         .maximumWeight(maxSizeInBytes)
         .weigher((CacheKey key, CachedValue value) -> (int) entryWeight(key.serializedKeyBytes.length, value.size()))
         .build();
@@ -84,13 +98,13 @@ public class FastClientRecordCache {
    * @return the cached entry, or null if absent.
    */
   public CachedValue get(byte[] serializedKey, int version) {
-    if (!isConfiguredForCurrentVersion()) {
+    CurrentVersionType versionType = getConfiguredVersionType();
+    if (versionType == CurrentVersionType.UNKNOWN) {
       return null;
     }
     CacheKey key = new CacheKey(version, serializedKey);
     CachedValue value = cache.getIfPresent(key);
-    if (value != null && configuredVersionType == CurrentVersionType.HYBRID
-        && ticker.read() - value.requestTimestampInNanos >= TimeUnit.SECONDS.toNanos(HYBRID_ENTRY_AGE_IN_SECONDS)) {
+    if (value != null && value.versionType != versionType) {
       cache.asMap().remove(key, value);
       return null;
     }
@@ -99,15 +113,21 @@ public class FastClientRecordCache {
 
   /** Call before copying batch response bytes; put rechecks eligibility when a retry winner eventually fills. */
   public boolean canAdmit(int keyLength, int valueLength) {
+    return getAdmissionType(keyLength, valueLength) != CurrentVersionType.UNKNOWN;
+  }
+
+  private CurrentVersionType getAdmissionType(int keyLength, int valueLength) {
     long weight = entryWeight(keyLength, valueLength);
     try {
-      return weight <= configuredBudgetInBytes && weight <= Integer.MAX_VALUE && isConfiguredForCurrentVersion();
+      return weight <= configuredBudgetInBytes && weight <= Integer.MAX_VALUE
+          ? getConfiguredVersionType()
+          : CurrentVersionType.UNKNOWN;
     } catch (Exception e) {
       // Failed eligibility checks skip caching, not delivery of the server value.
       if (!REDUNDANT_LOGGING_FILTER.isRedundantException("Record cache admission failed for " + storeName)) {
         LOGGER.warn("Record cache admission failed for store {}; skipping cache write", storeName, e);
       }
-      return false;
+      return CurrentVersionType.UNKNOWN;
     }
   }
 
@@ -117,21 +137,21 @@ public class FastClientRecordCache {
 
   /** Value bytes must be independently owned, not a slice of a batch response, and must not be mutated after insertion. */
   public void put(byte[] serializedKey, byte[] value, int schemaId, int version) {
-    put(serializedKey, value, schemaId, version, 0);
+    put(serializedKey, value, schemaId, version, ticker.read());
   }
 
-  /** Discount fetch, decoding and deferred-write time so a late response cannot start a fresh hybrid lifetime. */
-  public void put(byte[] serializedKey, byte[] value, int schemaId, int version, long requestAgeInNanos) {
-    long requestTimestampInNanos = ticker.read() - Math.max(0, requestAgeInNanos);
-    if (!canAdmit(serializedKey.length, value.length)) {
+  /** The source request timestamp must use this cache's ticker, including for deferred writes. */
+  public void put(byte[] serializedKey, byte[] value, int schemaId, int version, long requestTimestampInNanos) {
+    CurrentVersionType versionType = getAdmissionType(serializedKey.length, value.length);
+    if (versionType == CurrentVersionType.UNKNOWN) {
       return;
     }
-    if (configuredVersionType == CurrentVersionType.HYBRID
+    if (versionType == CurrentVersionType.HYBRID
         && ticker.read() - requestTimestampInNanos >= TimeUnit.SECONDS.toNanos(HYBRID_ENTRY_AGE_IN_SECONDS)) {
       return;
     }
     CacheKey key = new CacheKey(version, Arrays.copyOf(serializedKey, serializedKey.length));
-    cache.put(key, new CachedValue(value, schemaId, requestTimestampInNanos));
+    cache.put(key, new CachedValue(value, schemaId, requestTimestampInNanos, versionType));
     // Close may have cleared the cache after the eligibility check but before this insertion.
     if (closed) {
       cache.invalidate(key);
@@ -142,9 +162,9 @@ public class FastClientRecordCache {
     cache.asMap().remove(new CacheKey(version, serializedKey), expectedValue);
   }
 
-  private boolean isConfiguredForCurrentVersion() {
+  private CurrentVersionType getConfiguredVersionType() {
     if (closed) {
-      return false;
+      return CurrentVersionType.UNKNOWN;
     }
     CurrentVersionType configured = configuredVersionType;
     CurrentVersionType current = currentVersionTypeSupplier.get();
@@ -152,11 +172,11 @@ public class FastClientRecordCache {
       if (!REDUNDANT_LOGGING_FILTER.isRedundantException(unknownTypeFilterKey)) {
         LOGGER.info("Record cache bypass for store {}: unknown_version_type", storeName);
       }
-      return false;
+      return CurrentVersionType.UNKNOWN;
     }
     if (configured == CurrentVersionType.UNKNOWN) {
       logNotInitialized();
-      return false;
+      return CurrentVersionType.UNKNOWN;
     }
     // Metadata publishes the serving type before invoking refresh callbacks; bypass during that gap.
     if (configured != current) {
@@ -167,9 +187,9 @@ public class FastClientRecordCache {
             configured,
             current);
       }
-      return false;
+      return CurrentVersionType.UNKNOWN;
     }
-    return true;
+    return configured;
   }
 
   /** Also used when the dispatcher rejects a request before metadata initialization completes. */
@@ -201,10 +221,6 @@ public class FastClientRecordCache {
     if (currentVersionType != configuredVersionType) {
       configuredVersionType = CurrentVersionType.UNKNOWN;
       clear();
-      long duration = currentVersionType == CurrentVersionType.HYBRID
-          ? TimeUnit.SECONDS.toNanos(HYBRID_ENTRY_AGE_IN_SECONDS)
-          : Long.MAX_VALUE;
-      cache.policy().expireAfterWrite().get().setExpiresAfter(duration, TimeUnit.NANOSECONDS);
       configuredVersionType = currentVersionType;
     } else if (currentVersionType == CurrentVersionType.HYBRID) {
       clear();
@@ -253,11 +269,19 @@ public class FastClientRecordCache {
     private final byte[] value;
     private final int schemaId;
     private final long requestTimestampInNanos;
+    private final CurrentVersionType versionType;
 
-    CachedValue(byte[] value, int schemaId, long requestTimestampInNanos) {
+    CachedValue(byte[] value, int schemaId, long requestTimestampInNanos, CurrentVersionType versionType) {
       this.value = value;
       this.schemaId = schemaId;
       this.requestTimestampInNanos = requestTimestampInNanos;
+      this.versionType = versionType;
+    }
+
+    private long remainingLifetime(long now) {
+      return versionType == CurrentVersionType.HYBRID
+          ? Math.max(0, TimeUnit.SECONDS.toNanos(HYBRID_ENTRY_AGE_IN_SECONDS) - (now - requestTimestampInNanos))
+          : Long.MAX_VALUE;
     }
 
     /**

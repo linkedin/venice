@@ -26,6 +26,8 @@ public abstract class RequestContext {
   double requestSubmissionToResponseHandlingTime = -1;
 
   long requestSentTimestampNS = -1;
+  // The cache ticker may differ from the clock used for request metrics.
+  long cacheRequestTimestampNS;
 
   // Keeping track for successful keys for the request.
   AtomicInteger successRequestKeyCount = new AtomicInteger(0);
