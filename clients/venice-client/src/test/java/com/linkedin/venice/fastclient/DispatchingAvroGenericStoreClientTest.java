@@ -777,8 +777,8 @@ public class DispatchingAvroGenericStoreClientTest {
         doReturn(
             CompletableFuture
                 .completedFuture(new TransportClientResponse(1, CompressionStrategy.ZSTD_WITH_DICT, compressed)))
-                    .when(mockedTransportClient)
-                    .get(any());
+            .when(mockedTransportClient)
+            .get(any());
         assertEquals(statsAvroGenericStoreClient.get(key).get(), SINGLE_GET_VALUE_RESPONSE);
       }
 
@@ -798,6 +798,82 @@ public class DispatchingAvroGenericStoreClientTest {
         assertTrue(metrics.get(prefix + "cache_hit_latency.50thPercentile").value() >= 0);
         assertTrue(metrics.get(prefix + "cache_hit_latency.99thPercentile").value() >= 0);
       }
+    } finally {
+      tearDown();
+    }
+  }
+
+  @Test(dataProvider = "Two-True-and-False", dataProviderClass = DataProviderUtils.class, timeOut = TEST_TIMEOUT)
+  public void testExpiredHybridResponseIsDeliveredWithoutCaching(boolean batchGet, boolean deferredWrite)
+      throws Exception {
+    D2TransportClient metadataTransport = RequestBasedMetadataTestUtils.getMockD2TransportClient(
+        STORE_NAME,
+        false,
+        AvroCompatibilityHelper.parse(KEY_SCHEMA),
+        STORE_VALUE_SCHEMA,
+        CurrentVersionType.HYBRID);
+    try {
+      setUpClient(
+          false,
+          false,
+          false,
+          true,
+          TimeUnit.SECONDS.toMillis(30),
+          1024 * 1024,
+          metadataTransport,
+          Ticker.systemTicker(),
+          null);
+      byte[] compressed = storeMetadata.getCompressor(CompressionStrategy.ZSTD_WITH_DICT, 1)
+          .compress(VALUE_SERIALIZER.serialize(SINGLE_GET_VALUE_RESPONSE));
+      CompletableFuture<TransportClientResponse> response = new CompletableFuture<>();
+      doReturn(response).when(mockedTransportClient).get(any());
+      doReturn(response).when(mockedTransportClient).post(any(), any(), any());
+      String key = "test_key";
+      RequestContext context;
+      CompletableFuture<?> completion;
+      CacheTestCallback callback = new CacheTestCallback();
+      if (batchGet) {
+        BatchGetRequestContext<String, GenericRecord> batchContext = new BatchGetRequestContext<>(1, false);
+        if (deferredWrite) {
+          batchContext.cacheWrites = new HashMap<>();
+        }
+        context = batchContext;
+        statsAvroGenericStoreClient.streamingBatchGet(batchContext, Collections.singleton(key), callback);
+        completion = callback.completion;
+      } else {
+        GetRequestContext<String> getContext = new GetRequestContext<>();
+        getContext.deferCacheWrite = deferredWrite;
+        context = getContext;
+        completion = statsAvroGenericStoreClient.get(getContext, key);
+      }
+      if (!deferredWrite) {
+        context.requestSentTimestampNS = System.nanoTime() - TimeUnit.SECONDS.toNanos(121);
+      }
+      response.complete(
+          new TransportClientResponse(
+              1,
+              CompressionStrategy.ZSTD_WITH_DICT,
+              batchGet ? serializeCacheTestBatchResponse(compressed) : compressed));
+      Object value = completion.get(5, TimeUnit.SECONDS);
+      assertEquals(batchGet ? callback.values.get(key) : value, SINGLE_GET_VALUE_RESPONSE);
+      if (deferredWrite) {
+        context.requestSentTimestampNS = System.nanoTime() - TimeUnit.SECONDS.toNanos(121);
+        Runnable write = batchGet
+            ? ((BatchGetRequestContext<String, GenericRecord>) context).cacheWrites.remove(key)
+            : ((GetRequestContext<String>) context).cacheWrite;
+        assertNotNull(write);
+        write.run();
+      }
+
+      if (batchGet) {
+        Map<?, ?> values = (Map<?, ?>) statsAvroGenericStoreClient.batchGet(Collections.singleton(key)).get();
+        assertEquals(values.get(key), SINGLE_GET_VALUE_RESPONSE);
+      } else {
+        assertEquals(statsAvroGenericStoreClient.get(key).get(), SINGLE_GET_VALUE_RESPONSE);
+      }
+      assertEquals(statsAvroGenericStoreClient.get(key).get(), SINGLE_GET_VALUE_RESPONSE);
+      verify(mockedTransportClient, times(batchGet ? 0 : 2)).get(any());
+      verify(mockedTransportClient, times(batchGet ? 2 : 0)).post(any(), any(), any());
     } finally {
       tearDown();
     }
@@ -957,8 +1033,8 @@ public class DispatchingAvroGenericStoreClientTest {
       doReturn(
           CompletableFuture
               .completedFuture(new TransportClientResponse(1, CompressionStrategy.ZSTD_WITH_DICT, compressed)))
-                  .when(mockedTransportClient)
-                  .get(any());
+          .when(mockedTransportClient)
+          .get(any());
       String key = "test_key";
       assertEquals(statsAvroGenericStoreClient.get(key).get(), SINGLE_GET_VALUE_RESPONSE);
       nanos.set(TimeUnit.SECONDS.toNanos(119));
@@ -1000,7 +1076,9 @@ public class DispatchingAvroGenericStoreClientTest {
                   initialMetadata.getSchemaId(),
                   CompressionStrategy.NO_OP,
                   SerializerDeserializerFactory.getAvroGenericSerializer(MetadataResponseRecord.SCHEMA$)
-                      .serialize(next)))).when(metadataTransport).get(any());
+                      .serialize(next))))
+          .when(metadataTransport)
+          .get(any());
       refresh.get().run();
       assertEquals(storeMetadata.getCurrentStoreVersion(), 2);
       assertEquals(
@@ -1077,8 +1155,9 @@ public class DispatchingAvroGenericStoreClientTest {
                   new TransportClientResponse(
                       1,
                       CompressionStrategy.ZSTD_WITH_DICT,
-                      serializeCacheTestBatchResponse(compressed, compressed)))).when(mockedTransportClient)
-                          .post(any(), any(), any());
+                      serializeCacheTestBatchResponse(compressed, compressed))))
+              .when(mockedTransportClient)
+              .post(any(), any(), any());
         }
         BatchGetRequestContext<String, GenericRecord> context = new BatchGetRequestContext<>(keys.size(), false);
         CacheTestCallback callback = new CacheTestCallback();
@@ -1139,8 +1218,8 @@ public class DispatchingAvroGenericStoreClientTest {
       doReturn(
           CompletableFuture
               .completedFuture(new TransportClientResponse(1, CompressionStrategy.ZSTD_WITH_DICT, compressed)))
-                  .when(mockedTransportClient)
-                  .get(any());
+          .when(mockedTransportClient)
+          .get(any());
       assertEquals(storeMetadata.getCurrentVersionType(), CurrentVersionType.UNKNOWN);
       assertEquals(statsAvroGenericStoreClient.get("test_key").get(), SINGLE_GET_VALUE_RESPONSE);
       assertEquals(statsAvroGenericStoreClient.get("test_key").get(), SINGLE_GET_VALUE_RESPONSE);
@@ -1155,7 +1234,9 @@ public class DispatchingAvroGenericStoreClientTest {
                   initialMetadata.getSchemaId(),
                   CompressionStrategy.NO_OP,
                   SerializerDeserializerFactory.getAvroGenericSerializer(MetadataResponseRecord.SCHEMA$)
-                      .serialize(next)))).when(metadataTransport).get(any());
+                      .serialize(next))))
+          .when(metadataTransport)
+          .get(any());
       refresh.get().run();
       assertEquals(storeMetadata.getCurrentStoreVersion(), 1);
       assertEquals(storeMetadata.getCurrentVersionType(), CurrentVersionType.HYBRID);
@@ -1396,8 +1477,8 @@ public class DispatchingAvroGenericStoreClientTest {
                   1,
                   CompressionStrategy.NO_OP,
                   serializeCacheTestBatchResponse(VALUE_SERIALIZER.serialize(SINGLE_GET_VALUE_RESPONSE)))))
-                      .when(mockedTransportClient)
-                      .post(any(), any(), any());
+          .when(mockedTransportClient)
+          .post(any(), any(), any());
       CacheTestCallback callback = new CacheTestCallback() {
         @Override
         public void onRecordReceived(String receivedKey, GenericRecord value) {
@@ -1497,8 +1578,9 @@ public class DispatchingAvroGenericStoreClientTest {
               new TransportClientResponse(
                   1,
                   CompressionStrategy.NO_OP,
-                  serializeBatchGetResponse(Collections.singleton(key))))).when(mockedTransportClient)
-                      .post(any(), any(), any());
+                  serializeBatchGetResponse(Collections.singleton(key)))))
+          .when(mockedTransportClient)
+          .post(any(), any(), any());
 
       // A retry pinned to v1 must use the v1 cache entry, regardless of the latest metadata version.
       for (int version = 2; version <= 3; version++) {

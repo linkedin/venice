@@ -754,7 +754,7 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
 
     /**
      * Enable the client-side record cache with the supplied byte budget. Leaving this unset (or non-positive) means
-     * the cache is never created. Hybrid entries expire 120 seconds after insertion (hits do not renew them), or
+     * the cache is never created. Hybrid entries expire within 120 seconds of the source request (hits do not renew them), or
      * earlier on a successful metadata refresh. Batch-only entries survive unchanged-version refreshes and are
      * cleared on observed version swaps. These are cache residence limits, not end-to-end freshness guarantees.
      * These policies follow the current serving version, not store-level configuration changes.

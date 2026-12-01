@@ -315,7 +315,8 @@ public class DispatchingAvroGenericStoreClient<K, V> extends InternalAvroStoreCl
                   requestContext.getSerializedKey(),
                   compressedValue,
                   response.getSchemaId(),
-                  requestContext.currentVersion);
+                  requestContext.currentVersion,
+                  System.nanoTime() - requestContext.requestSentTimestampNS);
               if (requestContext.deferCacheWrite) {
                 requestContext.cacheWrite = cacheWrite;
               } else {
@@ -731,8 +732,12 @@ public class DispatchingAvroGenericStoreClient<K, V> extends InternalAvroStoreCl
           getLatencyInNS(nanoTsBeforeDeserialization));
       if (compressedValue != null) {
         int schemaId = r.getSchemaId();
-        Runnable cacheWrite =
-            () -> recordCache.put(k.getSerializedKey(), compressedValue, schemaId, requestContext.currentVersion);
+        Runnable cacheWrite = () -> recordCache.put(
+            k.getSerializedKey(),
+            compressedValue,
+            schemaId,
+            requestContext.currentVersion,
+            System.nanoTime() - requestContext.requestSentTimestampNS);
         if (requestContext.cacheWrites == null) {
           cacheWrite.run();
         } else {

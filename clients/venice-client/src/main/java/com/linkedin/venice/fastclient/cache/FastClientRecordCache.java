@@ -20,7 +20,7 @@ import org.apache.logging.log4j.Logger;
  * <p>The cache is enabled only when a positive byte budget is configured on
  * {@link com.linkedin.venice.fastclient.ClientConfig}; otherwise it is never instantiated.
  *
- * <p>Hybrid entries expire 120 seconds after insertion, independently of metadata refreshes; hits do not extend
+ * <p>Hybrid entries expire within 120 seconds of the source request, independently of metadata refreshes; hits do not extend
  * their lifetime. Batch-only entries have no time-based expiration and survive until version swap.
  * The client clears hybrid entries on successful metadata refreshes, and both version types on observed version swaps.
  * These policies follow the current serving version, not store-level configuration changes.
@@ -47,6 +47,7 @@ public class FastClientRecordCache {
   private static final long HYBRID_ENTRY_AGE_IN_SECONDS = 120;
 
   private final Cache<CacheKey, CachedValue> cache;
+  private final Ticker ticker;
   private final long configuredBudgetInBytes;
   private final String storeName;
   private final String notInitializedFilterKey;
@@ -65,6 +66,7 @@ public class FastClientRecordCache {
       throw new IllegalArgumentException("maxSizeInBytes must be positive, got: " + maxSizeInBytes);
     }
     this.storeName = storeName;
+    this.ticker = ticker;
     this.configuredBudgetInBytes = maxSizeInBytes;
     this.notInitializedFilterKey = "Record cache bypass not_initialized for " + storeName;
     this.unknownTypeFilterKey = "Record cache bypass unknown_version_type for " + storeName;
@@ -82,7 +84,17 @@ public class FastClientRecordCache {
    * @return the cached entry, or null if absent.
    */
   public CachedValue get(byte[] serializedKey, int version) {
-    return isConfiguredForCurrentVersion() ? cache.getIfPresent(new CacheKey(version, serializedKey)) : null;
+    if (!isConfiguredForCurrentVersion()) {
+      return null;
+    }
+    CacheKey key = new CacheKey(version, serializedKey);
+    CachedValue value = cache.getIfPresent(key);
+    if (value != null && configuredVersionType == CurrentVersionType.HYBRID
+        && ticker.read() - value.requestTimestampInNanos >= TimeUnit.SECONDS.toNanos(HYBRID_ENTRY_AGE_IN_SECONDS)) {
+      cache.asMap().remove(key, value);
+      return null;
+    }
+    return value;
   }
 
   /** Call before copying batch response bytes; put rechecks eligibility when a retry winner eventually fills. */
@@ -105,11 +117,21 @@ public class FastClientRecordCache {
 
   /** Value bytes must be independently owned, not a slice of a batch response, and must not be mutated after insertion. */
   public void put(byte[] serializedKey, byte[] value, int schemaId, int version) {
+    put(serializedKey, value, schemaId, version, 0);
+  }
+
+  /** Discount fetch, decoding and deferred-write time so a late response cannot start a fresh hybrid lifetime. */
+  public void put(byte[] serializedKey, byte[] value, int schemaId, int version, long requestAgeInNanos) {
+    long requestTimestampInNanos = ticker.read() - Math.max(0, requestAgeInNanos);
     if (!canAdmit(serializedKey.length, value.length)) {
       return;
     }
+    if (configuredVersionType == CurrentVersionType.HYBRID
+        && ticker.read() - requestTimestampInNanos >= TimeUnit.SECONDS.toNanos(HYBRID_ENTRY_AGE_IN_SECONDS)) {
+      return;
+    }
     CacheKey key = new CacheKey(version, Arrays.copyOf(serializedKey, serializedKey.length));
-    cache.put(key, new CachedValue(value, schemaId));
+    cache.put(key, new CachedValue(value, schemaId, requestTimestampInNanos));
     // Close may have cleared the cache after the eligibility check but before this insertion.
     if (closed) {
       cache.invalidate(key);
@@ -159,7 +181,7 @@ public class FastClientRecordCache {
 
   /**
    * Called after each successful metadata refresh, including the initial load. Configures expiration from the
-   * serving version: 120 seconds after writing for hybrid entries, effectively no time-based expiry for batch-only.
+   * serving version: a request-age-bounded lifetime for hybrid entries, effectively no time-based expiry for batch-only.
    * Failed refreshes leave the existing policy and entry ages unchanged.
    *
    * <p>Clears entries on a type change before applying the new lifetime, and on every successful hybrid refresh.
@@ -230,10 +252,12 @@ public class FastClientRecordCache {
   public static final class CachedValue {
     private final byte[] value;
     private final int schemaId;
+    private final long requestTimestampInNanos;
 
-    CachedValue(byte[] value, int schemaId) {
+    CachedValue(byte[] value, int schemaId, long requestTimestampInNanos) {
       this.value = value;
       this.schemaId = schemaId;
+      this.requestTimestampInNanos = requestTimestampInNanos;
     }
 
     /**

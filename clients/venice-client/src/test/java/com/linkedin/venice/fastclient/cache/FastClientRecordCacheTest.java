@@ -42,33 +42,42 @@ public class FastClientRecordCacheTest {
     return cache;
   }
 
-  @Test
-  public void testHybridExpiresAfterWriteWithoutRefreshAndHitsDoNotRenew() {
+  @DataProvider
+  public Object[][] requestAges() {
+    return new Object[][] { { 0L }, { 30L }, { 119L }, { 120L }, { 121L } };
+  }
+
+  @Test(dataProvider = "requestAges")
+  public void testHybridRequestAgeBoundsLifetimeWithoutRefreshAndHitsDoNotRenew(long ageInSeconds) {
     AtomicLong nanos = new AtomicLong();
     FastClientRecordCache cache =
         new FastClientRecordCache("cache_store", 1024, () -> CurrentVersionType.HYBRID, nanos::get);
     cache.onMetadataRefresh();
-    cache.put(key(1), new byte[] { 1 }, 1, 1);
-    nanos.set(TimeUnit.SECONDS.toNanos(119));
+    cache.put(key(1), new byte[] { 1 }, 1, 1, TimeUnit.SECONDS.toNanos(ageInSeconds));
+    if (ageInSeconds >= 120) {
+      assertNull(cache.get(key(1), 1));
+      assertEquals(cache.getEntryCount(), 0);
+      return;
+    }
     assertNotNull(cache.get(key(1), 1));
-    nanos.set(TimeUnit.SECONDS.toNanos(120) - 1);
+    nanos.set(TimeUnit.SECONDS.toNanos(120 - ageInSeconds) - 1);
     assertNotNull(cache.get(key(1), 1));
     nanos.incrementAndGet();
     assertNull(cache.get(key(1), 1));
   }
 
   @Test
-  public void testReplacementStartsNewInsertionAge() {
+  public void testReplacementPreservesResponseRequestAge() {
     AtomicLong nanos = new AtomicLong();
     FastClientRecordCache cache =
         new FastClientRecordCache("cache_store", 1024, () -> CurrentVersionType.HYBRID, nanos::get);
     cache.onMetadataRefresh();
     cache.put(key(1), new byte[] { 1 }, 1, 1);
     nanos.set(TimeUnit.SECONDS.toNanos(119));
-    cache.put(key(1), new byte[] { 2 }, 1, 1);
+    cache.put(key(1), new byte[] { 2 }, 1, 1, TimeUnit.SECONDS.toNanos(30));
     nanos.set(TimeUnit.SECONDS.toNanos(120));
     assertEquals(cache.get(key(1), 1).getValue().get(), (byte) 2);
-    nanos.set(TimeUnit.SECONDS.toNanos(239));
+    nanos.set(TimeUnit.SECONDS.toNanos(209));
     assertNull(cache.get(key(1), 1));
   }
 
@@ -78,7 +87,7 @@ public class FastClientRecordCacheTest {
     AtomicReference<CurrentVersionType> versionType = new AtomicReference<>(CurrentVersionType.BATCH_ONLY);
     FastClientRecordCache cache = new FastClientRecordCache("cache_store", 1024, versionType::get, nanos::get);
     cache.onMetadataRefresh();
-    cache.put(key(1), new byte[] { 1 }, 1, 1);
+    cache.put(key(1), new byte[] { 1 }, 1, 1, TimeUnit.SECONDS.toNanos(121));
     nanos.set(TimeUnit.DAYS.toNanos(1));
     cache.onMetadataRefresh();
     assertNotNull(cache.get(key(1), 1));
