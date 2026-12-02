@@ -649,6 +649,7 @@ public class TestTopicCleanupService {
     doReturn(internalAdmin).when(parent).getVeniceHelixAdmin();
     doReturn(clusterName).when(parent).discoverCluster(storeName);
     doReturn(true).when(parent).isTopicTruncatedBasedOnRetention(rt.getName(), 1000L);
+    doReturn(true).when(internalAdmin).isLeaderControllerFor(clusterName);
     doReturn(true).when(internalAdmin).isRTTopicDeletionPermittedByAllControllers(clusterName, rt.getName());
     doCallRealMethod().when(parent).isRTTopicDeletionPermittedByAllControllers(clusterName, rt.getName());
     TopicCleanupService parentCleanup = new TopicCleanupService(

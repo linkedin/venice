@@ -2,14 +2,18 @@ package com.linkedin.venice.controller;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
@@ -17,13 +21,20 @@ import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
+import com.linkedin.venice.controllerapi.ControllerApiConstants;
 import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.ControllerRoute;
+import com.linkedin.venice.controllerapi.ControllerTransport;
+import com.linkedin.venice.controllerapi.QueryParams;
 import com.linkedin.venice.controllerapi.StoreResponse;
+import com.linkedin.venice.exceptions.ErrorType;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.exceptions.VeniceHttpException;
 import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.helix.HelixReadOnlyStoreConfigRepository;
 import com.linkedin.venice.meta.BufferReplayPolicy;
 import com.linkedin.venice.meta.HybridStoreConfigImpl;
+import com.linkedin.venice.meta.Instance;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreConfig;
 import com.linkedin.venice.meta.StoreInfo;
@@ -42,7 +53,11 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.LongPredicate;
+import org.apache.http.HttpStatus;
+import org.mockito.MockedConstruction;
+import org.mockito.stubbing.Answer;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -251,6 +266,76 @@ public class TestRealTimeTopicDeletion {
 
     doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName());
     assertTrue(parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()));
+  }
+
+  @Test
+  public void testParentChecksStoreStateOnClusterLeader() {
+    VeniceParentHelixAdmin parent = parentWithStore(null, true, CLUSTER);
+    Store store = TestUtils.createTestStore(STORE, "owner", 1);
+    store.setEnableReads(false);
+    store.setEnableWrites(false);
+    StoreInfo leaderStore = StoreInfo.fromStore(store);
+    StoreResponse response = new StoreResponse();
+    response.setStore(leaderStore);
+    try (MockedConstruction<ControllerTransport> ignored = mockLeaderStoreRequest(request -> response)) {
+      leaderStore.setVersions(Collections.singletonList(new VersionImpl(STORE, 1, "push")));
+      assertFalse(parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()));
+      verify(admin, never()).isRTTopicDeletionPermittedByAllControllers(anyString(), anyString());
+
+      leaderStore.setVersions(Collections.emptyList());
+      doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName());
+      assertTrue(parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()));
+      verify(admin, never()).getStore(CLUSTER, STORE);
+    }
+  }
+
+  @DataProvider
+  public Object[][] parentLeaderReadErrors() {
+    return new Object[][] { { new TimeoutException("Timed out"), false },
+        { new VeniceHttpException(HttpStatus.SC_NOT_FOUND, "Route not found"), false },
+        { new VeniceHttpException(HttpStatus.SC_NOT_FOUND, "Store does not exist", ErrorType.STORE_NOT_FOUND), true },
+        { null, false } };
+  }
+
+  @Test(dataProvider = "parentLeaderReadErrors")
+  public void testParentDistinguishesMissingStoreFromFailedLeaderRead(Exception error, boolean missingStore) {
+    VeniceParentHelixAdmin parent = parentWithStore(null, true, CLUSTER);
+    try (MockedConstruction<ControllerTransport> ignored = mockLeaderStoreRequest(request -> {
+      if (error != null) {
+        throw error;
+      }
+      return new StoreResponse();
+    })) {
+      if (missingStore) {
+        doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName());
+        assertTrue(parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()));
+        verify(admin).isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName());
+      } else {
+        expectThrows(
+            VeniceException.class,
+            () -> parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()));
+        verify(admin, never()).isRTTopicDeletionPermittedByAllControllers(anyString(), anyString());
+      }
+    }
+  }
+
+  private MockedConstruction<ControllerTransport> mockLeaderStoreRequest(Answer<StoreResponse> response) {
+    doReturn(false).when(admin).isLeaderControllerFor(CLUSTER);
+    Instance leader = new Instance("controller_1234", "controller", 1234);
+    doReturn(leader).when(admin).getLeaderController(CLUSTER);
+    doCallRealMethod().when(admin).getStoreFromClusterLeader(eq(CLUSTER), eq(STORE), anyInt());
+    QueryParams expectedParams =
+        new QueryParams().add(ControllerApiConstants.CLUSTER, CLUSTER).add(ControllerApiConstants.NAME, STORE);
+    return mockConstruction(
+        ControllerTransport.class,
+        (transport, context) -> doAnswer(response).when(transport)
+            .request(
+                eq(leader.getUrl(false)),
+                eq(ControllerRoute.STORE),
+                argThat(params -> params.getNameValuePairs().containsAll(expectedParams.getNameValuePairs())),
+                eq(StoreResponse.class),
+                anyInt(),
+                isNull()));
   }
 
   @Test

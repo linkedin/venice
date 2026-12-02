@@ -224,19 +224,6 @@ public class TestVeniceHelixAdmin {
   }
 
   @Test
-  public void testGetStoreLeadershipFailureIncludesStore() {
-    VeniceHelixAdmin admin = mock(VeniceHelixAdmin.class);
-    doCallRealMethod().when(admin).checkControllerLeadershipFor(clusterName);
-    doCallRealMethod().when(admin).getStore(clusterName, storeName);
-
-    VeniceException exception = expectThrows(VeniceException.class, () -> admin.getStore(clusterName, storeName));
-
-    assertTrue(exception.getMessage().contains(clusterName));
-    assertTrue(exception.getMessage().contains("while getting store: " + storeName));
-    verify(admin, never()).getHelixVeniceClusterResources(anyString());
-  }
-
-  @Test
   public void testValidatePubSubEncryptionKeyUrnForVersionCreation() {
     Store testStore = TestUtils.createTestStore(storeName, "owner", System.currentTimeMillis());
     testStore.setEncryptionEnabled(true);

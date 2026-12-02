@@ -4072,14 +4072,16 @@ public class VeniceParentHelixAdmin implements Admin {
         || !clusterName.equals(storeConfig.get().getCluster())) {
       return false;
     }
-    Store store = getVeniceHelixAdmin().getStore(clusterName, storeName);
+    StoreInfo store = getVeniceHelixAdmin().isLeaderControllerFor(clusterName)
+        ? StoreInfo.fromStore(getVeniceHelixAdmin().getStore(clusterName, storeName))
+        : getVeniceHelixAdmin().getStoreFromClusterLeader(clusterName, storeName, CONTROLLER_STORE_POLL_TIMEOUT);
     if (store != null && (store.isMigrating() || !store.getVersions().isEmpty()
         || (!VeniceSystemStoreUtils.isUserSystemStore(storeName)
-            && (store.isEnableReads() || store.isEnableWrites())))) {
+            && (store.isEnableStoreReads() || store.isEnableStoreWrites())))) {
       return false;
     }
     // Store deletion waits for RT removal before dropping StoreConfig. Permit cleanup while that tombstone exists,
-    // but only after local version removal and the existing cross-fabric hybrid-version safety checks.
+    // but only after parent version removal and the existing cross-fabric hybrid-version safety checks.
     return getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName);
   }
 
