@@ -2,6 +2,11 @@ plugins {
   id 'com.github.johnrengelman.shadow'
 }
 
+if (project.hasProperty('caffeineTestVersion')) {
+  configurations.testRuntimeClasspath.resolutionStrategy.force(
+      "com.github.ben-manes.caffeine:caffeine:${project.property('caffeineTestVersion')}")
+}
+
 dependencies {
   // For helix-based metadata impl, and this will be removed before onboarding any customers.
   implementation project(':internal:venice-common')
