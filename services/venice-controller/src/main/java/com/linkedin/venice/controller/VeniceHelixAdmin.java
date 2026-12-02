@@ -5312,7 +5312,11 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    */
   @Override
   public Store getStore(String clusterName, String storeName) {
-    checkControllerLeadershipFor(clusterName);
+    try {
+      checkControllerLeadershipFor(clusterName);
+    } catch (VeniceException e) {
+      throw new VeniceException(e.getMessage() + " while getting store: " + storeName, e);
+    }
     ReadWriteStoreRepository repository = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository();
     return repository.getStore(storeName);
   }
