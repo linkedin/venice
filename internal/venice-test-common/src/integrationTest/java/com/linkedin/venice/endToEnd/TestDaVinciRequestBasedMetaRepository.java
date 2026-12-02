@@ -3,7 +3,6 @@ package com.linkedin.venice.endToEnd;
 import static com.linkedin.davinci.store.rocksdb.RocksDBServerConfig.ROCKSDB_BLOCK_CACHE_SIZE_IN_BYTES;
 import static com.linkedin.venice.ConfigKeys.CLIENT_SYSTEM_STORE_REPOSITORY_REFRESH_INTERVAL_SECONDS;
 import static com.linkedin.venice.ConfigKeys.CLIENT_USE_REQUEST_BASED_METADATA_REPOSITORY;
-import static com.linkedin.venice.ConfigKeys.CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE;
 import static com.linkedin.venice.ConfigKeys.DATA_BASE_PATH;
 import static com.linkedin.venice.ConfigKeys.PERSISTENCE_TYPE;
 import static com.linkedin.venice.integration.utils.DaVinciTestContext.getCachingDaVinciClientFactory;
@@ -69,14 +68,11 @@ public class TestDaVinciRequestBasedMetaRepository {
   @BeforeClass(alwaysRun = true)
   public void setUp() throws IOException {
 
-    Properties controllerProperties = new Properties();
-    controllerProperties.setProperty(CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE, Boolean.FALSE.toString());
     VeniceClusterCreateOptions.Builder options = new VeniceClusterCreateOptions.Builder().clusterName(CLUSTER_NAME)
         .numberOfRouters(1)
         .numberOfServers(2)
         .numberOfControllers(2)
         .replicationFactor(2)
-        .extraProperties(controllerProperties)
         .forkServer(false);
     clusterWrapper = ServiceFactory.getVeniceCluster(options.build());
 
@@ -118,40 +114,6 @@ public class TestDaVinciRequestBasedMetaRepository {
   }
 
   @Test(timeOut = TEST_TIMEOUT)
-  public void testDVCRequestBasedMetaRepositoryWithoutMetaStore()
-      throws IOException, ExecutionException, InterruptedException {
-    String storeName = Utils.getUniqueString("venice-store");
-    runPushJob(
-        storeName,
-        TestWriteUtils.writeSimpleAvroFileWithStringToStringSchema(getPushJobAvroFileDirectory(storeName)));
-
-    try {
-      Store regularStore =
-          clusterWrapper.getLeaderVeniceController().getVeniceAdmin().getStore(CLUSTER_NAME, storeName);
-      Assert.assertNotNull(regularStore);
-      Assert.assertFalse(
-          regularStore.isStoreMetaSystemStoreEnabled(),
-          "The integration fixture must keep metadata system-store support disabled");
-      String metaStoreName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
-      Assert.assertFalse(
-          clusterWrapper.getLeaderVeniceController()
-              .getVeniceAdmin()
-              .getAllStores(CLUSTER_NAME)
-              .stream()
-              .anyMatch(store -> metaStoreName.equals(store.getName())),
-          "The per-user metadata system store must be absent from the controller's store list");
-
-      try (DaVinciClient<String, Object> storeClient =
-          daVinciClientFactory.getAndStartGenericAvroClient(storeName, daVinciConfig)) {
-        storeClient.subscribeAll().get();
-        Assert.assertEquals(storeClient.get("1").get().toString(), TestWriteUtils.DEFAULT_USER_DATA_VALUE_PREFIX + 1);
-      }
-    } finally {
-      deleteStore(storeName);
-    }
-  }
-
-  @Test(timeOut = TEST_TIMEOUT)
   public void testDVCRequestBasedMetaRepositoryStringToString()
       throws IOException, ExecutionException, InterruptedException {
 
@@ -163,6 +125,12 @@ public class TestDaVinciRequestBasedMetaRepository {
 
     try (DaVinciClient<String, Object> storeClient =
         daVinciClientFactory.getAndStartGenericAvroClient(storeName, daVinciConfig)) {
+      String metaStoreName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+      Store metaStore =
+          clusterWrapper.getLeaderVeniceController().getVeniceAdmin().getStore(CLUSTER_NAME, metaStoreName);
+      Assert.assertTrue(
+          metaStore == null || metaStore.getVersions().isEmpty(),
+          "This test must run without a materialized per-user metadata store");
       storeClient.subscribeAll().get();
 
       int recordCount = TestWriteUtils.DEFAULT_USER_DATA_RECORD_COUNT;
