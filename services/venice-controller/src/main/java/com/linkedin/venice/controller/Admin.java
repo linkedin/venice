@@ -574,8 +574,8 @@ public interface Admin extends AutoCloseable, Closeable {
       boolean isSSLEnabled);
 
   /**
-   * A known cluster uses the normal unused-RT checks. An absent cluster is not permitted without deprecated
-   * retention; see {@link #isRTTopicDeletionPermittedByAllControllers(Optional, String, boolean)}.
+   * A known cluster uses the normal unused-RT checks. An absent cluster requires graveyard-backed ownership,
+   * authoritative regional metadata absence, and no remaining RT references in any configured child region.
    */
   boolean isRTTopicDeletionPermittedByAllControllers(Optional<String> clusterName, String rtTopicName);
 

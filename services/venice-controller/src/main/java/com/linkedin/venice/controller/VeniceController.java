@@ -15,6 +15,7 @@ import com.linkedin.venice.controller.grpc.server.StoreGrpcServiceImpl;
 import com.linkedin.venice.controller.grpc.server.interceptor.ControllerGrpcAuditLoggingInterceptor;
 import com.linkedin.venice.controller.grpc.server.interceptor.ControllerGrpcSslSessionInterceptor;
 import com.linkedin.venice.controller.grpc.server.interceptor.ParentControllerRegionValidationInterceptor;
+import com.linkedin.venice.controller.kafka.OrphanTopicMarkerService;
 import com.linkedin.venice.controller.kafka.TopicCleanupService;
 import com.linkedin.venice.controller.lingeringjob.HeartbeatCheckerOtelMetricEntity;
 import com.linkedin.venice.controller.server.AdminSparkServer;
@@ -148,6 +149,7 @@ public class VeniceController {
   private VeniceGrpcServer adminGrpcServer;
   private VeniceGrpcServer adminSecureGrpcServer;
   private final TopicCleanupService topicCleanupService;
+  private final Optional<OrphanTopicMarkerService> orphanTopicMarkerService;
   private final Optional<StoreBackupVersionCleanupService> storeBackupVersionCleanupService;
 
   private final Optional<DisabledPartitionEnablerService> disabledPartitionEnablerService;
@@ -263,6 +265,7 @@ public class VeniceController {
     this.adminServer = createAdminServer(false);
     this.secureAdminServer = sslEnabled ? createAdminServer(true) : null;
     this.topicCleanupService = createTopicCleanupService();
+    this.orphanTopicMarkerService = createOrphanTopicMarkerService();
     this.storeBackupVersionCleanupService = createStoreBackupVersionCleanupService();
     this.disabledPartitionEnablerService = createDisabledPartitionEnablerService();
     this.unusedValueSchemaCleanupService = createUnusedValueSchemaCleanupService();
@@ -353,6 +356,17 @@ public class VeniceController {
         pubSubTopicRepository,
         new TopicCleanupServiceStats(metricsRepository),
         pubSubClientsFactory);
+  }
+
+  private Optional<OrphanTopicMarkerService> createOrphanTopicMarkerService() {
+    if (multiClusterConfigs.isOrphanTopicMarkerEnabled()) {
+      return Optional.of(
+          new OrphanTopicMarkerService(
+              controllerService.getVeniceHelixAdmin(),
+              multiClusterConfigs,
+              topicCleanupService));
+    }
+    return Optional.empty();
   }
 
   private Optional<StoreBackupVersionCleanupService> createStoreBackupVersionCleanupService() {
@@ -507,6 +521,7 @@ public class VeniceController {
     }
 
     topicCleanupService.start();
+    orphanTopicMarkerService.ifPresent(AbstractVeniceService::start);
     storeBackupVersionCleanupService.ifPresent(AbstractVeniceService::start);
     storeGraveyardCleanupService.ifPresent(AbstractVeniceService::start);
     unusedValueSchemaCleanupService.ifPresent(AbstractVeniceService::start);
@@ -645,6 +660,7 @@ public class VeniceController {
       LOGGER.info("Shutting down gRPC executor");
       grpcExecutor.shutdown();
     }
+    orphanTopicMarkerService.ifPresent(Utils::closeQuietlyWithErrorLogged);
     Utils.closeQuietlyWithErrorLogged(topicCleanupService);
     Utils.closeQuietlyWithErrorLogged(secureAdminServer);
     Utils.closeQuietlyWithErrorLogged(adminServer);

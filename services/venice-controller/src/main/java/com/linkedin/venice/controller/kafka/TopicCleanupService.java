@@ -67,7 +67,8 @@ import org.apache.logging.log4j.Logger;
  *        If yes, continue; Otherwise, sleep for a pre-configured period and check again;
  *    2.2 Collect all the topics and categorize them based on store names;
  *    2.3 For deprecated real-time topic, will remove it once deletion is permitted; a real-time topic without a store
- *        must also have no local store metadata that owns or references it;
+ *        must also have no local store metadata that owns or references it. {@link OrphanTopicMarkerService} marks
+ *        orphan real-time topics with deprecated retention;
  *    2.4 For deprecated version topics, will keep pre-configured minimal unused topics to avoid MM crash and remove others;
  *        version topics wait for the configured scan delay and remain eligible until their absence is confirmed.
  */

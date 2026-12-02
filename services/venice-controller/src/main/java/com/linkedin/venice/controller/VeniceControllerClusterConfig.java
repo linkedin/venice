@@ -78,6 +78,8 @@ import static com.linkedin.venice.ConfigKeys.CONTROLLER_INSTANCE_TAG_LIST;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_JETTY_CONFIG_OVERRIDE_PREFIX;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_MIN_SCHEMA_COUNT_TO_KEEP;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_NAME;
+import static com.linkedin.venice.ConfigKeys.CONTROLLER_ORPHAN_TOPIC_MARKER_ENABLED;
+import static com.linkedin.venice.ConfigKeys.CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PARENT_EXTERNAL_SUPERSET_SCHEMA_GENERATION_ENABLED;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PARENT_MODE;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PARENT_REGION_STATE;
@@ -327,6 +329,7 @@ public class VeniceControllerClusterConfig {
   private final String controllerResourceInstanceGroupTag;
   private final List<String> controllerInstanceTagList;
   private final boolean multiRegion;
+  private final Set<String> nativeReplicationSourceFabricAllowlist;
   private final boolean parent;
   private final ParentControllerRegionState parentControllerRegionState;
   private final Map<String, String> childDataCenterControllerUrlMap;
@@ -356,6 +359,8 @@ public class VeniceControllerClusterConfig {
 
   private final int topicCleanupDelayFactor;
   private final int topicCleanupMaxOrphanRTTopicsPerCycle;
+  private final boolean orphanTopicMarkerEnabled;
+  private final long orphanTopicMarkerIntervalMs;
   private final int topicManagerMetadataFetcherConsumerPoolSize;
   private final int topicManagerMetadataFetcherThreadPoolSize;
   private final int minNumberOfUnusedKafkaTopicsToPreserve;
@@ -956,6 +961,8 @@ public class VeniceControllerClusterConfig {
             // go/inclusivecode deferred(will be removed once all configs have migrated)
             NATIVE_REPLICATION_FABRIC_WHITELIST,
             null));
+    this.nativeReplicationSourceFabricAllowlist =
+        Collections.unmodifiableSet(new HashSet<>(nativeReplicationSourceFabricAllowlist));
 
     this.d2ServiceName =
         childDataCenterControllerD2Map.isEmpty() ? null : props.getString(CHILD_CLUSTER_D2_SERVICE_NAME);
@@ -1083,6 +1090,9 @@ public class VeniceControllerClusterConfig {
     if (topicCleanupMaxOrphanRTTopicsPerCycle <= 0) {
       throw new VeniceException(TOPIC_CLEANUP_MAX_ORPHAN_RT_TOPICS_PER_CYCLE + " must be positive");
     }
+    this.orphanTopicMarkerEnabled = props.getBoolean(CONTROLLER_ORPHAN_TOPIC_MARKER_ENABLED, false);
+    this.orphanTopicMarkerIntervalMs =
+        props.getLong(CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS, TimeUnit.MINUTES.toMillis(5));
 
     this.disabledReplicaEnablerServiceIntervalMs =
         props.getLong(CONTROLLER_DISABLED_REPLICA_ENABLER_INTERVAL_MS, TimeUnit.HOURS.toMillis(16));
@@ -1893,6 +1903,14 @@ public class VeniceControllerClusterConfig {
     return topicCleanupMaxOrphanRTTopicsPerCycle;
   }
 
+  public boolean isOrphanTopicMarkerEnabled() {
+    return orphanTopicMarkerEnabled;
+  }
+
+  public long getOrphanTopicMarkerIntervalMs() {
+    return orphanTopicMarkerIntervalMs;
+  }
+
   /**
    * Map where keys are logical, human-readable names for child clusters (suitable for printing in logs or other output)
    * values are a list of cluster URLs that can be used to reach that cluster with the controller client.  List provides
@@ -2664,6 +2682,10 @@ public class VeniceControllerClusterConfig {
 
   public Set<String> getActiveActiveRealTimeSourceFabrics() {
     return activeActiveRealTimeSourceFabrics;
+  }
+
+  public Set<String> getNativeReplicationSourceFabricAllowlist() {
+    return nativeReplicationSourceFabricAllowlist;
   }
 
   private void validateHelixRebalancePreferences(
