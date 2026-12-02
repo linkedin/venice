@@ -4072,14 +4072,9 @@ public class VeniceParentHelixAdmin implements Admin {
         || !clusterName.equals(storeConfig.get().getCluster())) {
       return false;
     }
-    Store store = getVeniceHelixAdmin().getStore(clusterName, storeName);
-    if (store != null && (store.isMigrating() || !store.getVersions().isEmpty()
-        || (!VeniceSystemStoreUtils.isUserSystemStore(storeName)
-            && (store.isEnableReads() || store.isEnableWrites())))) {
-      return false;
-    }
-    // Store deletion waits for RT removal before dropping StoreConfig. Permit cleanup while that tombstone exists,
-    // but only after local version removal and the existing cross-fabric hybrid-version safety checks.
+    // The store-cluster leader sets the deleting flag only after deletion preconditions pass, and truncates the RT
+    // only after removing all versions. Store deletion waits for RT removal before dropping StoreConfig, so permit
+    // cleanup while that tombstone exists, subject to the cross-fabric hybrid-version safety checks.
     return getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName);
   }
 
