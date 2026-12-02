@@ -522,6 +522,13 @@ public class ConfigKeys {
       "log.compaction.version.staleness.threshold.ms";
 
   /**
+   * Version staleness threshold to decide when a batch-only (non-hybrid) store should be nominated for compaction.
+   * A negative value (default {@code -1}) disables log compaction for batch-only stores.
+   */
+  public static final String LOG_COMPACTION_BATCH_VERSION_STALENESS_THRESHOLD_MS =
+      "log.compaction.batch.version.staleness.threshold.ms";
+
+  /**
    * Duplicate key threshold to decide when a store should be nominated for compaction
    */
   public static final String LOG_COMPACTION_DUPLICATE_KEY_THRESHOLD = "log.compaction.duplicate.key.threshold";
