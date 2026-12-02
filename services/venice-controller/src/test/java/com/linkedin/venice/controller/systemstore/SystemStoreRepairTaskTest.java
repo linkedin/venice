@@ -33,6 +33,7 @@ import com.linkedin.venice.controller.stats.SystemStoreHealthCheckStats;
 import com.linkedin.venice.controller.systemstore.SystemStoreHealthChecker.HealthCheckResult;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.SystemStoreAttributesImpl;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.stats.AbstractVeniceStats;
@@ -143,6 +144,16 @@ public class SystemStoreRepairTaskTest {
     when(pushStatusStore4.getVersions()).thenReturn(Collections.singletonList(staleVersion));
     when(pushStatusStore4.isMigrating()).thenReturn(true);
 
+    String retiredStoreName = "retired_meta_store";
+    Store retiredStore = mock(Store.class);
+    when(retiredStore.getName()).thenReturn(retiredStoreName);
+    when(retiredStore.isStoreMetaSystemStoreEnabled()).thenReturn(false);
+    when(retiredStore.isDaVinciPushStatusStoreEnabled()).thenReturn(true);
+    SystemStoreAttributesImpl metaStoreHistory = new SystemStoreAttributesImpl();
+    metaStoreHistory.setLargestUsedVersionNumber(3);
+    when(retiredStore.getSystemStores())
+        .thenReturn(Collections.singletonMap(VeniceSystemStoreType.META_STORE.getPrefix(), metaStoreHistory));
+
     String cluster = "venice";
 
     VeniceParentHelixAdmin veniceParentHelixAdmin = mock(VeniceParentHelixAdmin.class);
@@ -164,7 +175,8 @@ public class SystemStoreRepairTaskTest {
             userStore3,
             userStore4,
             metaStore4,
-            pushStatusStore4));
+            pushStatusStore4,
+            retiredStore));
     AtomicBoolean isRunning = new AtomicBoolean(false);
 
     SystemStoreRepairTask systemStoreRepairTask = mock(SystemStoreRepairTask.class);
@@ -186,11 +198,14 @@ public class SystemStoreRepairTaskTest {
     unhealthySet = new HashSet<>();
     candidates = systemStoreRepairTask.preFilterSystemStores(cluster, unhealthySet);
 
+    Assert.assertFalse(
+        unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(retiredStoreName)),
+        "a disabled metadata store with prior version history must not be recreated");
     Assert.assertEquals(unhealthySet.size(), autoMaterializeMetaSystemStore ? 4 : 3);
     Assert.assertEquals(
         unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(testStore3)),
         autoMaterializeMetaSystemStore,
-        "only retry a missing metadata store when auto-materialization is enabled");
+        "retry a never-materialized metadata store only when auto-materialization is enabled");
     Assert.assertTrue(
         unhealthySet.contains(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(testStore3)));
     Assert.assertTrue(

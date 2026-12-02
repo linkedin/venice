@@ -8,6 +8,7 @@ import com.linkedin.venice.controller.VeniceParentHelixAdmin;
 import com.linkedin.venice.controller.stats.SystemStoreHealthCheckStats;
 import com.linkedin.venice.controller.systemstore.SystemStoreHealthChecker.HealthCheckResult;
 import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.SystemStoreAttributes;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.utils.LatencyUtils;
@@ -226,7 +227,7 @@ public class SystemStoreRepairTask implements Runnable {
   /**
    * Pre-filter system stores to identify candidates for health checking:
    * 1. Add missing DaVinci push-status stores directly to unhealthySet. Add missing metadata system stores only
-   *    when the cluster has metadata auto-materialization enabled.
+   *    when metadata auto-materialization is enabled and no metadata version has been allocated.
    * 2. For created system stores, check if version needs refresh; stale versions go directly to unhealthySet.
    * 3. Remaining stores become candidates for health checking (heartbeat or metrics).
    *
@@ -268,7 +269,8 @@ public class SystemStoreRepairTask implements Runnable {
           unhealthySystemStoreSet
               .add(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(store.getName()));
         }
-        if (autoMaterializeMetaSystemStore && !store.isStoreMetaSystemStoreEnabled()) {
+        if (autoMaterializeMetaSystemStore && !store.isStoreMetaSystemStoreEnabled()
+            && !hasMetaStoreVersionHistory(store)) {
           unhealthySystemStoreSet.add(VeniceSystemStoreType.META_STORE.getSystemStoreName(store.getName()));
         }
       }
@@ -321,6 +323,12 @@ public class SystemStoreRepairTask implements Runnable {
     }
 
     return candidates;
+  }
+
+  private static boolean hasMetaStoreVersionHistory(Store store) {
+    SystemStoreAttributes attributes = store.getSystemStores().get(VeniceSystemStoreType.META_STORE.getPrefix());
+    // The version counter survives version deletion, so retired stores are not mistaken for first-time failures.
+    return attributes != null && attributes.getLargestUsedVersionNumber() > Store.NON_EXISTING_VERSION;
   }
 
   /**
