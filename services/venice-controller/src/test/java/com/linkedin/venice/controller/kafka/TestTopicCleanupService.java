@@ -631,6 +631,26 @@ public class TestTopicCleanupService {
   }
 
   @Test
+  public void testInterruptedRtEligibilityCheckStopsCleanup() {
+    String storeName = "interrupted_store";
+    String clusterName = "cluster0";
+    PubSubTopic rt = getPubSubTopic(storeName, "_rt");
+    PubSubTopic vt = getPubSubTopic(storeName, "_v1");
+    Map<PubSubTopic, Long> topics = new HashMap<>();
+    topics.put(rt, 1000L);
+    topics.put(vt, 1000L);
+    doReturn(topics).when(topicManager).getAllTopicRetentions();
+    doReturn(clusterName).when(admin).discoverCluster(storeName);
+    mockTruncationByRetention();
+    doThrow(new VeniceException("D2 client startup failed.", new InterruptedException())).when(admin)
+        .isRTTopicDeletionPermittedByAllControllers(clusterName, rt.getName());
+
+    Assert.expectThrows(VeniceException.class, () -> topicCleanupService.cleanupVeniceTopics());
+
+    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(any());
+  }
+
+  @Test
   public void testParentDeletesMarkedRTBeforeStoreConfigIsRemoved() {
     String storeName = "pending_store_deletion";
     String clusterName = "cluster0";

@@ -302,6 +302,9 @@ public class TopicCleanupService extends AbstractVeniceService {
         isDeletionPermitted =
             !topic.isRealTime() || admin.isRTTopicDeletionPermittedByAllControllers(clusterDiscovered, topic.getName());
       } catch (VeniceException e) {
+        if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
+          throw e;
+        }
         LOGGER
             .warn("Skipping deletion of RT {} because the eligibility check failed: {}", topic.getName(), e.toString());
         continue;
