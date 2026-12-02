@@ -2,7 +2,6 @@ package com.linkedin.venice.fastclient.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Ticker;
 import com.linkedin.venice.meta.CurrentVersionType;
 import com.linkedin.venice.utils.RedundantExceptionFilter;
@@ -73,25 +72,7 @@ public class FastClientRecordCache {
     this.currentVersionTypeSupplier = Objects.requireNonNull(currentVersionTypeSupplier);
     this.cache = Caffeine.newBuilder()
         .ticker(ticker)
-        // Expiry is binary-compatible with Caffeine 2 and 3; Policy.Expiration is not.
-        .expireAfter(new Expiry<CacheKey, CachedValue>() {
-          @Override
-          public long expireAfterCreate(CacheKey key, CachedValue value, long currentTime) {
-            return configuredVersionType == CurrentVersionType.BATCH_ONLY
-                ? Long.MAX_VALUE
-                : TimeUnit.SECONDS.toNanos(HYBRID_ENTRY_AGE_IN_SECONDS);
-          }
-
-          @Override
-          public long expireAfterUpdate(CacheKey key, CachedValue value, long currentTime, long currentDuration) {
-            return expireAfterCreate(key, value, currentTime);
-          }
-
-          @Override
-          public long expireAfterRead(CacheKey key, CachedValue value, long currentTime, long currentDuration) {
-            return currentDuration;
-          }
-        })
+        .expireAfterWrite(HYBRID_ENTRY_AGE_IN_SECONDS, TimeUnit.SECONDS)
         .maximumWeight(maxSizeInBytes)
         .weigher((CacheKey key, CachedValue value) -> (int) entryWeight(key.serializedKeyBytes.length, value.size()))
         .build();
@@ -198,6 +179,10 @@ public class FastClientRecordCache {
     if (currentVersionType != configuredVersionType) {
       configuredVersionType = CurrentVersionType.UNKNOWN;
       clear();
+      long duration = currentVersionType == CurrentVersionType.HYBRID
+          ? TimeUnit.SECONDS.toNanos(HYBRID_ENTRY_AGE_IN_SECONDS)
+          : Long.MAX_VALUE;
+      cache.policy().expireAfterWrite().get().setExpiresAfter(duration, TimeUnit.NANOSECONDS);
       configuredVersionType = currentVersionType;
     } else if (currentVersionType == CurrentVersionType.HYBRID) {
       clear();
