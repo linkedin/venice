@@ -23,7 +23,6 @@ import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.helix.HelixReadOnlyStoreConfigRepository;
 import com.linkedin.venice.meta.BufferReplayPolicy;
 import com.linkedin.venice.meta.HybridStoreConfigImpl;
-import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreConfig;
 import com.linkedin.venice.meta.StoreInfo;
 import com.linkedin.venice.meta.Version;
@@ -33,7 +32,6 @@ import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubClientException;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubTopicDoesNotExistException;
 import com.linkedin.venice.pubsub.manager.TopicManager;
-import com.linkedin.venice.utils.TestUtils;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -216,39 +214,24 @@ public class TestRealTimeTopicDeletion {
 
   @DataProvider
   public Object[][] parentDeletionStates() {
-    return new Object[][] { { false, CLUSTER, false, false, false, false },
-        { true, "another-cluster", false, false, false, false }, { true, CLUSTER, true, false, false, false },
-        { true, CLUSTER, false, true, false, false }, { true, CLUSTER, false, false, true, false },
-        { true, CLUSTER, false, false, false, true } };
+    return new Object[][] { { false, CLUSTER, false }, { true, "another-cluster", false }, { true, CLUSTER, true } };
   }
 
   @Test(dataProvider = "parentDeletionStates")
-  public void testParentRequiresOwnedDeletionAndRemovedVersions(
-      boolean deleting,
-      String owningCluster,
-      boolean migrating,
-      boolean hasVersion,
-      boolean enabled,
-      boolean allowed) {
-    Store store = TestUtils.createTestStore(STORE, "owner", 1);
-    if (hasVersion) {
-      store.addVersion(new VersionImpl(STORE, 1, "push"));
-    }
-    store.setEnableReads(enabled);
-    store.setEnableWrites(enabled);
-    store.setMigrating(migrating);
-    VeniceParentHelixAdmin parent = parentWithStore(store, deleting, owningCluster);
+  public void testParentRequiresOwnedDeletion(boolean deleting, String owningCluster, boolean allowed) {
+    VeniceParentHelixAdmin parent = parentWithStoreConfig(deleting, owningCluster);
     doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName());
 
     assertEquals(parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()), allowed);
+    verify(admin, never()).getStore(anyString(), anyString());
     if (!allowed) {
       verify(admin, never()).isRTTopicDeletionPermittedByAllControllers(anyString(), anyString());
     }
   }
 
   @Test
-  public void testParentCanCleanPendingDeletionWithoutStoreMetadata() {
-    VeniceParentHelixAdmin parent = parentWithStore(null, true, CLUSTER);
+  public void testParentRequiresCrossFabricEligibility() {
+    VeniceParentHelixAdmin parent = parentWithStoreConfig(true, CLUSTER);
     doReturn(false).when(admin).isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName());
     assertFalse(parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()));
 
@@ -293,7 +276,7 @@ public class TestRealTimeTopicDeletion {
     doReturn(second).when(admin).getTopicManager("second-kafka");
   }
 
-  private VeniceParentHelixAdmin parentWithStore(Store store, boolean deleting, String owningCluster) {
+  private VeniceParentHelixAdmin parentWithStoreConfig(boolean deleting, String owningCluster) {
     VeniceParentHelixAdmin parent = mock(VeniceParentHelixAdmin.class);
     HelixReadOnlyStoreConfigRepository repository = mock(HelixReadOnlyStoreConfigRepository.class);
     StoreConfig storeConfig = new StoreConfig(STORE);
@@ -302,7 +285,6 @@ public class TestRealTimeTopicDeletion {
     doReturn(repository).when(parent).getStoreConfigRepo();
     doReturn(Optional.of(storeConfig)).when(repository).getStoreConfig(STORE);
     doReturn(admin).when(parent).getVeniceHelixAdmin();
-    doReturn(store).when(admin).getStore(CLUSTER, STORE);
     doCallRealMethod().when(parent).isRTTopicDeletionPermittedByAllControllers(anyString(), anyString());
     return parent;
   }
