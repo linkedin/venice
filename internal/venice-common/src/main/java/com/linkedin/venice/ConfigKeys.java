@@ -559,6 +559,10 @@ public class ConfigKeys {
       "topic.cleanup.sleep.interval.between.topic.list.fetch.ms";
   public static final String TOPIC_CLEANUP_DELAY_FACTOR = "topic.cleanup.delay.factor";
 
+  /** Maximum orphan RT topics checked per PubSub cluster in a cleanup cycle. Must be positive. */
+  public static final String TOPIC_CLEANUP_MAX_ORPHAN_RT_TOPICS_PER_CYCLE =
+      "topic.cleanup.max.orphan.rt.topics.per.cycle";
+
   /**
    * The following config is to control the default retention time in milliseconds if it is not specified in store level.
    */

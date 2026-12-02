@@ -151,6 +151,10 @@ public class VeniceControllerMultiClusterConfig {
     return getCommonConfig().getTopicCleanupDelayFactor();
   }
 
+  public int getTopicCleanupMaxOrphanRTTopicsPerCycle() {
+    return getCommonConfig().getTopicCleanupMaxOrphanRTTopicsPerCycle();
+  }
+
   public String getControllerClusterZkAddress() {
     return getCommonConfig().getControllerClusterZkAddress();
   }
