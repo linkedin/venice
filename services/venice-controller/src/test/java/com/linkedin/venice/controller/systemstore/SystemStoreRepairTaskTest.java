@@ -25,6 +25,9 @@ import com.linkedin.venice.acl.VeniceComponent;
 import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.controller.Admin;
+import com.linkedin.venice.controller.VeniceControllerClusterConfig;
+import com.linkedin.venice.controller.VeniceControllerMultiClusterConfig;
+import com.linkedin.venice.controller.VeniceHelixAdmin;
 import com.linkedin.venice.controller.VeniceParentHelixAdmin;
 import com.linkedin.venice.controller.stats.SystemStoreHealthCheckStats;
 import com.linkedin.venice.controller.systemstore.SystemStoreHealthChecker.HealthCheckResult;
@@ -35,6 +38,7 @@ import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.stats.AbstractVeniceStats;
 import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
+import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.OpenTelemetryDataTestUtils;
 import io.opentelemetry.api.common.Attributes;
@@ -84,8 +88,8 @@ public class SystemStoreRepairTaskTest {
     verify(systemStoreRepairTask).checkSystemStoresHealth(eq("venice-3"), anySet());
   }
 
-  @Test
-  public void testPreFilterSystemStores() {
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testPreFilterSystemStores(boolean autoMaterializeMetaSystemStore) {
     Version staleVersion = mock(Version.class);
     doReturn(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(100)).when(staleVersion).getCreatedTime();
     Version newVersion = mock(Version.class);
@@ -142,6 +146,13 @@ public class SystemStoreRepairTaskTest {
     String cluster = "venice";
 
     VeniceParentHelixAdmin veniceParentHelixAdmin = mock(VeniceParentHelixAdmin.class);
+    VeniceHelixAdmin helixAdmin = mock(VeniceHelixAdmin.class);
+    VeniceControllerMultiClusterConfig multiClusterConfig = mock(VeniceControllerMultiClusterConfig.class);
+    VeniceControllerClusterConfig clusterConfig = mock(VeniceControllerClusterConfig.class);
+    when(veniceParentHelixAdmin.getVeniceHelixAdmin()).thenReturn(helixAdmin);
+    when(helixAdmin.getMultiClusterConfigs()).thenReturn(multiClusterConfig);
+    when(multiClusterConfig.getControllerConfig(cluster)).thenReturn(clusterConfig);
+    when(clusterConfig.isAutoMaterializeMetaSystemStoreEnabled()).thenReturn(autoMaterializeMetaSystemStore);
     when(veniceParentHelixAdmin.getAllStores(cluster)).thenReturn(
         Arrays.asList(
             metaStore1,
@@ -175,12 +186,11 @@ public class SystemStoreRepairTaskTest {
     unhealthySet = new HashSet<>();
     candidates = systemStoreRepairTask.preFilterSystemStores(cluster, unhealthySet);
 
-    // testStore3's disabled push-status store remains unhealthy, while its disabled meta store is intentional.
-    // metaStore1 has no version -> 1 more unhealthy (stale)
-    // pushStatusStore2 has stale version -> 1 more unhealthy (stale)
-    // Total unhealthy: 3
-    Assert.assertEquals(unhealthySet.size(), 3);
-    Assert.assertFalse(unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(testStore3)));
+    Assert.assertEquals(unhealthySet.size(), autoMaterializeMetaSystemStore ? 4 : 3);
+    Assert.assertEquals(
+        unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(testStore3)),
+        autoMaterializeMetaSystemStore,
+        "only retry a missing metadata store when auto-materialization is enabled");
     Assert.assertTrue(
         unhealthySet.contains(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(testStore3)));
     Assert.assertTrue(
