@@ -14,7 +14,6 @@ import com.linkedin.venice.pubsub.PubSubClientsFactory;
 import com.linkedin.venice.pubsub.PubSubTopicRepository;
 import com.linkedin.venice.pubsub.api.PubSubAdminAdapter;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
-import com.linkedin.venice.pubsub.api.PubSubTopicType;
 import com.linkedin.venice.pubsub.manager.TopicManager;
 import com.linkedin.venice.service.AbstractVeniceService;
 import com.linkedin.venice.utils.ExceptionUtils;
@@ -26,6 +25,8 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -65,7 +66,9 @@ import org.apache.logging.log4j.Logger;
  *    2.1 For every round, check whether current controller is the leader controller of controller parent.
  *        If yes, continue; Otherwise, sleep for a pre-configured period and check again;
  *    2.2 Collect all the topics and categorize them based on store names;
- *    2.3 For deprecated real-time topic, will remove it right away;
+ *    2.3 For deprecated real-time topic, will remove it once deletion is permitted; a real-time topic without a store
+ *        must also have no local store metadata that owns or references it. {@link OrphanTopicMarkerService} marks
+ *        orphan real-time topics with deprecated retention;
  *    2.4 For deprecated version topics, will keep pre-configured minimal unused topics to avoid MM crash and remove others;
  *        version topics wait for the configured scan delay and remain eligible until their absence is confirmed.
  */
@@ -93,6 +96,7 @@ public class TopicCleanupService extends AbstractVeniceService {
   private PubSubAdminAdapter sourceOfTruthPubSubAdminAdapter;
   private long recentDanglingTopicCleanupTime = -1L;
   private final Map<PubSubTopic, Integer> danglingTopicOccurrenceCounter;
+  private final Map<String, LinkedHashSet<PubSubTopic>> orphanTopicsToCheck = new HashMap<>();
   private final int danglingTopicOccurrenceThresholdForCleanup;
   private final long danglingTopicCleanupIntervalMs;
   public final static Comparator<PubSubTopic> topicPriorityComparator =
@@ -236,7 +240,15 @@ public class TopicCleanupService extends AbstractVeniceService {
     */
   void cleanupVeniceTopics() {
     for (TopicManager topicManager: getTopicManagersForCleanup()) {
-      cleanupVeniceTopics(topicManager);
+      try {
+        cleanupVeniceTopics(topicManager);
+      } catch (RuntimeException e) {
+        if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
+          throw e;
+        }
+        LOGGER.error("Failed to clean up topics in pubsub cluster {}", topicManager.getPubSubClusterAddress(), e);
+        topicCleanupServiceStats.recordTopicDeletionError();
+      }
     }
   }
 
@@ -261,7 +273,15 @@ public class TopicCleanupService extends AbstractVeniceService {
               parentFabric);
           continue;
         }
-        topicManagers.add(getTopicManager(kafkaBootstrapServers));
+        try {
+          topicManagers.add(getTopicManager(kafkaBootstrapServers));
+        } catch (RuntimeException e) {
+          if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
+            throw e;
+          }
+          LOGGER.error("Cannot initialize topic cleanup for parent fabric {}", parentFabric, e);
+          topicCleanupServiceStats.recordTopicDeletionError();
+        }
       }
       if (!topicManagers.isEmpty()) {
         return topicManagers;
@@ -272,7 +292,7 @@ public class TopicCleanupService extends AbstractVeniceService {
 
   void cleanupVeniceTopics(TopicManager topicManager) {
     PriorityQueue<PubSubTopic> allTopics = new PriorityQueue<>(topicPriorityComparator);
-    populateDeprecatedTopicQueue(allTopics, topicManager);
+    Map<PubSubTopic, Long> topicRetentions = populateDeprecatedTopicQueue(allTopics, topicManager);
     topicCleanupServiceStats.recordDeletableTopicsCount(allTopics.size());
     long refreshTime = System.currentTimeMillis();
     // Prevent failing or delayed topics from starving other topics across queue refreshes.
@@ -283,31 +303,47 @@ public class TopicCleanupService extends AbstractVeniceService {
       if (!attemptedTopics.add(topic)) {
         continue;
       }
-      String storeName = topic.getStoreName();
-      String clusterDiscovered;
       try {
-        clusterDiscovered = admin.discoverCluster(storeName);
-      } catch (VeniceNoStoreException e) {
-        LOGGER.warn(
-            "Expected store: {} not found corresponding to topic: {} in Venice. Will delete the topic without running any safety checks. Error: {}",
-            storeName,
+        Optional<String> clusterDiscovered;
+        try {
+          clusterDiscovered = Optional.of(admin.discoverCluster(topic.getStoreName()));
+        } catch (VeniceNoStoreException e) {
+          if (!topic.isRealTime()) {
+            LOGGER.warn(
+                "Store {} not found for non-RT topic {}; deleting the topic. Error: {}",
+                topic.getStoreName(),
+                topic.getName(),
+                e.toString());
+            deleteTopic(topic, topicManager);
+            continue;
+          }
+          clusterDiscovered = Optional.empty();
+        }
+        boolean permitted = !topic.isRealTime() || (clusterDiscovered.isPresent()
+            ? admin.isRTTopicDeletionPermittedByAllControllers(clusterDiscovered, topic.getName())
+            : admin.isTopicTruncatedBasedOnRetention(topic.getName(), topicRetentions.get(topic))
+                && admin.isRTTopicDeletionPermittedByAllControllers(clusterDiscovered, topic.getName(), true));
+        if (permitted) {
+          deleteTopic(topic, topicManager);
+        } else {
+          LOGGER.warn("Topic deletion for topic: {} is delayed.", topic.getName());
+        }
+      } catch (RuntimeException e) {
+        if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
+          throw e;
+        }
+        LOGGER.error(
+            "Failed to establish deletion eligibility for topic {} in pubsub cluster {}",
             topic.getName(),
-            e.toString());
-        deleteTopic(topic, topicManager);
-        continue;
-      }
-
-      if (!topic.isRealTime() || admin.isRTTopicDeletionPermittedByAllControllers(clusterDiscovered, topic.getName())) {
-        // delete if it is a VT topic or an RT topic eligible for deletion by the above condition
-        deleteTopic(topic, topicManager);
-      } else {
-        LOGGER.warn("Topic deletion for topic: {} is delayed.", topic.getName());
+            topicManager.getPubSubClusterAddress(),
+            e);
+        topicCleanupServiceStats.recordTopicDeletionError();
       }
 
       // Refresh during long version-topic cleanup passes so newly eligible RT topics get priority.
       if (!topic.isRealTime() && System.currentTimeMillis() - refreshTime > refreshQueueCycle) {
         allTopics.clear();
-        populateDeprecatedTopicQueue(allTopics, topicManager);
+        topicRetentions = populateDeprecatedTopicQueue(allTopics, topicManager);
         allTopics.removeIf(attemptedTopics::contains);
         if (allTopics.isEmpty()) {
           break;
@@ -328,9 +364,28 @@ public class TopicCleanupService extends AbstractVeniceService {
     }
   }
 
-  private void populateDeprecatedTopicQueue(PriorityQueue<PubSubTopic> topics, TopicManager topicManager) {
-    Map<PubSubTopic, Long> topicsWithRetention = topicManager.getAllTopicRetentions();
+  private Map<PubSubTopic, Long> populateDeprecatedTopicQueue(
+      PriorityQueue<PubSubTopic> topics,
+      TopicManager topicManager) {
+    Map<PubSubTopic, Long> topicsWithRetention = new HashMap<>(topicManager.getAllTopicRetentions());
+    topicsWithRetention.keySet().removeIf(topic -> admin.isAdminTopic(topic.getName()));
     String pubSubClusterAddress = topicManager.getPubSubClusterAddress();
+    // Deleting a store-less RT re-reads every local cluster's store metadata, so only a bounded number are checked
+    // per cycle.
+    Set<PubSubTopic> orphanCandidates = topicsWithRetention.entrySet()
+        .stream()
+        .filter(
+            entry -> entry.getKey().isRealTime()
+                && admin.isTopicTruncatedBasedOnRetention(entry.getKey().getName(), entry.getValue()))
+        .map(Map.Entry::getKey)
+        .filter(topic -> !admin.getStoreConfigRepo().getStoreConfig(topic.getStoreName()).isPresent())
+        .collect(Collectors.toSet());
+    Set<PubSubTopic> deferredOrphans = new HashSet<>(orphanCandidates);
+    deferredOrphans.removeAll(
+        selectOrphanTopicsToCheck(
+            orphanTopicsToCheck.computeIfAbsent(pubSubClusterAddress, ignored -> new LinkedHashSet<>()),
+            orphanCandidates,
+            multiClusterConfigs.getTopicCleanupMaxOrphanRTTopicsPerCycle()));
     Map<String, Integer> clusterCountdowns = versionTopicDeletionCountdowns.get(pubSubClusterAddress);
     if (clusterCountdowns != null) {
       Set<String> listedTopicNames =
@@ -348,7 +403,9 @@ public class TopicCleanupService extends AbstractVeniceService {
       for (PubSubTopic realTimeTopic: realTimeTopics) {
         if (topicRetentions.containsKey(realTimeTopic)) {
           if (admin.isTopicTruncatedBasedOnRetention(realTimeTopic.getName(), topicRetentions.get(realTimeTopic))) {
-            topics.offer(realTimeTopic);
+            if (!deferredOrphans.contains(realTimeTopic)) {
+              topics.offer(realTimeTopic);
+            }
             minNumOfUnusedVersionTopicsOverride = 0;
           }
           topicRetentions.remove(realTimeTopic);
@@ -368,13 +425,37 @@ public class TopicCleanupService extends AbstractVeniceService {
     // Check if there are dangling topics to be deleted.
     if (sourceOfTruthPubSubAdminAdapter != null
         && System.currentTimeMillis() - danglingTopicCleanupIntervalMs > recentDanglingTopicCleanupTime) {
-      List<PubSubTopic> pubSubTopics = collectDanglingTopics(topicsWithRetention);
+      // Deferred orphans must not bypass the per-cycle bound through the dangling-topic path.
+      Map<PubSubTopic, Long> danglingCandidates = new HashMap<>(topicsWithRetention);
+      deferredOrphans.forEach(danglingCandidates::remove);
+      List<PubSubTopic> pubSubTopics = collectDanglingTopics(danglingCandidates);
       if (!pubSubTopics.isEmpty()) {
         LOGGER.info("Find dangling topics: {} not present among all pubsub systems.", pubSubTopics);
       }
       recentDanglingTopicCleanupTime = System.currentTimeMillis();
       topics.addAll(pubSubTopics);
     }
+    return topicsWithRetention;
+  }
+
+  /**
+   * Selects up to {@code limit} candidates and moves them behind the unselected ones in {@code pending}, so every
+   * candidate is eventually checked even when more than {@code limit} exist.
+   */
+  static Set<PubSubTopic> selectOrphanTopicsToCheck(
+      LinkedHashSet<PubSubTopic> pending,
+      Set<PubSubTopic> candidates,
+      int limit) {
+    pending.retainAll(candidates);
+    pending.addAll(candidates);
+    Set<PubSubTopic> selected = new LinkedHashSet<>();
+    Iterator<PubSubTopic> iterator = pending.iterator();
+    while (selected.size() < limit && iterator.hasNext()) {
+      selected.add(iterator.next());
+      iterator.remove();
+    }
+    pending.addAll(selected);
+    return selected;
   }
 
   /**
@@ -513,7 +594,7 @@ public class TopicCleanupService extends AbstractVeniceService {
       if (!kafkaTopics.contains(pubSubTopic)) {
         try {
           String storeName = pubSubTopic.getStoreName();
-          if (PubSubTopicType.isAdminTopic(pubSubTopic.getName())) {
+          if (admin.isAdminTopic(pubSubTopic.getName())) {
             LOGGER.error("Skip dangling admin topic {}.", pubSubTopic);
             continue;
           }

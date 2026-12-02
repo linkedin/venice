@@ -21,14 +21,21 @@ import org.testng.annotations.Test;
 public class ControllerClientTest {
   @DataProvider
   public Object[][] boundedQueries() {
-    return new Object[][] { { ControllerRoute.STORE }, { ControllerRoute.GET_ADMIN_TOPIC_METADATA } };
+    return new Object[][] { { ControllerRoute.STORE }, { ControllerRoute.GET_ADMIN_TOPIC_METADATA },
+        { ControllerRoute.GET_STORES_IN_CLUSTER }, { ControllerRoute.CLUSTER_DISCOVERY } };
   }
 
   private ControllerResponse boundedQuery(ControllerClient client, ControllerRoute route) {
     if (route == ControllerRoute.STORE) {
       return client.getStoreWithTimeout("store", 1000);
     }
-    return client.getAdminTopicMetadataWithTimeout(Optional.empty(), 1000);
+    if (route == ControllerRoute.GET_ADMIN_TOPIC_METADATA) {
+      return client.getAdminTopicMetadataWithTimeout(Optional.empty(), 1000);
+    }
+    if (route == ControllerRoute.GET_STORES_IN_CLUSTER) {
+      return client.getClusterStoresWithTimeout("cluster", 1000);
+    }
+    return client.discoverClusterWithTimeout("store", 1000);
   }
 
   @Test(dataProvider = "boundedQueries")
