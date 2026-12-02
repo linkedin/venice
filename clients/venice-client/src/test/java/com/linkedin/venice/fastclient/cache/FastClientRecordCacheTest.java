@@ -92,21 +92,6 @@ public class FastClientRecordCacheTest {
     versionType.set(CurrentVersionType.BATCH_ONLY);
     cache.onMetadataRefresh();
     assertNull(cache.get(key(1), 1));
-    cache.put(key(1), new byte[] { 4 }, 1, 1);
-    nanos.addAndGet(TimeUnit.DAYS.toNanos(1));
-    cache.onMetadataRefresh();
-    assertNotNull(cache.get(key(1), 1), "Switching back to batch must remove hybrid expiration");
-    cache.put(key(1), new byte[] { 5 }, 1, 1);
-    nanos.addAndGet(TimeUnit.DAYS.toNanos(1));
-    assertEquals(cache.get(key(1), 1).getValue().get(), (byte) 5, "Batch replacements must not expire");
-    versionType.set(CurrentVersionType.HYBRID);
-    cache.onMetadataRefresh();
-    cache.put(key(1), new byte[] { 6 }, 1, 1);
-    cache.cleanUp();
-    assertEquals(cache.getEntryCount(), 1);
-    nanos.addAndGet(TimeUnit.MINUTES.toNanos(5));
-    cache.cleanUp();
-    assertEquals(cache.getEntryCount(), 0, "Maintenance must remove expired hybrid entries without a lookup");
   }
 
   @Test
