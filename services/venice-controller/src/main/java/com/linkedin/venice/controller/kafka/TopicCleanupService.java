@@ -59,14 +59,16 @@ import org.apache.logging.log4j.Logger;
  * controller of the cluster owning the store that the topic to be deleted belongs to.
  *
  *
- * Here is how {@link TopicCleanupService} works to clean up deprecated topics and orphan real-time topics:
+ * Here is how {@link TopicCleanupService} works to clean up deprecated topics [topic with low retention policy]:
  * 1. This service is only running in leader controller of controller cluster, which means there should be only one
  * topic cleanup service running among all the Venice clusters (not strictly considering leader handover.);
  * 2. This service is running in a infinite loop, which will execute the following operations:
  *    2.1 For every round, check whether current controller is the leader controller of controller parent.
  *        If yes, continue; Otherwise, sleep for a pre-configured period and check again;
  *    2.2 Collect all the topics and categorize them based on store names;
- *    2.3 Mark orphan real-time topics with deprecated retention; delete topics observed with deprecated retention;
+ *    2.3 For deprecated real-time topic, will remove it once deletion is permitted; a real-time topic without a store
+ *        must also pass the all-controller orphan checks. {@link OrphanTopicMarkerService} marks orphan
+ *        real-time topics with deprecated retention;
  *    2.4 For deprecated version topics, will keep pre-configured minimal unused topics to avoid MM crash and remove others;
  *        version topics wait for the configured scan delay and remain eligible until their absence is confirmed.
  */
@@ -251,7 +253,7 @@ public class TopicCleanupService extends AbstractVeniceService {
   }
 
   /**
-   * The topic managers whose Kafka clusters should be scanned for deprecated topics and orphan real-time topics. A parent controller
+   * The topic managers whose Kafka clusters should be scanned for deprecated topics. A parent controller
    * truncates topics across every parent fabric (see {@code VeniceHelixAdmin#truncateKafkaTopicInParentFabrics}),
    * so cleanup must also run against each parent fabric's Kafka cluster; otherwise topics truncated in the
    * non-default fabrics would never be deleted. Every other deployment cleans up its single default cluster.
@@ -365,26 +367,24 @@ public class TopicCleanupService extends AbstractVeniceService {
   private Map<PubSubTopic, Long> populateDeprecatedTopicQueue(
       PriorityQueue<PubSubTopic> topics,
       TopicManager topicManager) {
-    Set<PubSubTopic> excludedRealTimeTopics = new HashSet<>();
     Map<PubSubTopic, Long> topicsWithRetention = new HashMap<>(topicManager.getAllTopicRetentions());
     topicsWithRetention.keySet().removeIf(topic -> admin.isAdminTopic(topic.getName()));
     String pubSubClusterAddress = topicManager.getPubSubClusterAddress();
-    Set<PubSubTopic> orphanCandidates = topicsWithRetention.keySet()
+    // Deleting a store-less RT re-reads metadata in every region, so only a bounded number are checked per cycle.
+    Set<PubSubTopic> orphanCandidates = topicsWithRetention.entrySet()
         .stream()
-        .filter(PubSubTopic::isRealTime)
+        .filter(
+            entry -> entry.getKey().isRealTime()
+                && admin.isTopicTruncatedBasedOnRetention(entry.getKey().getName(), entry.getValue()))
+        .map(Map.Entry::getKey)
         .filter(topic -> !admin.getStoreConfigRepo().getStoreConfig(topic.getStoreName()).isPresent())
         .collect(Collectors.toSet());
-    LinkedHashSet<PubSubTopic> pending =
-        orphanTopicsToCheck.computeIfAbsent(pubSubClusterAddress, ignored -> new LinkedHashSet<>());
-    pending.retainAll(orphanCandidates);
-    pending.addAll(orphanCandidates);
-    Set<PubSubTopic> selectedOrphans = new HashSet<>();
-    Iterator<PubSubTopic> iterator = pending.iterator();
-    for (int i = 0; i < multiClusterConfigs.getTopicCleanupMaxOrphanRTTopicsPerCycle() && iterator.hasNext(); i++) {
-      selectedOrphans.add(iterator.next());
-      iterator.remove();
-    }
-    pending.addAll(selectedOrphans);
+    Set<PubSubTopic> deferredOrphans = new HashSet<>(orphanCandidates);
+    deferredOrphans.removeAll(
+        selectOrphanTopicsToCheck(
+            orphanTopicsToCheck.computeIfAbsent(pubSubClusterAddress, ignored -> new LinkedHashSet<>()),
+            orphanCandidates,
+            multiClusterConfigs.getTopicCleanupMaxOrphanRTTopicsPerCycle()));
     Map<String, Integer> clusterCountdowns = versionTopicDeletionCountdowns.get(pubSubClusterAddress);
     if (clusterCountdowns != null) {
       Set<String> listedTopicNames =
@@ -398,41 +398,16 @@ public class TopicCleanupService extends AbstractVeniceService {
           .stream()
           .filter(topic -> Version.isRealTimeTopic(topic.getName()))
           .collect(Collectors.toList());
+
       for (PubSubTopic realTimeTopic: realTimeTopics) {
-        long retention = topicRetentions.remove(realTimeTopic);
-        boolean deferredOrphan = orphanCandidates.contains(realTimeTopic) && !selectedOrphans.contains(realTimeTopic);
-        if (deferredOrphan) {
-          excludedRealTimeTopics.add(realTimeTopic);
-        }
-        try {
-          if (admin.isTopicTruncatedBasedOnRetention(realTimeTopic.getName(), retention)) {
-            if (!deferredOrphan) {
+        if (topicRetentions.containsKey(realTimeTopic)) {
+          if (admin.isTopicTruncatedBasedOnRetention(realTimeTopic.getName(), topicRetentions.get(realTimeTopic))) {
+            if (!deferredOrphans.contains(realTimeTopic)) {
               topics.offer(realTimeTopic);
             }
             minNumOfUnusedVersionTopicsOverride = 0;
-          } else if (selectedOrphans.contains(realTimeTopic)
-              && admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), realTimeTopic.getName())) {
-            excludedRealTimeTopics.add(realTimeTopic);
-            long deprecatedRetentionMs = multiClusterConfigs.getDeprecatedRealTimeTopicRetentionMs();
-            topicManager.updateTopicRetention(realTimeTopic, deprecatedRetentionMs);
-            LOGGER.info(
-                "Marked orphan real-time topic: {} for store: {} in pubsub cluster: {} with retention: {} ms after all-controller safety checks",
-                realTimeTopic.getName(),
-                storeName,
-                pubSubClusterAddress,
-                deprecatedRetentionMs);
           }
-        } catch (RuntimeException e) {
-          if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
-            throw e;
-          }
-          excludedRealTimeTopics.add(realTimeTopic);
-          LOGGER.error(
-              "Failed to check or mark orphan RT topic {} in pubsub cluster {}",
-              realTimeTopic.getName(),
-              pubSubClusterAddress,
-              e);
-          topicCleanupServiceStats.recordTopicDeletionError();
+          topicRetentions.remove(realTimeTopic);
         }
       }
       List<PubSubTopic> oldTopicsToDelete = extractVersionTopicsToCleanup(
@@ -449,9 +424,9 @@ public class TopicCleanupService extends AbstractVeniceService {
     // Check if there are dangling topics to be deleted.
     if (sourceOfTruthPubSubAdminAdapter != null
         && System.currentTimeMillis() - danglingTopicCleanupIntervalMs > recentDanglingTopicCleanupTime) {
-      // Retention marking and deletion eligibility use separate inventory scans.
+      // Deferred orphans must not bypass the per-cycle bound through the dangling-topic path.
       Map<PubSubTopic, Long> danglingCandidates = new HashMap<>(topicsWithRetention);
-      excludedRealTimeTopics.forEach(danglingCandidates::remove);
+      deferredOrphans.forEach(danglingCandidates::remove);
       List<PubSubTopic> pubSubTopics = collectDanglingTopics(danglingCandidates);
       if (!pubSubTopics.isEmpty()) {
         LOGGER.info("Find dangling topics: {} not present among all pubsub systems.", pubSubTopics);
@@ -460,6 +435,26 @@ public class TopicCleanupService extends AbstractVeniceService {
       topics.addAll(pubSubTopics);
     }
     return topicsWithRetention;
+  }
+
+  /**
+   * Selects up to {@code limit} candidates and moves them behind the unselected ones in {@code pending}, so every
+   * candidate is eventually checked even when more than {@code limit} exist.
+   */
+  static Set<PubSubTopic> selectOrphanTopicsToCheck(
+      LinkedHashSet<PubSubTopic> pending,
+      Set<PubSubTopic> candidates,
+      int limit) {
+    pending.retainAll(candidates);
+    pending.addAll(candidates);
+    Set<PubSubTopic> selected = new LinkedHashSet<>();
+    Iterator<PubSubTopic> iterator = pending.iterator();
+    while (selected.size() < limit && iterator.hasNext()) {
+      selected.add(iterator.next());
+      iterator.remove();
+    }
+    pending.addAll(selected);
+    return selected;
   }
 
   /**

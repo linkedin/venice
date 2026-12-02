@@ -564,6 +564,15 @@ public class ConfigKeys {
       "topic.cleanup.max.orphan.rt.topics.per.cycle";
 
   /**
+   * Whether the leader controller marks orphan RT topics with deprecated retention so that TopicCleanupService can
+   * delete them later. Disabling it stops new marks; topics already marked stay eligible for guarded deletion.
+   */
+  public static final String CONTROLLER_ORPHAN_TOPIC_MARKER_ENABLED = "controller.orphan.topic.marker.enabled";
+
+  /** Interval between orphan RT topic marking scans. */
+  public static final String CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS = "controller.orphan.topic.marker.interval.ms";
+
+  /**
    * The following config is to control the default retention time in milliseconds if it is not specified in store level.
    */
   public static final String CONTROLLER_BACKUP_VERSION_DEFAULT_RETENTION_MS =

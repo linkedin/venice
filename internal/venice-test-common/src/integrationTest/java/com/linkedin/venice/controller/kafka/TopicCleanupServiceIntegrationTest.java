@@ -82,6 +82,8 @@ public class TopicCleanupServiceIntegrationTest {
           topics,
           new TopicCleanupServiceStats(new MetricsRepository()),
           cluster.getPubSubBrokerWrapper().getPubSubClientsFactory());
+      OrphanTopicMarkerService marker =
+          new OrphanTopicMarkerService(childAdmin, childAdmin.getMultiClusterConfigs(), cleanup);
       // A graveyard record must not override live metadata or StoreConfig protection.
       Store deletedStore = resources.getStoreMetadataRepository().getStore(storeName).cloneStore();
       childAdmin.getStoreGraveyard().putStoreIntoGraveyard(clusterName, deletedStore);
@@ -90,7 +92,7 @@ public class TopicCleanupServiceIntegrationTest {
           30,
           TimeUnit.SECONDS,
           () -> assertFalse(childAdmin.getStoreConfigRepo().getStoreConfig(storeName).isPresent()));
-      cleanup.cleanupVeniceTopics(topicManager);
+      marker.markOrphanRealTimeTopics(topicManager);
       assertEquals(
           topicManager.getTopicRetention(realTimeTopic),
           ordinaryRetentionMs,
@@ -103,7 +105,7 @@ public class TopicCleanupServiceIntegrationTest {
           () -> assertTrue(childAdmin.getStoreConfigRepo().getStoreConfig(storeName).isPresent()));
       // Bypass normal deletion so the RT retains its ordinary retention throughout the metadata transitions.
       resources.getStoreMetadataRepository().deleteStore(storeName);
-      cleanup.cleanupVeniceTopics(topicManager);
+      marker.markOrphanRealTimeTopics(topicManager);
       assertEquals(
           topicManager.getTopicRetention(realTimeTopic),
           ordinaryRetentionMs,
@@ -147,7 +149,7 @@ public class TopicCleanupServiceIntegrationTest {
                             version -> version.getHybridStoreConfig() != null && realTimeTopic.getName()
                                 .equals(version.getHybridStoreConfig().getRealTimeTopicName()))));
       }
-      cleanup.cleanupVeniceTopics(topicManager);
+      marker.markOrphanRealTimeTopics(topicManager);
       assertEquals(
           topicManager.getTopicRetention(realTimeTopic),
           ordinaryRetentionMs,
@@ -160,7 +162,7 @@ public class TopicCleanupServiceIntegrationTest {
       resources.getStoreMetadataRepository().deleteStore(customOwner);
       resources.getStoreConfigAccessor().deleteConfig(customOwner);
 
-      cleanup.cleanupVeniceTopics(topicManager);
+      marker.markOrphanRealTimeTopics(topicManager);
       assertTrue(
           topicManager.containsTopic(realTimeTopic),
           "Orphan detection must mark retention without deleting the RT");

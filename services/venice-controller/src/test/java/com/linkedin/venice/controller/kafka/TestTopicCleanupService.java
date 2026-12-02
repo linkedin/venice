@@ -636,23 +636,6 @@ public class TestTopicCleanupService {
   }
 
   @Test
-  public void testOrphanRetentionUpdateFailureDoesNotDeleteTopic() {
-    String storeName = Utils.getUniqueString("orphan_retention_failure");
-    PubSubTopic realTimeTopic = getPubSubTopic(storeName, "_rt");
-    PubSubTopic healthyTopic = configureHealthyMarkedTopicAlongside(realTimeTopic, Long.MAX_VALUE);
-    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), realTimeTopic.getName());
-    doReturn(1000L).when(veniceControllerMultiClusterConfig).getDeprecatedRealTimeTopicRetentionMs();
-    doThrow(new VeniceException("Topic retention update failed")).when(topicManager)
-        .updateTopicRetention(realTimeTopic, 1000L);
-
-    topicCleanupService.cleanupVeniceTopics();
-
-    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(realTimeTopic);
-    verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(healthyTopic);
-    verify(topicCleanupServiceStats).recordTopicDeletionError();
-  }
-
-  @Test
   public void testOrphanDeletionLookupFailureDoesNotStarveOtherTopics() {
     String storeName = "failed_orphan_deletion";
     PubSubTopic failedTopic = getPubSubTopic(storeName, "_rt");
@@ -686,27 +669,19 @@ public class TestTopicCleanupService {
   }
 
   @Test
-  public void testDanglingOrphanCannotBypassRetentionMarkingWhenMetadataChanges() {
+  public void testDanglingNormalRetentionOrphanIsNotDeleted() {
     String storeName = "dangling_orphan";
     PubSubTopic rt = getPubSubTopic(storeName, "_rt");
-    Map<PubSubTopic, Long> retentions = new HashMap<>();
-    retentions.put(rt, Long.MAX_VALUE);
-    doReturn(retentions).when(topicManager).getAllTopicRetentions();
+    doReturn(Collections.singletonMap(rt, Long.MAX_VALUE)).when(topicManager).getAllTopicRetentions();
     doThrow(new VeniceNoStoreException(storeName)).when(admin).discoverCluster(storeName);
-    when(admin.isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt.getName())).thenReturn(false, true);
     PubSubAdminAdapter sourceOfTruth = mock(PubSubAdminAdapter.class);
     doReturn(Collections.emptySet()).when(sourceOfTruth).listAllTopics();
     topicCleanupService.setSourceOfTruthPubSubAdminAdapter(sourceOfTruth);
 
     topicCleanupService.cleanupVeniceTopics();
 
-    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), rt.getName());
+    verify(admin, never()).isRTTopicDeletionPermittedByAllControllers(any(), anyString(), eq(true));
     verify(topicManager, never()).updateTopicRetention(any(), anyLong());
-    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(rt);
-
-    doReturn(1000L).when(veniceControllerMultiClusterConfig).getDeprecatedRealTimeTopicRetentionMs();
-    topicCleanupService.cleanupVeniceTopics();
-    verify(topicManager).updateTopicRetention(rt, 1000L);
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(rt);
   }
 
@@ -732,27 +707,29 @@ public class TestTopicCleanupService {
   }
 
   @Test
-  public void testOrphanCheckBudgetIsFairAndDoesNotStarveMarkedCleanup() {
+  public void testOrphanDeletionCheckBudgetIsFairAndDoesNotStarveOtherCleanup() {
     PubSubTopic first = getPubSubTopic("first_orphan", "_rt");
     PubSubTopic second = getPubSubTopic("second_orphan", "_rt");
-    PubSubTopic healthy = configureHealthyMarkedTopicAlongside(first, Long.MAX_VALUE);
+    PubSubTopic healthy = configureHealthyMarkedTopicAlongside(first, 1000L);
     doReturn(Optional.of(new StoreConfig(healthy.getStoreName()))).when(storeConfigRepository)
         .getStoreConfig(healthy.getStoreName());
     Map<PubSubTopic, Long> retentions = new HashMap<>();
-    retentions.put(first, Long.MAX_VALUE);
-    retentions.put(second, Long.MAX_VALUE);
+    retentions.put(first, 1000L);
+    retentions.put(second, 1000L);
     retentions.put(healthy, 1000L);
     doReturn(retentions).when(topicManager).getAllTopicRetentions();
+    doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(anyString(), eq(1000L));
+    doThrow(new VeniceNoStoreException(first.getStoreName())).when(admin).discoverCluster(first.getStoreName());
+    doThrow(new VeniceNoStoreException(second.getStoreName())).when(admin).discoverCluster(second.getStoreName());
     doReturn(1).when(veniceControllerMultiClusterConfig).getTopicCleanupMaxOrphanRTTopicsPerCycle();
 
     topicCleanupService.cleanupVeniceTopics();
-    verify(admin).isRTTopicDeletionPermittedByAllControllers(eq(Optional.empty()), anyString());
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(eq(Optional.empty()), anyString(), eq(true));
     verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(healthy);
 
     topicCleanupService.cleanupVeniceTopics();
-    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), first.getName());
-    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), second.getName());
-    verify(topicManager, never()).updateTopicRetention(any(), anyLong());
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), first.getName(), true);
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), second.getName(), true);
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(first);
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(second);
   }

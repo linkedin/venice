@@ -155,6 +155,14 @@ public class VeniceControllerMultiClusterConfig {
     return getCommonConfig().getTopicCleanupMaxOrphanRTTopicsPerCycle();
   }
 
+  public boolean isOrphanTopicMarkerEnabled() {
+    return getCommonConfig().isOrphanTopicMarkerEnabled();
+  }
+
+  public long getOrphanTopicMarkerIntervalMs() {
+    return getCommonConfig().getOrphanTopicMarkerIntervalMs();
+  }
+
   public String getControllerClusterZkAddress() {
     return getCommonConfig().getControllerClusterZkAddress();
   }
