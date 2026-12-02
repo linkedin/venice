@@ -9,8 +9,6 @@ import static com.linkedin.venice.ConfigKeys.SSL_KAFKA_BOOTSTRAP_SERVERS;
 import static com.linkedin.venice.ConfigKeys.SSL_TO_KAFKA_LEGACY;
 import static com.linkedin.venice.common.PushStatusStoreUtils.CONTROLLER_HEARTBEAT_INSTANCE_NAME;
 import static com.linkedin.venice.controller.UserSystemStoreLifeCycleHelper.AUTO_META_SYSTEM_STORE_PUSH_ID_PREFIX;
-import static com.linkedin.venice.controllerapi.ControllerApiConstants.CLUSTER;
-import static com.linkedin.venice.controllerapi.ControllerApiConstants.NAME;
 import static com.linkedin.venice.exceptions.VeniceNoStoreException.DOES_NOT_EXISTS;
 import static com.linkedin.venice.meta.HybridStoreConfigImpl.DEFAULT_HYBRID_OFFSET_LAG_THRESHOLD;
 import static com.linkedin.venice.meta.HybridStoreConfigImpl.DEFAULT_HYBRID_TIME_LAG_THRESHOLD;
@@ -97,9 +95,7 @@ import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.ControllerClientFactory;
 import com.linkedin.venice.controllerapi.ControllerResponse;
 import com.linkedin.venice.controllerapi.ControllerRoute;
-import com.linkedin.venice.controllerapi.ControllerTransport;
 import com.linkedin.venice.controllerapi.NodeReplicasReadinessState;
-import com.linkedin.venice.controllerapi.QueryParams;
 import com.linkedin.venice.controllerapi.RepushInfo;
 import com.linkedin.venice.controllerapi.RepushJobResponse;
 import com.linkedin.venice.controllerapi.StoreComparisonInfo;
@@ -5319,32 +5315,6 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     checkControllerLeadershipFor(clusterName);
     ReadWriteStoreRepository repository = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository();
     return repository.getStore(storeName);
-  }
-
-  StoreInfo getStoreFromClusterLeader(String clusterName, String storeName, int timeoutMs) {
-    Instance leader = getLeaderController(clusterName);
-    try (ControllerTransport transport = new ControllerTransport(sslFactory)) {
-      StoreResponse response = transport.request(
-          leader.getUrl(sslEnabled),
-          ControllerRoute.STORE,
-          new QueryParams().add(CLUSTER, clusterName).add(NAME, storeName),
-          StoreResponse.class,
-          timeoutMs,
-          null);
-      StoreInfo store = response == null ? null : response.getStore();
-      if (store == null || !storeName.equals(store.getName()) || store.getVersions() == null) {
-        throw new VeniceException(
-            "Incomplete store metadata from cluster leader for store: " + storeName + " in cluster: " + clusterName);
-      }
-      return store;
-    } catch (VeniceHttpException | ExecutionException | TimeoutException e) {
-      VeniceException failure = e instanceof VeniceHttpException ? (VeniceHttpException) e : new VeniceException(e);
-      if (failure.getHttpStatusCode() == HttpStatus.SC_NOT_FOUND
-          && failure.getErrorType() == ErrorType.STORE_NOT_FOUND) {
-        return null;
-      }
-      throw failure;
-    }
   }
 
   StoreVersionInfo waitVersion(String clusterName, String storeName, int versionNumber, Duration timeout) {
