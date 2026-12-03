@@ -182,6 +182,7 @@ import static com.linkedin.venice.ConfigKeys.KME_REGISTRATION_FROM_MESSAGE_HEADE
 import static com.linkedin.venice.ConfigKeys.LEAKED_PUSH_STATUS_CLEAN_UP_SERVICE_SLEEP_INTERVAL_MS;
 import static com.linkedin.venice.ConfigKeys.LEAKED_RESOURCE_ALLOWED_LINGER_TIME_MS;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_BACKUP_STRATEGY;
+import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_BATCH_VERSION_STALENESS_THRESHOLD_MS;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_DUPLICATE_KEY_THRESHOLD;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_ENABLED;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_INTERVAL_MS;
@@ -695,6 +696,7 @@ public class VeniceControllerClusterConfig {
   private final int logCompactionThreadCount;
   private final long logCompactionIntervalMS;
   private final long logCompactionVersionStalenessThresholdMS;
+  private final long logCompactionBatchVersionStalenessThresholdMS;
   private final long logCompactionDuplicateKeyThreshold;
 
   /**
@@ -1305,6 +1307,8 @@ public class VeniceControllerClusterConfig {
     this.logCompactionVersionStalenessThresholdMS = props.getLong(
         LOG_COMPACTION_VERSION_STALENESS_THRESHOLD_MS,
         props.getLong(LOG_COMPACTION_THRESHOLD_MS, TimeUnit.HOURS.toMillis(24)));
+    this.logCompactionBatchVersionStalenessThresholdMS =
+        props.getLong(LOG_COMPACTION_BATCH_VERSION_STALENESS_THRESHOLD_MS, -1);
     this.logCompactionDuplicateKeyThreshold = props.getLong(LOG_COMPACTION_DUPLICATE_KEY_THRESHOLD, 0);
 
     this.isDeadStoreEndpointEnabled = props.getBoolean(ConfigKeys.CONTROLLER_DEAD_STORE_ENDPOINT_ENABLED, false);
@@ -1453,6 +1457,7 @@ public class VeniceControllerClusterConfig {
     LOGGER.info("\tlogCompactionThreadCount: {}", logCompactionThreadCount);
     LOGGER.info("\tlogCompactionIntervalMS: {}", logCompactionIntervalMS);
     LOGGER.info("\tlogCompactionVersionStalenessThresholdMS: {}", logCompactionVersionStalenessThresholdMS);
+    LOGGER.info("\tlogCompactionBatchVersionStalenessThresholdMS: {}", logCompactionBatchVersionStalenessThresholdMS);
     LOGGER.info("\tlogCompactionDuplicateKeyThreshold: {}", logCompactionDuplicateKeyThreshold);
   }
 
@@ -2610,6 +2615,13 @@ public class VeniceControllerClusterConfig {
 
   public long getLogCompactionVersionStalenessThresholdMS() {
     return logCompactionVersionStalenessThresholdMS;
+  }
+
+  /**
+   * @return staleness threshold for batch-only stores; negative means log compaction is disabled for them
+   */
+  public long getLogCompactionBatchVersionStalenessThresholdMS() {
+    return logCompactionBatchVersionStalenessThresholdMS;
   }
 
   public long getLogCompactionDuplicateKeyThreshold() {
