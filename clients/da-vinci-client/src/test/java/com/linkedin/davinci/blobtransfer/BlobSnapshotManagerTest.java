@@ -1,8 +1,11 @@
 package com.linkedin.davinci.blobtransfer;
 
 import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTableFormat;
+import static com.linkedin.venice.utils.TestUtils.DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -23,15 +26,20 @@ import com.linkedin.davinci.store.rocksdb.RocksDBStoragePartition;
 import com.linkedin.davinci.store.rocksdb.RocksDBThrottler;
 import com.linkedin.venice.acl.VeniceComponent;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
 import com.linkedin.venice.meta.HybridStoreConfig;
 import com.linkedin.venice.meta.PersistenceType;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.Version;
+import com.linkedin.venice.offsets.OffsetRecord;
+import com.linkedin.venice.pubsub.adapter.kafka.common.ApacheKafkaOffsetPosition;
+import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.Time;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.VeniceProperties;
+import java.nio.ByteBuffer;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -40,6 +48,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.mockito.Mockito;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -195,6 +204,105 @@ public class BlobSnapshotManagerTest {
     Assert.assertEquals(
         blobSnapshotManager.getTransferredSnapshotMetadata(TOPIC_NAME, PARTITION_ID),
         blobTransferPartitionMetadata);
+  }
+
+  @Test
+  public void testRejectsRebuildingPartitionWithCachedSnapshotUntilEndOfPush() {
+    StorageEngineRepository engineRepository = mock(StorageEngineRepository.class);
+    StorageMetadataService metadataService = mock(StorageMetadataService.class);
+    StorageEngine engine = mock(StorageEngine.class);
+    AbstractStoragePartition completePartition = mock(AbstractStoragePartition.class);
+    AbstractStoragePartition rebuildingPartition = mock(AbstractStoragePartition.class);
+    when(engineRepository.getLocalStorageEngine(TOPIC_NAME)).thenReturn(engine);
+    when(engine.containsPartition(PARTITION_ID)).thenReturn(true);
+    doReturn(completePartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+    when(metadataService.getStoreVersionState(TOPIC_NAME)).thenReturn(new StoreVersionState());
+    OffsetRecord completeCheckpoint = checkpoint(100);
+    completeCheckpoint.endOfPushReceived();
+    when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(completeCheckpoint);
+
+    BlobSnapshotManager manager = new BlobSnapshotManager(engineRepository, metadataService);
+    try {
+      BlobTransferPartitionMetadata initial = manager.getTransferMetadata(blobTransferPayload, new AtomicBoolean());
+      Assert.assertEquals(initial.getOffsetRecord(), ByteBuffer.wrap(completeCheckpoint.toBytes()));
+      manager.decreaseConcurrentUserCount(blobTransferPayload);
+
+      doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+      OffsetRecord rebuildCheckpoint = checkpoint(2);
+      when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(rebuildCheckpoint);
+      AtomicBoolean counted = new AtomicBoolean();
+      VeniceException rejection =
+          Assert.expectThrows(VeniceException.class, () -> manager.getTransferMetadata(blobTransferPayload, counted));
+      Assert.assertTrue(rejection.getMessage().contains("Cannot serve a snapshot before end of push"));
+      Assert.assertFalse(counted.get());
+      Assert.assertEquals(manager.getConcurrentSnapshotUsers(TOPIC_NAME, PARTITION_ID), 0);
+      verify(rebuildingPartition, never()).createSnapshot();
+
+      OffsetRecord rebuiltCheckpoint = checkpoint(120);
+      rebuiltCheckpoint.endOfPushReceived();
+      when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(rebuiltCheckpoint);
+      BlobTransferPartitionMetadata rebuilt = manager.getTransferMetadata(blobTransferPayload, counted);
+      Assert.assertTrue(counted.get());
+      Assert.assertEquals(rebuilt.getOffsetRecord(), ByteBuffer.wrap(rebuiltCheckpoint.toBytes()));
+      verify(rebuildingPartition).createSnapshot();
+      manager.decreaseConcurrentUserCount(blobTransferPayload);
+    } finally {
+      manager.shutdown();
+    }
+  }
+
+  @DataProvider
+  public Object[][] partitionReplacementTiming() {
+    return new Object[][] { { false }, { true } };
+  }
+
+  @Test(dataProvider = "partitionReplacementTiming")
+  public void testRejectsPartitionReplacedDuringSnapshotPreparation(boolean duringSnapshotCreation) {
+    StorageEngineRepository engineRepository = mock(StorageEngineRepository.class);
+    StorageMetadataService metadataService = mock(StorageMetadataService.class);
+    StorageEngine engine = mock(StorageEngine.class);
+    AbstractStoragePartition completePartition = mock(AbstractStoragePartition.class);
+    AbstractStoragePartition rebuildingPartition = mock(AbstractStoragePartition.class);
+    when(engineRepository.getLocalStorageEngine(TOPIC_NAME)).thenReturn(engine);
+    when(engine.containsPartition(PARTITION_ID)).thenReturn(true);
+    doReturn(completePartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+    when(metadataService.getStoreVersionState(TOPIC_NAME)).thenReturn(new StoreVersionState());
+    OffsetRecord completeCheckpoint = checkpoint(100);
+    completeCheckpoint.endOfPushReceived();
+    if (duringSnapshotCreation) {
+      when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(completeCheckpoint);
+      doAnswer(invocation -> {
+        doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+        return null;
+      }).when(completePartition).createSnapshot();
+    } else {
+      doAnswer(invocation -> {
+        doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+        return completeCheckpoint;
+      }).when(metadataService).getLastOffset(TOPIC_NAME, PARTITION_ID, null);
+    }
+
+    BlobSnapshotManager manager = new BlobSnapshotManager(engineRepository, metadataService);
+    try {
+      AtomicBoolean counted = new AtomicBoolean();
+      VeniceException rejection =
+          Assert.expectThrows(VeniceException.class, () -> manager.getTransferMetadata(blobTransferPayload, counted));
+      Assert.assertTrue(rejection.getMessage().contains("Storage partition changed for replica"));
+      Assert.assertFalse(counted.get());
+      Assert.assertNull(manager.getTransferredSnapshotMetadata(TOPIC_NAME, PARTITION_ID));
+      verify(completePartition, times(duringSnapshotCreation ? 1 : 0)).createSnapshot();
+      verify(rebuildingPartition, never()).createSnapshot();
+    } finally {
+      manager.shutdown();
+    }
+  }
+
+  private static OffsetRecord checkpoint(long offset) {
+    OffsetRecord record = new OffsetRecord(
+        AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
+        DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+    record.checkpointLocalVtPosition(ApacheKafkaOffsetPosition.of(offset));
+    return record;
   }
 
   @Test(timeOut = TIMEOUT)
@@ -403,6 +511,6 @@ public class BlobSnapshotManagerTest {
 
     // Verify cleanup was executed and snapshot was created
     verify(blobSnapshotManager, times(1)).cleanupSnapshot(TOPIC_NAME, PARTITION_ID);
-    verify(blobSnapshotManager, times(1)).createSnapshot(TOPIC_NAME, PARTITION_ID);
+    verify(storagePartition, times(1)).createSnapshot();
   }
 }

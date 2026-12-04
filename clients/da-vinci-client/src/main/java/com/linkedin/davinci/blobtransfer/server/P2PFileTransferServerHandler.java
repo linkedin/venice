@@ -184,15 +184,12 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
             admissionController.getClientInFlight(),
             admissionController.getMaxClientTransfers());
         try {
-          // getTransferMetadata increments the snapshot-user count and sets the success flag, then can still throw
-          // (stale snapshot in use); stamp the cleanup attributes first so channelInactive releases that count.
           ctx.channel().attr(SUCCESS_COUNTED).set(successCountedAsActiveCurrentUser);
           ctx.channel().attr(BLOB_TRANSFER_REQUEST).set(blobTransferRequest);
           transferPartitionMetadata =
               blobSnapshotManager.getTransferMetadata(blobTransferRequest, successCountedAsActiveCurrentUser);
         } catch (Exception e) {
-          // Close the channel (last arg) so channelInactive runs the existing cleanup and releases any
-          // snapshot-user count and admission slot getTransferMetadata may have taken before throwing.
+          // Close the channel so channelInactive releases the client admission slot on rejection.
           String message = e.getMessage() == null ? "Failed to fetch transfer metadata" : e.getMessage();
           setupResponseAndFlush(HttpResponseStatus.NOT_FOUND, message.getBytes(), false, ctx, true);
           return;

@@ -18,6 +18,7 @@ import com.linkedin.davinci.blobtransfer.server.P2PFileTransferServerHandler;
 import com.linkedin.davinci.stats.AggBlobTransferStats;
 import com.linkedin.davinci.storage.StorageEngineRepository;
 import com.linkedin.davinci.storage.StorageMetadataService;
+import com.linkedin.davinci.store.AbstractStoragePartition;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.venice.kafka.protocol.state.PartitionState;
 import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
@@ -41,6 +42,7 @@ import io.netty.handler.stream.ChunkedWriteHandler;
 import io.netty.handler.timeout.IdleStateEvent;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -237,9 +239,7 @@ public class TestP2PFileTransferServerHandler {
         true);
     EmbeddedChannel smallChunkChannel = new EmbeddedChannel(new ChunkedWriteHandler(), smallChunkHandler);
 
-    StorageEngine localStorageEngine = Mockito.mock(StorageEngine.class);
-    Mockito.doReturn(localStorageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.any());
-    Mockito.doReturn(true).when(localStorageEngine).containsPartition(Mockito.anyInt());
+    mockSnapshotPartition();
 
     StoreVersionState storeVersionState = new StoreVersionState();
     Mockito.doReturn(storeVersionState).when(storageMetadataService).getStoreVersionState(Mockito.any());
@@ -247,6 +247,7 @@ public class TestP2PFileTransferServerHandler {
     InternalAvroSpecificSerializer<PartitionState> partitionStateSerializer =
         AvroProtocolDefinition.PARTITION_STATE.getSerializer();
     OffsetRecord offsetRecord = new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+    offsetRecord.endOfPushReceived();
     Mockito.doReturn(offsetRecord).when(storageMetadataService).getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     // File large enough (5x the configured ceiling) to force multiple chunks: sendFile()'s chunkSize formula is
@@ -258,8 +259,6 @@ public class TestP2PFileTransferServerHandler {
     byte[] fileContent = new byte[configuredMaxChunkSizeBytes * 5];
     ThreadLocalRandom.current().nextBytes(fileContent);
     Files.write(file1.toAbsolutePath(), fileContent);
-
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(Mockito.anyString(), Mockito.anyInt());
 
     FullHttpRequest request =
         new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/myStore/1/10/BLOCK_BASED_TABLE");
@@ -322,9 +321,7 @@ public class TestP2PFileTransferServerHandler {
 
   @Test
   public void testRejectTooManyRequest() throws IOException {
-    StorageEngine localStorageEngine = Mockito.mock(StorageEngine.class);
-    Mockito.doReturn(localStorageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.any());
-    Mockito.doReturn(true).when(localStorageEngine).containsPartition(Mockito.anyInt());
+    mockSnapshotPartition();
 
     // prepare response from metadata service
     StoreVersionState storeVersionState = new StoreVersionState();
@@ -334,6 +331,7 @@ public class TestP2PFileTransferServerHandler {
         AvroProtocolDefinition.PARTITION_STATE.getSerializer();
     OffsetRecord offsetRecord = new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     offsetRecord.setOffsetLag(1000L);
+    offsetRecord.endOfPushReceived();
     Mockito.doReturn(offsetRecord).when(storageMetadataService).getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     // prepare the file request
@@ -341,7 +339,6 @@ public class TestP2PFileTransferServerHandler {
     Files.createDirectories(snapshotDir);
     Path file1 = snapshotDir.resolve("file1");
     Files.write(file1.toAbsolutePath(), "hello".getBytes());
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(Mockito.anyString(), Mockito.anyInt());
 
     // Send maxAllowedConcurrentSnapshotUsers + 1 requests so the final one exceeds the host budget.
     for (int requestCount = 0; requestCount <= maxAllowedConcurrentSnapshotUsers; requestCount++) {
@@ -419,9 +416,7 @@ public class TestP2PFileTransferServerHandler {
 
   @Test
   public void testFailOnAccessPath() throws IOException {
-    StorageEngine localStorageEngine = Mockito.mock(StorageEngine.class);
-    Mockito.doReturn(localStorageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.any());
-    Mockito.doReturn(true).when(localStorageEngine).containsPartition(Mockito.anyInt());
+    mockSnapshotPartition();
     // prepare response from metadata service for the metadata preparation
     StoreVersionState storeVersionState = new StoreVersionState();
     Mockito.doReturn(storeVersionState).when(storageMetadataService).getStoreVersionState(Mockito.any());
@@ -429,6 +424,7 @@ public class TestP2PFileTransferServerHandler {
         AvroProtocolDefinition.PARTITION_STATE.getSerializer();
     OffsetRecord offsetRecord = new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     offsetRecord.setOffsetLag(1000L);
+    offsetRecord.endOfPushReceived();
     Mockito.doReturn(offsetRecord).when(storageMetadataService).getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     // create an empty snapshot dir
@@ -436,7 +432,6 @@ public class TestP2PFileTransferServerHandler {
     Files.createDirectories(snapshotDir);
     FullHttpRequest request =
         new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/myStore/1/10/BLOCK_BASED_TABLE");
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(Mockito.anyString(), Mockito.anyInt());
 
     ch.writeInbound(request);
     FullHttpResponse response = ch.readOutbound();
@@ -456,9 +451,7 @@ public class TestP2PFileTransferServerHandler {
 
   @Test
   public void testTransferSingleFileAndSingleMetadataForBatchStore() throws IOException {
-    StorageEngine localStorageEngine = Mockito.mock(StorageEngine.class);
-    Mockito.doReturn(localStorageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.any());
-    Mockito.doReturn(true).when(localStorageEngine).containsPartition(Mockito.anyInt());
+    mockSnapshotPartition();
 
     // prepare response from metadata service
     StoreVersionState storeVersionState = new StoreVersionState();
@@ -468,6 +461,7 @@ public class TestP2PFileTransferServerHandler {
         AvroProtocolDefinition.PARTITION_STATE.getSerializer();
     OffsetRecord offsetRecord = new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     offsetRecord.setOffsetLag(1000L);
+    offsetRecord.endOfPushReceived();
     Mockito.doReturn(offsetRecord).when(storageMetadataService).getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     // prepare the file request
@@ -478,8 +472,6 @@ public class TestP2PFileTransferServerHandler {
     String file1ChecksumHeader = BlobTransferUtils.generateFileChecksum(file1);
     FullHttpRequest request =
         new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/myStore/1/10/BLOCK_BASED_TABLE");
-
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(Mockito.anyString(), Mockito.anyInt());
 
     ch.writeInbound(request);
 
@@ -518,9 +510,7 @@ public class TestP2PFileTransferServerHandler {
 
   @Test
   public void testTransferMultipleFiles() throws IOException {
-    StorageEngine localStorageEngine = Mockito.mock(StorageEngine.class);
-    Mockito.doReturn(localStorageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.any());
-    Mockito.doReturn(true).when(localStorageEngine).containsPartition(Mockito.anyInt());
+    mockSnapshotPartition();
 
     // prepare response from metadata service
     StoreVersionState storeVersionState = new StoreVersionState();
@@ -530,6 +520,7 @@ public class TestP2PFileTransferServerHandler {
         AvroProtocolDefinition.PARTITION_STATE.getSerializer();
     OffsetRecord offsetRecord = new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     offsetRecord.setOffsetLag(1000L);
+    offsetRecord.endOfPushReceived();
     Mockito.doReturn(offsetRecord).when(storageMetadataService).getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     Path snapshotDir = Paths.get(RocksDBUtils.composeSnapshotDir(baseDir.toString(), "myStore_v1", 10));
@@ -550,8 +541,6 @@ public class TestP2PFileTransferServerHandler {
     // the order of file transfer is not guaranteed so put them into a set and remove them one by one
     Collections.addAll(fileNames, "attachment; filename=\"file1\"", "attachment; filename=\"file2\"");
     Collections.addAll(fileChecksums, file1ChecksumHeader, file2ChecksumHeader);
-
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(Mockito.anyString(), Mockito.anyInt());
 
     ch.writeInbound(request);
     // start of file1
@@ -652,9 +641,7 @@ public class TestP2PFileTransferServerHandler {
    */
   @Test
   public void testRequestWithMatchingSchemaVersionHeadersCompletesTransfer() throws IOException {
-    StorageEngine localStorageEngine = Mockito.mock(StorageEngine.class);
-    Mockito.doReturn(localStorageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.any());
-    Mockito.doReturn(true).when(localStorageEngine).containsPartition(Mockito.anyInt());
+    mockSnapshotPartition();
 
     StoreVersionState storeVersionState = new StoreVersionState();
     Mockito.doReturn(storeVersionState).when(storageMetadataService).getStoreVersionState(Mockito.any());
@@ -662,12 +649,12 @@ public class TestP2PFileTransferServerHandler {
         AvroProtocolDefinition.PARTITION_STATE.getSerializer();
     OffsetRecord offsetRecord = new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     offsetRecord.setOffsetLag(1000L);
+    offsetRecord.endOfPushReceived();
     Mockito.doReturn(offsetRecord).when(storageMetadataService).getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     Path snapshotDir = Paths.get(RocksDBUtils.composeSnapshotDir(baseDir.toString(), "myStore_v1", 10));
     Files.createDirectories(snapshotDir);
     Files.write(snapshotDir.resolve("file1").toAbsolutePath(), "hello".getBytes());
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(Mockito.anyString(), Mockito.anyInt());
 
     FullHttpRequest request =
         new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/myStore/1/10/BLOCK_BASED_TABLE");
@@ -753,5 +740,38 @@ public class TestP2PFileTransferServerHandler {
     Assert.assertEquals(((DefaultHttpResponse) response).status(), HttpResponseStatus.NOT_FOUND);
 
     Assert.assertEquals(blobSnapshotManager.getConcurrentSnapshotUsers("myStore_v1", 10), 0);
+  }
+
+  @Test
+  public void testRejectsDonorBeforeEndOfPushWithoutSendingFiles() {
+    AbstractStoragePartition partition = mockSnapshotPartition();
+    Mockito.doReturn(new StoreVersionState()).when(storageMetadataService).getStoreVersionState(Mockito.any());
+    OffsetRecord checkpoint = new OffsetRecord(
+        AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
+        DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+    Mockito.doReturn(checkpoint).when(storageMetadataService).getLastOffset(Mockito.any(), Mockito.anyInt(), any());
+
+    ch.writeInbound(
+        new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/myStore/1/10/BLOCK_BASED_TABLE"));
+
+    FullHttpResponse response = ch.readOutbound();
+    try {
+      Assert.assertEquals(response.status(), HttpResponseStatus.NOT_FOUND);
+      Assert.assertTrue(response.content().toString(StandardCharsets.UTF_8).contains("before end of push"));
+    } finally {
+      response.release();
+    }
+    Assert.assertNull(ch.readOutbound());
+    Mockito.verify(partition, Mockito.never()).createSnapshot();
+    Assert.assertEquals(blobSnapshotManager.getConcurrentSnapshotUsers("myStore_v1", 10), 0);
+  }
+
+  private AbstractStoragePartition mockSnapshotPartition() {
+    StorageEngine storageEngine = Mockito.mock(StorageEngine.class);
+    AbstractStoragePartition partition = Mockito.mock(AbstractStoragePartition.class);
+    Mockito.doReturn(storageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.any());
+    Mockito.doReturn(true).when(storageEngine).containsPartition(Mockito.anyInt());
+    Mockito.doReturn(partition).when(storageEngine).getPartitionOrThrow(Mockito.anyInt());
+    return partition;
   }
 }
