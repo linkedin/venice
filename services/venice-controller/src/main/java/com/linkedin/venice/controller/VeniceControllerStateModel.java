@@ -291,6 +291,7 @@ public class VeniceControllerStateModel extends StateModel {
     clusterResources.startProtocolVersionAutoDetectionService();
     clusterResources.startLogCompactionService();
     clusterResources.startMultiTaskSchedulerService();
+    clusterResources.startCurrentVersionAgeStats();
   }
 
   /**
@@ -404,6 +405,7 @@ public class VeniceControllerStateModel extends StateModel {
   /** synchronized because concurrent calls could cause a NPE */
   private synchronized void clearResources() {
     if (clusterResources != null) {
+      clusterResources.stopCurrentVersionAgeStats();
       clusterResources.stopMultiTaskSchedulerService();
       clusterResources.stopLogCompactionService();
       clusterResources.stopProtocolVersionAutoDetectionService();

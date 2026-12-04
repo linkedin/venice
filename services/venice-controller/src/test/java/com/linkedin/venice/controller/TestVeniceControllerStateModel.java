@@ -377,6 +377,15 @@ public class TestVeniceControllerStateModel {
     stateModel.reset();
   }
 
+  @Test
+  public void testResetStopsCurrentVersionAgeStats() {
+    stateModel.setClusterResources(mockClusterResources);
+
+    stateModel.reset();
+
+    verify(mockClusterResources).stopCurrentVersionAgeStats();
+  }
+
   private void configureLeaderTransitionMessage() {
     when(mockMessage.getTgtName()).thenReturn("test-controller");
     when(mockMessage.getFromState()).thenReturn("STANDBY");

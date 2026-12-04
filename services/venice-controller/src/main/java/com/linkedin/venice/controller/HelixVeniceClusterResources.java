@@ -8,6 +8,7 @@ import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.controller.logcompaction.LogCompactionService;
 import com.linkedin.venice.controller.multitaskscheduler.MultiTaskSchedulerService;
 import com.linkedin.venice.controller.stats.AggPartitionHealthStats;
+import com.linkedin.venice.controller.stats.CurrentVersionAgeStats;
 import com.linkedin.venice.controller.stats.ProtocolVersionAutoDetectionStats;
 import com.linkedin.venice.controller.stats.VeniceAdminStats;
 import com.linkedin.venice.exceptions.VeniceException;
@@ -37,6 +38,7 @@ import com.linkedin.venice.pushmonitor.PushMonitorDelegator;
 import com.linkedin.venice.stats.HelixMessageChannelStats;
 import com.linkedin.venice.system.store.MetaStoreWriter;
 import com.linkedin.venice.utils.DaemonThreadFactory;
+import com.linkedin.venice.utils.SystemTime;
 import com.linkedin.venice.utils.locks.AutoCloseableLock;
 import com.linkedin.venice.utils.locks.ClusterLockManager;
 import io.tehuti.metrics.MetricsRepository;
@@ -88,6 +90,8 @@ public class HelixVeniceClusterResources implements VeniceResource {
   private final VeniceHelixAdmin admin;
   private final Optional<MultiTaskSchedulerService> multiTaskSchedulerService;
   private final VeniceVersionLifecycleEventManager veniceVersionLifecycleEventManager;
+  private final MetricsRepository metricsRepository;
+  private CurrentVersionAgeStats currentVersionAgeStats = null;
 
   public HelixVeniceClusterResources(
       String clusterName,
@@ -103,6 +107,7 @@ public class HelixVeniceClusterResources implements VeniceResource {
       VeniceVersionLifecycleEventManager veniceVersionLifecycleEventManager) {
     this.clusterName = clusterName;
     this.config = config;
+    this.metricsRepository = metricsRepository;
     this.helixManager = helixManager;
     this.admin = admin;
     this.errorPartitionResetExecutorService = Executors
@@ -488,6 +493,30 @@ public class HelixVeniceClusterResources implements VeniceResource {
       } catch (Exception e) {
         LOGGER.error("Error when stopping protocol version auto detection service for cluster: {}", clusterName);
       }
+    }
+  }
+
+  /**
+   * Start emitting {@link CurrentVersionAgeStats}. Child-only so each region reports its own current version.
+   */
+  public void startCurrentVersionAgeStats() {
+    if (!config.isParent() && currentVersionAgeStats == null) {
+      currentVersionAgeStats =
+          new CurrentVersionAgeStats(metricsRepository, clusterName, storeMetadataRepository, new SystemTime());
+    }
+  }
+
+  /**
+   * Stop emitting {@link CurrentVersionAgeStats}; must be called on leadership loss to avoid stale emission.
+   */
+  public void stopCurrentVersionAgeStats() {
+    if (currentVersionAgeStats != null) {
+      try {
+        currentVersionAgeStats.close();
+      } catch (Exception e) {
+        LOGGER.error("Error when stopping current version age stats for cluster: {}", clusterName, e);
+      }
+      currentVersionAgeStats = null;
     }
   }
 
