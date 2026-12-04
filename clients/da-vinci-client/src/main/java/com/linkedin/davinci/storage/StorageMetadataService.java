@@ -38,6 +38,21 @@ public interface StorageMetadataService extends OffsetManager {
   }
 
   /**
+   * @return the raw Global RT DIV record stored under {@param keyBytes} in the metadata partition of {@param topicName},
+   *         or null if there is none
+   */
+  default byte[] getGlobalRtDivMetadata(String topicName, byte[] keyBytes) {
+    throw new UnsupportedOperationException("Global RT DIV metadata is not supported by " + getClass().getName());
+  }
+
+  /**
+   * Deletes the raw Global RT DIV record stored under {@param keyBytes} in the metadata partition of {@param topicName}.
+   */
+  default void deleteGlobalRtDivMetadata(String topicName, byte[] keyBytes) {
+    throw new UnsupportedOperationException("Global RT DIV metadata is not supported by " + getClass().getName());
+  }
+
+  /**
    * Tailored function for retrieving version's compression dictionary.
    */
   default ByteBuffer getStoreVersionCompressionDictionary(String topicName) {

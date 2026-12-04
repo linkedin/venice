@@ -42,6 +42,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
@@ -103,7 +104,7 @@ public class TestP2PFileTransferClientHandler {
             TEST_PARTITION,
             BlobTransferUtils.BlobTransferTableFormat.BLOCK_BASED_TABLE,
             () -> veniceNotifier,
-            false));
+            Collections.emptyList()));
     Mockito.doNothing()
         .when(veniceNotifier)
         .startOfIncrementalPushReceived(Mockito.anyString(), Mockito.anyInt(), Mockito.any(), Mockito.anyString());
@@ -386,6 +387,36 @@ public class TestP2PFileTransferClientHandler {
     Assert.assertEquals(actualMetadata.getPartitionId(), expectedMetadata.getPartitionId());
     Assert.assertEquals(actualMetadata.getOffsetRecord(), expectedMetadata.getOffsetRecord());
     Assert.assertTrue(inputStreamFuture.toCompletableFuture().isDone());
+  }
+
+  @Test
+  public void testMetadataUpdateFailureFailsTransfer() throws JsonProcessingException {
+    VeniceException metadataFailure = new VeniceException("metadata update failed");
+    Mockito.doThrow(metadataFailure)
+        .when(clientMetadataHandler)
+        .updateStorePartitionMetadata(Mockito.any(), Mockito.any());
+
+    BlobTransferPartitionMetadata metadata = new BlobTransferPartitionMetadata();
+    metadata.setTopicName(TEST_STORE + "_v" + TEST_VERSION);
+    metadata.setPartitionId(TEST_PARTITION);
+    metadata.setOffsetRecord(
+        ByteBuffer.wrap(
+            new OffsetRecord(
+                AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
+                DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).toBytes()));
+    byte[] metadataBytes = new ObjectMapper().writeValueAsBytes(metadata);
+    FullHttpResponse metadataResponse =
+        new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(metadataBytes));
+    metadataResponse.headers().set(HttpHeaderNames.CONTENT_LENGTH, metadataBytes.length);
+    metadataResponse.headers().set(BLOB_TRANSFER_TYPE, BlobTransferType.METADATA);
+
+    ch.writeInbound(metadataResponse);
+
+    CompletableFuture<InputStream> future = inputStreamFuture.toCompletableFuture();
+    Assert.assertTrue(future.isCompletedExceptionally(), "a metadata failure must fail the transfer");
+    ExecutionException e = Assert.expectThrows(ExecutionException.class, future::get);
+    Assert.assertSame(e.getCause(), metadataFailure);
+    Assert.assertFalse(ch.isOpen(), "no further responses, such as END_OF_TRANSFER, may be processed");
   }
 
   @Test

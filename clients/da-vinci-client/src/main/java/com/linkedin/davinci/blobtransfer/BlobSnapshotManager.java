@@ -69,7 +69,7 @@ public class BlobSnapshotManager {
   private final StorageMetadataService storageMetadataService;
   /**
    * Resolves, per version topic, the upstream broker URLs used to locate the partition's Global RT DIV state, which is
-   * shipped with each snapshot. That state lives in the metadata partition, outside the snapshotted data partition,
+   * shipped with each transfer. That state lives in the metadata partition, outside the snapshotted data partition,
    * under keys that embed the broker URL ({@code GLOBAL_RT_DIV_KEY.{partition}.{brokerUrl}}). The keys cannot be
    * discovered by prefix scan because RocksDB PlainTable format does not support it, so they are derived from the same
    * broker URLs a leader uses to load the state on promotion. Returns empty for versions where Global RT DIV is not
@@ -396,14 +396,33 @@ public class BlobSnapshotManager {
         blobTransferRequest.getPartition(),
         offsetRecordByte,
         storeVersionStateByte);
-    Collection<String> brokerUrls = globalRtDivBrokerUrlsByTopic.apply(blobTransferRequest.getTopicName());
-    if (!brokerUrls.isEmpty()) {
-      metadata.setGlobalRtDivState(
-          GlobalRtDivBlobTransferUtils.readEntries(
-              storageEngineRepository.getLocalStorageEngine(blobTransferRequest.getTopicName()),
-              blobTransferRequest.getPartition(),
-              brokerUrls));
+    return metadata;
+  }
+
+  /**
+   * Returns the metadata to send for one transfer: the given snapshot metadata plus the partition's current Global RT
+   * DIV records when the version uses Global RT DIV. The records are read into a per-transfer copy, so the snapshot
+   * metadata cached for the snapshot's lifetime never retains them and concurrent transfers never share them. Each
+   * per-broker state is a self-consistent pair of producer states and the RT position they are valid at; state newer
+   * than the snapshot's offset record is safe because the receiver re-consumes the version topic from that offset
+   * record, overwriting the state with later checkpoints, as on a restart.
+   */
+  public BlobTransferPartitionMetadata withGlobalRtDivState(BlobTransferPartitionMetadata snapshotMetadata) {
+    String topicName = snapshotMetadata.getTopicName();
+    Collection<String> brokerUrls = globalRtDivBrokerUrlsByTopic.apply(topicName);
+    if (brokerUrls.isEmpty()) {
+      return snapshotMetadata;
     }
+    BlobTransferPartitionMetadata metadata = new BlobTransferPartitionMetadata(
+        topicName,
+        snapshotMetadata.getPartitionId(),
+        snapshotMetadata.getOffsetRecord(),
+        snapshotMetadata.getStoreVersionState());
+    metadata.setGlobalRtDivState(
+        GlobalRtDivBlobTransferUtils.readEntries(
+            storageEngineRepository.getLocalStorageEngine(topicName),
+            snapshotMetadata.getPartitionId(),
+            brokerUrls));
     return metadata;
   }
 

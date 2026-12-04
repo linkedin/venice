@@ -281,7 +281,7 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
       sendFile(file, ctx, blobTransferRequest, replicaInfo);
     }
 
-    sendMetadata(ctx, transferPartitionMetadata);
+    sendMetadata(ctx, blobSnapshotManager.withGlobalRtDivState(transferPartitionMetadata));
 
     // end of transfer
     HttpResponse endOfTransfer = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);

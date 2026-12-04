@@ -6,6 +6,7 @@ import com.linkedin.davinci.blobtransfer.BlobTransferMetadataEntry;
 import com.linkedin.davinci.blobtransfer.BlobTransferPartitionMetadata;
 import com.linkedin.davinci.blobtransfer.BlobTransferPayload;
 import com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTableFormat;
+import com.linkedin.davinci.blobtransfer.GlobalRtDivBlobTransferUtils;
 import com.linkedin.davinci.notifier.VeniceNotifier;
 import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.venice.exceptions.VeniceException;
@@ -27,6 +28,7 @@ import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -48,7 +50,7 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
   private BlobTransferPartitionMetadata metadata;
   private StorageMetadataService storageMetadataService;
   private Supplier<VeniceNotifier> veniceNotifierSupplier;
-  private final boolean globalRtDivRestoreEnabled;
+  private final Collection<String> globalRtDivBrokerUrls;
 
   public P2PMetadataTransferHandler(
       StorageMetadataService storageMetadataService,
@@ -58,10 +60,10 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
       int partition,
       BlobTransferTableFormat tableFormat,
       Supplier<VeniceNotifier> veniceNotifierSupplier,
-      boolean globalRtDivRestoreEnabled) {
+      Collection<String> globalRtDivBrokerUrls) {
     this.storageMetadataService = storageMetadataService;
     this.veniceNotifierSupplier = veniceNotifierSupplier;
-    this.globalRtDivRestoreEnabled = globalRtDivRestoreEnabled;
+    this.globalRtDivBrokerUrls = globalRtDivBrokerUrls;
     this.payload = new BlobTransferPayload(baseDir, storeName, version, partition, tableFormat);
   }
 
@@ -127,9 +129,9 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
         .put(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId, transferredOffsetRecord);
     // 3. update the metadata SVS
     updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
-    // 4. adopt the donor's Global RT DIV state so a later promotion pairs the restored data with matching producer
-    // state; local state was already dropped when the transfer started. Versions without Global RT DIV never use it.
-    if (globalRtDivRestoreEnabled) {
+    // 4. replace the partition's Global RT DIV state with the donor's so a later promotion pairs the restored data with
+    // matching producer state. Versions without Global RT DIV resolve no broker URLs and never use it.
+    if (globalRtDivBrokerUrls != null && !globalRtDivBrokerUrls.isEmpty()) {
       updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
     }
   }
@@ -140,6 +142,12 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
     List<BlobTransferMetadataEntry> entries = transferredPartitionMetadata.getGlobalRtDivState();
     String replicaId =
         Utils.getReplicaId(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId);
+    // State installed by an earlier donor attempt that later failed must not outlive it, even if this donor sends none
+    GlobalRtDivBlobTransferUtils.deleteState(
+        storageMetadataService,
+        transferredPartitionMetadata.topicName,
+        transferredPartitionMetadata.partitionId,
+        globalRtDivBrokerUrls);
     if (entries == null) {
       LOGGER.info("Donor sent no Global RT DIV state for {}", replicaId);
       return;
@@ -254,6 +262,24 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
         return storeVersionState;
       }
     });
+  }
+
+  /**
+   * The per-host transfer future is owned by {@link P2PFileTransferClientHandler}, which precedes this handler in the
+   * pipeline and therefore never sees exceptions raised here; fail the transfer through it instead.
+   */
+  @Override
+  public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+    P2PFileTransferClientHandler fileTransferHandler = ctx.pipeline().get(P2PFileTransferClientHandler.class);
+    if (fileTransferHandler != null) {
+      fileTransferHandler.handleExceptionGracefully(cause);
+    } else {
+      LOGGER.error(
+          "Failed to process metadata for {}",
+          Utils.getReplicaId(payload.getTopicName(), payload.getPartition()),
+          cause);
+    }
+    ctx.close();
   }
 
   @VisibleForTesting

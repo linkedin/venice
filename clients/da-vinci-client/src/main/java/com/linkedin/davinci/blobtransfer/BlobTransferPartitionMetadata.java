@@ -14,8 +14,8 @@ public class BlobTransferPartitionMetadata {
   public java.nio.ByteBuffer offsetRecord;
   public java.nio.ByteBuffer storeVersionState;
   /**
-   * Raw Global RT DIV records of the partition captured with the snapshot. Null, and omitted from the wire, when the
-   * version does not use Global RT DIV or the donor predates this field.
+   * Raw Global RT DIV records of the partition, read when the transfer sends its metadata. Null, and omitted from the
+   * wire, when the version does not use Global RT DIV or the donor predates this field.
    */
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public List<BlobTransferMetadataEntry> globalRtDivState;

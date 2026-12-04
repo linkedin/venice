@@ -418,7 +418,7 @@ public class NettyFileTransferClient {
                   partition,
                   requestedTableFormat,
                   notifierSupplier,
-                  !globalRtDivBrokerUrlsByTopic.apply(Version.composeKafkaTopic(storeName, version)).isEmpty()));
+                  globalRtDivBrokerUrlsByTopic.apply(Version.composeKafkaTopic(storeName, version))));
       // Send a GET request
       ChannelFuture requestFuture =
           ch.writeAndFlush(prepareRequest(storeName, version, partition, requestedTableFormat));

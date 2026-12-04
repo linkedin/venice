@@ -1,6 +1,7 @@
 package com.linkedin.davinci.blobtransfer;
 
 import com.linkedin.davinci.kafka.consumer.LeaderFollowerStoreIngestionTask;
+import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.record.ValueRecord;
@@ -15,6 +16,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -50,19 +53,39 @@ public final class GlobalRtDivBlobTransferUtils {
   }
 
   /**
-   * Reads the raw stored records of every complete per-broker Global RT DIV state of the partition. Chunk records
-   * precede their manifest so that writing the entries in order never exposes a manifest with missing chunks. A
-   * broker whose chunks are not all present (e.g. a concurrent update deleted them) is skipped, leaving the receiver
-   * without state for that broker rather than with a partial one.
+   * Upper bound on the raw key and value bytes of the Global RT DIV records shipped with one blob transfer. The records
+   * travel base64-encoded (4/3 expansion) inside the metadata response, which receivers cap at 100 MiB; 32 MiB of raw
+   * bytes encodes to under 43 MiB, leaving ample headroom for the offset record, store version state and JSON framing.
+   */
+  public static final long MAX_TRANSFER_BYTES = 32L * 1024 * 1024;
+
+  /**
+   * Same as {@link #readEntries(StorageEngine, int, Collection, long)} bounded by {@link #MAX_TRANSFER_BYTES}.
    */
   public static List<BlobTransferMetadataEntry> readEntries(
       StorageEngine storageEngine,
       int partition,
       Collection<String> brokerUrls) {
+    return readEntries(storageEngine, partition, brokerUrls, MAX_TRANSFER_BYTES);
+  }
+
+  /**
+   * Reads the raw stored records of every complete per-broker Global RT DIV state of the partition. Chunk records
+   * precede their manifest so that writing the entries in order never exposes a manifest with missing chunks. A
+   * broker whose chunks are not all present (e.g. a concurrent update deleted them) is skipped, leaving the receiver
+   * without state for that broker rather than with a partial one. Likewise, a broker whose records would push the
+   * total key and value bytes over {@code maxTotalBytes} is skipped as a whole.
+   */
+  static List<BlobTransferMetadataEntry> readEntries(
+      StorageEngine storageEngine,
+      int partition,
+      Collection<String> brokerUrls,
+      long maxTotalBytes) {
     if (storageEngine == null || brokerUrls == null || brokerUrls.isEmpty()) {
       return Collections.emptyList();
     }
     List<BlobTransferMetadataEntry> entries = new ArrayList<>();
+    long totalBytes = 0;
     for (String brokerUrl: brokerUrls) {
       byte[] topLevelKey = getTopLevelKey(partition, brokerUrl);
       byte[] topLevelValue = storageEngine.getGlobalRtDivMetadata(topLevelKey);
@@ -78,6 +101,23 @@ public final class GlobalRtDivBlobTransferUtils {
             brokerUrl);
         continue;
       }
+      long brokerBytes = 0;
+      for (BlobTransferMetadataEntry entry: brokerEntries) {
+        brokerBytes += entry.getKey().remaining() + entry.getValue().remaining();
+      }
+      if (totalBytes + brokerBytes > maxTotalBytes) {
+        LOGGER.warn(
+            "Skipping Global RT DIV state of {} bytes for blob transfer of {} partition {} broker {}: it would exceed"
+                + " the {} byte limit with {} bytes already included",
+            brokerBytes,
+            storageEngine.getStoreVersionName(),
+            partition,
+            brokerUrl,
+            maxTotalBytes,
+            totalBytes);
+        continue;
+      }
+      totalBytes += brokerBytes;
       entries.addAll(brokerEntries);
     }
     return entries;
@@ -108,24 +148,53 @@ public final class GlobalRtDivBlobTransferUtils {
    * so a concurrent or interrupted reader never finds a manifest whose chunks are gone.
    */
   public static void deleteState(StorageEngine storageEngine, int partition, Collection<String> brokerUrls) {
-    if (storageEngine == null || brokerUrls == null) {
+    if (storageEngine == null) {
+      return;
+    }
+    deleteState(
+        storageEngine.getStoreVersionName(),
+        partition,
+        brokerUrls,
+        storageEngine::getGlobalRtDivMetadata,
+        storageEngine::deleteGlobalRtDivMetadata);
+  }
+
+  /**
+   * Same as {@link #deleteState(StorageEngine, int, Collection)}, through the {@link StorageMetadataService}.
+   */
+  public static void deleteState(
+      StorageMetadataService storageMetadataService,
+      String topicName,
+      int partition,
+      Collection<String> brokerUrls) {
+    deleteState(
+        topicName,
+        partition,
+        brokerUrls,
+        key -> storageMetadataService.getGlobalRtDivMetadata(topicName, key),
+        key -> storageMetadataService.deleteGlobalRtDivMetadata(topicName, key));
+  }
+
+  private static void deleteState(
+      String topicName,
+      int partition,
+      Collection<String> brokerUrls,
+      Function<byte[], byte[]> getter,
+      Consumer<byte[]> deleter) {
+    if (brokerUrls == null) {
       return;
     }
     for (String brokerUrl: brokerUrls) {
       byte[] topLevelKey = getTopLevelKey(partition, brokerUrl);
-      byte[] topLevelValue = storageEngine.getGlobalRtDivMetadata(topLevelKey);
+      byte[] topLevelValue = getter.apply(topLevelKey);
       if (topLevelValue == null) {
         continue;
       }
-      storageEngine.deleteGlobalRtDivMetadata(topLevelKey);
+      deleter.accept(topLevelKey);
       for (ByteBuffer chunkKey: getChunkKeys(topLevelValue)) {
-        storageEngine.deleteGlobalRtDivMetadata(ByteUtils.extractByteArray(chunkKey));
+        deleter.accept(ByteUtils.extractByteArray(chunkKey));
       }
-      LOGGER.info(
-          "Deleted local Global RT DIV state of {} partition {} broker {} before blob transfer",
-          storageEngine.getStoreVersionName(),
-          partition,
-          brokerUrl);
+      LOGGER.info("Deleted local Global RT DIV state of {} partition {} broker {}", topicName, partition, brokerUrl);
     }
   }
 

@@ -69,7 +69,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
     BlobTransferPartitionMetadata metadata = roundTrip(prepareDonorMetadata(donor, BROKERS));
 
     GlobalRtDivBlobTransferUtils.deleteState(receiver, PARTITION, BROKERS);
-    newMetadataHandler(true).updateStorePartitionMetadata(newReceiverMetadataService(receiver), metadata);
+    newMetadataHandler(BROKERS).updateStorePartitionMetadata(newReceiverMetadataService(receiver), metadata);
 
     for (BlobTransferMetadataEntry entry: donorEntries) {
       assertEquals(receiver.getGlobalRtDivMetadata(bytes(entry.getKey())), bytes(entry.getValue()));
@@ -98,10 +98,47 @@ public class GlobalRtDivBlobTransferUtilsTest {
     assertNull(legacyMetadata.getGlobalRtDivState());
 
     GlobalRtDivBlobTransferUtils.deleteState(receiver, PARTITION, BROKERS);
-    newMetadataHandler(true).updateStorePartitionMetadata(newReceiverMetadataService(receiver), legacyMetadata);
+    newMetadataHandler(BROKERS).updateStorePartitionMetadata(newReceiverMetadataService(receiver), legacyMetadata);
 
     assertTrue(GlobalRtDivBlobTransferUtils.readEntries(receiver, PARTITION, BROKERS).isEmpty());
     assertNull(receiver.getGlobalRtDivMetadata(staleChunkA));
+  }
+
+  /**
+   * Peers are tried in turn, and a donor's metadata is installed before its files are validated. When donor A installs
+   * its checkpoint and then fails, donor B's metadata must leave none of A's checkpoint behind, even when B sends no
+   * state at all, otherwise A's checkpoint would be paired with B's data and offset record.
+   */
+  @Test
+  public void testRetriedDonorReplacesFailedDonorGlobalRtDivState() throws Exception {
+    InMemoryStorageEngine donorA = new InMemoryStorageEngine(TOPIC);
+    putChunkedState(donorA, PARTITION, BROKER_A, "donor-a", 2);
+    putState(donorA, PARTITION, BROKER_B, "donor-a-b");
+    BlobTransferPartitionMetadata metadataA = roundTrip(prepareDonorMetadata(donorA, BROKERS));
+
+    BlobTransferPartitionMetadata metadataWithoutField = roundTrip(prepareDonorMetadata(donorA, BROKERS));
+    metadataWithoutField.setGlobalRtDivState(null);
+    BlobTransferPartitionMetadata metadataWithEmptyState = roundTrip(prepareDonorMetadata(donorA, BROKERS));
+    metadataWithEmptyState.setGlobalRtDivState(Collections.emptyList());
+
+    for (BlobTransferPartitionMetadata metadataB: Arrays.asList(metadataWithoutField, metadataWithEmptyState)) {
+      InMemoryStorageEngine receiver = new InMemoryStorageEngine(TOPIC);
+      byte[] otherPartitionState = putState(receiver, OTHER_PARTITION, BROKER_A, "other-partition");
+      StorageEngineMetadataService receiverMetadataService = newReceiverMetadataService(receiver);
+
+      newMetadataHandler(BROKERS).updateStorePartitionMetadata(receiverMetadataService, metadataA);
+      List<BlobTransferMetadataEntry> installedByA = metadataA.getGlobalRtDivState();
+      assertEquals(installedByA.size(), 4, "2 chunks and a manifest for broker A, one record for broker B");
+      for (BlobTransferMetadataEntry entry: installedByA) {
+        assertEquals(receiver.getGlobalRtDivMetadata(bytes(entry.getKey())), bytes(entry.getValue()));
+      }
+
+      newMetadataHandler(BROKERS).updateStorePartitionMetadata(receiverMetadataService, metadataB);
+      for (BlobTransferMetadataEntry entry: installedByA) {
+        assertNull(receiver.getGlobalRtDivMetadata(bytes(entry.getKey())), "failed donor's record must not survive");
+      }
+      assertEquals(getState(receiver, OTHER_PARTITION, BROKER_A), otherPartitionState);
+    }
   }
 
   @Test
@@ -133,7 +170,8 @@ public class GlobalRtDivBlobTransferUtilsTest {
 
     InMemoryStorageEngine receiver = new InMemoryStorageEngine(TOPIC);
     BlobTransferPartitionMetadata activeMetadata = roundTrip(prepareDonorMetadata(donor, BROKERS));
-    newMetadataHandler(false).updateStorePartitionMetadata(newReceiverMetadataService(receiver), activeMetadata);
+    newMetadataHandler(Collections.emptyList())
+        .updateStorePartitionMetadata(newReceiverMetadataService(receiver), activeMetadata);
     assertNull(getState(receiver, PARTITION, BROKER_A));
   }
 
@@ -184,8 +222,9 @@ public class GlobalRtDivBlobTransferUtilsTest {
         Thread.NORM_PRIORITY,
         topic -> globalRtDivBrokerUrls);
     try {
-      return snapshotManager
-          .prepareMetadata(new BlobTransferPayload("/tmp", STORE_NAME, VERSION, PARTITION, BLOCK_BASED_TABLE));
+      return snapshotManager.withGlobalRtDivState(
+          snapshotManager
+              .prepareMetadata(new BlobTransferPayload("/tmp", STORE_NAME, VERSION, PARTITION, BLOCK_BASED_TABLE)));
     } finally {
       snapshotManager.shutdown();
     }
@@ -201,7 +240,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
     return new StorageEngineMetadataService(repository, AvroProtocolDefinition.PARTITION_STATE.getSerializer());
   }
 
-  private static P2PMetadataTransferHandler newMetadataHandler(boolean globalRtDivRestoreEnabled) {
+  private static P2PMetadataTransferHandler newMetadataHandler(Collection<String> globalRtDivBrokerUrls) {
     return new P2PMetadataTransferHandler(
         null,
         "/tmp",
@@ -210,7 +249,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
         PARTITION,
         BLOCK_BASED_TABLE,
         () -> null,
-        globalRtDivRestoreEnabled);
+        globalRtDivBrokerUrls);
   }
 
   private static byte[] putState(InMemoryStorageEngine engine, int partition, String brokerUrl, String payload) {
