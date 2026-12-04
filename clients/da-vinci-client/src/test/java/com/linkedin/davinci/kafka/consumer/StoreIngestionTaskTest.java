@@ -2001,6 +2001,7 @@ public abstract class StoreIngestionTaskTest {
         verify(mockAbstractStorageEngine, atLeast(1)).put(PARTITION_FOO, putKeyFoo, expectedValue);
       });
 
+      PartitionConsumptionState beforeReset = storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO);
       storeIngestionTaskUnderTest.resetPartitionConsumptionOffset(fooTopicPartition);
 
       waitForNonDeterministicAssertion(stepTimeoutMs, TimeUnit.MILLISECONDS, () -> {
@@ -2010,6 +2011,13 @@ public abstract class StoreIngestionTaskTest {
       waitForNonDeterministicAssertion(stepTimeoutMs, TimeUnit.MILLISECONDS, () -> {
         verify(mockAbstractStorageEngine, atLeast(2)).put(PARTITION_FOO, putKeyFoo, expectedValue);
       });
+      InOrder resetOrder = inOrder(mockStorageMetadataService, mockLocalKafkaConsumer);
+      resetOrder.verify(mockStorageMetadataService).clearOffset(topic, PARTITION_FOO);
+      resetOrder.verify(mockLocalKafkaConsumer).resetOffset(fooTopicPartition);
+      clearInvocations(mockStorageMetadataService);
+      storeIngestionTaskUnderTest.updateOffsetMetadataAndSyncOffset(beforeReset);
+      verify(mockStorageMetadataService, never())
+          .put(eq(topic), eq(PARTITION_FOO), same(beforeReset.getOffsetRecord()));
     }, aaConfig);
   }
 
@@ -3590,8 +3598,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopicCached(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopicCached(any());
@@ -3832,8 +3840,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -3983,8 +3991,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -4197,8 +4205,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());
@@ -6514,8 +6522,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(isDaVinci)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());

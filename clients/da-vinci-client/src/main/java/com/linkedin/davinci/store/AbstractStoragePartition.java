@@ -16,6 +16,7 @@ import java.util.function.Supplier;
  */
 public abstract class AbstractStoragePartition {
   protected final Integer partitionId;
+  private volatile long offsetResetGeneration;
 
   public AbstractStoragePartition(Integer partitionId) {
     this.partitionId = partitionId;
@@ -26,6 +27,15 @@ public abstract class AbstractStoragePartition {
    */
   public Integer getPartitionId() {
     return this.partitionId;
+  }
+
+  public long getOffsetResetGeneration() {
+    return offsetResetGeneration;
+  }
+
+  // Called under the storage engine lock, which also protects reads and writes of the persisted offset.
+  void advanceOffsetResetGeneration() {
+    offsetResetGeneration++;
   }
 
   /**

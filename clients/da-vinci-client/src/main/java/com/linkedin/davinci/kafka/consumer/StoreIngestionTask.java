@@ -1222,7 +1222,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
         partitionConsumptionState.isEndOfPushReceived());
   }
 
-  private StoragePartitionConfig getStoragePartitionConfig(
+  StoragePartitionConfig getStoragePartitionConfig(
       boolean sorted,
       PartitionConsumptionState partitionConsumptionState,
       boolean endOfPushReceived) {
@@ -3210,8 +3210,9 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
   private void resetOffset(int partition, PubSubTopicPartition topicPartition, boolean restartIngestion) {
     PartitionConsumptionState partitionConsumptionState = partitionConsumptionStateMap.get(partition);
 
-    if (partitionConsumptionState != null
-        && (restartIngestion || consumerHasSubscription(topicPartition.getPubSubTopic(), partitionConsumptionState))) {
+    boolean resetConsumer = partitionConsumptionState != null
+        && (restartIngestion || consumerHasSubscription(topicPartition.getPubSubTopic(), partitionConsumptionState));
+    if (resetConsumer) {
       if (restartIngestion) {
         LOGGER.info(
             "Reset offset to restart ingestion for: {}. Replica: {}",
@@ -3228,19 +3229,6 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
        * subscription to this topic/partition; otherwise, we would blindly update the StateMap
        * and mess up other operations on the StateMap.
        */
-      try {
-        consumerResetOffset(topicPartition.getPubSubTopic(), partitionConsumptionState);
-        LOGGER.info(
-            "Reset OffSet for topic-partition: {}. Replica: {}",
-            topicPartition,
-            partitionConsumptionState.getReplicaId());
-      } catch (PubSubUnsubscribedTopicPartitionException e) {
-        LOGGER.error(
-            "Kafka consumer should have subscribed to the partition already but it fails "
-                + "on resetting offset for: {}. Replica: {}",
-            topicPartition,
-            partitionConsumptionState.getReplicaId());
-      }
       PartitionConsumptionState consumptionState = new PartitionConsumptionState(
           new PubSubTopicPartitionImpl(versionTopic, partition),
           new OffsetRecord(partitionStateSerializer, pubSubContext),
@@ -3254,6 +3242,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
         consumptionState.initializeUniqueKeyCountHll(serverConfig.getUniqueIngestedKeyCountHllLog2K());
       }
       consumptionState.setCurrentVersionSupplier(isCurrentVersion);
+      partitionConsumptionState.invalidateOffsetCheckpoint();
       partitionConsumptionStateMap.put(partition, consumptionState);
       storageUtilizationManager.initPartition(partition);
       // Reset the error partition tracking
@@ -3266,7 +3255,23 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
           topicPartition);
     }
     getDataIntegrityValidator().clearPartition(partition);
+    // Invalidate the persisted checkpoint and its snapshots before the consumer can replay data.
     storageMetadataService.clearOffset(topicPartition.getPubSubTopic().getName(), partition);
+    if (resetConsumer) {
+      try {
+        consumerResetOffset(topicPartition.getPubSubTopic(), partitionConsumptionState);
+        LOGGER.info(
+            "Reset OffSet for topic-partition: {}. Replica: {}",
+            topicPartition,
+            partitionConsumptionState.getReplicaId());
+      } catch (PubSubUnsubscribedTopicPartitionException e) {
+        LOGGER.error(
+            "Kafka consumer should have subscribed to the partition already but it fails "
+                + "on resetting offset for: {}. Replica: {}",
+            topicPartition,
+            partitionConsumptionState.getReplicaId());
+      }
+    }
   }
 
   /**
@@ -3729,7 +3734,13 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       }
     }
 
-    storageMetadataService.put(this.kafkaVersionTopic, partition, offsetRecord);
+    synchronized (pcs) {
+      // A checkpoint already in flight must not restore the old offset after a reset clears it.
+      if (pcs.isOffsetCheckpointInvalidated()) {
+        return;
+      }
+      storageMetadataService.put(this.kafkaVersionTopic, partition, offsetRecord);
+    }
     pcs.resetProcessedRecordSizeSinceLastSync();
 
     String msg = "Offset synced for replica: " + pcs.getReplicaId() + " - localVtPosition: {} progress: {}";
@@ -4121,9 +4132,14 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       }
     }
 
-    // A concurrent local-VT demotion can persist this offset record without waiting for the drainer.
-    // Don't expose EOP to that checkpoint (or to blob snapshot requests) until batch finalization succeeds.
     partitionConsumptionState.setDeferredWrite(storagePartitionConfig.isDeferredWrite());
+
+    verifyBatchPushRecordCount(partitionConsumptionState, headers);
+    syncEndOfPushTimestampToMetadataService(endOfPushKME, endOfPush);
+    partitionConsumptionState.setEndOfPushTimestamp(endOfPushKME.producerMetadata.messageTimestamp);
+
+    // A concurrent local-VT demotion can persist this record without waiting for the drainer.
+    // Publish EOP only after storage finalization, validation and timestamp persistence.
     partitionConsumptionState.getOffsetRecord().endOfPushReceived();
 
     /**
@@ -4140,10 +4156,6 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
           partitionConsumptionState.getActiveKeyCount());
     }
 
-    // persist the EOP message producer's timestamp.
-    partitionConsumptionState.setEndOfPushTimestamp(endOfPushKME.producerMetadata.messageTimestamp);
-    syncEndOfPushTimestampToMetadataService(endOfPushKME, endOfPush);
-
     /**
      * It's a bit of tricky here. Since the offset is not updated yet, it's actually previous offset reported
      * here.
@@ -4155,8 +4167,6 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       partitionConsumptionState.setDataRecoveryCompleted(true);
       ingestionNotificationDispatcher.reportDataRecoveryCompleted(partitionConsumptionState);
     }
-
-    verifyBatchPushRecordCount(partitionConsumptionState, headers);
   }
 
   /**

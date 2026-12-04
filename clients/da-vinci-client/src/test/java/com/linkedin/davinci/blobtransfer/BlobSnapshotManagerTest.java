@@ -206,13 +206,19 @@ public class BlobSnapshotManagerTest {
         blobTransferPartitionMetadata);
   }
 
-  @Test
-  public void testRejectsRebuildingPartitionWithCachedSnapshotUntilEndOfPush() {
+  @DataProvider
+  public Object[][] partitionResetModes() {
+    return new Object[][] { { false }, { true } };
+  }
+
+  @Test(dataProvider = "partitionResetModes")
+  public void testRejectsRebuildingPartitionWithCachedSnapshotUntilEndOfPush(boolean resetSamePartition) {
     StorageEngineRepository engineRepository = mock(StorageEngineRepository.class);
     StorageMetadataService metadataService = mock(StorageMetadataService.class);
     StorageEngine engine = mock(StorageEngine.class);
     AbstractStoragePartition completePartition = mock(AbstractStoragePartition.class);
-    AbstractStoragePartition rebuildingPartition = mock(AbstractStoragePartition.class);
+    AbstractStoragePartition rebuildingPartition =
+        resetSamePartition ? completePartition : mock(AbstractStoragePartition.class);
     when(engineRepository.getLocalStorageEngine(TOPIC_NAME)).thenReturn(engine);
     when(engine.containsPartition(PARTITION_ID)).thenReturn(true);
     doReturn(completePartition).when(engine).getPartitionOrThrow(PARTITION_ID);
@@ -225,9 +231,13 @@ public class BlobSnapshotManagerTest {
     try {
       BlobTransferPartitionMetadata initial = manager.getTransferMetadata(blobTransferPayload, new AtomicBoolean());
       Assert.assertEquals(initial.getOffsetRecord(), ByteBuffer.wrap(completeCheckpoint.toBytes()));
+      if (resetSamePartition) {
+        doReturn(1L).when(completePartition).getOffsetResetGeneration();
+      } else {
+        doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+      }
+      Assert.expectThrows(VeniceException.class, () -> manager.validateSnapshotSelection(blobTransferPayload, initial));
       manager.decreaseConcurrentUserCount(blobTransferPayload);
-
-      doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
       OffsetRecord rebuildCheckpoint = checkpoint(2);
       when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(rebuildCheckpoint);
       AtomicBoolean counted = new AtomicBoolean();
@@ -236,7 +246,7 @@ public class BlobSnapshotManagerTest {
       Assert.assertTrue(rejection.getMessage().contains("Cannot serve a snapshot before end of push"));
       Assert.assertFalse(counted.get());
       Assert.assertEquals(manager.getConcurrentSnapshotUsers(TOPIC_NAME, PARTITION_ID), 0);
-      verify(rebuildingPartition, never()).createSnapshot();
+      verify(rebuildingPartition, times(resetSamePartition ? 1 : 0)).createSnapshot();
 
       OffsetRecord rebuiltCheckpoint = checkpoint(120);
       rebuiltCheckpoint.endOfPushReceived();
@@ -244,7 +254,7 @@ public class BlobSnapshotManagerTest {
       BlobTransferPartitionMetadata rebuilt = manager.getTransferMetadata(blobTransferPayload, counted);
       Assert.assertTrue(counted.get());
       Assert.assertEquals(rebuilt.getOffsetRecord(), ByteBuffer.wrap(rebuiltCheckpoint.toBytes()));
-      verify(rebuildingPartition).createSnapshot();
+      verify(rebuildingPartition, times(resetSamePartition ? 2 : 1)).createSnapshot();
       manager.decreaseConcurrentUserCount(blobTransferPayload);
     } finally {
       manager.shutdown();
@@ -253,11 +263,13 @@ public class BlobSnapshotManagerTest {
 
   @DataProvider
   public Object[][] partitionReplacementTiming() {
-    return new Object[][] { { false }, { true } };
+    return new Object[][] { { false, false }, { true, false }, { true, true } };
   }
 
   @Test(dataProvider = "partitionReplacementTiming")
-  public void testRejectsPartitionReplacedDuringSnapshotPreparation(boolean duringSnapshotCreation) {
+  public void testRejectsPartitionChangedDuringSnapshotPreparation(
+      boolean duringSnapshotCreation,
+      boolean resetSamePartition) {
     StorageEngineRepository engineRepository = mock(StorageEngineRepository.class);
     StorageMetadataService metadataService = mock(StorageMetadataService.class);
     StorageEngine engine = mock(StorageEngine.class);
@@ -272,7 +284,11 @@ public class BlobSnapshotManagerTest {
     if (duringSnapshotCreation) {
       when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(completeCheckpoint);
       doAnswer(invocation -> {
-        doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+        if (resetSamePartition) {
+          doReturn(1L).when(completePartition).getOffsetResetGeneration();
+        } else {
+          doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+        }
         return null;
       }).when(completePartition).createSnapshot();
     } else {
@@ -287,7 +303,8 @@ public class BlobSnapshotManagerTest {
       AtomicBoolean counted = new AtomicBoolean();
       VeniceException rejection =
           Assert.expectThrows(VeniceException.class, () -> manager.getTransferMetadata(blobTransferPayload, counted));
-      Assert.assertTrue(rejection.getMessage().contains("Storage partition changed for replica"));
+      Assert.assertTrue(
+          rejection.getMessage().contains(resetSamePartition ? "Storage offset reset" : "Storage partition changed"));
       Assert.assertFalse(counted.get());
       Assert.assertNull(manager.getTransferredSnapshotMetadata(TOPIC_NAME, PARTITION_ID));
       verify(completePartition, times(duringSnapshotCreation ? 1 : 0)).createSnapshot();

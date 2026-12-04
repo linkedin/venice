@@ -689,6 +689,10 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
     if (partitionId < 0) {
       throw new IllegalArgumentException("Invalid partition id argument in clearPartitionOffset");
     }
+    Partition partition = partitionList.get(partitionId);
+    if (partition != null) {
+      partition.advanceOffsetResetGeneration();
+    }
     metadataPartition.delete(getPartitionMetadataKey(partitionId));
   }
 

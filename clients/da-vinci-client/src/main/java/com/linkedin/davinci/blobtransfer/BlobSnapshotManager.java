@@ -153,8 +153,9 @@ public class BlobSnapshotManager {
     try (AutoCloseableLock ignored = AutoCloseableLock.of(lock)) {
       initializeTrackingValues(topicName, partitionId);
 
+      long offsetResetGeneration = partition.getOffsetResetGeneration();
       Snapshot snapshot = snapshotMetadataRecords.get(topicName).get(partitionId);
-      if (isSnapshotStale(topicName, partitionId) || snapshot == null || snapshot.partition.get() != partition) {
+      if (isSnapshotStale(topicName, partitionId) || snapshot == null || !snapshot.matches(partition)) {
         if (getConcurrentSnapshotUsers(topicName, partitionId) > 0) {
           String errorMessage = String.format(
               "Snapshot for topic %s partition %d is still in use by others, can not recreate snapshot for new transfer request.",
@@ -163,9 +164,9 @@ public class BlobSnapshotManager {
           LOGGER.warn(errorMessage);
           throw new VeniceException(errorMessage);
         }
-        snapshot = recreateSnapshotAndMetadata(payload, partition);
+        snapshot = recreateSnapshotAndMetadata(payload, partition, offsetResetGeneration);
       } else {
-        ensureCurrentPartition(topicName, partitionId, partition);
+        ensureCurrentPartition(topicName, partitionId, partition, snapshot.offsetResetGeneration);
         LOGGER.info("Reusing snapshot for topic {} partition {}.", topicName, partitionId);
       }
       increaseConcurrentUserCount(topicName, partitionId);
@@ -189,9 +190,17 @@ public class BlobSnapshotManager {
     return partition;
   }
 
-  private void ensureCurrentPartition(String topicName, int partitionId, AbstractStoragePartition partition) {
-    if (getStoragePartition(topicName, partitionId) != partition) {
+  private void ensureCurrentPartition(
+      String topicName,
+      int partitionId,
+      AbstractStoragePartition partition,
+      long offsetResetGeneration) {
+    AbstractStoragePartition currentPartition = getStoragePartition(topicName, partitionId);
+    if (currentPartition != partition) {
       throw new VeniceException("Storage partition changed for replica " + Utils.getReplicaId(topicName, partitionId));
+    }
+    if (currentPartition.getOffsetResetGeneration() != offsetResetGeneration) {
+      throw new VeniceException("Storage offset reset for replica " + Utils.getReplicaId(topicName, partitionId));
     }
   }
 
@@ -203,18 +212,18 @@ public class BlobSnapshotManager {
     if (snapshot == null || snapshot.metadata != metadata) {
       throw new VeniceException("Snapshot selection changed for replica " + Utils.getReplicaId(topicName, partitionId));
     }
-    ensureCurrentPartition(topicName, partitionId, snapshot.partition.get());
+    ensureCurrentPartition(topicName, partitionId, snapshot.partition.get(), snapshot.offsetResetGeneration);
   }
 
   private Snapshot recreateSnapshotAndMetadata(
       BlobTransferPayload blobTransferRequest,
-      AbstractStoragePartition partition) {
+      AbstractStoragePartition partition,
+      long offsetResetGeneration) {
     String topicName = blobTransferRequest.getTopicName();
     int partitionId = blobTransferRequest.getPartition();
     BlobTransferPartitionMetadata metadata = prepareMetadata(blobTransferRequest);
-    // Drop clears the checkpoint and replaces the partition object. Never re-resolve the partition to snapshot
-    // after reading metadata, or the checkpoint could describe a different generation than the files.
-    ensureCurrentPartition(topicName, partitionId, partition);
+    // Drop replaces the partition object; an offset reset may restart ingestion on the same object.
+    ensureCurrentPartition(topicName, partitionId, partition, offsetResetGeneration);
     try {
       partition.createSnapshot();
     } catch (RuntimeException e) {
@@ -224,7 +233,7 @@ public class BlobSnapshotManager {
       throw new VeniceException(errorMessage, e);
     }
     try {
-      ensureCurrentPartition(topicName, partitionId, partition);
+      ensureCurrentPartition(topicName, partitionId, partition, offsetResetGeneration);
     } catch (VeniceException e) {
       // The replica snapshot lock still excludes other checkpoint creators, and drop only removes files.
       try {
@@ -236,7 +245,7 @@ public class BlobSnapshotManager {
       }
       throw e;
     }
-    Snapshot snapshot = new Snapshot(partition, metadata);
+    Snapshot snapshot = new Snapshot(partition, offsetResetGeneration, metadata);
     snapshotTimestamps.get(topicName).put(partitionId, System.currentTimeMillis());
     snapshotMetadataRecords.get(topicName).put(partitionId, snapshot);
     LOGGER.info("Successfully recreated snapshot for topic-partition: {}.", Utils.getReplicaId(topicName, partitionId));
@@ -524,11 +533,21 @@ public class BlobSnapshotManager {
 
   private static final class Snapshot {
     private final WeakReference<AbstractStoragePartition> partition;
+    private final long offsetResetGeneration;
     private final BlobTransferPartitionMetadata metadata;
 
-    private Snapshot(AbstractStoragePartition partition, BlobTransferPartitionMetadata metadata) {
+    private Snapshot(
+        AbstractStoragePartition partition,
+        long offsetResetGeneration,
+        BlobTransferPartitionMetadata metadata) {
       this.partition = new WeakReference<>(partition);
+      this.offsetResetGeneration = offsetResetGeneration;
       this.metadata = metadata;
+    }
+
+    private boolean matches(AbstractStoragePartition currentPartition) {
+      return partition.get() == currentPartition
+          && offsetResetGeneration == currentPartition.getOffsetResetGeneration();
     }
   }
 }

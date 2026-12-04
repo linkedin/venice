@@ -696,9 +696,10 @@ public class TestNettyP2PBlobTransferManager {
     Mockito.verify(blobSnapshotManager, Mockito.times(1)).prepareMetadata(Mockito.any());
     Mockito.verify(storagePartition, Mockito.times(1)).createSnapshot();
 
-    // Verify the concurrent user of this partition is 0 as it should firstly be 1 and after the file is sent,
-    // it should decrease to 0
-    Assert.assertEquals(blobSnapshotManager.getConcurrentSnapshotUsers(TEST_STORE + "_v" + TEST_VERSION, 0), 0);
+    // The client can finish before the server processes channelInactive and releases the snapshot.
+    TestUtils.waitForNonDeterministicAssertion(5, TimeUnit.SECONDS, () -> {
+      Assert.assertEquals(blobSnapshotManager.getConcurrentSnapshotUsers(TEST_STORE + "_v" + TEST_VERSION, 0), 0);
+    });
   }
 
   @Test
