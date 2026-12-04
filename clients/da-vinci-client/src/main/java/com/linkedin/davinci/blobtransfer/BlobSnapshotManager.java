@@ -195,6 +195,17 @@ public class BlobSnapshotManager {
     }
   }
 
+  public void validateSnapshotSelection(BlobTransferPayload payload, BlobTransferPartitionMetadata metadata) {
+    String topicName = payload.getTopicName();
+    int partitionId = payload.getPartition();
+    Map<Integer, Snapshot> snapshots = snapshotMetadataRecords.get(topicName);
+    Snapshot snapshot = snapshots == null ? null : snapshots.get(partitionId);
+    if (snapshot == null || snapshot.metadata != metadata) {
+      throw new VeniceException("Snapshot selection changed for replica " + Utils.getReplicaId(topicName, partitionId));
+    }
+    ensureCurrentPartition(topicName, partitionId, snapshot.partition.get());
+  }
+
   private Snapshot recreateSnapshotAndMetadata(
       BlobTransferPayload blobTransferRequest,
       AbstractStoragePartition partition) {
@@ -206,13 +217,25 @@ public class BlobSnapshotManager {
     ensureCurrentPartition(topicName, partitionId, partition);
     try {
       partition.createSnapshot();
-    } catch (VeniceException e) {
+    } catch (RuntimeException e) {
       String errorMessage =
           "Failed to create snapshot for topic-partition: " + Utils.getReplicaId(topicName, partitionId);
       LOGGER.error(errorMessage, e);
       throw new VeniceException(errorMessage, e);
     }
-    ensureCurrentPartition(topicName, partitionId, partition);
+    try {
+      ensureCurrentPartition(topicName, partitionId, partition);
+    } catch (VeniceException e) {
+      // The replica snapshot lock still excludes other checkpoint creators, and drop only removes files.
+      try {
+        partition.cleanupSnapshot();
+      } catch (RuntimeException cleanupFailure) {
+        e.addSuppressed(cleanupFailure);
+        LOGGER
+            .warn("Failed to clean up rejected snapshot for replica {}", Utils.getReplicaId(topicName, partitionId), e);
+      }
+      throw e;
+    }
     Snapshot snapshot = new Snapshot(partition, metadata);
     snapshotTimestamps.get(topicName).put(partitionId, System.currentTimeMillis());
     snapshotMetadataRecords.get(topicName).put(partitionId, snapshot);

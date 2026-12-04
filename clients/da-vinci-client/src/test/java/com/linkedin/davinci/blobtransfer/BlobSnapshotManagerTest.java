@@ -291,7 +291,38 @@ public class BlobSnapshotManagerTest {
       Assert.assertFalse(counted.get());
       Assert.assertNull(manager.getTransferredSnapshotMetadata(TOPIC_NAME, PARTITION_ID));
       verify(completePartition, times(duringSnapshotCreation ? 1 : 0)).createSnapshot();
+      verify(completePartition, times(duringSnapshotCreation ? 1 : 0)).cleanupSnapshot();
       verify(rebuildingPartition, never()).createSnapshot();
+      verify(rebuildingPartition, never()).cleanupSnapshot();
+    } finally {
+      manager.shutdown();
+    }
+  }
+
+  @Test
+  public void testSnapshotCreationWrapsUnsupportedOperation() {
+    StorageEngineRepository engineRepository = mock(StorageEngineRepository.class);
+    StorageMetadataService metadataService = mock(StorageMetadataService.class);
+    StorageEngine<?> engine = mock(StorageEngine.class);
+    AbstractStoragePartition partition = mock(AbstractStoragePartition.class);
+    when(engineRepository.getLocalStorageEngine(TOPIC_NAME)).thenReturn(engine);
+    when(engine.containsPartition(PARTITION_ID)).thenReturn(true);
+    doReturn(partition).when(engine).getPartitionOrThrow(PARTITION_ID);
+    UnsupportedOperationException failure = new UnsupportedOperationException("Snapshots are not supported");
+    Mockito.doThrow(failure).when(partition).createSnapshot();
+    when(metadataService.getStoreVersionState(TOPIC_NAME)).thenReturn(new StoreVersionState());
+    OffsetRecord completeCheckpoint = checkpoint(100);
+    completeCheckpoint.endOfPushReceived();
+    when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(completeCheckpoint);
+
+    BlobSnapshotManager manager = new BlobSnapshotManager(engineRepository, metadataService);
+    try {
+      AtomicBoolean counted = new AtomicBoolean();
+      VeniceException rejection =
+          Assert.expectThrows(VeniceException.class, () -> manager.getTransferMetadata(blobTransferPayload, counted));
+      Assert.assertTrue(rejection.getMessage().contains("Failed to create snapshot for topic-partition"));
+      Assert.assertSame(rejection.getCause(), failure);
+      Assert.assertFalse(counted.get());
     } finally {
       manager.shutdown();
     }

@@ -1216,11 +1216,21 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
   protected StoragePartitionConfig getStoragePartitionConfig(
       boolean sorted,
       PartitionConsumptionState partitionConsumptionState) {
+    return getStoragePartitionConfig(
+        sorted,
+        partitionConsumptionState,
+        partitionConsumptionState.isEndOfPushReceived());
+  }
+
+  private StoragePartitionConfig getStoragePartitionConfig(
+      boolean sorted,
+      PartitionConsumptionState partitionConsumptionState,
+      boolean endOfPushReceived) {
     StoragePartitionConfig storagePartitionConfig =
         new StoragePartitionConfig(kafkaVersionTopic, partitionConsumptionState.getPartition());
     boolean deferredWrites;
     boolean readOnly = false;
-    if (partitionConsumptionState.isEndOfPushReceived()) {
+    if (endOfPushReceived) {
       // After EOP, we never enable deferred writes.
       // No matter what the sorted config was before the EOP message, it doesn't matter anymore.
       deferredWrites = false;
@@ -4094,18 +4104,11 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       return;
     }
 
-    // We need to keep track of when the EOP happened, as that is used within Hybrid Stores' lag measurement
-    partitionConsumptionState.getOffsetRecord().endOfPushReceived();
     /*
      * Right now, we assume there are no sorted message after EndOfPush control message.
      * TODO: if this behavior changes in the future, the logic needs to be adjusted as well.
      */
-    StoragePartitionConfig storagePartitionConfig = getStoragePartitionConfig(false, partitionConsumptionState);
-
-    /**
-     * Update the transactional/deferred mode of the partition.
-     */
-    partitionConsumptionState.setDeferredWrite(storagePartitionConfig.isDeferredWrite());
+    StoragePartitionConfig storagePartitionConfig = getStoragePartitionConfig(false, partitionConsumptionState, true);
 
     /**
      * Indicate the batch push is done, and the internal storage engine needs to do some cleanup.
@@ -4117,6 +4120,11 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
         cacheBackend.get().getStorageEngine(kafkaVersionTopic).endBatchWrite(storagePartitionConfig);
       }
     }
+
+    // A concurrent local-VT demotion can persist this offset record without waiting for the drainer.
+    // Don't expose EOP to that checkpoint (or to blob snapshot requests) until batch finalization succeeds.
+    partitionConsumptionState.setDeferredWrite(storagePartitionConfig.isDeferredWrite());
+    partitionConsumptionState.getOffsetRecord().endOfPushReceived();
 
     /**
      * The checksum verification is not used after EOP, so completely reset it.

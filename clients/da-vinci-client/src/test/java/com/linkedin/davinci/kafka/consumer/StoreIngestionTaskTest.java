@@ -2783,6 +2783,12 @@ public abstract class StoreIngestionTaskTest {
   @Test(dataProvider = "aaConfigProvider")
   public void testVeniceMessagesProcessingWithSortedInput(AAConfig aaConfig) throws Exception {
     setStoreVersionStateSupplier(true);
+    AtomicReference<Boolean> eopDuringBatchFinalization = new AtomicReference<>();
+    doAnswer(invocation -> {
+      eopDuringBatchFinalization
+          .set(storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO).isEndOfPushReceived());
+      return null;
+    }).when(mockAbstractStorageEngine).endBatchWrite(any(StoragePartitionConfig.class));
     localVeniceWriter.broadcastStartOfPush(true, new HashMap<>());
     PubSubProduceResult putMetadata =
         (PubSubProduceResult) localVeniceWriter.put(putKeyFoo, putValue, EXISTING_SCHEMA_ID).get();
@@ -2816,6 +2822,10 @@ public abstract class StoreIngestionTaskTest {
           .beginBatchWrite(eq(deferredWritePartitionConfig), any(), eq(Optional.empty()));
       StoragePartitionConfig transactionalPartitionConfig = new StoragePartitionConfig(topic, PARTITION_FOO);
       verify(mockAbstractStorageEngine, times(1)).endBatchWrite(transactionalPartitionConfig);
+      assertEquals(
+          eopDuringBatchFinalization.get(),
+          Boolean.FALSE,
+          "A concurrent metadata write must not see EOP before batch finalization");
       assertTrue(storeIngestionTaskUnderTest.hasAllPartitionReportedCompleted());
     }, aaConfig);
   }
