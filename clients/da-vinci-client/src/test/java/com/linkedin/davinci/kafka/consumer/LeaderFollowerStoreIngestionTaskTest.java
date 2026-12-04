@@ -1915,8 +1915,15 @@ public class LeaderFollowerStoreIngestionTaskTest {
         anyBoolean(),
         anyString(),
         any());
-    verify(blobTransferHelper, never())
-        .startBlobTransferAsyncForPartition(anyInt(), any(), any(), anyString(), anyInt(), any(), anyString());
+    verify(blobTransferHelper, never()).startBlobTransferAsyncForPartition(
+        anyInt(),
+        any(),
+        any(),
+        anyString(),
+        anyInt(),
+        any(),
+        anyString(),
+        anyBoolean());
 
     assertTrue(pcs.isRecordTransformerRecoveryInProgress(), "Record transformer recovery should be in progress");
 

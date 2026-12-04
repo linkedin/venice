@@ -102,7 +102,8 @@ public class TestP2PFileTransferClientHandler {
             TEST_VERSION,
             TEST_PARTITION,
             BlobTransferUtils.BlobTransferTableFormat.BLOCK_BASED_TABLE,
-            () -> veniceNotifier));
+            () -> veniceNotifier,
+            false));
     Mockito.doNothing()
         .when(veniceNotifier)
         .startOfIncrementalPushReceived(Mockito.anyString(), Mockito.anyInt(), Mockito.any(), Mockito.anyString());

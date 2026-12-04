@@ -31,6 +31,13 @@ public interface StorageMetadataService extends OffsetManager {
   StoreVersionState getStoreVersionState(String topicName) throws VeniceException;
 
   /**
+   * Persists a raw Global RT DIV record into the metadata partition of {@param topicName}.
+   */
+  default void putGlobalRtDivMetadata(String topicName, byte[] keyBytes, byte[] valueWithHeader) {
+    throw new UnsupportedOperationException("Global RT DIV metadata is not supported by " + getClass().getName());
+  }
+
+  /**
    * Tailored function for retrieving version's compression dictionary.
    */
   default ByteBuffer getStoreVersionCompressionDictionary(String topicName) {

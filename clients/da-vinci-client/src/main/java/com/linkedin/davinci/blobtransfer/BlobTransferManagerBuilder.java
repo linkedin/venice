@@ -15,12 +15,17 @@ import com.linkedin.venice.blobtransfer.ServerBlobFinder;
 import com.linkedin.venice.client.store.ClientConfig;
 import com.linkedin.venice.helix.HelixCustomizedViewOfflinePushRepository;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
+import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.security.SSLFactory;
 import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.SslUtils;
 import io.netty.handler.traffic.GlobalChannelTrafficShapingHandler;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -46,6 +51,7 @@ public class BlobTransferManagerBuilder {
   private Supplier<VeniceNotifier> veniceNotifier;
   private LogContext logContext;
   private boolean serverFallbackEnabled = false;
+  private Collection<String> globalRtDivBrokerUrls = Collections.emptyList();
 
   public BlobTransferManagerBuilder() {
   }
@@ -115,6 +121,16 @@ public class BlobTransferManagerBuilder {
     return this;
   }
 
+  /**
+   * Upstream broker URLs that key per-partition Global RT DIV state. When set, that state is shipped with served
+   * snapshots and restored on received ones, but only for versions where Global RT DIV is active. Leave unset where
+   * Global RT DIV never applies (e.g. Da Vinci).
+   */
+  public BlobTransferManagerBuilder setGlobalRtDivBrokerUrls(Collection<String> globalRtDivBrokerUrls) {
+    this.globalRtDivBrokerUrls = globalRtDivBrokerUrls;
+    return this;
+  }
+
   public BlobTransferManagerBuilder setLogContext(LogContext logContext) {
     this.logContext = logContext;
     return this;
@@ -162,6 +178,7 @@ public class BlobTransferManagerBuilder {
         adaptiveBlobTransferReadTrafficThrottler.setGlobalChannelTrafficShapingHandler(globalTrafficHandler);
       }
 
+      Function<String, Collection<String>> globalRtDivBrokerUrlsByTopic = this::getGlobalRtDivBrokerUrls;
       BlobSnapshotManager blobSnapshotManager = new BlobSnapshotManager(
           storageEngineRepository,
           storageMetadataService,
@@ -169,7 +186,8 @@ public class BlobTransferManagerBuilder {
           blobTransferConfig.getTransferSnapshotTableFormat(),
           blobTransferConfig.getSnapshotCleanupIntervalInMins(),
           logContext,
-          blobTransferConfig.getWritePathThreadPriority());
+          blobTransferConfig.getWritePathThreadPriority(),
+          globalRtDivBrokerUrlsByTopic);
 
       BlobTransferManager<Void> blobTransferManager = new NettyP2PBlobTransferManager(
           new P2PBlobTransferService(
@@ -201,7 +219,8 @@ public class BlobTransferManagerBuilder {
               veniceNotifier,
               logContext,
               blobTransferConfig.isDedicatedAllocatorEnabled(),
-              blobTransferConfig.getWritePathThreadPriority()),
+              blobTransferConfig.getWritePathThreadPriority(),
+              globalRtDivBrokerUrlsByTopic),
           blobFinder,
           blobTransferConfig.getBaseDir(),
           getAggBlobTransferStats().getAggVersionedBlobTransferStats(),
@@ -218,6 +237,17 @@ public class BlobTransferManagerBuilder {
       LOGGER.warn("Failed to start up the blob transfer manager", e);
       return null;
     }
+  }
+
+  private Collection<String> getGlobalRtDivBrokerUrls(String versionTopic) {
+    if (globalRtDivBrokerUrls.isEmpty()) {
+      return Collections.emptyList();
+    }
+    Store store = readOnlyStoreRepository.getStore(Version.parseStoreFromKafkaTopicName(versionTopic));
+    Version version = store == null ? null : store.getVersion(Version.parseVersionFromKafkaTopicName(versionTopic));
+    return GlobalRtDivBlobTransferUtils.isGlobalRtDivActive(store, version)
+        ? globalRtDivBrokerUrls
+        : Collections.emptyList();
   }
 
   private void validateFields() {
