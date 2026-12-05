@@ -328,6 +328,7 @@ public class VeniceServer {
         metricsRepository,
         metadataRepo,
         serverConfig.isUnregisterMetricForDeletedStoreEnabled(),
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled(),
         serverConfig.getVersionSwapDiskSizeDropAlertThreshold(),
         clusterConfig.getClusterName());
 
