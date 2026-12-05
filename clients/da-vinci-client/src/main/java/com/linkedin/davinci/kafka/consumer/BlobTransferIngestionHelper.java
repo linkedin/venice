@@ -5,6 +5,7 @@ import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTa
 import com.linkedin.davinci.blobtransfer.BlobTransferManager;
 import com.linkedin.davinci.blobtransfer.BlobTransferStatusTrackingManager;
 import com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferStatus;
+import com.linkedin.davinci.blobtransfer.GlobalRtDivBlobTransferUtils;
 import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.config.VeniceStoreVersionConfig;
 import com.linkedin.davinci.storage.StorageMetadataService;
@@ -230,7 +231,8 @@ public class BlobTransferIngestionHelper {
       String storeName,
       int versionNumber,
       VeniceStoreVersionConfig storeVersionConfig,
-      String kafkaVersionTopic) {
+      String kafkaVersionTopic,
+      boolean globalRtDivEnabled) {
     String replicaId = pcs.getReplicaId();
     LOGGER.info("Starting async blob transfer for replica: {}", replicaId);
 
@@ -238,6 +240,12 @@ public class BlobTransferIngestionHelper {
     if (storageEngine.containsPartition(partition)) {
       storageEngine.dropPartition(partition, false);
       LOGGER.info("Dropped existing partition {} before blob transfer for replica {}", partition, replicaId);
+    }
+    // Global RT DIV state lives in the metadata partition and survives the drop above. It belongs to the replaced
+    // data, so it must not be paired with the restored data and offset record.
+    if (globalRtDivEnabled) {
+      GlobalRtDivBlobTransferUtils
+          .deleteState(storageEngine, partition, serverConfig.getKafkaClusterIdToUrlMap().values());
     }
 
     // Pre-transfer validation and cleanup

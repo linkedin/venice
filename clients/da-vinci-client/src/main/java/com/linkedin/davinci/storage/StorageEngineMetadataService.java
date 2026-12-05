@@ -91,6 +91,21 @@ public class StorageEngineMetadataService extends AbstractVeniceService implemen
     }
   }
 
+  @Override
+  public void putGlobalRtDivMetadata(String topicName, byte[] keyBytes, byte[] valueWithHeader) {
+    getStorageEngineOrThrow(topicName).putGlobalRtDivMetadata(keyBytes, valueWithHeader);
+  }
+
+  @Override
+  public byte[] getGlobalRtDivMetadata(String topicName, byte[] keyBytes) {
+    return getStorageEngineOrThrow(topicName).getGlobalRtDivMetadata(keyBytes);
+  }
+
+  @Override
+  public void deleteGlobalRtDivMetadata(String topicName, byte[] keyBytes) {
+    getStorageEngineOrThrow(topicName).deleteGlobalRtDivMetadata(keyBytes);
+  }
+
   private StorageEngine<? extends AbstractStoragePartition> getStorageEngineOrThrow(String topicName) {
     StorageEngine<? extends AbstractStoragePartition> storageEngine =
         this.storageEngineRepository.getLocalStorageEngine(topicName);

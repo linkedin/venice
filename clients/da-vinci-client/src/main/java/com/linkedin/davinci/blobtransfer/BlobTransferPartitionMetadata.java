@@ -1,6 +1,8 @@
 package com.linkedin.davinci.blobtransfer;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.List;
 
 
 /**
@@ -11,6 +13,12 @@ public class BlobTransferPartitionMetadata {
   public int partitionId;
   public java.nio.ByteBuffer offsetRecord;
   public java.nio.ByteBuffer storeVersionState;
+  /**
+   * Raw Global RT DIV records of the partition, read when the transfer sends its metadata. Null, and omitted from the
+   * wire, when the version does not use Global RT DIV or the donor predates this field.
+   */
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  public List<BlobTransferMetadataEntry> globalRtDivState;
 
   public BlobTransferPartitionMetadata() {
   }
@@ -58,9 +66,18 @@ public class BlobTransferPartitionMetadata {
     return storeVersionState;
   }
 
+  public List<BlobTransferMetadataEntry> getGlobalRtDivState() {
+    return globalRtDivState;
+  }
+
+  public void setGlobalRtDivState(List<BlobTransferMetadataEntry> globalRtDivState) {
+    this.globalRtDivState = globalRtDivState;
+  }
+
   @Override
   public String toString() {
     return "BlobTransferPartitionMetadata {" + " topicName='" + topicName + ", partitionId=" + partitionId
-        + ", offsetRecord=" + offsetRecord + ", storeVersionState=" + storeVersionState + " }";
+        + ", offsetRecord=" + offsetRecord + ", storeVersionState=" + storeVersionState + ", globalRtDivRecords="
+        + (globalRtDivState == null ? "null" : globalRtDivState.size()) + " }";
   }
 }

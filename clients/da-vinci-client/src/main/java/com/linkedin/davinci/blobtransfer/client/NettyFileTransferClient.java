@@ -40,6 +40,8 @@ import io.netty.handler.traffic.GlobalChannelTrafficShapingHandler;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -52,6 +54,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -91,6 +94,8 @@ public class NettyFileTransferClient {
   private final VeniceConcurrentHashMap<String, Long> unconnectableHostsToTimestamp = new VeniceConcurrentHashMap<>();
   private final VeniceConcurrentHashMap<String, Long> connectedHostsToTimestamp = new VeniceConcurrentHashMap<>();
   private final Supplier<VeniceNotifier> notifierSupplier;
+  // Non-empty only for version topics whose Global RT DIV state should be restored from the donor
+  private final Function<String, Collection<String>> globalRtDivBrokerUrlsByTopic;
   private final AggBlobTransferStats aggBlobTransferStats;
 
   private final VerifySslHandler verifySsl = new VerifySslHandler();
@@ -127,7 +132,8 @@ public class NettyFileTransferClient {
         notifierSupplier,
         logContext,
         dedicatedAllocatorEnabled,
-        VeniceServerConfig.DEFAULT_WRITE_PATH_THREAD_PRIORITY);
+        VeniceServerConfig.DEFAULT_WRITE_PATH_THREAD_PRIORITY,
+        topic -> Collections.emptyList());
   }
 
   public NettyFileTransferClient(
@@ -144,8 +150,10 @@ public class NettyFileTransferClient {
       Supplier<VeniceNotifier> notifierSupplier,
       LogContext logContext,
       boolean dedicatedAllocatorEnabled,
-      int writePathThreadPriority) {
+      int writePathThreadPriority,
+      Function<String, Collection<String>> globalRtDivBrokerUrlsByTopic) {
     this.baseDir = baseDir;
+    this.globalRtDivBrokerUrlsByTopic = globalRtDivBrokerUrlsByTopic;
     this.serverPort = serverPort;
     this.storageMetadataService = storageMetadataService;
     this.notifierSupplier = notifierSupplier;
@@ -409,7 +417,8 @@ public class NettyFileTransferClient {
                   version,
                   partition,
                   requestedTableFormat,
-                  notifierSupplier));
+                  notifierSupplier,
+                  globalRtDivBrokerUrlsByTopic.apply(Version.composeKafkaTopic(storeName, version))));
       // Send a GET request
       ChannelFuture requestFuture =
           ch.writeAndFlush(prepareRequest(storeName, version, partition, requestedTableFormat));

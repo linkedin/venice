@@ -2728,7 +2728,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
               storeName,
               versionNumber,
               storeVersionConfig,
-              kafkaVersionTopic);
+              kafkaVersionTopic,
+              isGlobalRtDivEnabled());
           break;
         }
 

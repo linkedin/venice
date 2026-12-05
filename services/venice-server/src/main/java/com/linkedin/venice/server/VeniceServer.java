@@ -583,6 +583,7 @@ public class VeniceServer {
           .setAdaptiveBlobTransferReadTrafficThrottler(readThrottler)
           .setPushStatusNotifierSupplier(
               () -> helixParticipationService != null ? helixParticipationService.getPushStatusNotifier() : null)
+          .setGlobalRtDivBrokerUrls(serverConfig.getKafkaClusterIdToUrlMap().values())
           .setLogContext(serverConfig.getLogContext())
           .build();
     } else {
