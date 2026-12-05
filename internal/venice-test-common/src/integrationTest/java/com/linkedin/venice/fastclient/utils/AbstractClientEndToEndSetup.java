@@ -4,8 +4,8 @@ import static com.linkedin.venice.ConfigKeys.SERVER_HTTP2_INBOUND_ENABLED;
 import static com.linkedin.venice.ConfigKeys.SERVER_QUOTA_ENFORCEMENT_ENABLED;
 import static com.linkedin.venice.client.stats.BasicClientStats.BasicClientMetricEntity.CALL_COUNT;
 import static com.linkedin.venice.client.stats.BasicClientStats.BasicClientMetricEntity.CALL_TIME;
-import static com.linkedin.venice.client.stats.BasicClientStats.CLIENT_METRIC_ENTITIES;
 import static com.linkedin.venice.fastclient.meta.StoreMetadataFetchMode.SERVER_BASED_METADATA;
+import static com.linkedin.venice.fastclient.stats.FastClientStats.FAST_CLIENT_METRIC_ENTITIES;
 import static com.linkedin.venice.fastclient.utils.ClientTestUtils.FASTCLIENT_HTTP_VARIANTS;
 import static com.linkedin.venice.fastclient.utils.ClientTestUtils.REQUEST_TYPES_SMALL;
 import static com.linkedin.venice.fastclient.utils.ClientTestUtils.STORE_METADATA_FETCH_MODES;
@@ -560,7 +560,7 @@ public abstract class AbstractClientEndToEndSetup {
             .setMetricPrefix(FAST_CLIENT.getMetricsPrefix())
             .setEmitOtelMetrics(true)
             .emitTehutiMetrics(emitTehutiMetrics)
-            .setMetricEntities(CLIENT_METRIC_ENTITIES)
+            .setMetricEntities(FAST_CLIENT_METRIC_ENTITIES)
             .setOtelAdditionalMetricsReader(InMemoryMetricReader.create())
             .build());
   }

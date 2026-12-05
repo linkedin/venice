@@ -6,13 +6,19 @@ import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENIC
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_REJECTION_REASON;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
 import static com.linkedin.venice.utils.Utils.setOf;
+import static org.testng.Assert.assertEquals;
 
+import com.linkedin.venice.client.stats.BasicClientStats;
+import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.stats.metrics.MetricType;
 import com.linkedin.venice.stats.metrics.MetricUnit;
 import com.linkedin.venice.stats.metrics.ModuleMetricEntityTestFixture;
 import com.linkedin.venice.stats.metrics.ModuleMetricEntityTestFixture.MetricEntityExpectation;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
 import org.testng.annotations.Test;
 
 
@@ -20,6 +26,22 @@ public class FastClientMetricEntityTest {
   @Test
   public void testMetricEntities() {
     new ModuleMetricEntityTestFixture<>(FastClientMetricEntity.class, expectedDefinitions()).assertAll();
+  }
+
+  /** "call_count", "call_time" and the key counts are intentionally shared by the thin-client enums. */
+  @Test
+  public void testFastClientMetricEntitiesCoverClientAndFastClientEnums() {
+    ModuleMetricEntityTestFixture.assertNoDuplicateMetricNamesAcrossEnums(
+        setOf("call_count", "call_time", "request.key_count", "response.key_count"),
+        FastClientStats.getFastClientMetricEntityEnumClasses());
+    Set<MetricEntity> expected = Collections.newSetFromMap(new IdentityHashMap<>());
+    expected.addAll(BasicClientStats.CLIENT_METRIC_ENTITIES);
+    for (FastClientMetricEntity entity: FastClientMetricEntity.values()) {
+      expected.add(entity.getMetricEntity());
+    }
+    Set<MetricEntity> actual = Collections.newSetFromMap(new IdentityHashMap<>());
+    actual.addAll(FastClientStats.FAST_CLIENT_METRIC_ENTITIES);
+    assertEquals(actual, expected);
   }
 
   private static Map<FastClientMetricEntity, MetricEntityExpectation> expectedDefinitions() {

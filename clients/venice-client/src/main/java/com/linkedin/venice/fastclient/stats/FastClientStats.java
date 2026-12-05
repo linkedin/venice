@@ -13,7 +13,9 @@ import static com.linkedin.venice.stats.ClientType.FAST_CLIENT;
 import static com.linkedin.venice.stats.dimensions.RequestRetryType.ERROR_RETRY;
 import static com.linkedin.venice.stats.dimensions.RequestRetryType.LONG_TAIL_RETRY;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_CLUSTER_NAME;
+import static com.linkedin.venice.stats.metrics.ModuleMetricEntityInterface.getUniqueMetricEntities;
 
+import com.linkedin.venice.client.stats.BasicClientStats;
 import com.linkedin.venice.client.stats.ClientStats;
 import com.linkedin.venice.fastclient.cache.FastClientRecordCache;
 import com.linkedin.venice.read.RequestType;
@@ -25,8 +27,10 @@ import com.linkedin.venice.stats.dimensions.RequestFanoutType;
 import com.linkedin.venice.stats.dimensions.RequestRetryType;
 import com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions;
 import com.linkedin.venice.stats.metrics.AsyncMetricEntityStateBase;
+import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.stats.metrics.MetricEntityStateBase;
 import com.linkedin.venice.stats.metrics.MetricEntityStateOneEnum;
+import com.linkedin.venice.stats.metrics.ModuleMetricEntityInterface;
 import com.linkedin.venice.stats.metrics.TehutiMetricNameEnum;
 import io.opentelemetry.api.common.Attributes;
 import io.tehuti.Metric;
@@ -37,7 +41,9 @@ import io.tehuti.metrics.stats.Avg;
 import io.tehuti.metrics.stats.Max;
 import io.tehuti.metrics.stats.OccurrenceRate;
 import io.tehuti.metrics.stats.Rate;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +52,24 @@ import java.util.stream.IntStream;
 
 
 public class FastClientStats extends ClientStats {
+  /**
+   * Returns the enum classes that compose {@link #FAST_CLIENT_METRIC_ENTITIES}: the thin-client ones plus
+   * {@link FastClientMetricEntity}. This is the single source of truth used by both production aggregation and tests.
+   */
+  public static List<Class<? extends ModuleMetricEntityInterface>> getFastClientMetricEntityEnumClasses() {
+    List<Class<? extends ModuleMetricEntityInterface>> enumClasses =
+        new ArrayList<>(BasicClientStats.getMetricEntityEnumClasses());
+    enumClasses.add(FastClientMetricEntity.class);
+    return enumClasses;
+  }
+
+  /**
+   * Every metric entity a Fast Client emits. Pass it to {@code VeniceMetricsConfig.Builder#setMetricEntities} so Fast
+   * Client histograms such as {@link FastClientMetricEntity#RECORD_CACHE_HIT_CALL_TIME} use exponential buckets.
+   */
+  public static final Collection<MetricEntity> FAST_CLIENT_METRIC_ENTITIES =
+      getUniqueMetricEntities(getFastClientMetricEntityEnumClasses());
+
   private final String storeName;
   private final boolean storeLoadControllerEnabled;
 

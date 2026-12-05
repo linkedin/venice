@@ -560,18 +560,20 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     ClientConfig config = builder.build();
     D2TransportClient d2TransportClient =
         new D2TransportClient(VeniceRouterWrapper.CLUSTER_DISCOVERY_D2_SERVICE_NAME, d2Client);
-    RequestBasedMetadata metadata = refreshes == null
-        ? new RequestBasedMetadata(config, d2TransportClient)
-        : new RequestBasedMetadata(config, d2TransportClient) {
-          /** Metadata runs this callback, which clears the cache, only after a refresh succeeds. */
-          @Override
-          public void setRefreshCallback(Runnable callback) {
-            super.setRefreshCallback(() -> {
-              callback.run();
-              refreshes.onRefreshSucceeded();
-            });
+    CompletableFuture<Void> cacheConfigured = new CompletableFuture<>();
+    RequestBasedMetadata metadata = new RequestBasedMetadata(config, d2TransportClient) {
+      /** Metadata runs this callback, which configures or clears the cache, only after a refresh succeeds. */
+      @Override
+      public void setRefreshCallback(Runnable callback) {
+        super.setRefreshCallback(() -> {
+          callback.run();
+          cacheConfigured.complete(null);
+          if (refreshes != null) {
+            refreshes.onRefreshSucceeded();
           }
-        };
+        });
+      }
+    };
     RecordingTransportClient transport =
         new RecordingTransportClient(new R2TransportClient(r2Client), config.getStoreName());
     DispatchingAvroGenericStoreClient<String, GenericRecord> dispatchingClient =
@@ -587,7 +589,7 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     }
     AvroGenericStoreClient<String, GenericRecord> client = new StatsAvroGenericStoreClient<>(innerClient, config);
     client.start();
-    return new CachedClient(
+    CachedClient cached = new CachedClient(
         config.getStoreName(),
         veniceCluster.getClusterName(),
         client,
@@ -596,6 +598,19 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
         (VeniceMetricsRepository) config.getMetricsRepository(),
         (CountingExecutor) config.getDeserializationExecutor(),
         refreshes);
+    if (config.isCacheEnabled()) {
+      // If the first fetch fails, the retry on the refresh executor releases start() before it runs the callback.
+      try {
+        waitForNonDeterministicAssertion(
+            10,
+            TimeUnit.SECONDS,
+            () -> assertTrue(cacheConfigured.isDone(), "The cache was not configured by a successful refresh"));
+      } catch (AssertionError e) {
+        cached.close();
+        throw e;
+      }
+    }
+    return cached;
   }
 
   private ClientConfig.ClientConfigBuilder retryFreeConfig(
@@ -771,12 +786,18 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
 
     @Override
     public void close() {
-      client.close();
-      // The metadata does not shut down an executor it was given.
-      if (refreshes != null) {
-        refreshes.shutdownNow();
+      try {
+        client.close();
+      } finally {
+        try {
+          // The metadata does not shut down an executor it was given.
+          if (refreshes != null) {
+            refreshes.shutdownNow();
+          }
+        } finally {
+          metricsRepository.close();
+        }
       }
-      metricsRepository.close();
     }
   }
 

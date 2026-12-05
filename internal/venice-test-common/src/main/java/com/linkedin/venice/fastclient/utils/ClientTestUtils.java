@@ -5,11 +5,10 @@ import com.linkedin.r2.transport.common.TransportClientFactory;
 import com.linkedin.r2.transport.common.bridge.client.TransportClientAdapter;
 import com.linkedin.r2.transport.http.client.HttpClientFactory;
 import com.linkedin.r2.transport.http.common.HttpProtocolVersion;
-import com.linkedin.venice.client.stats.BasicClientStats;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceUnsupportedOperationException;
 import com.linkedin.venice.fastclient.meta.StoreMetadataFetchMode;
-import com.linkedin.venice.fastclient.stats.FastClientMetricEntity;
+import com.linkedin.venice.fastclient.stats.FastClientStats;
 import com.linkedin.venice.fastclient.transport.HttpClient5BasedR2Client;
 import com.linkedin.venice.read.RequestType;
 import com.linkedin.venice.security.SSLFactory;
@@ -111,21 +110,12 @@ public class ClientTestUtils {
     return allMetricPrefixes;
   }
 
-  /** Thin-client metric entities plus the Fast Client ones, so Fast Client histograms use exponential buckets. */
-  public static Set<MetricEntity> getFastClientMetricEntities() {
-    Set<MetricEntity> metricEntities = new HashSet<>(BasicClientStats.CLIENT_METRIC_ENTITIES);
-    for (FastClientMetricEntity entity: FastClientMetricEntity.values()) {
-      metricEntities.add(entity.getMetricEntity());
-    }
-    return metricEntities;
-  }
-
   /** OTel-enabled Fast Client repository that also exports to {@code reader}; Tehuti stays single-threaded. */
   public static VeniceMetricsRepository createFastClientOtelMetricsRepository(InMemoryMetricReader reader) {
     return new VeniceMetricsRepository(
         new VeniceMetricsConfig.Builder().setServiceName(ClientType.FAST_CLIENT.getName())
             .setMetricPrefix(ClientType.FAST_CLIENT.getMetricsPrefix())
-            .setMetricEntities(getFastClientMetricEntities())
+            .setMetricEntities(FastClientStats.FAST_CLIENT_METRIC_ENTITIES)
             .setEmitOtelMetrics(true)
             .setOtelAdditionalMetricsReader(reader)
             .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
