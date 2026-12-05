@@ -457,6 +457,7 @@ public class KafkaStoreIngestionService extends AbstractVeniceService implements
         metricsRepository,
         metadataRepo,
         serverConfig.isUnregisterMetricForDeletedStoreEnabled(),
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled(),
         serverConfig.getClusterName());
     this.versionedIngestionStats = new AggVersionedIngestionStats(metricsRepository, metadataRepo, serverConfig);
     if (serverConfig.isDedicatedDrainerQueueEnabled()) {

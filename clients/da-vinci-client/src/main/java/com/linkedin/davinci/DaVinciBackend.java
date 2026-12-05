@@ -187,6 +187,8 @@ public class DaVinciBackend implements Closeable {
           metricsRepository,
           storeRepository,
           backendConfig.isUnregisterMetricForDeletedStoreEnabled(),
+          backendConfig.isUnregisterMetricForAbsentFutureVersionEnabled(),
+          AggVersionedStorageEngineStats.DEFAULT_DISK_SIZE_DROP_ALERT_THRESHOLD,
           configLoader.getVeniceClusterConfig().getClusterName());
 
       // OTel per-store version gauge
