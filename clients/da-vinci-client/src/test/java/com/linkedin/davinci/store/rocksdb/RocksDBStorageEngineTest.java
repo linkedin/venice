@@ -152,7 +152,11 @@ public class RocksDBStorageEngineTest extends AbstractStorageEngineTest<RocksDBS
             .getRealTimeProducerState(kafkaUrl, guid);
     Assert.assertEquals(ppStateFromRocksDB.getSegmentNumber(), segment);
     Assert.assertEquals(ppStateFromRocksDB.getMessageSequenceNumber(), sequence);
+    RocksDBStoragePartition partition = rocksDBStorageEngine.getPartitionOrThrow(PARTITION_ID);
+    long generation = partition.getOffsetResetGeneration();
     rocksDBStorageEngine.clearPartitionOffset(PARTITION_ID);
+    Assert.assertSame(rocksDBStorageEngine.getPartitionOrThrow(PARTITION_ID), partition);
+    Assert.assertNotEquals(partition.getOffsetResetGeneration(), generation);
     Assert.assertEquals(
         rocksDBStorageEngine.getPartitionOffset(PARTITION_ID, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).isPresent(),
         false);

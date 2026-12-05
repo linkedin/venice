@@ -19,6 +19,7 @@ import com.linkedin.davinci.blobtransfer.BlobTransferPayload;
 import com.linkedin.davinci.blobtransfer.BlobTransferPooledByteBufAllocator;
 import com.linkedin.davinci.blobtransfer.BlobTransferUtils;
 import com.linkedin.davinci.stats.AggBlobTransferStats;
+import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.request.RequestHelper;
 import com.linkedin.venice.utils.ObjectMapperFactory;
@@ -27,6 +28,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpResponse;
@@ -42,6 +44,7 @@ import io.netty.handler.stream.ChunkedFile;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.PromiseCombiner;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -184,15 +187,12 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
             admissionController.getClientInFlight(),
             admissionController.getMaxClientTransfers());
         try {
-          // getTransferMetadata increments the snapshot-user count and sets the success flag, then can still throw
-          // (stale snapshot in use); stamp the cleanup attributes first so channelInactive releases that count.
           ctx.channel().attr(SUCCESS_COUNTED).set(successCountedAsActiveCurrentUser);
           ctx.channel().attr(BLOB_TRANSFER_REQUEST).set(blobTransferRequest);
           transferPartitionMetadata =
               blobSnapshotManager.getTransferMetadata(blobTransferRequest, successCountedAsActiveCurrentUser);
         } catch (Exception e) {
-          // Close the channel (last arg) so channelInactive runs the existing cleanup and releases any
-          // snapshot-user count and admission slot getTransferMetadata may have taken before throwing.
+          // Close the channel so channelInactive releases the client admission slot on rejection.
           String message = e.getMessage() == null ? "Failed to fetch transfer metadata" : e.getMessage();
           setupResponseAndFlush(HttpResponseStatus.NOT_FOUND, message.getBytes(), false, ctx, true);
           return;
@@ -244,6 +244,14 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
     }
 
     File[] files = snapshotDir.listFiles();
+    try {
+      // Drop removes the partition from the storage engine before deleting any snapshot files.
+      blobSnapshotManager.validateSnapshotSelection(blobTransferRequest, transferPartitionMetadata);
+    } catch (VeniceException e) {
+      LOGGER.warn("Snapshot no longer available for {}", blobTransferRequest.getFullResourceName(), e);
+      setupResponseAndFlush(HttpResponseStatus.NOT_FOUND, e.getMessage().getBytes(), false, ctx, true);
+      return;
+    }
     if (files == null || files.length == 0) {
       setupResponseAndFlush(
           HttpResponseStatus.INTERNAL_SERVER_ERROR,
@@ -262,7 +270,7 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
         files.length,
         replicaInfo,
         ctx.channel().remoteAddress());
-    // transfer files
+    PromiseCombiner fileWrites = new PromiseCombiner(ctx.executor());
     for (File file: files) {
       // check if the transfer for all files is timed out for this partition
       if (System.currentTimeMillis() - startTime >= TimeUnit.MINUTES.toMillis(blobTransferMaxTimeoutInMin)) {
@@ -277,13 +285,30 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
             isAdmittedClientOrigin(ctx));
         return;
       }
-      // send file
-      sendFile(file, ctx, blobTransferRequest, replicaInfo);
+      fileWrites.add(sendFile(file, ctx, blobTransferRequest, replicaInfo));
     }
 
-    sendMetadata(ctx, transferPartitionMetadata);
+    // A successful completion marker must follow successful writes for the whole file set.
+    ChannelPromise filesWritten = ctx.newPromise();
+    fileWrites.finish(filesWritten);
+    filesWritten.addListener(future -> {
+      if (!future.isSuccess()) {
+        LOGGER.warn("Failed to transfer snapshot files for {}", replicaInfo, future.cause());
+        ctx.close();
+        return;
+      }
+      try {
+        finishTransfer(ctx, transferPartitionMetadata, replicaInfo);
+      } catch (JsonProcessingException e) {
+        LOGGER.warn("Failed to serialize snapshot metadata for {}", replicaInfo, e);
+        ctx.close();
+      }
+    });
+  }
 
-    // end of transfer
+  private void finishTransfer(ChannelHandlerContext ctx, BlobTransferPartitionMetadata metadata, String replicaInfo)
+      throws JsonProcessingException {
+    sendMetadata(ctx, metadata);
     HttpResponse endOfTransfer = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
     endOfTransfer.headers().set(BLOB_TRANSFER_STATUS, BLOB_TRANSFER_COMPLETED);
     ctx.writeAndFlush(endOfTransfer).addListener(future -> {
@@ -391,7 +416,7 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
     ctx.close();
   }
 
-  private void sendFile(
+  private ChannelFuture sendFile(
       File file,
       ChannelHandlerContext ctx,
       BlobTransferPayload blobTransferPayload,
@@ -401,10 +426,6 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
         file.getName(),
         replicaInfo,
         ctx.channel().remoteAddress());
-    RandomAccessFile raf = new RandomAccessFile(file, "r");
-    ChannelFuture sendFileFuture;
-    long length = raf.length();
-
     long checksumStartTime = System.currentTimeMillis();
     String fileChecksum = BlobTransferUtils.generateFileChecksum(file.toPath());
     LOGGER.info(
@@ -412,6 +433,23 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
         file.getName(),
         replicaInfo,
         System.currentTimeMillis() - checksumStartTime);
+
+    RandomAccessFile raf = new RandomAccessFile(file, "r");
+    long length;
+    ChunkedFile chunkedFile;
+    try {
+      length = raf.length();
+      long clampedMaxChunkSizeBytes = Math.min(Math.max(maxChunkSizeBytes, 1), Integer.MAX_VALUE);
+      int chunkSize = (int) Math.min(clampedMaxChunkSizeBytes, Math.max(16384L, length / 4));
+      chunkedFile = new ChunkedFile(raf, 0, length, chunkSize);
+    } catch (IOException | RuntimeException e) {
+      try {
+        raf.close();
+      } catch (IOException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
+    }
 
     HttpResponse response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
     response.headers().set(HttpHeaderNames.CONTENT_LENGTH, length);
@@ -422,9 +460,7 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
 
     ctx.write(response);
 
-    long clampedMaxChunkSizeBytes = Math.min(Math.max(maxChunkSizeBytes, 1), Integer.MAX_VALUE);
-    int chunkSize = (int) Math.min(clampedMaxChunkSizeBytes, Math.max(16384L, length / 4));
-    sendFileFuture = ctx.writeAndFlush(new HttpChunkedInput(new ChunkedFile(raf, 0, length, chunkSize)));
+    ChannelFuture sendFileFuture = ctx.writeAndFlush(new HttpChunkedInput(chunkedFile));
 
     sendFileFuture.addListener(future -> {
       if (future.isSuccess()) {
@@ -450,6 +486,7 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
             future.cause());
       }
     });
+    return sendFileFuture;
   }
 
   /**

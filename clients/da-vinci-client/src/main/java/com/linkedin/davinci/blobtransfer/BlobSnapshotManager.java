@@ -20,6 +20,7 @@ import com.linkedin.venice.utils.SparseConcurrentList;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import com.linkedin.venice.utils.locks.AutoCloseableLock;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -53,10 +54,8 @@ public class BlobSnapshotManager {
   // staleness
   // Example: <topicName, <partitionId, timestamp>>
   private VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, Long>> snapshotTimestamps;
-  // A map to keep track the snapshot respective offset record for a particular topic and partition, use to keep
-  // snapshot/offset consistency
-  // Example: <topicName, <partitionId, offset>>
-  private VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, BlobTransferPartitionMetadata>> snapshotMetadataRecords;
+  // Tracks the metadata and the partition instance for each snapshot.
+  private VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, Snapshot>> snapshotMetadataRecords;
 
   // Locks for coordinating access to each snapshot
   // Example: <topicName, <partitionId, lock>>
@@ -134,20 +133,12 @@ public class BlobSnapshotManager {
   }
 
   /**
-   * Get the transfer metadata for a particular payload
-   * 1. check snapshot staleness
-   *     1.1. if stale:
-   *            1.1.1. if it does not have active users: recreate the snapshot and metadata, then return the metadata
-   *            1.1.2. if it has active users: no need to recreate the snapshot, throw an exception to let the client move to next candidate.
-   *     1.2. if not stale, directly return the metadata
+   * Select a completed snapshot of the current partition and return its matching metadata.
+   * A missing, stale or replaced snapshot can only be recreated when it has no active users.
    *
    * @param payload the blob transfer payload
    * @param successCountedAsActiveCurrentUser Indicates whether this request has been successfully counted as an active user.
-   * Typically, we should increment the active concurrent user count at the beginning of receiving request on the server handler side.
-   * However, since we need to check the count of active users before recreating a snapshot for ensuring no active users are present, we move the increment logic to here.
-   * We also need to decrement the active user count when the request is completed or fails at the server side handler.
-   * This flag (successCountedCurrentUser) lets us know if this request was counted as an active user, so we can accurately decrement the count later.
-   *
+   * Only a successful selection is counted; the server handler releases that count when the request ends.
    *
    * @return the need transfer metadata to client
    */
@@ -156,43 +147,16 @@ public class BlobSnapshotManager {
       AtomicBoolean successCountedAsActiveCurrentUser) throws VeniceException {
     String topicName = payload.getTopicName();
     int partitionId = payload.getPartition();
-
-    // 0. Fast failover
-    // check if storageEngineRepository has this store partition, so exit early if not, otherwise won't be able to
-    // create snapshot
-    if (storageEngineRepository.getLocalStorageEngine(topicName) == null
-        || !storageEngineRepository.getLocalStorageEngine(topicName).containsPartition(partitionId)) {
-      throw new VeniceException("No storage engine found for replica " + Utils.getReplicaId(topicName, partitionId));
-    }
-    // Check if this partition transfer is in progress, if so, throw an exception to avoid creating a new snapshot
-    AbstractStoragePartition partition =
-        storageEngineRepository.getLocalStorageEngine(topicName).getPartitionOrThrow(partitionId);
-    if (partition instanceof RocksDBStoragePartition
-        && ((RocksDBStoragePartition) partition).isRocksDBPartitionBlobTransferInProgress()) {
-      throw new VeniceException(
-          "RocksDB instance is null, rocksDBPartitionBlobTransferInProgress flag is true for replica "
-              + Utils.getReplicaId(topicName, partitionId));
-    }
+    AbstractStoragePartition partition = getStoragePartition(topicName, partitionId);
 
     ReentrantLock lock = getSnapshotLock(topicName, partitionId);
     try (AutoCloseableLock ignored = AutoCloseableLock.of(lock)) {
       initializeTrackingValues(topicName, partitionId);
 
-      boolean havingActiveUsers = getConcurrentSnapshotUsers(topicName, partitionId) > 0;
-      boolean isSnapshotStale = isSnapshotStale(topicName, partitionId);
-      increaseConcurrentUserCount(topicName, partitionId);
-      successCountedAsActiveCurrentUser.set(true);
-
-      // 1. Check if the snapshot is stale and needs to be recreated.
-      // If the snapshot is stale and there are active users, throw an exception to exit early, allowing the client to
-      // try the next available peer.
-      // Even if creating a snapshot is fast, the stale snapshot may still be in use and transferring data for a
-      // previous request.
-      // If the transfer is taking too long, it's better not to wait; instead, let the client proceed to the next peer.
-      if (isSnapshotStale) {
-        if (!havingActiveUsers) {
-          recreateSnapshotAndMetadata(payload);
-        } else {
+      long offsetResetGeneration = partition.getOffsetResetGeneration();
+      Snapshot snapshot = snapshotMetadataRecords.get(topicName).get(partitionId);
+      if (isSnapshotStale(topicName, partitionId) || snapshot == null || !snapshot.matches(partition)) {
+        if (getConcurrentSnapshotUsers(topicName, partitionId) > 0) {
           String errorMessage = String.format(
               "Snapshot for topic %s partition %d is still in use by others, can not recreate snapshot for new transfer request.",
               topicName,
@@ -200,42 +164,92 @@ public class BlobSnapshotManager {
           LOGGER.warn(errorMessage);
           throw new VeniceException(errorMessage);
         }
+        snapshot = recreateSnapshotAndMetadata(payload, partition, offsetResetGeneration);
       } else {
-        LOGGER.info(
-            "Snapshot for topic {} partition {} is not stale, skip creating new snapshot. ",
-            topicName,
-            partitionId);
+        ensureCurrentPartition(topicName, partitionId, partition, snapshot.offsetResetGeneration);
+        LOGGER.info("Reusing snapshot for topic {} partition {}.", topicName, partitionId);
       }
-      return snapshotMetadataRecords.get(topicName).get(partitionId);
+      increaseConcurrentUserCount(topicName, partitionId);
+      successCountedAsActiveCurrentUser.set(true);
+      return snapshot.metadata;
     }
   }
 
-  /**
-   * Recreate a snapshot and metadata for both batch and hybrid store
-   * and update the snapshot timestamp and metadata records
-   * @param blobTransferRequest the blob transfer request
-   */
-  private void recreateSnapshotAndMetadata(BlobTransferPayload blobTransferRequest) {
+  private AbstractStoragePartition getStoragePartition(String topicName, int partitionId) {
+    StorageEngine<?> storageEngine = storageEngineRepository.getLocalStorageEngine(topicName);
+    if (storageEngine == null || !storageEngine.containsPartition(partitionId)) {
+      throw new VeniceException("No storage engine found for replica " + Utils.getReplicaId(topicName, partitionId));
+    }
+    AbstractStoragePartition partition = storageEngine.getPartitionOrThrow(partitionId);
+    if (partition instanceof RocksDBStoragePartition
+        && ((RocksDBStoragePartition) partition).isRocksDBPartitionBlobTransferInProgress()) {
+      throw new VeniceException(
+          "RocksDB instance is null, rocksDBPartitionBlobTransferInProgress flag is true for replica "
+              + Utils.getReplicaId(topicName, partitionId));
+    }
+    return partition;
+  }
+
+  private void ensureCurrentPartition(
+      String topicName,
+      int partitionId,
+      AbstractStoragePartition partition,
+      long offsetResetGeneration) {
+    AbstractStoragePartition currentPartition = getStoragePartition(topicName, partitionId);
+    if (currentPartition != partition) {
+      throw new VeniceException("Storage partition changed for replica " + Utils.getReplicaId(topicName, partitionId));
+    }
+    if (currentPartition.getOffsetResetGeneration() != offsetResetGeneration) {
+      throw new VeniceException("Storage offset reset for replica " + Utils.getReplicaId(topicName, partitionId));
+    }
+  }
+
+  public void validateSnapshotSelection(BlobTransferPayload payload, BlobTransferPartitionMetadata metadata) {
+    String topicName = payload.getTopicName();
+    int partitionId = payload.getPartition();
+    Map<Integer, Snapshot> snapshots = snapshotMetadataRecords.get(topicName);
+    Snapshot snapshot = snapshots == null ? null : snapshots.get(partitionId);
+    if (snapshot == null || snapshot.metadata != metadata) {
+      throw new VeniceException("Snapshot selection changed for replica " + Utils.getReplicaId(topicName, partitionId));
+    }
+    ensureCurrentPartition(topicName, partitionId, snapshot.partition.get(), snapshot.offsetResetGeneration);
+  }
+
+  private Snapshot recreateSnapshotAndMetadata(
+      BlobTransferPayload blobTransferRequest,
+      AbstractStoragePartition partition,
+      long offsetResetGeneration) {
     String topicName = blobTransferRequest.getTopicName();
     int partitionId = blobTransferRequest.getPartition();
+    BlobTransferPartitionMetadata metadata = prepareMetadata(blobTransferRequest);
+    // Drop replaces the partition object; an offset reset may restart ingestion on the same object.
+    ensureCurrentPartition(topicName, partitionId, partition, offsetResetGeneration);
     try {
-      // 1. get the snapshot metadata before recreating the snapshot
-      BlobTransferPartitionMetadata metadataBeforeRecreateSnapshot = prepareMetadata(blobTransferRequest);
-      // 2. recreate the snapshot
-      createSnapshot(topicName, partitionId);
-
-      // update the snapshot timestamp to reflect the latest snapshot creation time
-      snapshotTimestamps.get(topicName).put(partitionId, System.currentTimeMillis());
-      // update the snapshot offset record to reflect the latest snapshot offset
-      snapshotMetadataRecords.get(topicName).put(partitionId, metadataBeforeRecreateSnapshot);
-      LOGGER
-          .info("Successfully recreated snapshot for topic-partition: {}.", Utils.getReplicaId(topicName, partitionId));
-    } catch (Exception e) {
+      partition.createSnapshot();
+    } catch (RuntimeException e) {
       String errorMessage =
           "Failed to create snapshot for topic-partition: " + Utils.getReplicaId(topicName, partitionId);
       LOGGER.error(errorMessage, e);
-      throw new VeniceException(errorMessage);
+      throw new VeniceException(errorMessage, e);
     }
+    try {
+      ensureCurrentPartition(topicName, partitionId, partition, offsetResetGeneration);
+    } catch (VeniceException e) {
+      // The replica snapshot lock still excludes other checkpoint creators, and drop only removes files.
+      try {
+        partition.cleanupSnapshot();
+      } catch (RuntimeException cleanupFailure) {
+        e.addSuppressed(cleanupFailure);
+        LOGGER
+            .warn("Failed to clean up rejected snapshot for replica {}", Utils.getReplicaId(topicName, partitionId), e);
+      }
+      throw e;
+    }
+    Snapshot snapshot = new Snapshot(partition, offsetResetGeneration, metadata);
+    snapshotTimestamps.get(topicName).put(partitionId, System.currentTimeMillis());
+    snapshotMetadataRecords.get(topicName).put(partitionId, snapshot);
+    LOGGER.info("Successfully recreated snapshot for topic-partition: {}.", Utils.getReplicaId(topicName, partitionId));
+    return snapshot;
   }
 
   /**
@@ -339,7 +353,8 @@ public class BlobSnapshotManager {
    * @return the snapshot metadata
    */
   public BlobTransferPartitionMetadata getTransferredSnapshotMetadata(String topicName, int partitionId) {
-    return snapshotMetadataRecords.get(topicName).get(partitionId);
+    Snapshot snapshot = snapshotMetadataRecords.get(topicName).get(partitionId);
+    return snapshot == null ? null : snapshot.metadata;
   }
 
   /**
@@ -352,34 +367,29 @@ public class BlobSnapshotManager {
       throw new VeniceException("StorageMetadataService or storeVersionStateSerializer is not initialized");
     }
 
-    if (storageMetadataService.getStoreVersionState(blobTransferRequest.getTopicName()) == null
-        || storageMetadataService
-            .getLastOffset(blobTransferRequest.getTopicName(), blobTransferRequest.getPartition(), null) == null) {
+    String topicName = blobTransferRequest.getTopicName();
+    int partitionId = blobTransferRequest.getPartition();
+    StoreVersionState storeVersionState = storageMetadataService.getStoreVersionState(topicName);
+    OffsetRecord offsetRecord = storageMetadataService.getLastOffset(topicName, partitionId, null);
+    if (storeVersionState == null || offsetRecord == null) {
       throw new VeniceException("Cannot get store version state or offset record from storage metadata service.");
     }
-
-    // prepare metadata
-    StoreVersionState storeVersionState =
-        storageMetadataService.getStoreVersionState(blobTransferRequest.getTopicName());
-    java.nio.ByteBuffer storeVersionStateByte =
-        ByteBuffer.wrap(storeVersionStateSerializer.serialize(blobTransferRequest.getTopicName(), storeVersionState));
-
-    OffsetRecord offsetRecord = storageMetadataService
-        .getLastOffset(blobTransferRequest.getTopicName(), blobTransferRequest.getPartition(), null);
+    if (!offsetRecord.isEndOfPushReceived()) {
+      throw new VeniceException(
+          "Cannot serve a snapshot before end of push for replica " + Utils.getReplicaId(topicName, partitionId));
+    }
 
     LOGGER.info(
         "Preparing offset record for topic {} partition {} with pushTrackingIncrementalPushStatus {}",
-        blobTransferRequest.getTopicName(),
-        blobTransferRequest.getPartition(),
+        topicName,
+        partitionId,
         offsetRecord.getTrackingIncrementalPushStatus());
 
-    java.nio.ByteBuffer offsetRecordByte = ByteBuffer.wrap(offsetRecord.toBytes());
-
     return new BlobTransferPartitionMetadata(
-        blobTransferRequest.getTopicName(),
-        blobTransferRequest.getPartition(),
-        offsetRecordByte,
-        storeVersionStateByte);
+        topicName,
+        partitionId,
+        ByteBuffer.wrap(offsetRecord.toBytes()),
+        ByteBuffer.wrap(storeVersionStateSerializer.serialize(topicName, storeVersionState)));
   }
 
   /**
@@ -501,6 +511,7 @@ public class BlobSnapshotManager {
               }
             }
           }
+
           LOGGER.info("Finished cleaning up stale snapshots for all topics and partitions");
         } catch (Exception e) {
           LOGGER.error("Error during scheduled cleanup of stale snapshots for all topics and partitions", e);
@@ -517,6 +528,26 @@ public class BlobSnapshotManager {
 
     if (snapshotCleanupScheduler != null) {
       snapshotCleanupScheduler.shutdown();
+    }
+  }
+
+  private static final class Snapshot {
+    private final WeakReference<AbstractStoragePartition> partition;
+    private final long offsetResetGeneration;
+    private final BlobTransferPartitionMetadata metadata;
+
+    private Snapshot(
+        AbstractStoragePartition partition,
+        long offsetResetGeneration,
+        BlobTransferPartitionMetadata metadata) {
+      this.partition = new WeakReference<>(partition);
+      this.offsetResetGeneration = offsetResetGeneration;
+      this.metadata = metadata;
+    }
+
+    private boolean matches(AbstractStoragePartition currentPartition) {
+      return partition.get() == currentPartition
+          && offsetResetGeneration == currentPartition.getOffsetResetGeneration();
     }
   }
 }

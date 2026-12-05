@@ -25,6 +25,7 @@ import com.linkedin.davinci.stats.AggBlobTransferStats;
 import com.linkedin.davinci.stats.AggVersionedBlobTransferStats;
 import com.linkedin.davinci.storage.StorageEngineRepository;
 import com.linkedin.davinci.storage.StorageMetadataService;
+import com.linkedin.davinci.store.AbstractStoragePartition;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.venice.ConfigKeys;
 import com.linkedin.venice.acl.VeniceComponent;
@@ -108,6 +109,7 @@ public class TestNettyP2PBlobTransferManager {
   Optional<SSLFactory> sslFactory;
   Optional<BlobTransferAclHandler> aclHandler;
   VeniceNotifier notifier;
+  AbstractStoragePartition storagePartition;
 
   @BeforeMethod
   public void setUp() throws Exception {
@@ -127,6 +129,8 @@ public class TestNettyP2PBlobTransferManager {
     StorageEngine storageEngine = Mockito.mock(StorageEngine.class);
     Mockito.doReturn(storageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.anyString());
     Mockito.doReturn(true).when(storageEngine).containsPartition(Mockito.anyInt());
+    storagePartition = mock(AbstractStoragePartition.class);
+    doReturn(storagePartition).when(storageEngine).getPartitionOrThrow(anyInt());
 
     sslFactory = Optional.of(SslUtils.getVeniceLocalSslFactory());
 
@@ -259,12 +263,12 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     snapshotPreparation();
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     CompletionStage<InputStream> future =
         manager.get(TEST_STORE, TEST_VERSION, TEST_PARTITION, BlobTransferTableFormat.BLOCK_BASED_TABLE);
@@ -292,6 +296,7 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
@@ -331,12 +336,12 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     snapshotPreparation();
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     // Execution:
     // Bootstrap try to get plain table snapshot,
@@ -368,12 +373,12 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     snapshotPreparation();
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     // Execution:
     // Manager should be able to fetch the file and download it to another directory
@@ -410,12 +415,12 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     snapshotPreparation();
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     // The fixture wires both ends to the process-wide default allocator, so replace them with a pair that has the
     // flag on. tearDown() closes whatever `manager` holds at the end of the method.
@@ -514,12 +519,12 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     snapshotPreparation();
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     // Execution:
     // Manager should be able to fetch the file and download it to another directory, and future is done normally
@@ -616,12 +621,12 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     snapshotPreparation();
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     // Execution:
     // Manager should be able to fetch the file and download it to another directory, and future is done normally
@@ -649,7 +654,6 @@ public class TestNettyP2PBlobTransferManager {
   public void testLocalFileTransferInHybridStore()
       throws IOException, ExecutionException, InterruptedException, TimeoutException {
     // Preparation:
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     BlobPeersDiscoveryResponse response = new BlobPeersDiscoveryResponse();
     response.setDiscoveryResult(Collections.singletonList("localhost"));
@@ -671,6 +675,7 @@ public class TestNettyP2PBlobTransferManager {
         new IncrementalPushReplicaStatus(ExecutionStatus.START_OF_INCREMENTAL_PUSH_RECEIVED.getValue(), 2000L));
     expectOffsetRecord.setTrackingIncrementalPushStatus(incrementalPushInfo);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
 
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
@@ -689,11 +694,12 @@ public class TestNettyP2PBlobTransferManager {
 
     // Verify the createSnapshot is called
     Mockito.verify(blobSnapshotManager, Mockito.times(1)).prepareMetadata(Mockito.any());
-    Mockito.verify(blobSnapshotManager, Mockito.times(1)).createSnapshot(TEST_STORE + "_v" + TEST_VERSION, 0);
+    Mockito.verify(storagePartition, Mockito.times(1)).createSnapshot();
 
-    // Verify the concurrent user of this partition is 0 as it should firstly be 1 and after the file is sent,
-    // it should decrease to 0
-    Assert.assertEquals(blobSnapshotManager.getConcurrentSnapshotUsers(TEST_STORE + "_v" + TEST_VERSION, 0), 0);
+    // The client can finish before the server processes channelInactive and releases the snapshot.
+    TestUtils.waitForNonDeterministicAssertion(5, TimeUnit.SECONDS, () -> {
+      Assert.assertEquals(blobSnapshotManager.getConcurrentSnapshotUsers(TEST_STORE + "_v" + TEST_VERSION, 0), 0);
+    });
   }
 
   @Test
@@ -713,12 +719,12 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
 
     snapshotPreparation();
-    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     int port = TestUtils.getFreePort();
     NettyFileTransferClient newClient = Mockito.spy(
@@ -792,6 +798,7 @@ public class TestNettyP2PBlobTransferManager {
     OffsetRecord expectOffsetRecord =
         new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     expectOffsetRecord.setOffsetLag(1000L);
+    expectOffsetRecord.endOfPushReceived();
     Mockito.doReturn(expectOffsetRecord)
         .when(storageMetadataService)
         .getLastOffset(Mockito.any(), Mockito.anyInt(), any());
@@ -900,9 +907,9 @@ public class TestNettyP2PBlobTransferManager {
     Assert.assertTrue(Arrays.equals(Files.readAllBytes(file3), Files.readAllBytes(destFile3)));
 
     // Verify the metadata is retrieved
-    Mockito.verify(storageMetadataService, Mockito.times(2))
+    Mockito.verify(storageMetadataService, Mockito.times(1))
         .getLastOffset(eq(TEST_STORE + "_v" + TEST_VERSION), eq(TEST_PARTITION), any());
-    Mockito.verify(storageMetadataService, Mockito.times(2)).getStoreVersionState(TEST_STORE + "_v" + TEST_VERSION);
+    Mockito.verify(storageMetadataService, Mockito.times(1)).getStoreVersionState(TEST_STORE + "_v" + TEST_VERSION);
 
     // Verify the record is updated
     Mockito.verify(storageMetadataService, Mockito.times(1))
