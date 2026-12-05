@@ -4,6 +4,8 @@ import static com.linkedin.venice.meta.PersistenceType.BLACK_HOLE;
 import static com.linkedin.venice.meta.PersistenceType.IN_MEMORY;
 import static com.linkedin.venice.meta.PersistenceType.ROCKS_DB;
 
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.linkedin.davinci.config.VeniceConfigLoader;
 import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.config.VeniceStoreVersionConfig;
@@ -73,6 +75,10 @@ public class StorageService extends AbstractVeniceService {
   private final InternalAvroSpecificSerializer<StoreVersionState> storeVersionStateSerializer;
   private final InternalAvroSpecificSerializer<PartitionState> partitionStateSerializer;
   private final ReadOnlyStoreRepository storeRepository;
+
+  // Keep partition I/O out of a service-wide lock while serializing each store version's lifecycle.
+  private final LoadingCache<String, Object> storageLifecycleLocks =
+      Caffeine.newBuilder().weakValues().build(topic -> new Object());
 
   /**
    * This map tracks the storage engines for which some other component needs to latch onto their lifecycle.
@@ -320,27 +326,33 @@ public class StorageService extends AbstractVeniceService {
     LOGGER.info("Done restoring all the stores persisted previously");
   }
 
-  public synchronized StorageEngine openStoreForNewPartition(
+  public StorageEngine openStoreForNewPartition(
       VeniceStoreVersionConfig storeConfig,
       int partitionId,
       Supplier<StoreVersionState> initialStoreVersionStateSupplier) {
-    LOGGER.info("Opening store for {} partition {}", storeConfig.getStoreVersionName(), partitionId);
-    StorageEngine engine = openStore(storeConfig, initialStoreVersionStateSupplier);
-    engine.addStoragePartitionIfAbsent(partitionId);
-    LOGGER.info("Opened store for {} partition {}", storeConfig.getStoreVersionName(), partitionId);
-    return engine;
+    String topicName = storeConfig.getStoreVersionName();
+    LOGGER.info("Opening store for {} partition {}", topicName, partitionId);
+    synchronized (storageLifecycleLocks.get(topicName)) {
+      StorageEngine engine = openStoreUnderLock(storeConfig, initialStoreVersionStateSupplier, topicName);
+      engine.addStoragePartitionIfAbsent(partitionId);
+      LOGGER.info("Opened store for {} partition {}", topicName, partitionId);
+      return engine;
+    }
   }
 
-  public synchronized StorageEngine openStoreForNewPartition(
+  public StorageEngine openStoreForNewPartition(
       VeniceStoreVersionConfig storeConfig,
       int partitionId,
       Supplier<StoreVersionState> initialStoreVersionStateSupplier,
       StoragePartitionConfig storagePartitionConfig) {
-    LOGGER.info("Opening store for replica: {}", Utils.getReplicaId(storeConfig.getStoreVersionName(), partitionId));
-    StorageEngine engine = openStore(storeConfig, initialStoreVersionStateSupplier);
-    engine.addStoragePartition(storagePartitionConfig);
-    LOGGER.info("Opened store for replica: {}", Utils.getReplicaId(storeConfig.getStoreVersionName(), partitionId));
-    return engine;
+    String topicName = storeConfig.getStoreVersionName();
+    LOGGER.info("Opening store for replica: {}", Utils.getReplicaId(topicName, partitionId));
+    synchronized (storageLifecycleLocks.get(topicName)) {
+      StorageEngine engine = openStoreUnderLock(storeConfig, initialStoreVersionStateSupplier, topicName);
+      engine.addStoragePartition(storagePartitionConfig);
+      LOGGER.info("Opened store for replica: {}", Utils.getReplicaId(topicName, partitionId));
+      return engine;
+    }
   }
 
   /**
@@ -374,10 +386,19 @@ public class StorageService extends AbstractVeniceService {
    * @param initialStoreVersionStateSupplier invoked to initialize the SVS when a brand-new storage engine is created
    * @return StorageEngine that was created for the given store definition.
    */
-  public synchronized StorageEngine openStore(
+  public StorageEngine openStore(
       VeniceStoreVersionConfig storeConfig,
       Supplier<StoreVersionState> initialStoreVersionStateSupplier) {
     String topicName = storeConfig.getStoreVersionName();
+    synchronized (storageLifecycleLocks.get(topicName)) {
+      return openStoreUnderLock(storeConfig, initialStoreVersionStateSupplier, topicName);
+    }
+  }
+
+  private StorageEngine openStoreUnderLock(
+      VeniceStoreVersionConfig storeConfig,
+      Supplier<StoreVersionState> initialStoreVersionStateSupplier,
+      String topicName) {
     StorageEngine engine = storageEngineRepository.getLocalStorageEngine(topicName);
     if (engine != null) {
       return engine;
@@ -422,7 +443,7 @@ public class StorageService extends AbstractVeniceService {
     return delegatingStorageEngine;
   }
 
-  public synchronized void checkWhetherStoragePartitionsShouldBeKeptOrNot(SafeHelixManager manager) {
+  public void checkWhetherStoragePartitionsShouldBeKeptOrNot(SafeHelixManager manager) {
     if (!serverConfig.isDeleteUnassignedPartitionsOnStartupEnabled()) {
       return;
     }
@@ -432,44 +453,56 @@ public class StorageService extends AbstractVeniceService {
     }
     for (StorageEngine storageEngine: getStorageEngineRepository().getAllLocalStorageEngines()) {
       String storeName = storageEngine.getStoreVersionName();
-      Set<Integer> storageEnginePartitionIds = new HashSet<>(storageEngine.getPartitionIds());
-      String instanceHostName = manager.getInstanceName();
-      PropertyKey.Builder propertyKeyBuilder =
-          new PropertyKey.Builder(configLoader.getVeniceClusterConfig().getClusterName());
-      SafeHelixDataAccessor helixDataAccessor = manager.getHelixDataAccessor();
-      IdealState idealState = helixDataAccessor.getProperty(propertyKeyBuilder.idealStates(storeName));
-      /**
-       * In a helix ideal state, helix maintains information in listfields and mapfields.  The mapfields inform which
-       * messages needs to be sent based on the current LIVEINSTANCES, and will therefore be reflective of what
-       * nodes are available to receive messages.  The listfields however will contain the assignment, and will only
-       * change if a rebalance is calculated.  For this clean up code, we rely on entries in the listfield based
-       * on which state transitions we're anticipating to receive.
-       */
-      if (idealState != null) {
-        Map<String, List<String>> listFields = idealState.getRecord().getListFields();
-        for (Integer partitionId: storageEnginePartitionIds) {
-          if (isMetadataPartition(partitionId)) {
-            continue;
-          }
-          String partitionDbName = storeName + "_" + partitionId;
-          List<String> hostNames = listFields.get(partitionDbName);
-          if (hostNames == null || !hostNames.contains(instanceHostName)) {
-            LOGGER.info(
-                "the following partition is not assigned to the current host {} and is being dropped from storage engine {}: {}",
-                instanceHostName,
-                storeName,
-                String.valueOf(partitionId));
-            storageEngine.dropPartition(partitionId);
-          }
+      synchronized (storageLifecycleLocks.get(storeName)) {
+        StorageEngine currentEngine = storageEngineRepository.getLocalStorageEngine(storeName);
+        if (currentEngine != null) {
+          checkWhetherStoragePartitionsShouldBeKeptOrNot(manager, storeName, currentEngine);
         }
-        if (storageEngine.getPartitionIds().isEmpty()) {
-          LOGGER.info("removing the storage engine {}, which has no partitions", storeName);
-          removeStorageEngine(storeName);
+      }
+    }
+  }
+
+  private void checkWhetherStoragePartitionsShouldBeKeptOrNot(
+      SafeHelixManager manager,
+      String storeName,
+      StorageEngine storageEngine) {
+    Set<Integer> storageEnginePartitionIds = new HashSet<>(storageEngine.getPartitionIds());
+    String instanceHostName = manager.getInstanceName();
+    PropertyKey.Builder propertyKeyBuilder =
+        new PropertyKey.Builder(configLoader.getVeniceClusterConfig().getClusterName());
+    SafeHelixDataAccessor helixDataAccessor = manager.getHelixDataAccessor();
+    IdealState idealState = helixDataAccessor.getProperty(propertyKeyBuilder.idealStates(storeName));
+    /**
+     * In a helix ideal state, helix maintains information in listfields and mapfields.  The mapfields inform which
+     * messages needs to be sent based on the current LIVEINSTANCES, and will therefore be reflective of what
+     * nodes are available to receive messages.  The listfields however will contain the assignment, and will only
+     * change if a rebalance is calculated.  For this clean up code, we rely on entries in the listfield based
+     * on which state transitions we're anticipating to receive.
+     */
+    if (idealState != null) {
+      Map<String, List<String>> listFields = idealState.getRecord().getListFields();
+      for (Integer partitionId: storageEnginePartitionIds) {
+        if (isMetadataPartition(partitionId)) {
+          continue;
         }
-      } else {
-        LOGGER.info("removing the storage engine {} as the ideal state is null", storeName);
+        String partitionDbName = storeName + "_" + partitionId;
+        List<String> hostNames = listFields.get(partitionDbName);
+        if (hostNames == null || !hostNames.contains(instanceHostName)) {
+          LOGGER.info(
+              "the following partition is not assigned to the current host {} and is being dropped from storage engine {}: {}",
+              instanceHostName,
+              storeName,
+              String.valueOf(partitionId));
+          storageEngine.dropPartition(partitionId);
+        }
+      }
+      if (storageEngine.getPartitionIds().isEmpty()) {
+        LOGGER.info("removing the storage engine {}, which has no partitions", storeName);
         removeStorageEngine(storeName);
       }
+    } else {
+      LOGGER.info("removing the storage engine {} as the ideal state is null", storeName);
+      removeStorageEngine(storeName);
     }
   }
 
@@ -479,7 +512,7 @@ public class StorageService extends AbstractVeniceService {
    * @param storeConfig config of the store version.
    * @param partition partition ID to be dropped.
    */
-  public synchronized void dropStorePartition(VeniceStoreVersionConfig storeConfig, int partition) {
+  public void dropStorePartition(VeniceStoreVersionConfig storeConfig, int partition) {
     dropStorePartition(storeConfig, partition, true);
   }
 
@@ -490,26 +523,28 @@ public class StorageService extends AbstractVeniceService {
    * @param partition                partition ID to be dropped.
    * @param removeEmptyStorageEngine Whether to delete the storage engine when there is no remaining data partition.
    */
-  public synchronized void dropStorePartition(
+  public void dropStorePartition(
       VeniceStoreVersionConfig storeConfig,
       int partition,
       boolean removeEmptyStorageEngine) {
     String kafkaTopic = storeConfig.getStoreVersionName();
-    StorageEngine storageEngine = storageEngineRepository.getLocalStorageEngine(kafkaTopic);
-    if (storageEngine == null) {
-      LOGGER.warn("Storage engine {} does not exist, directly deleting DB files.", kafkaTopic);
-      removeStoragePartition(kafkaTopic, partition);
-      return;
-    }
-    storageEngine.dropPartition(partition);
-    Set<Integer> remainingPartitions = storageEngine.getPartitionIds();
-    LOGGER.info(
-        "Dropped topic-partition: {}, remaining partitions={}",
-        Utils.getReplicaId(kafkaTopic, partition),
-        remainingPartitions);
+    synchronized (storageLifecycleLocks.get(kafkaTopic)) {
+      StorageEngine storageEngine = storageEngineRepository.getLocalStorageEngine(kafkaTopic);
+      if (storageEngine == null) {
+        LOGGER.warn("Storage engine {} does not exist, directly deleting DB files.", kafkaTopic);
+        removeStoragePartition(kafkaTopic, partition);
+        return;
+      }
+      storageEngine.dropPartition(partition);
+      Set<Integer> remainingPartitions = storageEngine.getPartitionIds();
+      LOGGER.info(
+          "Dropped topic-partition: {}, remaining partitions={}",
+          Utils.getReplicaId(kafkaTopic, partition),
+          remainingPartitions);
 
-    if (remainingPartitions.isEmpty() && removeEmptyStorageEngine) {
-      removeStorageEngine(kafkaTopic);
+      if (remainingPartitions.isEmpty() && removeEmptyStorageEngine) {
+        removeStorageEngine(kafkaTopic);
+      }
     }
   }
 
@@ -519,20 +554,21 @@ public class StorageService extends AbstractVeniceService {
     }
   }
 
-  public synchronized void removeStorageEngine(String kafkaTopic) {
-    StorageEngine<? extends com.linkedin.davinci.store.AbstractStoragePartition> storageEngine =
-        getStorageEngineRepository().removeLocalStorageEngine(kafkaTopic);
-    if (storageEngine == null) {
-      LOGGER.warn("Storage engine {} does not exist, ignoring remove request.", kafkaTopic);
-      return;
+  public void removeStorageEngine(String kafkaTopic) {
+    synchronized (storageLifecycleLocks.get(kafkaTopic)) {
+      StorageEngine storageEngine = storageEngineRepository.removeLocalStorageEngine(kafkaTopic);
+      if (storageEngine == null) {
+        LOGGER.warn("Storage engine {} does not exist, ignoring remove request.", kafkaTopic);
+        return;
+      }
+      storageEngine.drop();
+
+      VeniceStoreVersionConfig storeConfig = configLoader.getStoreConfig(kafkaTopic);
+      storeConfig.setStorePersistenceType(storageEngine.getType());
+
+      StorageEngineFactory factory = getInternalStorageEngineFactory(storeConfig);
+      factory.removeStorageEngine(storageEngine);
     }
-    storageEngine.drop();
-
-    VeniceStoreVersionConfig storeConfig = configLoader.getStoreConfig(kafkaTopic);
-    storeConfig.setStorePersistenceType(storageEngine.getType());
-
-    StorageEngineFactory factory = getInternalStorageEngineFactory(storeConfig);
-    factory.removeStorageEngine(storageEngine);
   }
 
   /**
@@ -541,24 +577,27 @@ public class StorageService extends AbstractVeniceService {
    * handle some edge case, such as some partitions are lingering, which are not visible to the corresponding
    * {@link StorageEngine}
    */
-  public synchronized void forceStorageEngineCleanup(String kafkaTopic) {
-    persistenceTypeToStorageEngineFactoryMap.values().forEach(factory -> factory.removeStorageEngine(kafkaTopic));
+  public void forceStorageEngineCleanup(String kafkaTopic) {
+    synchronized (storageLifecycleLocks.get(kafkaTopic)) {
+      persistenceTypeToStorageEngineFactoryMap.values().forEach(factory -> factory.removeStorageEngine(kafkaTopic));
+    }
   }
 
-  public synchronized void closeStorageEngine(String kafkaTopic) {
-    StorageEngine<? extends com.linkedin.davinci.store.AbstractStoragePartition> storageEngine =
-        getStorageEngineRepository().removeLocalStorageEngine(kafkaTopic);
-    if (storageEngine == null) {
-      LOGGER.warn("Storage engine {} does not exist, ignoring close request.", kafkaTopic);
-      return;
+  public void closeStorageEngine(String kafkaTopic) {
+    synchronized (storageLifecycleLocks.get(kafkaTopic)) {
+      StorageEngine storageEngine = storageEngineRepository.removeLocalStorageEngine(kafkaTopic);
+      if (storageEngine == null) {
+        LOGGER.warn("Storage engine {} does not exist, ignoring close request.", kafkaTopic);
+        return;
+      }
+      storageEngine.close();
+
+      VeniceStoreVersionConfig storeConfig = configLoader.getStoreConfig(kafkaTopic);
+      storeConfig.setStorePersistenceType(storageEngine.getType());
+
+      StorageEngineFactory factory = getInternalStorageEngineFactory(storeConfig);
+      factory.closeStorageEngine(storageEngine);
     }
-    storageEngine.close();
-
-    VeniceStoreVersionConfig storeConfig = configLoader.getStoreConfig(kafkaTopic);
-    storeConfig.setStorePersistenceType(storageEngine.getType());
-
-    StorageEngineFactory factory = getInternalStorageEngineFactory(storeConfig);
-    factory.closeStorageEngine(storageEngine);
   }
 
   public void cleanupAllStores(VeniceConfigLoader configLoader) {
