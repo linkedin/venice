@@ -2,6 +2,7 @@ package com.linkedin.davinci.stats;
 
 import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
+import com.linkedin.venice.stats.StatsSupplier;
 import com.linkedin.venice.stats.dimensions.VeniceBlobTransferFallbackReason;
 import com.linkedin.venice.stats.dimensions.VeniceBlobTransferSource;
 import com.linkedin.venice.stats.dimensions.VeniceResponseStatusCategory;
@@ -52,7 +53,7 @@ public class AggVersionedBlobTransferStats
         metricsRepository,
         metadataRepository,
         BlobTransferStats::new,
-        BlobTransferStatsReporter::new,
+        reporterSupplier(serverConfig),
         serverConfig.isUnregisterMetricForDeletedStoreEnabled());
     this.clusterName = serverConfig.getClusterName();
   }
@@ -74,9 +75,19 @@ public class AggVersionedBlobTransferStats
         metricsRepository,
         metadataRepository,
         () -> new BlobTransferStats(time),
-        BlobTransferStatsReporter::new,
+        reporterSupplier(serverConfig),
         serverConfig.isUnregisterMetricForDeletedStoreEnabled());
     this.clusterName = serverConfig.getClusterName();
+  }
+
+  /**
+   * Registers the Tehuti sensors only if {@link VeniceServerConfig#isBlobTransferTehutiMetricsEnabled()}. OTel metrics
+   * are recorded either way.
+   */
+  private static StatsSupplier<BlobTransferStatsReporter> reporterSupplier(VeniceServerConfig serverConfig) {
+    return serverConfig.isBlobTransferTehutiMetricsEnabled()
+        ? BlobTransferStatsReporter::new
+        : BlobTransferStatsReporter.NoOpBlobTransferStatsReporter::new;
   }
 
   /** Updates version info for existing OTel stats only. Null guard needed because eager loading
