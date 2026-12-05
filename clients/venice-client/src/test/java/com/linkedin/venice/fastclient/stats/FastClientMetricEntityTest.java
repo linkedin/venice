@@ -64,6 +64,46 @@ public class FastClientMetricEntityTest {
             MetricUnit.NUMBER,
             "Ratio of requests rejected by the client to total requests",
             setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_REQUEST_METHOD, VENICE_REQUEST_REJECTION_REASON)));
+    map.put(
+        FastClientMetricEntity.RECORD_CACHE_HIT_COUNT,
+        new MetricEntityExpectation(
+            "record_cache.hit_count",
+            MetricType.COUNTER,
+            MetricUnit.NUMBER,
+            "Count of keys served from the record cache",
+            setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_REQUEST_METHOD)));
+    map.put(
+        FastClientMetricEntity.RECORD_CACHE_HIT_CALL_TIME,
+        new MetricEntityExpectation(
+            "record_cache.hit.call_time",
+            MetricType.HISTOGRAM,
+            MetricUnit.MILLISECOND,
+            "Latency of successful record cache lookups, including decompression and deserialization",
+            setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_REQUEST_METHOD)));
+    map.put(
+        FastClientMetricEntity.RECORD_CACHE_READ_FAILURE_COUNT,
+        new MetricEntityExpectation(
+            "record_cache.read_failure_count",
+            MetricType.COUNTER,
+            MetricUnit.NUMBER,
+            "Count of record cache reads that failed and fell back to the server",
+            setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_REQUEST_METHOD)));
+    map.put(
+        FastClientMetricEntity.RECORD_CACHE_ENTRY_COUNT,
+        new MetricEntityExpectation(
+            "record_cache.entry_count",
+            MetricType.ASYNC_GAUGE,
+            MetricUnit.NUMBER,
+            "Estimated number of entries in the record cache",
+            setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME)));
+    map.put(
+        FastClientMetricEntity.RECORD_CACHE_SIZE,
+        new MetricEntityExpectation(
+            "record_cache.size",
+            MetricType.ASYNC_GAUGE,
+            MetricUnit.BYTES,
+            "Estimated weight of the record cache in bytes",
+            setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME)));
     return map;
   }
 }
