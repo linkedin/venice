@@ -185,7 +185,6 @@ import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.PubSubTopicPartition;
 import com.linkedin.venice.pubsub.api.PubSubTopicType;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubTopicDoesNotExistException;
-import com.linkedin.venice.pubsub.api.exceptions.PubSubUnsubscribedTopicPartitionException;
 import com.linkedin.venice.pubsub.manager.TopicManager;
 import com.linkedin.venice.pubsub.manager.TopicManagerRepository;
 import com.linkedin.venice.pubsub.mock.InMemoryPubSubBroker;
@@ -1435,17 +1434,6 @@ public abstract class StoreIngestionTaskTest {
 
     doAnswer(invocation -> {
       PubSubTopicPartition pubSubTopicPartition = invocation.getArgument(1, PubSubTopicPartition.class);
-      if (inMemoryLocalKafkaConsumer.hasSubscription(pubSubTopicPartition)) {
-        inMemoryLocalKafkaConsumer.resetOffset(pubSubTopicPartition);
-      }
-      if (inMemoryRemoteKafkaConsumer.hasSubscription(pubSubTopicPartition)) {
-        inMemoryRemoteKafkaConsumer.resetOffset(pubSubTopicPartition);
-      }
-      return null;
-    }).when(aggKafkaConsumerService).resetOffsetFor(any(), any());
-
-    doAnswer(invocation -> {
-      PubSubTopicPartition pubSubTopicPartition = invocation.getArgument(1, PubSubTopicPartition.class);
       boolean applied = false;
       if (inMemoryLocalKafkaConsumer.hasSubscription(pubSubTopicPartition)) {
         inMemoryLocalKafkaConsumer.pause(pubSubTopicPartition);
@@ -2002,18 +1990,45 @@ public abstract class StoreIngestionTaskTest {
       });
 
       PartitionConsumptionState beforeReset = storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO);
-      storeIngestionTaskUnderTest.resetPartitionConsumptionOffset(fooTopicPartition);
+      CountDownLatch endOfPushStarted = new CountDownLatch(1);
+      CountDownLatch releaseEndOfPush = new CountDownLatch(1);
+      doAnswer(invocation -> {
+        endOfPushStarted.countDown();
+        assertTrue(releaseEndOfPush.await(stepTimeoutMs, TimeUnit.MILLISECONDS), "Timed out waiting to finalize EOP");
+        return null;
+      }).when(mockAbstractStorageEngine).endBatchWrite(any(StoragePartitionConfig.class));
+      doAnswer(invocation -> {
+        Assert.assertSame(storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO), beforeReset);
+        assertTrue(beforeReset.isEndOfPushReceived(), "The old EOP must finish before the checkpoint is cleared");
+        return null;
+      }).when(mockStorageMetadataService).clearOffset(topic, PARTITION_FOO);
+      try {
+        localVeniceWriter.broadcastEndOfPush(new HashMap<>());
+        waitForNonDeterministicAssertion(
+            stepTimeoutMs,
+            TimeUnit.MILLISECONDS,
+            () -> assertEquals(endOfPushStarted.getCount(), 0L, "Old EOP did not reach storage"));
+        storeIngestionTaskUnderTest.resetPartitionConsumptionOffset(fooTopicPartition);
+        verify(mockLocalKafkaConsumer, timeout(stepTimeoutMs)).unSubscribe(fooTopicPartition);
+        Assert.assertSame(storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO), beforeReset);
+        verify(mockStorageMetadataService, never()).clearOffset(topic, PARTITION_FOO);
+      } finally {
+        releaseEndOfPush.countDown();
+      }
 
       waitForNonDeterministicAssertion(stepTimeoutMs, TimeUnit.MILLISECONDS, () -> {
         verify(mockStorageMetadataService, atLeast(1)).clearOffset(topic, PARTITION_FOO);
       });
-      // After reset the SIT must re-subscribe, poll, and process the record again.
       waitForNonDeterministicAssertion(stepTimeoutMs, TimeUnit.MILLISECONDS, () -> {
         verify(mockAbstractStorageEngine, atLeast(2)).put(PARTITION_FOO, putKeyFoo, expectedValue);
+        PartitionConsumptionState afterReset = storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO);
+        Assert.assertNotSame(afterReset, beforeReset);
+        assertTrue(afterReset.isEndOfPushReceived());
       });
       InOrder resetOrder = inOrder(mockStorageMetadataService, mockLocalKafkaConsumer);
+      resetOrder.verify(mockLocalKafkaConsumer).unSubscribe(fooTopicPartition);
       resetOrder.verify(mockStorageMetadataService).clearOffset(topic, PARTITION_FOO);
-      resetOrder.verify(mockLocalKafkaConsumer).resetOffset(fooTopicPartition);
+      resetOrder.verify(mockLocalKafkaConsumer).subscribe(eq(fooTopicPartition), any(PubSubPosition.class));
       clearInvocations(mockStorageMetadataService);
       storeIngestionTaskUnderTest.updateOffsetMetadataAndSyncOffset(beforeReset);
       verify(mockStorageMetadataService, never())
@@ -2026,9 +2041,6 @@ public abstract class StoreIngestionTaskTest {
     localVeniceWriter.broadcastStartOfPush(new HashMap<>());
     localVeniceWriter.put(putKeyFoo, putValue, SCHEMA_ID).get();
 
-    doThrow(new PubSubUnsubscribedTopicPartitionException(fooTopicPartition)).when(mockLocalKafkaConsumer)
-        .resetOffset(fooTopicPartition);
-
     runTest(Utils.setOf(PARTITION_FOO), () -> {
       verify(mockAbstractStorageEngine, timeout(TEST_TIMEOUT_MS))
           .put(PARTITION_FOO, putKeyFoo, ByteBuffer.wrap(ValueRecord.create(SCHEMA_ID, putValue).serialize()));
@@ -2036,9 +2048,8 @@ public abstract class StoreIngestionTaskTest {
       // Reset should be able to handle the scenario, when the topic partition has been unsubscribed.
       storeIngestionTaskUnderTest.resetPartitionConsumptionOffset(fooTopicPartition);
       verify(mockLocalKafkaConsumer, timeout(TEST_TIMEOUT_MS)).unSubscribe(fooTopicPartition);
-      // StoreIngestionTask won't invoke consumer.resetOffset() if it already unsubscribe from that topic/partition
-      verify(mockLocalKafkaConsumer, timeout(TEST_TIMEOUT_MS).times(0)).resetOffset(fooTopicPartition);
       verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS)).clearOffset(topic, PARTITION_FOO);
+      verify(mockLocalKafkaConsumer, times(1)).subscribe(eq(fooTopicPartition), any(PubSubPosition.class));
     }, aaConfig);
   }
 
