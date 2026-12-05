@@ -71,6 +71,9 @@ public class VeniceVersionedStatsReporter<STATS, STATS_REPORTER extends Abstract
   }
 
   public synchronized void registerConditionalStats() {
+    if (unregistered) {
+      return;
+    }
     this.conditionalStatsRegistered = true;
     this.currentStatsReporter.registerConditionalStats();
     if (!isSystemStore) {

@@ -166,12 +166,15 @@ public class VeniceVersionedStatsRoleScopedTest {
     assertEquals(metricsRepository.getMetric("." + STORE_NAME + "_future--constructor_count.Gauge").value(), 2.0);
     assertEquals(metricsRepository.getMetric("." + STORE_NAME + "_future--conditional_count.Gauge").value(), 2.0);
 
-    // A version change that arrives after the store was deleted must not register them again.
+    // Nothing registers again after the store was deleted.
     VeniceVersionedStatsReporter<CounterStats, CounterStatsReporter> deleted =
         new VeniceVersionedStatsReporter<>(metricsRepository, "deleted", CounterStatsReporter::new, true);
+    deleted.setCurrentStats(1, new CounterStats());
     deleted.unregisterStats();
     deleted.setFutureStats(2, new CounterStats());
+    deleted.registerConditionalStats();
     assertNull(metricsRepository.getMetric(".deleted_future--count.Gauge"));
+    assertNull(metricsRepository.getMetric(".deleted_current--conditional_count.Gauge"));
   }
 
   @Test
