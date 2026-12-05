@@ -1,11 +1,10 @@
 package com.linkedin.davinci.storage;
 
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -16,6 +15,7 @@ import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.config.VeniceStoreVersionConfig;
 import com.linkedin.davinci.stats.AggVersionedStorageEngineStats;
 import com.linkedin.davinci.stats.RocksDBMemoryStats;
+import com.linkedin.davinci.store.DelegatingStorageEngine;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.StorageEngineFactory;
 import com.linkedin.venice.exceptions.VeniceNoStoreException;
@@ -29,9 +29,8 @@ import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
+import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Utils;
-import java.lang.reflect.Field;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -39,13 +38,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.apache.helix.PropertyKey;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.mockito.ArgumentCaptor;
 import org.mockito.internal.util.collections.Sets;
-import org.mockito.invocation.InvocationOnMock;
-import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -139,101 +142,123 @@ public class StorageServiceTest {
   }
 
   @Test
-  public void testCheckWhetherStoragePartitionsShouldBeKeptOrNot() throws NoSuchFieldException, IllegalAccessException {
-    // TODO: Make this into a real StorageService, rather than a mock, and tear down all the reflection stuff below...
-    StorageService mockStorageService = mock(StorageService.class);
+  public void testCheckWhetherStoragePartitionsShouldBeKeptOrNot() {
+    String topic = "test_store_v1";
+    String host = "local_host";
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(serverConfig.isDeleteUnassignedPartitionsOnStartupEnabled()).thenReturn(true);
+    VeniceConfigLoader configLoader = createConfigLoader(serverConfig);
+    VeniceClusterConfig clusterConfig = mock(VeniceClusterConfig.class);
+    when(configLoader.getVeniceClusterConfig()).thenReturn(clusterConfig);
+    when(clusterConfig.getClusterName()).thenReturn("test_cluster");
+
     SafeHelixManager manager = mock(SafeHelixManager.class);
-    StorageEngine storageEngine = mock(StorageEngine.class);
-
-    String resourceName = "test_store_v1";
-
-    when(storageEngine.getStoreVersionName()).thenReturn(resourceName);
-
-    String clusterName = "test_cluster";
-    VeniceConfigLoader mockVeniceConfigLoader = mock(VeniceConfigLoader.class);
-    VeniceClusterConfig mockClusterConfig = mock(VeniceClusterConfig.class);
-    when(mockVeniceConfigLoader.getVeniceClusterConfig()).thenReturn(mockClusterConfig);
-    when(mockVeniceConfigLoader.getVeniceClusterConfig().getClusterName()).thenReturn(clusterName);
-
-    List<StorageEngine> localStorageEngines = new ArrayList<>();
-    localStorageEngines.add(storageEngine);
-
     SafeHelixDataAccessor helixDataAccessor = mock(SafeHelixDataAccessor.class);
     when(manager.getHelixDataAccessor()).thenReturn(helixDataAccessor);
+    when(manager.getInstanceName()).thenReturn(host);
+
     IdealState idealState = mock(IdealState.class);
     when(helixDataAccessor.getProperty((PropertyKey) any())).thenReturn(idealState);
-    ZNRecord record = new ZNRecord("testId");
-    Map<String, Map<String, String>> mapFields = new HashMap<>();
-    Map<String, String> testPartitionZero = new HashMap<>();
-    Map<String, String> testPartitionOne = new HashMap<>();
-    testPartitionZero.put("host_1430", "LEADER");
-    testPartitionZero.put("host_1435", "STANDBY");
-    testPartitionZero.put("host_1440", "STANDBY");
-    testPartitionOne.put("host_1520", "LEADER");
-    testPartitionOne.put("host_1525", "STANDBY");
-    testPartitionOne.put("host_1530", "STANDBY");
-    mapFields.put("test_store_v1_0", testPartitionZero);
-    mapFields.put("test_store_v1_1", testPartitionOne);
-    record.setMapFields(mapFields);
-
-    Map<String, List<String>> listFields = new HashMap<>();
-    List<String> testPartitionZeroHostList = new ArrayList<>();
-    testPartitionZeroHostList.add("host_1430");
-    testPartitionZeroHostList.add("host_1435");
-    testPartitionZeroHostList.add("host_1440");
-    List<String> testPartitionOneHostList = new ArrayList<>();
-    testPartitionOneHostList.add("host_1520");
-    testPartitionOneHostList.add("host_1525");
-    testPartitionOneHostList.add("host_1530");
-    listFields.put("test_store_v1_0", testPartitionZeroHostList);
-    listFields.put("test_store_v1_1", testPartitionOneHostList);
-    record.setListFields(listFields);
-
+    ZNRecord record = new ZNRecord(topic);
+    record.setListFields(Map.of(topic + "_0", List.of("other_host"), topic + "_1", List.of(host)));
+    record.setMapFields(Map.of(topic + "_0", Map.of(host, "LEADER")));
     when(idealState.getRecord()).thenReturn(record);
-    when(manager.getInstanceName()).thenReturn("host_1520");
 
-    Set<Integer> partitionSet = new HashSet<>(Arrays.asList(0, 1));
-    when(storageEngine.getPartitionIds()).thenReturn(partitionSet);
-    doAnswer(new Answer() {
-      @Override
-      public Object answer(InvocationOnMock invocation) throws Throwable {
-        int partitionId = invocation.getArgument(0);
-        storageEngine.getPartitionIds().remove(partitionId);
-        return null;
-      }
-    }).when(storageEngine).dropPartition(anyInt());
+    StorageService storageService =
+        createStorageService(storeRepository, configLoader, mock(StorageEngineFactory.class));
+    StorageEngine storageEngine = mockStorageEngine(topic);
+    when(storageEngine.getPartitionIds()).thenReturn(Set.of(0, 1));
+    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(storageEngine));
 
-    when(mockStorageService.getStorageEngineRepository()).thenReturn(mock(StorageEngineRepository.class));
-    when(mockStorageService.getStorageEngineRepository().getAllLocalStorageEngines()).thenReturn(localStorageEngines);
-    Field configLoaderField = StorageService.class.getDeclaredField("configLoader");
-    configLoaderField.setAccessible(true);
-    configLoaderField.set(mockStorageService, mockVeniceConfigLoader);
-
-    VeniceServerConfig mockServerConfig = mock(VeniceServerConfig.class);
-    when(mockServerConfig.isDeleteUnassignedPartitionsOnStartupEnabled()).thenReturn(true);
-    Field serverConfigField = StorageService.class.getDeclaredField("serverConfig");
-    serverConfigField.setAccessible(true);
-    serverConfigField.set(mockStorageService, mockServerConfig);
-
-    doCallRealMethod().when(mockStorageService).checkWhetherStoragePartitionsShouldBeKeptOrNot(manager);
-    mockStorageService.checkWhetherStoragePartitionsShouldBeKeptOrNot(manager);
+    storageService.checkWhetherStoragePartitionsShouldBeKeptOrNot(manager);
     verify(storageEngine).dropPartition(0);
-    Assert.assertFalse(storageEngine.getPartitionIds().contains(0));
+    verify(storageEngine, never()).dropPartition(1);
   }
 
-  /**
-   * Helper to build a StorageService with a controllable mock factory for RocksDB persistence type,
-   * used by the isReplicationMetadataEnabled tests.
-   */
+  @Test
+  public void testBlockedDropDoesNotBlockAnotherStoreButSerializesSamePartitionReopen() throws Exception {
+    String topic = "test_store_v1";
+    String otherTopic = "other_store_v1";
+    VeniceStoreVersionConfig config = mock(VeniceStoreVersionConfig.class);
+    when(config.getStoreVersionName()).thenReturn(topic);
+    when(config.getStorePersistenceType()).thenReturn(PersistenceType.ROCKS_DB);
+    VeniceStoreVersionConfig otherConfig = mock(VeniceStoreVersionConfig.class);
+    when(otherConfig.getStoreVersionName()).thenReturn(otherTopic);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(serverConfig.isDaVinciClient()).thenReturn(true);
+    VeniceConfigLoader configLoader = createConfigLoader(serverConfig);
+    when(configLoader.getStoreConfig(topic)).thenReturn(config);
+    StorageEngineFactory factory = mock(StorageEngineFactory.class);
+    StorageService storageService = createStorageService(storeRepository, configLoader, factory);
+
+    StorageEngine engine = mockStorageEngine(topic);
+    when(engine.getType()).thenReturn(PersistenceType.ROCKS_DB);
+    when(engine.getPartitionIds()).thenReturn(Set.of());
+    StorageEngine otherEngine = mockStorageEngine(otherTopic);
+    when(otherEngine.getPartitionIds()).thenReturn(Set.of(1));
+    StorageEngine reopenedEngine = mockStorageEngine(topic);
+    when(factory.getStorageEngine(config, false)).thenReturn(reopenedEngine);
+    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(engine));
+    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(otherEngine));
+
+    CountDownLatch dropStarted = new CountDownLatch(1);
+    CountDownLatch finishDrop = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      dropStarted.countDown();
+      Assert.assertTrue(finishDrop.await(30, TimeUnit.SECONDS));
+      return null;
+    }).when(engine).dropPartition(0);
+
+    ExecutorService dropExecutor = Executors.newFixedThreadPool(2);
+    FutureTask<StorageEngine> reopen =
+        new FutureTask<>(() -> storageService.openStoreForNewPartition(config, 0, () -> null));
+    Thread reopenThread = new Thread(reopen, "test-reopen-partition");
+    try {
+      Future<?> drop = dropExecutor.submit(() -> storageService.dropStorePartition(config, 0));
+      Assert.assertTrue(dropStarted.await(10, TimeUnit.SECONDS));
+
+      dropExecutor.submit(() -> storageService.dropStorePartition(otherConfig, 0)).get(10, TimeUnit.SECONDS);
+      verify(otherEngine).dropPartition(0);
+      reopenThread.start();
+      TestUtils.waitForNonDeterministicAssertion(
+          10,
+          TimeUnit.SECONDS,
+          () -> Assert.assertEquals(reopenThread.getState(), Thread.State.BLOCKED));
+      finishDrop.countDown();
+      drop.get(10, TimeUnit.SECONDS);
+      Assert.assertSame(reopen.get(10, TimeUnit.SECONDS), storageService.getStorageEngine(topic));
+      verify(reopenedEngine).addStoragePartitionIfAbsent(0);
+    } finally {
+      finishDrop.countDown();
+      dropExecutor.shutdownNow();
+      reopenThread.join(TimeUnit.SECONDS.toMillis(10));
+    }
+  }
+
+  private static StorageEngine mockStorageEngine(String topic) {
+    StorageEngine engine = mock(StorageEngine.class);
+    when(engine.getStoreVersionName()).thenReturn(topic);
+    return engine;
+  }
+
   private StorageService createStorageServiceForRmdTest(
       ReadOnlyStoreRepository mockStoreRepo,
       VeniceServerConfig mockServerConfig,
-      StorageEngineFactory mockFactory,
-      VeniceStoreVersionConfig mockStoreVersionConfig) {
-    VeniceConfigLoader configLoader = mock(VeniceConfigLoader.class);
-    when(configLoader.getVeniceServerConfig()).thenReturn(mockServerConfig);
-    when(mockServerConfig.getDataBasePath()).thenReturn("/tmp");
+      StorageEngineFactory mockFactory) {
+    return createStorageService(mockStoreRepo, createConfigLoader(mockServerConfig), mockFactory);
+  }
 
+  private static VeniceConfigLoader createConfigLoader(VeniceServerConfig serverConfig) {
+    VeniceConfigLoader configLoader = mock(VeniceConfigLoader.class);
+    when(configLoader.getVeniceServerConfig()).thenReturn(serverConfig);
+    when(serverConfig.getDataBasePath()).thenReturn("/tmp");
+    return configLoader;
+  }
+
+  private StorageService createStorageService(
+      ReadOnlyStoreRepository mockStoreRepo,
+      VeniceConfigLoader configLoader,
+      StorageEngineFactory mockFactory) {
     AggVersionedStorageEngineStats storageEngineStats = mock(AggVersionedStorageEngineStats.class);
     RocksDBMemoryStats rocksDBMemoryStats = mock(RocksDBMemoryStats.class);
     InternalAvroSpecificSerializer<StoreVersionState> storeVersionStateSerializer =
@@ -243,9 +268,6 @@ public class StorageServiceTest {
 
     when(mockFactory.getPersistenceType()).thenReturn(PersistenceType.ROCKS_DB);
     when(mockFactory.getPersistedStoreNames()).thenReturn(new HashSet<>());
-
-    Map<PersistenceType, StorageEngineFactory> factoryMap = new HashMap<>();
-    factoryMap.put(PersistenceType.ROCKS_DB, mockFactory);
 
     return new StorageService(
         configLoader,
@@ -257,7 +279,7 @@ public class StorageServiceTest {
         false,
         false,
         (s) -> true,
-        Optional.of(factoryMap));
+        Optional.of(Map.of(PersistenceType.ROCKS_DB, mockFactory)));
   }
 
   /**
@@ -296,8 +318,7 @@ public class StorageServiceTest {
     ArgumentCaptor<Boolean> rmdCaptor = ArgumentCaptor.forClass(Boolean.class);
     when(mockFactory.getStorageEngine(eq(mockStoreVersionConfig), rmdCaptor.capture())).thenReturn(mockEngine);
 
-    StorageService storageService =
-        createStorageServiceForRmdTest(mockStoreRepo, mockServerConfig, mockFactory, mockStoreVersionConfig);
+    StorageService storageService = createStorageServiceForRmdTest(mockStoreRepo, mockServerConfig, mockFactory);
     storageService.openStore(mockStoreVersionConfig, () -> null);
 
     Assert.assertTrue(rmdCaptor.getValue(), "RMD should be enabled when version-level AA is true");
@@ -338,8 +359,7 @@ public class StorageServiceTest {
     ArgumentCaptor<Boolean> rmdCaptor = ArgumentCaptor.forClass(Boolean.class);
     when(mockFactory.getStorageEngine(eq(mockStoreVersionConfig), rmdCaptor.capture())).thenReturn(mockEngine);
 
-    StorageService storageService =
-        createStorageServiceForRmdTest(mockStoreRepo, mockServerConfig, mockFactory, mockStoreVersionConfig);
+    StorageService storageService = createStorageServiceForRmdTest(mockStoreRepo, mockServerConfig, mockFactory);
     storageService.openStore(mockStoreVersionConfig, () -> null);
 
     Assert.assertTrue(
@@ -380,8 +400,7 @@ public class StorageServiceTest {
     ArgumentCaptor<Boolean> rmdCaptor = ArgumentCaptor.forClass(Boolean.class);
     when(mockFactory.getStorageEngine(eq(mockStoreVersionConfig), rmdCaptor.capture())).thenReturn(mockEngine);
 
-    StorageService storageService =
-        createStorageServiceForRmdTest(mockStoreRepo, mockServerConfig, mockFactory, mockStoreVersionConfig);
+    StorageService storageService = createStorageServiceForRmdTest(mockStoreRepo, mockServerConfig, mockFactory);
     storageService.openStore(mockStoreVersionConfig, () -> null);
 
     Assert.assertFalse(
