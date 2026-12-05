@@ -379,7 +379,11 @@ public class FastClientStats extends ClientStats {
 
     this.storeLevelDimensionsMap = storeLevelDims;
     this.storeLevelAttributes = storeLevelAttrs;
-    // The constructor runs this before any cache can be registered; the rebuild path holds this object's monitor.
+    rebuildRecordCacheGauges();
+  }
+
+  /** Recreates the registered cache's gauges with the current dimensions, if a cache is registered. */
+  private synchronized void rebuildRecordCacheGauges() {
     if (gaugedRecordCache != null) {
       buildRecordCacheGauges();
     }
