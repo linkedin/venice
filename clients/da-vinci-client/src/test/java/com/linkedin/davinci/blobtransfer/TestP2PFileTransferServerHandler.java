@@ -53,6 +53,7 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -514,6 +515,45 @@ public class TestP2PFileTransferServerHandler {
     // make the ch inactive
     ch.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
     Assert.assertEquals(blobSnapshotManager.getConcurrentSnapshotUsers("myStore_v1", 10), 0);
+  }
+
+  @DataProvider
+  public Object[][] requestOrigins() {
+    return new Object[][] { { BlobTransferRequestOrigin.SERVER }, { BlobTransferRequestOrigin.CLIENT }, { null } };
+  }
+
+  /**
+   * Only server-origin (or untagged) transfers carry Global RT DIV state; client-origin receivers get the snapshot
+   * metadata unchanged.
+   */
+  @Test(dataProvider = "requestOrigins")
+  public void testGlobalRtDivStateAttachedOnlyForServerOrigin(BlobTransferRequestOrigin origin) throws IOException {
+    StorageEngine localStorageEngine = Mockito.mock(StorageEngine.class);
+    Mockito.doReturn(localStorageEngine).when(storageEngineRepository).getLocalStorageEngine(Mockito.any());
+    Mockito.doReturn(true).when(localStorageEngine).containsPartition(Mockito.anyInt());
+    Mockito.doReturn(new StoreVersionState()).when(storageMetadataService).getStoreVersionState(Mockito.any());
+    OffsetRecord offsetRecord = new OffsetRecord(
+        AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
+        DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+    Mockito.doReturn(offsetRecord).when(storageMetadataService).getLastOffset(Mockito.any(), Mockito.anyInt(), any());
+    Path snapshotDir = Paths.get(RocksDBUtils.composeSnapshotDir(baseDir.toString(), "myStore_v1", 10));
+    Files.createDirectories(snapshotDir);
+    Files.write(snapshotDir.resolve("file1").toAbsolutePath(), "hello".getBytes());
+    Mockito.doNothing().when(blobSnapshotManager).createSnapshot(Mockito.anyString(), Mockito.anyInt());
+    ch.attr(BLOB_TRANSFER_REQUEST_ORIGIN).set(origin);
+
+    ch.writeInbound(
+        new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/myStore/1/10/BLOCK_BASED_TABLE"));
+
+    Object response;
+    Object last = null;
+    while ((response = ch.readOutbound()) != null) {
+      last = response;
+    }
+    Assert.assertTrue(last instanceof DefaultHttpResponse);
+    Assert.assertEquals(((DefaultHttpResponse) last).headers().get(BLOB_TRANSFER_STATUS), BLOB_TRANSFER_COMPLETED);
+    Mockito.verify(blobSnapshotManager, Mockito.times(origin == BlobTransferRequestOrigin.CLIENT ? 0 : 1))
+        .withGlobalRtDivState(any());
   }
 
   @Test

@@ -403,9 +403,10 @@ public class BlobSnapshotManager {
    * Returns the metadata to send for one transfer: the given snapshot metadata plus the partition's current Global RT
    * DIV records when the version uses Global RT DIV. The records are read into a per-transfer copy, so the snapshot
    * metadata cached for the snapshot's lifetime never retains them and concurrent transfers never share them. Each
-   * per-broker state is a self-consistent pair of producer states and the RT position they are valid at; state newer
-   * than the snapshot's offset record is safe because the receiver re-consumes the version topic from that offset
-   * record, overwriting the state with later checkpoints, as on a restart.
+   * per-broker state is a self-consistent pair of producer states and the RT position they are valid at. The state may
+   * be newer than the snapshot's offset record; the receiver re-consumes the version topic from that offset record,
+   * overwriting the state with later checkpoints. This matches a restart, where the WAL-backed metadata partition can
+   * hold state newer than the unflushed data partition, and relies on the same leader-promotion guards.
    */
   public BlobTransferPartitionMetadata withGlobalRtDivState(BlobTransferPartitionMetadata snapshotMetadata) {
     String topicName = snapshotMetadata.getTopicName();

@@ -92,7 +92,8 @@ public final class GlobalRtDivBlobTransferUtils {
       if (topLevelValue == null) {
         continue;
       }
-      List<BlobTransferMetadataEntry> brokerEntries = readBrokerEntries(storageEngine, topLevelKey, topLevelValue);
+      List<BlobTransferMetadataEntry> brokerEntries =
+          readBrokerEntries(storageEngine, topLevelKey, topLevelValue, maxTotalBytes - totalBytes);
       if (brokerEntries == null) {
         LOGGER.warn(
             "Skipping incomplete Global RT DIV state for blob transfer of {} partition {} broker {}",
@@ -101,21 +102,20 @@ public final class GlobalRtDivBlobTransferUtils {
             brokerUrl);
         continue;
       }
-      long brokerBytes = 0;
-      for (BlobTransferMetadataEntry entry: brokerEntries) {
-        brokerBytes += entry.getKey().remaining() + entry.getValue().remaining();
-      }
-      if (totalBytes + brokerBytes > maxTotalBytes) {
+      if (brokerEntries == OVER_BUDGET) {
         LOGGER.warn(
-            "Skipping Global RT DIV state of {} bytes for blob transfer of {} partition {} broker {}: it would exceed"
-                + " the {} byte limit with {} bytes already included",
-            brokerBytes,
+            "Skipping Global RT DIV state for blob transfer of {} partition {} broker {}: it would exceed the {} byte"
+                + " limit with {} bytes already included",
             storageEngine.getStoreVersionName(),
             partition,
             brokerUrl,
             maxTotalBytes,
             totalBytes);
         continue;
+      }
+      long brokerBytes = 0;
+      for (BlobTransferMetadataEntry entry: brokerEntries) {
+        brokerBytes += entry.getKey().remaining() + entry.getValue().remaining();
       }
       totalBytes += brokerBytes;
       entries.addAll(brokerEntries);
@@ -124,20 +124,41 @@ public final class GlobalRtDivBlobTransferUtils {
   }
 
   /**
-   * @return the broker's chunk records followed by its top-level record, or null if any chunk is missing
+   * Returned by {@link #readBrokerEntries} when the broker's records exceed the remaining budget.
+   */
+  private static final List<BlobTransferMetadataEntry> OVER_BUDGET = Collections.unmodifiableList(new ArrayList<>());
+
+  /**
+   * Stops reading as soon as the broker's records are known to exceed {@code budgetBytes}: a manifest's declared value
+   * size is checked before any chunk is read, and the actual chunk bytes are accumulated as they are read.
+   *
+   * @return the broker's chunk records followed by its top-level record, null if any chunk is missing, or
+   *         {@link #OVER_BUDGET} if the records exceed {@code budgetBytes}
    */
   private static List<BlobTransferMetadataEntry> readBrokerEntries(
       StorageEngine storageEngine,
       byte[] topLevelKey,
-      byte[] topLevelValue) {
+      byte[] topLevelValue,
+      long budgetBytes) {
+    long brokerBytes = (long) topLevelKey.length + topLevelValue.length;
+    ChunkedValueManifest manifest = getManifest(topLevelValue);
+    if (brokerBytes + (manifest == null ? 0 : manifest.getSize()) > budgetBytes) {
+      return OVER_BUDGET;
+    }
     List<BlobTransferMetadataEntry> brokerEntries = new ArrayList<>();
-    for (ByteBuffer chunkKeyBuffer: getChunkKeys(topLevelValue)) {
-      byte[] chunkKey = ByteUtils.extractByteArray(chunkKeyBuffer);
-      byte[] chunkValue = storageEngine.getGlobalRtDivMetadata(chunkKey);
-      if (chunkValue == null) {
-        return null;
+    if (manifest != null) {
+      for (ByteBuffer chunkKeyBuffer: manifest.getKeysWithChunkIdSuffix()) {
+        byte[] chunkKey = ByteUtils.extractByteArray(chunkKeyBuffer);
+        byte[] chunkValue = storageEngine.getGlobalRtDivMetadata(chunkKey);
+        if (chunkValue == null) {
+          return null;
+        }
+        brokerBytes += chunkKey.length + chunkValue.length;
+        if (brokerBytes > budgetBytes) {
+          return OVER_BUDGET;
+        }
+        brokerEntries.add(new BlobTransferMetadataEntry(ByteBuffer.wrap(chunkKey), ByteBuffer.wrap(chunkValue)));
       }
-      brokerEntries.add(new BlobTransferMetadataEntry(ByteBuffer.wrap(chunkKey), ByteBuffer.wrap(chunkValue)));
     }
     brokerEntries.add(new BlobTransferMetadataEntry(ByteBuffer.wrap(topLevelKey), ByteBuffer.wrap(topLevelValue)));
     return brokerEntries;
@@ -205,15 +226,21 @@ public final class GlobalRtDivBlobTransferUtils {
   }
 
   private static List<ByteBuffer> getChunkKeys(byte[] topLevelValue) {
+    ChunkedValueManifest manifest = getManifest(topLevelValue);
+    return manifest == null ? Collections.emptyList() : manifest.getKeysWithChunkIdSuffix();
+  }
+
+  /**
+   * @return the manifest if the top-level record is chunked, otherwise null
+   */
+  private static ChunkedValueManifest getManifest(byte[] topLevelValue) {
     if (topLevelValue.length < ValueRecord.SCHEMA_HEADER_LENGTH) {
-      return Collections.emptyList();
+      return null;
     }
     int schemaId = ValueRecord.parseSchemaId(topLevelValue);
     if (schemaId != AvroProtocolDefinition.CHUNKED_VALUE_MANIFEST.getCurrentProtocolVersion()) {
-      return Collections.emptyList();
+      return null;
     }
-    ChunkedValueManifest manifest =
-        ChunkingUtils.CHUNKED_VALUE_MANIFEST_SERIALIZER.deserialize(topLevelValue, schemaId);
-    return manifest.getKeysWithChunkIdSuffix();
+    return ChunkingUtils.CHUNKED_VALUE_MANIFEST_SERIALIZER.deserialize(topLevelValue, schemaId);
   }
 }

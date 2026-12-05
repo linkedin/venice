@@ -6,6 +6,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertNull;
@@ -102,6 +105,24 @@ public class GlobalRtDivBlobTransferMetadataTest {
     assertEquals(ByteUtils.extractByteArray(entries.get(0).getValue()), stateB);
 
     assertEquals(GlobalRtDivBlobTransferUtils.readEntries(donor, PARTITION, BROKERS, Long.MAX_VALUE).size(), 5);
+  }
+
+  /**
+   * An oversized chunked state is rejected from its manifest's declared size, before any of its chunks are read.
+   */
+  @Test
+  public void testReadEntriesRejectsOversizedChunkedStateBeforeReadingChunks() {
+    InMemoryStorageEngine donor = spy(new InMemoryStorageEngine(TOPIC));
+    putState(donor, BROKER_A, 3, 600);
+    byte[] stateB = putState(donor, BROKER_B, 0, 10);
+
+    List<BlobTransferMetadataEntry> entries = GlobalRtDivBlobTransferUtils.readEntries(donor, PARTITION, BROKERS, 1000);
+
+    assertEquals(entries.size(), 1);
+    assertEquals(ByteUtils.extractByteArray(entries.get(0).getValue()), stateB);
+    for (int i = 0; i < 3; i++) {
+      verify(donor, never()).getGlobalRtDivMetadata((BROKER_A + "-chunk-" + i).getBytes());
+    }
   }
 
   private static BlobSnapshotManager newSnapshotManager(InMemoryStorageEngine donor, Collection<String> brokerUrls) {
