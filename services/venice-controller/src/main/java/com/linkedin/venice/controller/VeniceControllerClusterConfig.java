@@ -329,7 +329,6 @@ public class VeniceControllerClusterConfig {
   private final String controllerResourceInstanceGroupTag;
   private final List<String> controllerInstanceTagList;
   private final boolean multiRegion;
-  private final Set<String> nativeReplicationSourceFabricAllowlist;
   private final boolean parent;
   private final ParentControllerRegionState parentControllerRegionState;
   private final Map<String, String> childDataCenterControllerUrlMap;
@@ -961,8 +960,6 @@ public class VeniceControllerClusterConfig {
             // go/inclusivecode deferred(will be removed once all configs have migrated)
             NATIVE_REPLICATION_FABRIC_WHITELIST,
             null));
-    this.nativeReplicationSourceFabricAllowlist =
-        Collections.unmodifiableSet(new HashSet<>(nativeReplicationSourceFabricAllowlist));
 
     this.d2ServiceName =
         childDataCenterControllerD2Map.isEmpty() ? null : props.getString(CHILD_CLUSTER_D2_SERVICE_NAME);
@@ -2682,10 +2679,6 @@ public class VeniceControllerClusterConfig {
 
   public Set<String> getActiveActiveRealTimeSourceFabrics() {
     return activeActiveRealTimeSourceFabrics;
-  }
-
-  public Set<String> getNativeReplicationSourceFabricAllowlist() {
-    return nativeReplicationSourceFabricAllowlist;
   }
 
   private void validateHelixRebalancePreferences(
