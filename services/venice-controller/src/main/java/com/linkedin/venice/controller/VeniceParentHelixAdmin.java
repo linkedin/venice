@@ -4065,11 +4065,29 @@ public class VeniceParentHelixAdmin implements Admin {
   }
 
   @Override
-  public boolean isRTTopicDeletionPermittedByAllControllers(String clusterName, String rtTopicName) {
+  public boolean isAdminTopic(String topicName) {
+    return getVeniceHelixAdmin().isAdminTopic(topicName);
+  }
+
+  @Override
+  public boolean isRTTopicDeletionPermittedByAllControllers(
+      Optional<String> clusterName,
+      String rtTopicName,
+      boolean alreadyDeprecated) {
+    return clusterName.isPresent()
+        ? isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName)
+        : getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName, alreadyDeprecated);
+  }
+
+  @Override
+  public boolean isRTTopicDeletionPermittedByAllControllers(Optional<String> clusterName, String rtTopicName) {
+    if (!clusterName.isPresent()) {
+      return getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName);
+    }
     String storeName = Version.parseStoreFromRealTimeTopic(rtTopicName);
     Optional<StoreConfig> storeConfig = getStoreConfigRepo().getStoreConfig(storeName);
     if (!storeConfig.isPresent() || !storeConfig.get().isDeleting()
-        || !clusterName.equals(storeConfig.get().getCluster())) {
+        || !clusterName.get().equals(storeConfig.get().getCluster())) {
       return false;
     }
     // The store-cluster leader sets the deleting flag only after deletion preconditions pass, and truncates the RT
