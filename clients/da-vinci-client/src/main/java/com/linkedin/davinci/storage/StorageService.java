@@ -460,12 +460,14 @@ public class StorageService extends AbstractVeniceService {
     if (manager == null) {
       return;
     }
-    for (StorageEngine storageEngine: getStorageEngineRepository().getAllLocalStorageEngines()) {
-      String storeName = storageEngine.getStoreVersionName();
-      try (AutoCloseableLock ignored = lockStorageLifecycle(storeName)) {
-        StorageEngine currentEngine = storageEngineRepository.getLocalStorageEngine(storeName);
-        if (currentEngine != null) {
-          checkWhetherStoragePartitionsShouldBeKeptOrNot(manager, storeName, currentEngine);
+    try (AutoCloseableLock ignored = AutoCloseableLock.of(shutdownLock.readLock())) {
+      for (StorageEngine storageEngine: getStorageEngineRepository().getAllLocalStorageEngines()) {
+        String storeName = storageEngine.getStoreVersionName();
+        try (AutoCloseableLock versionLock = lockStorageLifecycle(storeName)) {
+          StorageEngine currentEngine = storageEngineRepository.getLocalStorageEngine(storeName);
+          if (currentEngine != null) {
+            checkWhetherStoragePartitionsShouldBeKeptOrNot(manager, storeName, currentEngine);
+          }
         }
       }
     }

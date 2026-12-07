@@ -5,6 +5,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertTrue;
 
 import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
@@ -17,6 +19,12 @@ import io.tehuti.metrics.stats.AsyncGauge;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -90,6 +98,40 @@ public class VeniceVersionedStatsRoleScopedTest {
   private void record(CounterAggStats aggStats, String storeName, int version, int times) {
     for (int i = 0; i < times; i++) {
       aggStats.record(storeName, version);
+    }
+  }
+
+  @Test
+  public void testExistingVersionStatsCanBeReadWhileAnotherVersionIsCreated() throws Exception {
+    AtomicBoolean blockCreation = new AtomicBoolean();
+    CountDownLatch creatingVersion = new CountDownLatch(1);
+    CountDownLatch finishCreation = new CountDownLatch(1);
+    VeniceVersionedStats<CounterStats, CounterStatsReporter> stats =
+        new VeniceVersionedStats<>(metricsRepository, STORE_NAME, () -> {
+          if (blockCreation.get()) {
+            creatingVersion.countDown();
+            try {
+              assertTrue(finishCreation.await(30, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(e);
+            }
+          }
+          return new CounterStats();
+        }, CounterStatsReporter::new);
+    CounterStats existingVersion = stats.getStats(1);
+    blockCreation.set(true);
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<CounterStats> creation = executor.submit(() -> stats.getStats(2));
+      assertTrue(creatingVersion.await(10, TimeUnit.SECONDS));
+      assertSame(executor.submit(() -> stats.getStats(1)).get(10, TimeUnit.SECONDS), existingVersion);
+      finishCreation.countDown();
+      assertSame(creation.get(10, TimeUnit.SECONDS), stats.getStats(2));
+    } finally {
+      finishCreation.countDown();
+      executor.shutdownNow();
     }
   }
 

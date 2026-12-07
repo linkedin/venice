@@ -144,8 +144,9 @@ public class StorageServiceTest {
   }
 
   @Test
-  public void testCheckWhetherStoragePartitionsShouldBeKeptOrNot() {
+  public void testStartupCleanupDropsOnlyUnassignedPartitionsBeforeShutdown() throws Exception {
     String topic = "test_store_v1";
+    String otherTopic = "other_store_v1";
     String host = "local_host";
     VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
     when(serverConfig.isDeleteUnassignedPartitionsOnStartupEnabled()).thenReturn(true);
@@ -160,21 +161,60 @@ public class StorageServiceTest {
     when(manager.getInstanceName()).thenReturn(host);
 
     IdealState idealState = mock(IdealState.class);
-    when(helixDataAccessor.getProperty((PropertyKey) any())).thenReturn(idealState);
     ZNRecord record = new ZNRecord(topic);
-    record.setListFields(Map.of(topic + "_0", List.of("other_host"), topic + "_1", List.of(host)));
+    record.setListFields(
+        Map.of(topic + "_0", List.of("other_host"), topic + "_1", List.of(host), otherTopic + "_1", List.of(host)));
     record.setMapFields(Map.of(topic + "_0", Map.of(host, "LEADER")));
     when(idealState.getRecord()).thenReturn(record);
 
-    StorageService storageService =
-        createStorageService(storeRepository, configLoader, mock(StorageEngineFactory.class));
+    StorageEngineFactory factory = mock(StorageEngineFactory.class);
+    StorageService storageService = createStorageService(storeRepository, configLoader, factory);
     StorageEngine storageEngine = mockStorageEngine(topic);
+    StorageEngine otherEngine = mockStorageEngine(otherTopic);
     when(storageEngine.getPartitionIds()).thenReturn(Set.of(0, 1));
+    when(otherEngine.getPartitionIds()).thenReturn(Set.of(0, 1));
     storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(storageEngine));
+    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(otherEngine));
 
-    storageService.checkWhetherStoragePartitionsShouldBeKeptOrNot(manager);
-    verify(storageEngine).dropPartition(0);
-    verify(storageEngine, never()).dropPartition(1);
+    CountDownLatch droppingPartition = new CountDownLatch(1);
+    CountDownLatch finishDrop = new CountDownLatch(1);
+    // Pause the first lookup so shutdown is queued before the sweep reaches its second store.
+    doAnswer(invocation -> {
+      droppingPartition.countDown();
+      Assert.assertTrue(finishDrop.await(30, TimeUnit.SECONDS));
+      return idealState;
+    }).when(helixDataAccessor).getProperty((PropertyKey) any());
+
+    storageService.start();
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    FutureTask<Void> stop = new FutureTask<>(() -> {
+      storageService.stop();
+      return null;
+    });
+    Thread stopThread = new Thread(stop, "test-stop-during-cleanup");
+    try {
+      Future<?> cleanup = executor.submit(() -> storageService.checkWhetherStoragePartitionsShouldBeKeptOrNot(manager));
+      Assert.assertTrue(droppingPartition.await(10, TimeUnit.SECONDS));
+      stopThread.start();
+      TestUtils.waitForNonDeterministicAssertion(
+          10,
+          TimeUnit.SECONDS,
+          () -> Assert.assertEquals(stopThread.getState(), Thread.State.WAITING));
+      finishDrop.countDown();
+      cleanup.get(10, TimeUnit.SECONDS);
+      stop.get(10, TimeUnit.SECONDS);
+
+      for (StorageEngine engine: List.of(storageEngine, otherEngine)) {
+        InOrder order = inOrder(engine, factory);
+        order.verify(engine).dropPartition(0);
+        order.verify(factory).close();
+        verify(engine, never()).dropPartition(1);
+      }
+    } finally {
+      finishDrop.countDown();
+      executor.shutdownNow();
+      stopThread.join(TimeUnit.SECONDS.toMillis(10));
+    }
   }
 
   @Test
