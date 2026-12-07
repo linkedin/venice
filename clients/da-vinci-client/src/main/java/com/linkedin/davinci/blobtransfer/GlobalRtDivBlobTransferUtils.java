@@ -5,6 +5,7 @@ import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.record.ValueRecord;
+import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
@@ -15,7 +16,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.logging.log4j.LogManager;
@@ -217,6 +222,60 @@ public final class GlobalRtDivBlobTransferUtils {
       }
       LOGGER.info("Deleted local Global RT DIV state of {} partition {} broker {}", topicName, partition, brokerUrl);
     }
+  }
+
+  /**
+   * Validates donor-supplied records before any of them is written to the shared metadata partition. Every top-level
+   * record must be a configured broker's Global RT DIV key for {@code partition}, and every other record must be a
+   * chunk referenced by one of those records' manifests and keyed under that broker's Global RT DIV key. Anything else,
+   * such as another partition's offset record or the store version state, is rejected.
+   *
+   * @throws VeniceException if any record falls outside that set
+   */
+  public static void validateEntries(
+      List<BlobTransferMetadataEntry> entries,
+      int partition,
+      Collection<String> brokerUrls) {
+    Map<ByteBuffer, byte[]> rawKeyByTopLevelKey = new HashMap<>();
+    for (String brokerUrl: brokerUrls) {
+      rawKeyByTopLevelKey.put(
+          ByteBuffer.wrap(getTopLevelKey(partition, brokerUrl)),
+          LeaderFollowerStoreIngestionTask.getGlobalRtDivKeyName(partition, brokerUrl)
+              .getBytes(StandardCharsets.UTF_8));
+    }
+    Set<ByteBuffer> allowedChunkKeys = new HashSet<>();
+    for (BlobTransferMetadataEntry entry: entries) {
+      byte[] rawKey = rawKeyByTopLevelKey.get(ByteBuffer.wrap(ByteUtils.extractByteArray(entry.getKey())));
+      if (rawKey == null) {
+        continue;
+      }
+      for (ByteBuffer chunkKeyBuffer: getChunkKeys(ByteUtils.extractByteArray(entry.getValue()))) {
+        byte[] chunkKey = ByteUtils.extractByteArray(chunkKeyBuffer);
+        if (!startsWith(chunkKey, rawKey)) {
+          throw new VeniceException(
+              "Rejecting Global RT DIV chunk outside its broker key namespace for partition " + partition);
+        }
+        allowedChunkKeys.add(ByteBuffer.wrap(chunkKey));
+      }
+    }
+    for (BlobTransferMetadataEntry entry: entries) {
+      ByteBuffer key = ByteBuffer.wrap(ByteUtils.extractByteArray(entry.getKey()));
+      if (!rawKeyByTopLevelKey.containsKey(key) && !allowedChunkKeys.contains(key)) {
+        throw new VeniceException("Rejecting unexpected Global RT DIV record key for partition " + partition);
+      }
+    }
+  }
+
+  private static boolean startsWith(byte[] bytes, byte[] prefix) {
+    if (bytes.length < prefix.length) {
+      return false;
+    }
+    for (int i = 0; i < prefix.length; i++) {
+      if (bytes[i] != prefix[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   static byte[] getTopLevelKey(int partition, String brokerUrl) {

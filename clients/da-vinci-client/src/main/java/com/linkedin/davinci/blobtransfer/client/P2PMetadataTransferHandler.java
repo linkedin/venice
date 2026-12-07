@@ -122,6 +122,14 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
         Utils.getReplicaId(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId));
     OffsetRecord transferredOffsetRecord =
         new OffsetRecord(transferredPartitionMetadata.offsetRecord.array(), partitionStateSerializer, null);
+    // 0. reject donor-supplied Global RT DIV records outside this partition's key space before writing anything
+    boolean globalRtDivRestoreEnabled = globalRtDivBrokerUrls != null && !globalRtDivBrokerUrls.isEmpty();
+    if (globalRtDivRestoreEnabled && transferredPartitionMetadata.getGlobalRtDivState() != null) {
+      GlobalRtDivBlobTransferUtils.validateEntries(
+          transferredPartitionMetadata.getGlobalRtDivState(),
+          transferredPartitionMetadata.partitionId,
+          globalRtDivBrokerUrls);
+    }
     // 1. update the offset incremental push job information
     updateIncrementalPushInfoToStore(transferredOffsetRecord, transferredPartitionMetadata);
     // 2. update the offset record in storage service
@@ -131,7 +139,7 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
     updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
     // 4. replace the partition's Global RT DIV state with the donor's so a later promotion pairs the restored data with
     // matching producer state. Versions without Global RT DIV resolve no broker URLs and never use it.
-    if (globalRtDivBrokerUrls != null && !globalRtDivBrokerUrls.isEmpty()) {
+    if (globalRtDivRestoreEnabled) {
       updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
     }
   }

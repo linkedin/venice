@@ -9,16 +9,19 @@ import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.linkedin.davinci.blobtransfer.client.P2PMetadataTransferHandler;
+import com.linkedin.davinci.kafka.consumer.LeaderFollowerStoreIngestionTask;
 import com.linkedin.davinci.storage.StorageEngineMetadataService;
 import com.linkedin.davinci.storage.StorageEngineRepository;
 import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.store.memory.InMemoryStorageEngine;
+import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
 import com.linkedin.venice.meta.HybridStoreConfig;
 import com.linkedin.venice.meta.Store;
@@ -139,6 +142,62 @@ public class GlobalRtDivBlobTransferUtilsTest {
       }
       assertEquals(getState(receiver, OTHER_PARTITION, BROKER_A), otherPartitionState);
     }
+  }
+
+  /**
+   * Donor-supplied records are written into the shared metadata partition, so anything outside this partition's Global
+   * RT DIV key space (offset records, store version state, other partitions, unreferenced chunks) must be rejected
+   * before any write.
+   */
+  @Test
+  public void testMetadataWithForeignGlobalRtDivKeysIsRejectedBeforeAnyWrite() throws Exception {
+    InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
+    putChunkedState(donor, PARTITION, BROKER_A, "donor-a", 2);
+    List<BlobTransferMetadataEntry> validEntries = GlobalRtDivBlobTransferUtils.readEntries(donor, PARTITION, BROKERS);
+    GlobalRtDivBlobTransferUtils.validateEntries(validEntries, PARTITION, BROKERS);
+
+    byte[] value = withSchemaHeader(1, "x".getBytes(StandardCharsets.UTF_8));
+    List<byte[]> foreignKeys = Arrays.asList(
+        "VERSION_METADATA".getBytes(StandardCharsets.UTF_8),
+        GlobalRtDivBlobTransferUtils.getTopLevelKey(OTHER_PARTITION, BROKER_A),
+        GlobalRtDivBlobTransferUtils.getTopLevelKey(PARTITION, "unconfigured-broker:1234"),
+        (LeaderFollowerStoreIngestionTask.getGlobalRtDivKeyName(PARTITION, BROKER_A) + ".unreferenced-chunk")
+            .getBytes(StandardCharsets.UTF_8));
+    for (byte[] foreignKey: foreignKeys) {
+      List<BlobTransferMetadataEntry> entries = new ArrayList<>(validEntries);
+      entries.add(new BlobTransferMetadataEntry(ByteBuffer.wrap(foreignKey), ByteBuffer.wrap(value)));
+      assertThrows(
+          VeniceException.class,
+          () -> GlobalRtDivBlobTransferUtils.validateEntries(entries, PARTITION, BROKERS));
+    }
+
+    // A manifest may only reference chunks keyed under its own broker's Global RT DIV key
+    InMemoryStorageEngine foreignChunkDonor = new InMemoryStorageEngine(TOPIC);
+    putChunkedState(foreignChunkDonor, OTHER_PARTITION, BROKER_A, "donor-a", 1);
+    byte[] foreignManifest = getState(foreignChunkDonor, OTHER_PARTITION, BROKER_A);
+    List<BlobTransferMetadataEntry> foreignChunkEntries = Collections.singletonList(
+        new BlobTransferMetadataEntry(
+            ByteBuffer.wrap(GlobalRtDivBlobTransferUtils.getTopLevelKey(PARTITION, BROKER_A)),
+            ByteBuffer.wrap(foreignManifest)));
+    assertThrows(
+        VeniceException.class,
+        () -> GlobalRtDivBlobTransferUtils.validateEntries(foreignChunkEntries, PARTITION, BROKERS));
+
+    BlobTransferPartitionMetadata metadata = roundTrip(prepareDonorMetadata(donor, BROKERS));
+    List<BlobTransferMetadataEntry> withForeign = new ArrayList<>(metadata.getGlobalRtDivState());
+    withForeign.add(
+        new BlobTransferMetadataEntry(
+            ByteBuffer.wrap(GlobalRtDivBlobTransferUtils.getTopLevelKey(OTHER_PARTITION, BROKER_A)),
+            ByteBuffer.wrap(value)));
+    metadata.setGlobalRtDivState(withForeign);
+    InMemoryStorageEngine receiver = new InMemoryStorageEngine(TOPIC);
+    byte[] otherPartitionState = putState(receiver, OTHER_PARTITION, BROKER_A, "other-partition");
+    StorageEngineMetadataService receiverMetadataService = newReceiverMetadataService(receiver);
+    assertThrows(
+        VeniceException.class,
+        () -> newMetadataHandler(BROKERS).updateStorePartitionMetadata(receiverMetadataService, metadata));
+    assertEquals(getState(receiver, OTHER_PARTITION, BROKER_A), otherPartitionState);
+    assertNull(getState(receiver, PARTITION, BROKER_A));
   }
 
   @Test
@@ -278,7 +337,9 @@ public class GlobalRtDivBlobTransferUtilsTest {
     manifest.size = 0;
     manifest.keysWithChunkIdSuffix = new ArrayList<>();
     for (int i = 0; i < numChunks; i++) {
-      byte[] chunkKey = (partition + "." + brokerUrl + "." + payload + "-chunk-" + i).getBytes(StandardCharsets.UTF_8);
+      byte[] chunkKey =
+          (LeaderFollowerStoreIngestionTask.getGlobalRtDivKeyName(partition, brokerUrl) + "." + payload + "-chunk-" + i)
+              .getBytes(StandardCharsets.UTF_8);
       engine.putGlobalRtDivMetadata(chunkKey, withSchemaHeader(-10, (payload + i).getBytes(StandardCharsets.UTF_8)));
       manifest.keysWithChunkIdSuffix.add(ByteBuffer.wrap(chunkKey));
     }
