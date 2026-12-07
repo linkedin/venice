@@ -297,7 +297,7 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       String key,
       int value) throws Exception {
     RefreshTrackingExecutor refreshes = cached.refreshes;
-    return withinRefreshPeriod(refreshes, refreshes.started(), () -> {
+    return withinRefreshPeriod(refreshes, refreshes.awaitIdleBoundary(), () -> {
       assertValue(reader.read(key), value);
       int fetches = cached.transport.getCount(key);
       assertValue(reader.read(key), value);
@@ -325,7 +325,7 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       int round) throws Exception {
     RefreshTrackingExecutor refreshes = cached.refreshes;
     refreshes.awaitSucceeded(refreshes.succeeded() + 1);
-    int boundary = refreshes.started();
+    int boundary = refreshes.awaitIdleBoundary();
     int succeeded = refreshes.succeeded();
     Map<String, Integer> old = new HashMap<>(expected);
     List<String> liveKeys =
@@ -731,7 +731,8 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
   }
 
   /**
-   * A single-thread metadata refresh executor that counts the periodic refreshes that start on it, and the refreshes
+   * A single-thread metadata refresh executor that counts the periodic refreshes that start and finish on it, and the
+   * refreshes
    * (including the first one, which runs inside {@code start()}) that succeed. Metadata skips the cache-clearing
    * callback when a refresh fails, so a refresh counts as succeeded only after that callback has run.
    */
@@ -739,6 +740,7 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     private final Object lock = new Object();
     private final List<Long> succeededAtMs = new CopyOnWriteArrayList<>();
     private int started;
+    private int finished;
     private int succeeded;
 
     private RefreshTrackingExecutor() {
@@ -750,6 +752,15 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       super.beforeExecute(thread, task);
       synchronized (lock) {
         started++;
+      }
+    }
+
+    @Override
+    protected void afterExecute(Runnable task, Throwable throwable) {
+      super.afterExecute(task, throwable);
+      synchronized (lock) {
+        finished++;
+        lock.notifyAll();
       }
     }
 
@@ -770,6 +781,22 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     private int succeeded() {
       synchronized (lock) {
         return succeeded;
+      }
+    }
+
+    /**
+     * Waits until no refresh is running and returns the number started. A refresh that has started can still clear
+     * the cache, so a check may use the count as its boundary only once every started refresh has finished.
+     */
+    private int awaitIdleBoundary() throws InterruptedException {
+      long deadline = System.currentTimeMillis() + REFRESH_WAIT_MS;
+      synchronized (lock) {
+        while (finished < started) {
+          long remainingMs = deadline - System.currentTimeMillis();
+          assertTrue(remainingMs > 0, "Timed out waiting for refresh " + started + " to finish");
+          lock.wait(remainingMs);
+        }
+        return started;
       }
     }
 
