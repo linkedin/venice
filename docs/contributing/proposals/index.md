@@ -14,5 +14,6 @@ VIPs document significant design decisions and architectural changes.
 | [VIP-4](vip-4.md) | Store Lifecycle Hooks               | Accepted         |
 | [VIP-5](vip-5.md) | Facet Counting                      | Under Discussion |
 | [VIP-6](vip-6.md) | Venice on Kubernetes                | Under Discussion |
+| [VIP-7](vip-7.md) | Rust Fast Client                    | Under Discussion |
 
 [VIP Template →](vip-template.md)
