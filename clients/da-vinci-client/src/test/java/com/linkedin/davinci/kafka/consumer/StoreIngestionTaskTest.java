@@ -8094,25 +8094,25 @@ public abstract class StoreIngestionTaskTest {
   }
 
   /**
-   * The waitable VT DIV sync node ({@code StoreBufferService.SyncVtDivNode}) routes through
-   * {@link StoreIngestionTask#updateAndSyncOffsetFromSnapshot}. The PCS can be removed between the node being enqueued
-   * and executed (e.g. during shutdown/unsubscribe). The null guard must skip cleanly rather than NPE so the drainer
-   * node completes normally and the graceful-shutdown await stays deterministic.
+   * A queued VT DIV snapshot can outlive the PCS it captured; it must not update a replacement offset record.
    */
   @Test
-  public void testUpdateAndSyncOffsetFromSnapshotSkipsWhenPcsIsNull() {
+  public void testUpdateAndSyncOffsetFromSnapshotSkipsStalePcs() {
     StoreIngestionTask storeIngestionTask = mock(StoreIngestionTask.class);
     PartitionTracker vtDivSnapshot = mock(PartitionTracker.class);
-    int partition = 0;
-    PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(new PubSubTopicImpl("test_topic_v1"), partition);
+    PartitionConsumptionState originatingPcs = mock(PartitionConsumptionState.class);
+    PartitionConsumptionState replacementPcs = mock(PartitionConsumptionState.class);
+    when(originatingPcs.getPartition()).thenReturn(PARTITION_FOO);
+    doCallRealMethod().when(storeIngestionTask).updateAndSyncOffsetFromSnapshot(vtDivSnapshot, originatingPcs);
 
-    when(storeIngestionTask.getPartitionConsumptionState(partition)).thenReturn(null);
-    doCallRealMethod().when(storeIngestionTask).updateAndSyncOffsetFromSnapshot(vtDivSnapshot, topicPartition);
+    when(storeIngestionTask.getPartitionConsumptionState(PARTITION_FOO)).thenReturn(null);
+    storeIngestionTask.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, originatingPcs);
+    when(storeIngestionTask.getPartitionConsumptionState(PARTITION_FOO)).thenReturn(replacementPcs);
+    storeIngestionTask.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, originatingPcs);
+    when(storeIngestionTask.getPartitionConsumptionState(PARTITION_FOO)).thenReturn(originatingPcs);
+    when(originatingPcs.isOffsetCheckpointInvalidated()).thenReturn(true);
+    storeIngestionTask.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, originatingPcs);
 
-    // Must not throw even though the PCS is gone.
-    storeIngestionTask.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, topicPartition);
-
-    // The early return skips the OffsetRecord write entirely; nothing is dereferenced off the null PCS.
     verify(vtDivSnapshot, never()).updateOffsetRecord(any(), any());
     verify(storeIngestionTask, never()).updateOffsetMetadataInOffsetRecord(any());
   }
@@ -8156,7 +8156,7 @@ public abstract class StoreIngestionTaskTest {
         null,
         null);
 
-    // A PCS must be present so the method gets past its null-PCS guard and actually evaluates the error gate.
+    // Keep the originating PCS installed so this exercises the error gate rather than the stale-state gate.
     PartitionConsumptionState erroredPcs = mock(PartitionConsumptionState.class);
     doReturn(PARTITION_FOO).when(erroredPcs).getPartition();
     storeIngestionTaskUnderTest.setPartitionConsumptionState(PARTITION_FOO, erroredPcs);
@@ -8165,7 +8165,7 @@ public abstract class StoreIngestionTaskTest {
 
     PartitionTracker vtDivSnapshot = mock(PartitionTracker.class);
 
-    storeIngestionTaskUnderTest.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, fooTopicPartition);
+    storeIngestionTaskUnderTest.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, erroredPcs);
 
     // The gate returns before any checkpoint work, so the errored partition's OffsetRecord write and put() never run.
     verify(vtDivSnapshot, never()).updateOffsetRecord(any(), any());

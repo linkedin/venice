@@ -1528,7 +1528,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
         // Intentionally not protecting against exceptions thrown by putConsumerRecord()
         // Only send VT DIV snapshot if the message that triggered the sync was successfully enqueued into the drainer
-        sendVtDivSnapshotIfNeeded(record, topicPartition); // latest consumed VT position (LCVP) in offset record
+        sendVtDivSnapshotIfNeeded(record, topicPartition, partitionConsumptionState);
         break;
       case PRODUCED_TO_KAFKA:
       case SKIPPED_MESSAGE:
@@ -2324,17 +2324,14 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
   }
 
   /**
-   * This version of the method syncs using a PartitionTracker object which contains the vtSegments and LCVP
+   * Sync the VT segments and consumed position only to the state that produced the snapshot.
    */
-  protected void updateAndSyncOffsetFromSnapshot(PartitionTracker vtDivSnapshot, PubSubTopicPartition topicPartition) {
-    PartitionConsumptionState pcs = getPartitionConsumptionState(topicPartition.getPartitionNumber());
-    if (pcs == null) {
-      // The PCS can be removed between the sync node being enqueued and executed (e.g. during shutdown/unsubscribe).
-      // Skip cleanly rather than NPE so the drainer node completes normally and the shutdown await stays deterministic.
-      LOGGER.warn("event=globalRtDiv No PCS found for {}. Skipping VT DIV OffsetRecord sync.", topicPartition);
+  protected void updateAndSyncOffsetFromSnapshot(PartitionTracker vtDivSnapshot, PartitionConsumptionState pcs) {
+    int partition = pcs.getPartition();
+    if (getPartitionConsumptionState(partition) != pcs || pcs.isOffsetCheckpointInvalidated()) {
+      LOGGER.warn("event=globalRtDiv Skipping VT DIV checkpoint for stale replica state: {}", pcs.getReplicaId());
       return;
     }
-    int partition = pcs.getPartition();
     if (failedPartitions.contains(partition) || pcs.isErrorReported()) {
       // Never checkpoint an errored replica: its in-memory offset may point past a record that was never persisted.
       // Leaving the last good durable offset in place lets the failed record be re-read on restart. The Global-RT-DIV
@@ -2372,7 +2369,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
           topicPartition);
       return;
     }
-    updateAndSyncOffsetFromSnapshot(vtDivSnapshot, topicPartition);
+    updateAndSyncOffsetFromSnapshot(vtDivSnapshot, pcs);
   }
 
   private void handleIngestionException(Exception e, VeniceIngestionFailureReason reason, int errorPartitionId) {
@@ -3626,7 +3623,10 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
         && (pcs.getConsumedBytesSinceLastGlobalRtDivSync(consumedBytesKey) >= syncBytesInterval);
   }
 
-  abstract void sendVtDivSnapshotIfNeeded(DefaultPubSubMessage record, PubSubTopicPartition topicPartition);
+  abstract void sendVtDivSnapshotIfNeeded(
+      DefaultPubSubMessage record,
+      PubSubTopicPartition topicPartition,
+      PartitionConsumptionState pcs);
 
   /**
    * On-demand Global RT DIV flush invoked at graceful shutdown (see {@link #executeShutdownRunnable}). Flushes both the

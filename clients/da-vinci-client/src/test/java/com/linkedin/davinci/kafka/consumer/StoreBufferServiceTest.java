@@ -437,34 +437,22 @@ public class StoreBufferServiceTest {
     PubSubTopic pubSubTopic = pubSubTopicRepository.getTopic(topic);
     PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(pubSubTopic, partition);
 
-    // Mock PartitionConsumptionState with a CompletableFuture
+    PartitionConsumptionState originatingPcs = mock(PartitionConsumptionState.class);
     CompletableFuture<Void> future = CompletableFuture.completedFuture(null);
-    when(mockTask.getPartitionConsumptionState(partition)).thenReturn(null);
     bufferService.start();
 
-    // Case 1: PCS is null -> updateAndSyncOffsetFromSnapshot() should be called, returned future completes
-    CompletableFuture<Void> case1 =
-        bufferService.execSyncOffsetFromSnapshotAsync(topicPartition, mockSnapshot, future, mockTask);
-    verify(mockTask, timeout(TIMEOUT_IN_MS).times(1)).updateAndSyncOffsetFromSnapshot(mockSnapshot, topicPartition);
-    case1.get(TIMEOUT_IN_MS, MILLISECONDS);
+    bufferService.execSyncOffsetFromSnapshotAsync(topicPartition, mockSnapshot, future, originatingPcs, mockTask)
+        .get(TIMEOUT_IN_MS, MILLISECONDS);
+    verify(mockTask).updateAndSyncOffsetFromSnapshot(mockSnapshot, originatingPcs);
 
-    // Case 2: Future is null
-    bufferService.execSyncOffsetFromSnapshotAsync(topicPartition, mockSnapshot, future, mockTask);
-    verify(mockTask, timeout(TIMEOUT_IN_MS).times(2)).updateAndSyncOffsetFromSnapshot(mockSnapshot, topicPartition);
-
-    // Case 3: Future is completed -> updateAndSyncOffsetFromSnapshot() is safe to be called
-    bufferService.execSyncOffsetFromSnapshotAsync(topicPartition, mockSnapshot, future, mockTask);
-    verify(mockTask, timeout(TIMEOUT_IN_MS).times(3)).updateAndSyncOffsetFromSnapshot(mockSnapshot, topicPartition);
-
-    // Case 4: Previous message's future is completed exceptionally -> updateAndSyncOffsetFromSnapshot() not called, but
+    // Previous message's future is completed exceptionally -> updateAndSyncOffsetFromSnapshot() not called, but
     // the waitable node's future still completes (normally) so the graceful-shutdown leader await never hangs.
     clearInvocations(mockTask);
     CompletableFuture<Void> failedFuture = new CompletableFuture<>();
     failedFuture.completeExceptionally(new RuntimeException("Test exception"));
-    CompletableFuture<Void> case4 =
-        bufferService.execSyncOffsetFromSnapshotAsync(topicPartition, mockSnapshot, failedFuture, mockTask);
-    case4.get(TIMEOUT_IN_MS, MILLISECONDS);
-    verify(mockTask, never()).updateAndSyncOffsetFromSnapshot(mockSnapshot, topicPartition);
+    bufferService.execSyncOffsetFromSnapshotAsync(topicPartition, mockSnapshot, failedFuture, originatingPcs, mockTask)
+        .get(TIMEOUT_IN_MS, MILLISECONDS);
+    verify(mockTask, never()).updateAndSyncOffsetFromSnapshot(mockSnapshot, originatingPcs);
 
     bufferService.stop();
   }
@@ -696,6 +684,7 @@ public class StoreBufferServiceTest {
             partition,
             mock(PartitionTracker.class),
             CompletableFuture.completedFuture(null),
+            mock(PartitionConsumptionState.class),
             mockTask);
         break;
       case "syncGlobalRtDiv":
