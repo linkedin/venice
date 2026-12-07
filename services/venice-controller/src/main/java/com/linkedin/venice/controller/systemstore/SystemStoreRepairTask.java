@@ -8,6 +8,7 @@ import com.linkedin.venice.controller.VeniceParentHelixAdmin;
 import com.linkedin.venice.controller.stats.SystemStoreHealthCheckStats;
 import com.linkedin.venice.controller.systemstore.SystemStoreHealthChecker.HealthCheckResult;
 import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.SystemStoreAttributes;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.utils.LatencyUtils;
@@ -225,13 +226,14 @@ public class SystemStoreRepairTask implements Runnable {
 
   /**
    * Pre-filter system stores to identify candidates for health checking:
-   * 1. Check user stores and add non-created system stores directly to unhealthySet.
+   * 1. Add missing DaVinci push-status stores directly to unhealthySet. Add missing metadata system stores only
+   *    when metadata auto-materialization is enabled and no metadata version has been allocated.
    * 2. For created system stores, check if version needs refresh; stale versions go directly to unhealthySet.
    * 3. Remaining stores become candidates for health checking (heartbeat or metrics).
    *
    * @param clusterName cluster being filtered.
    * @param unhealthySystemStoreSet [IN/OUT] mutated as a side effect: any system store identified as already
-   *     unhealthy during pre-filtering (missing system store flag, stale or missing version) is added to this set
+   *     unhealthy during pre-filtering (missing system store or stale or missing version) is added to this set
    *     and is NOT included in the returned candidate set.
    * @return the set of candidate system store names that passed pre-filtering and need further health checking.
    */
@@ -239,6 +241,10 @@ public class SystemStoreRepairTask implements Runnable {
     Set<String> candidates = new HashSet<>();
     Map<String, Long> userStoreToCreationTimestampMap = new HashMap<>();
     List<Store> storeList = getParentAdmin().getAllStores(clusterName);
+    boolean autoMaterializeMetaSystemStore = getParentAdmin().getVeniceHelixAdmin()
+        .getMultiClusterConfigs()
+        .getControllerConfig(clusterName)
+        .isAutoMaterializeMetaSystemStoreEnabled();
 
     // First pass: check user stores for missing system stores
     for (Store store: storeList) {
@@ -263,7 +269,8 @@ public class SystemStoreRepairTask implements Runnable {
           unhealthySystemStoreSet
               .add(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(store.getName()));
         }
-        if (!store.isStoreMetaSystemStoreEnabled()) {
+        if (autoMaterializeMetaSystemStore && !store.isStoreMetaSystemStoreEnabled()
+            && !hasMetaStoreVersionHistory(store)) {
           unhealthySystemStoreSet.add(VeniceSystemStoreType.META_STORE.getSystemStoreName(store.getName()));
         }
       }
@@ -316,6 +323,12 @@ public class SystemStoreRepairTask implements Runnable {
     }
 
     return candidates;
+  }
+
+  private static boolean hasMetaStoreVersionHistory(Store store) {
+    SystemStoreAttributes attributes = store.getSystemStores().get(VeniceSystemStoreType.META_STORE.getPrefix());
+    // The version counter survives version deletion, so retired stores are not mistaken for first-time failures.
+    return attributes != null && attributes.getLargestUsedVersionNumber() > Store.NON_EXISTING_VERSION;
   }
 
   /**
