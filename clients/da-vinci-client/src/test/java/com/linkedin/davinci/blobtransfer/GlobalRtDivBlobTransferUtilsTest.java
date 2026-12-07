@@ -25,9 +25,12 @@ import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.store.memory.InMemoryStorageEngine;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.kafka.protocol.GUID;
 import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
 import com.linkedin.venice.offsets.OffsetRecord;
 import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
+import com.linkedin.venice.storage.protocol.ChunkId;
+import com.linkedin.venice.storage.protocol.ChunkedKeySuffix;
 import com.linkedin.venice.storage.protocol.ChunkedValueManifest;
 import com.linkedin.venice.utils.ByteUtils;
 import com.linkedin.venice.utils.ObjectMapperFactory;
@@ -118,6 +121,19 @@ public class GlobalRtDivBlobTransferUtilsTest {
       assertEquals(getState(receiver, PARTITION, BROKER_B), staleState);
       assertEquals(getState(receiver, OTHER_PARTITION, BROKER_A), otherPartitionState);
     }
+
+    // A manifest may not reference the key of another broker whose URL merely extends its own
+    byte[] collidingKey = GlobalRtDivBlobTransferUtils.getTopLevelKey(PARTITION, BROKER_A + "5");
+    ChunkedValueManifest manifest =
+        new ChunkedValueManifest(Collections.singletonList(ByteBuffer.wrap(collidingKey)), 1, 8);
+    List<BlobTransferMetadataEntry> collision = Arrays.asList(
+        new BlobTransferMetadataEntry(ByteBuffer.wrap(collidingKey), ByteBuffer.wrap(new byte[8])),
+        new BlobTransferMetadataEntry(
+            ByteBuffer.wrap(GlobalRtDivBlobTransferUtils.getTopLevelKey(PARTITION, BROKER_A)),
+            ByteBuffer.wrap(manifestValue(manifest))));
+    assertThrows(
+        VeniceException.class,
+        () -> GlobalRtDivBlobTransferUtils.validateEntries(collision, PARTITION, BROKERS));
   }
 
   /**
@@ -244,16 +260,28 @@ public class GlobalRtDivBlobTransferUtilsTest {
         engine.putGlobalRtDivMetadata(chunkKey, withSchemaHeader(-10, new byte[payloadSize]));
         manifest.keysWithChunkIdSuffix.add(ByteBuffer.wrap(chunkKey));
       }
-      topLevelValue = ChunkingUtils.CHUNKED_VALUE_MANIFEST_SERIALIZER.serialize(null, manifest);
-      ByteUtils.writeInt(topLevelValue, AvroProtocolDefinition.CHUNKED_VALUE_MANIFEST.getCurrentProtocolVersion(), 0);
+      topLevelValue = manifestValue(manifest);
     }
     engine.putGlobalRtDivMetadata(GlobalRtDivBlobTransferUtils.getTopLevelKey(partition, brokerUrl), topLevelValue);
     return topLevelValue;
   }
 
+  /** @return a chunk key as VeniceWriter writes it: the broker's key plus a chunk suffix distinguished by {@code tag} */
   private static byte[] chunkKey(int partition, String brokerUrl, String tag, int chunkIndex) {
-    return (LeaderFollowerStoreIngestionTask.getGlobalRtDivKeyName(partition, brokerUrl) + "." + tag + "-" + chunkIndex)
-        .getBytes(StandardCharsets.UTF_8);
+    GUID producerGuid = new GUID();
+    producerGuid.bytes(new byte[16]);
+    ChunkedKeySuffix suffix = new ChunkedKeySuffix();
+    suffix.isChunk = true;
+    suffix.chunkId = new ChunkId(producerGuid, tag.hashCode(), 0, chunkIndex);
+    byte[] rawKey =
+        LeaderFollowerStoreIngestionTask.getGlobalRtDivKeyName(partition, brokerUrl).getBytes(StandardCharsets.UTF_8);
+    return ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeChunkedKey(rawKey, suffix).array();
+  }
+
+  private static byte[] manifestValue(ChunkedValueManifest manifest) {
+    byte[] value = ChunkingUtils.CHUNKED_VALUE_MANIFEST_SERIALIZER.serialize(null, manifest);
+    ByteUtils.writeInt(value, AvroProtocolDefinition.CHUNKED_VALUE_MANIFEST.getCurrentProtocolVersion(), 0);
+    return value;
   }
 
   private static byte[] getState(InMemoryStorageEngine engine, int partition, String brokerUrl) {

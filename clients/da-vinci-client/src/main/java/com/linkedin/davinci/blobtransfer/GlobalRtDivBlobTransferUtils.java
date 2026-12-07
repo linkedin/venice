@@ -9,11 +9,15 @@ import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
+import com.linkedin.venice.serialization.avro.ChunkedKeySuffixSerializer;
+import com.linkedin.venice.serializer.AvroSpecificDeserializer;
+import com.linkedin.venice.storage.protocol.ChunkedKeySuffix;
 import com.linkedin.venice.storage.protocol.ChunkedValueManifest;
 import com.linkedin.venice.utils.ByteUtils;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -23,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import org.apache.avro.specific.SpecificDatumReader;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -40,6 +45,10 @@ import org.apache.logging.log4j.Logger;
  */
 public final class GlobalRtDivBlobTransferUtils {
   private static final Logger LOGGER = LogManager.getLogger(GlobalRtDivBlobTransferUtils.class);
+
+  private static final ChunkedKeySuffixSerializer CHUNKED_KEY_SUFFIX_SERIALIZER = new ChunkedKeySuffixSerializer();
+  private static final AvroSpecificDeserializer<ChunkedKeySuffix> CHUNKED_KEY_SUFFIX_DESERIALIZER =
+      new AvroSpecificDeserializer<>(new SpecificDatumReader<>(ChunkedKeySuffix.class));
 
   private GlobalRtDivBlobTransferUtils() {
   }
@@ -251,7 +260,7 @@ public final class GlobalRtDivBlobTransferUtils {
       }
       for (ByteBuffer chunkKeyBuffer: getChunkKeys(ByteUtils.extractByteArray(entry.getValue()))) {
         byte[] chunkKey = ByteUtils.extractByteArray(chunkKeyBuffer);
-        if (!startsWith(chunkKey, rawKey)) {
+        if (!isChunkKeyOf(chunkKey, rawKey)) {
           throw new VeniceException(
               "Rejecting Global RT DIV chunk outside its broker key namespace for partition " + partition);
         }
@@ -266,16 +275,24 @@ public final class GlobalRtDivBlobTransferUtils {
     }
   }
 
-  private static boolean startsWith(byte[] bytes, byte[] prefix) {
-    if (bytes.length < prefix.length) {
+  /**
+   * @return true if {@code chunkKey} is {@code rawKey} followed by exactly one canonical chunk suffix, as written by
+   *         chunked Global RT DIV produces. This excludes other keys that merely share the prefix, such as the top-level
+   *         key of a broker whose URL extends this one.
+   */
+  private static boolean isChunkKeyOf(byte[] chunkKey, byte[] rawKey) {
+    if (chunkKey.length <= rawKey.length || !Arrays.equals(Arrays.copyOf(chunkKey, rawKey.length), rawKey)) {
       return false;
     }
-    for (int i = 0; i < prefix.length; i++) {
-      if (bytes[i] != prefix[i]) {
-        return false;
-      }
+    byte[] suffix = Arrays.copyOfRange(chunkKey, rawKey.length, chunkKey.length);
+    ChunkedKeySuffix decoded;
+    try {
+      decoded = CHUNKED_KEY_SUFFIX_DESERIALIZER.deserialize(suffix);
+    } catch (Exception e) {
+      return false;
     }
-    return true;
+    return decoded.isChunk && decoded.chunkId != null
+        && Arrays.equals(CHUNKED_KEY_SUFFIX_SERIALIZER.serialize(null, decoded), suffix);
   }
 
   static byte[] getTopLevelKey(int partition, String brokerUrl) {
