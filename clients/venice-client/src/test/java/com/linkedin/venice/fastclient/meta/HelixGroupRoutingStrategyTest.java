@@ -22,6 +22,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -120,6 +122,7 @@ public class HelixGroupRoutingStrategyTest {
     assertFalse(strategy.trackRequest(singleGetRequestContext));
 
     BatchGetRequestContext batchGetRequestContext = new BatchGetRequestContext(10, true);
+    batchGetRequestContext.setKeys(IntStream.range(0, 10).boxed().collect(Collectors.toSet()));
     batchGetRequestContext.setRetryRequest(true);
     assertFalse(strategy.trackRequest(batchGetRequestContext));
 
@@ -130,6 +133,26 @@ public class HelixGroupRoutingStrategyTest {
     batchGetRequestContext.setResultFuture(resultFuture);
     assertTrue(strategy.trackRequest(batchGetRequestContext));
     verify(mockStats).recordGroupNum(3);
+    verify(mockStats).recordGroupRequest(1);
+    verify(mockStats).recordGroupResponseWaitingTime(eq(1), anyDouble());
+  }
+
+  @Test
+  public void testTrackRequestRecordsLatencyOnFailedCompletion() {
+    HelixGroupStats mockStats = mock(HelixGroupStats.class);
+    HelixGroupRoutingStrategy strategy = new HelixGroupRoutingStrategy(instanceHealthMonitor, mockStats);
+    strategy.updateHelixGroupInfo(getHelixGroupInfo());
+
+    CompletableFuture resultFuture = new CompletableFuture();
+    resultFuture.completeExceptionally(new RuntimeException("boom"));
+    BatchGetRequestContext batchGetRequestContext = new BatchGetRequestContext(10, true);
+    batchGetRequestContext.setKeys(IntStream.range(0, 10).boxed().collect(Collectors.toSet()));
+    batchGetRequestContext.setRetryRequest(false);
+    batchGetRequestContext.setHelixGroupId(1);
+    batchGetRequestContext.setResultFuture(resultFuture);
+
+    // Round-robin and least-loaded keep recording failures so a slow, failing group still raises its average.
+    assertTrue(strategy.trackRequest(batchGetRequestContext));
     verify(mockStats).recordGroupRequest(1);
     verify(mockStats).recordGroupResponseWaitingTime(eq(1), anyDouble());
   }

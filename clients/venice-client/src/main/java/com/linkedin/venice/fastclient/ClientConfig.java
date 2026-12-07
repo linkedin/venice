@@ -8,19 +8,22 @@ import com.linkedin.venice.client.stats.BasicClientStats;
 import com.linkedin.venice.client.store.AvroGenericStoreClient;
 import com.linkedin.venice.client.store.AvroSpecificStoreClient;
 import com.linkedin.venice.fastclient.meta.ClientRoutingStrategyType;
-import com.linkedin.venice.fastclient.meta.InstanceHealthMonitor;
+import com.linkedin.venice.fastclient.meta.HelixGroupRoutingStrategyType;
 import com.linkedin.venice.fastclient.meta.InstanceHealthMonitorConfig;
 import com.linkedin.venice.fastclient.meta.StoreMetadataFetchMode;
 import com.linkedin.venice.fastclient.stats.ClusterStats;
 import com.linkedin.venice.fastclient.stats.FastClientStats;
 import com.linkedin.venice.read.RequestType;
+import com.linkedin.venice.stats.routing.LatencyAdaptiveGroupSelector;
 import com.linkedin.venice.systemstore.schemas.StoreMetaKey;
 import com.linkedin.venice.systemstore.schemas.StoreMetaValue;
+import com.linkedin.venice.utils.BatchGetConfigUtils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Collections;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -71,6 +74,11 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
    * {@link com.linkedin.venice.fastclient.meta.RequestBasedMetadata#DEFAULT_CONN_WARMUP_TIMEOUT_IN_SECONDS_DEFAULT} by default.
    */
   private final long metadataConnWarmupTimeoutInSeconds;
+  /**
+   * Byte budget for the client-side record cache. A positive value is the only thing that enables the cache; at zero
+   * (the default) the cache is never instantiated and the read path is unchanged.
+   */
+  private final long maxCacheSizeInBytes;
   private final boolean longTailRetryEnabledForSingleGet;
   private final boolean longTailRetryEnabledForBatchGet;
   private final boolean longTailRetryEnabledForCompute;
@@ -101,10 +109,20 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
 
   private boolean projectionFieldValidation;
   private Set<String> harClusters;
-  private final InstanceHealthMonitor instanceHealthMonitor;
+  private final InstanceHealthMonitorConfig instanceHealthMonitorConfig;
   private final boolean retryBudgetEnabled;
   private final double retryBudgetPercentage;
-  private final boolean enableLeastLoadedRoutingStrategyForHelixGroupRouting;
+  private final HelixGroupRoutingStrategyType helixGroupRoutingStrategyType;
+  private final double helixGroupSkewRampExponent;
+  /**
+   * Size-aware routing: per-key-count-bucket full-skew thresholds, same grammar as the long-tail-retry batch-get
+   * thresholds (e.g. {@code "1-5:9,6-20:18,21-150:30,151-500:60,501-:300"}). Defaults to the long-tail-retry batch-get
+   * thresholds so latency-adaptive group routing and long-tail retry share one source of truth.
+   */
+  private final NavigableMap<Integer, Integer> helixGroupSizeAwareThresholds;
+  private final boolean helixGroupSizeAwareThresholdsExplicit;
+  private final double helixGroupEvenUntilFraction;
+  private final long helixGroupMinSampleCount;
 
   private final MetricsRepository metricsRepository;
 
@@ -187,6 +205,8 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
     this.metadataRefreshIntervalInSeconds = builder.metadataRefreshIntervalInSeconds;
     this.metadataConnWarmupTimeoutInSeconds = builder.metadataConnWarmupTimeoutInSeconds;
 
+    this.maxCacheSizeInBytes = builder.maxCacheSizeInBytes;
+
     this.longTailRetryEnabledForSingleGet = builder.longTailRetryEnabledForSingleGet;
     this.longTailRetryThresholdForSingleGetInMicroSeconds = builder.longTailRetryThresholdForSingleGetInMicroSeconds;
 
@@ -224,14 +244,45 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
     this.projectionFieldValidation = builder.projectionFieldValidation;
     this.longTailRetryBudgetEnforcementWindowInMs = builder.longTailRetryBudgetEnforcementWindowInMs;
     this.harClusters = builder.harClusters;
-    if (builder.instanceHealthMonitor == null) {
-      this.instanceHealthMonitor =
-          new InstanceHealthMonitor(InstanceHealthMonitorConfig.builder().setClient(this.r2Client).build());
+    Client monitorClient = this.r2Client != null
+        ? this.r2Client
+        : this.grpcClientConfig == null ? null : this.grpcClientConfig.getR2Client();
+    if (builder.instanceHealthMonitorConfig == null) {
+      this.instanceHealthMonitorConfig = InstanceHealthMonitorConfig.builder().setClient(monitorClient).build();
+    } else if (builder.instanceHealthMonitorConfig.getClient() == null) {
+      this.instanceHealthMonitorConfig =
+          builder.instanceHealthMonitorConfig.toBuilder().setClient(monitorClient).build();
     } else {
-      this.instanceHealthMonitor = builder.instanceHealthMonitor;
+      this.instanceHealthMonitorConfig = builder.instanceHealthMonitorConfig;
     }
-    this.enableLeastLoadedRoutingStrategyForHelixGroupRouting =
-        builder.enableLeastLoadedRoutingStrategyForHelixGroupRouting;
+    // An explicit strategy type wins; otherwise fall back to the deprecated least-loaded flag.
+    if (builder.helixGroupRoutingStrategyType != null) {
+      this.helixGroupRoutingStrategyType = builder.helixGroupRoutingStrategyType;
+    } else {
+      this.helixGroupRoutingStrategyType = builder.enableLeastLoadedRoutingStrategyForHelixGroupRouting
+          ? HelixGroupRoutingStrategyType.LEAST_LOADED
+          : HelixGroupRoutingStrategyType.ROUND_ROBIN;
+    }
+    this.helixGroupSkewRampExponent = builder.helixGroupSkewRampExponent;
+    /**
+     * Explicit size-aware thresholds are used as-is. Otherwise the buckets come from the local batch-get retry range,
+     * and each request's full-skew threshold follows the effective batch-get retry policy at selection time (see
+     * {@link BatchGetRetryThresholdResolver}). Parsed only when latency-adaptive routing is selected, so other clients
+     * never fail to build on a range string they do not use.
+     */
+    this.helixGroupSizeAwareThresholdsExplicit =
+        builder.helixGroupSizeAwareThresholdMs != null && !builder.helixGroupSizeAwareThresholdMs.isEmpty();
+    if (this.helixGroupRoutingStrategyType == HelixGroupRoutingStrategyType.LATENCY_ADAPTIVE) {
+      String helixGroupSizeAwareThresholdStr = helixGroupSizeAwareThresholdsExplicit
+          ? builder.helixGroupSizeAwareThresholdMs
+          : builder.longTailRangeBasedRetryThresholdForBatchGetInMilliSeconds;
+      this.helixGroupSizeAwareThresholds =
+          BatchGetConfigUtils.parseRetryThresholdForBatchGet(helixGroupSizeAwareThresholdStr);
+    } else {
+      this.helixGroupSizeAwareThresholds = Collections.emptyNavigableMap();
+    }
+    this.helixGroupEvenUntilFraction = builder.helixGroupEvenUntilFraction;
+    this.helixGroupMinSampleCount = builder.helixGroupMinSampleCount;
     this.retryBudgetEnabled = builder.retryBudgetEnabled;
     this.retryBudgetPercentage = builder.retryBudgetPercentage;
     if (retryBudgetPercentage > 1.0 || retryBudgetPercentage < 0.0) {
@@ -346,6 +397,14 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
     return longTailRetryThresholdForBatchGetInMicroSeconds;
   }
 
+  public long getMaxCacheSizeInBytes() {
+    return maxCacheSizeInBytes;
+  }
+
+  public boolean isCacheEnabled() {
+    return maxCacheSizeInBytes > 0;
+  }
+
   public boolean isLongTailRetryEnabledForCompute() {
     return longTailRetryEnabledForCompute;
   }
@@ -400,8 +459,12 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
     return this;
   }
 
-  public InstanceHealthMonitor getInstanceHealthMonitor() {
-    return instanceHealthMonitor;
+  /**
+   * Settings for the health monitor that each Fast Client creates for itself. The monitor is created with the store
+   * metadata and closed when the client is closed; it is never shared between clients.
+   */
+  public InstanceHealthMonitorConfig getInstanceHealthMonitorConfig() {
+    return instanceHealthMonitorConfig;
   }
 
   public boolean isRetryBudgetEnabled() {
@@ -412,8 +475,38 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
     return retryBudgetPercentage;
   }
 
+  public HelixGroupRoutingStrategyType getHelixGroupRoutingStrategyType() {
+    return helixGroupRoutingStrategyType;
+  }
+
+  /**
+   * @deprecated Use {@link #getHelixGroupRoutingStrategyType()}. Kept for compatibility with older callers.
+   */
+  @Deprecated
   public boolean isEnableLeastLoadedRoutingStrategyForHelixGroupRouting() {
-    return enableLeastLoadedRoutingStrategyForHelixGroupRouting;
+    return helixGroupRoutingStrategyType == HelixGroupRoutingStrategyType.LEAST_LOADED;
+  }
+
+  public double getHelixGroupSkewRampExponent() {
+    return helixGroupSkewRampExponent;
+  }
+
+  /** Parsed per-key-count-bucket full-skew thresholds; buckets default to the local batch-get retry range. */
+  public NavigableMap<Integer, Integer> getHelixGroupSizeAwareThresholds() {
+    return helixGroupSizeAwareThresholds;
+  }
+
+  /** Whether the size-aware thresholds were set explicitly; if not, full skew follows the effective retry policy. */
+  public boolean isHelixGroupSizeAwareThresholdsExplicit() {
+    return helixGroupSizeAwareThresholdsExplicit;
+  }
+
+  public double getHelixGroupEvenUntilFraction() {
+    return helixGroupEvenUntilFraction;
+  }
+
+  public long getHelixGroupMinSampleCount() {
+    return helixGroupMinSampleCount;
   }
 
   public boolean isStoreLoadControllerEnabled() {
@@ -488,6 +581,8 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
     private boolean longTailRetryEnabledForBatchGet = true;
     private int longTailRetryThresholdForBatchGetInMicroSeconds = 0;
 
+    private long maxCacheSizeInBytes = 0;
+
     private String longTailRangeBasedRetryThresholdForBatchGetInMilliSeconds =
         LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_BATCH_GET_IN_MILLI_SECONDS;
 
@@ -510,14 +605,19 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
 
     private Set<String> harClusters = Collections.EMPTY_SET;
 
-    private InstanceHealthMonitor instanceHealthMonitor;
+    private InstanceHealthMonitorConfig instanceHealthMonitorConfig;
 
     private boolean retryBudgetEnabled = true;
 
     // Default value of 0.1 meaning only 10 percent of the user requests are allowed to trigger long tail retry
     private double retryBudgetPercentage = 0.1d;
 
+    private HelixGroupRoutingStrategyType helixGroupRoutingStrategyType = null;
     private boolean enableLeastLoadedRoutingStrategyForHelixGroupRouting = true;
+    private double helixGroupSkewRampExponent = LatencyAdaptiveGroupSelector.DEFAULT_INTERPOLATION_EXPONENT;
+    private String helixGroupSizeAwareThresholdMs = null;
+    private double helixGroupEvenUntilFraction = LatencyAdaptiveGroupSelector.DEFAULT_EVEN_UNTIL_FRACTION;
+    private long helixGroupMinSampleCount = LatencyAdaptiveGroupSelector.DEFAULT_MIN_SAMPLE_COUNT;
     private boolean storeLoadControllerEnabled = false;
     private int storeLoadControllerWindowSizeInSec = 30;
     private int storeLoadControllerRejectionRatioUpdateIntervalInSec = 3;
@@ -652,6 +752,20 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
       return this;
     }
 
+    /**
+     * Enable the client-side record cache with the supplied byte budget. Leaving this unset (or non-positive) means
+     * the cache is never created. Hybrid entries expire 120 seconds after insertion (hits do not renew them), or
+     * earlier on a successful metadata refresh. Batch-only entries survive unchanged-version refreshes and are
+     * cleared on observed version swaps. These are cache residence limits, not end-to-end freshness guarantees.
+     * These policies follow the current serving version, not store-level configuration changes.
+     * Caching is bypassed until server metadata identifies whether that version is hybrid.
+     * The budget bounds estimated entry weight (payload bytes plus overhead), not total JVM heap usage.
+     */
+    public ClientConfigBuilder<K, V, T> setMaxCacheSizeInBytes(long maxCacheSizeInBytes) {
+      this.maxCacheSizeInBytes = maxCacheSizeInBytes;
+      return this;
+    }
+
     public ClientConfigBuilder<K, V, T> setLongTailRetryEnabledForCompute(boolean longTailRetryEnabledForCompute) {
       this.longTailRetryEnabledForCompute = longTailRetryEnabledForCompute;
       return this;
@@ -704,8 +818,12 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
       return this;
     }
 
-    public ClientConfigBuilder<K, V, T> setInstanceHealthMonitor(InstanceHealthMonitor instanceHealthMonitor) {
-      this.instanceHealthMonitor = instanceHealthMonitor;
+    /**
+     * Settings for the client's own health monitor. If the config has no R2 client, the client's R2 client is used.
+     */
+    public ClientConfigBuilder<K, V, T> setInstanceHealthMonitorConfig(
+        InstanceHealthMonitorConfig instanceHealthMonitorConfig) {
+      this.instanceHealthMonitorConfig = instanceHealthMonitorConfig;
       return this;
     }
 
@@ -719,9 +837,41 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
       return this;
     }
 
+    public ClientConfigBuilder<K, V, T> setHelixGroupRoutingStrategyType(
+        HelixGroupRoutingStrategyType helixGroupRoutingStrategyType) {
+      this.helixGroupRoutingStrategyType = helixGroupRoutingStrategyType;
+      return this;
+    }
+
+    /**
+     * @deprecated Use {@link #setHelixGroupRoutingStrategyType}: {@code true} maps to
+     * {@link HelixGroupRoutingStrategyType#LEAST_LOADED} and {@code false} to
+     * {@link HelixGroupRoutingStrategyType#ROUND_ROBIN}. Ignored when the strategy type is set explicitly.
+     */
+    @Deprecated
     public ClientConfigBuilder<K, V, T> setEnableLeastLoadedRoutingStrategyForHelixGroupRouting(
         boolean enableLeastLoadedRoutingStrategyForHelixGroupRouting) {
       this.enableLeastLoadedRoutingStrategyForHelixGroupRouting = enableLeastLoadedRoutingStrategyForHelixGroupRouting;
+      return this;
+    }
+
+    public ClientConfigBuilder<K, V, T> setHelixGroupSkewRampExponent(double helixGroupSkewRampExponent) {
+      this.helixGroupSkewRampExponent = helixGroupSkewRampExponent;
+      return this;
+    }
+
+    public ClientConfigBuilder<K, V, T> setHelixGroupSizeAwareThresholdMs(String helixGroupSizeAwareThresholdMs) {
+      this.helixGroupSizeAwareThresholdMs = helixGroupSizeAwareThresholdMs;
+      return this;
+    }
+
+    public ClientConfigBuilder<K, V, T> setHelixGroupEvenUntilFraction(double helixGroupEvenUntilFraction) {
+      this.helixGroupEvenUntilFraction = helixGroupEvenUntilFraction;
+      return this;
+    }
+
+    public ClientConfigBuilder<K, V, T> setHelixGroupMinSampleCount(long helixGroupMinSampleCount) {
+      this.helixGroupMinSampleCount = helixGroupMinSampleCount;
       return this;
     }
 
@@ -816,6 +966,7 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
           .setLongTailRetryThresholdForSingleGetInMicroSeconds(longTailRetryThresholdForSingleGetInMicroSeconds)
           .setLongTailRetryEnabledForBatchGet(longTailRetryEnabledForBatchGet)
           .setLongTailRetryThresholdForBatchGetInMicroSeconds(longTailRetryThresholdForBatchGetInMicroSeconds)
+          .setMaxCacheSizeInBytes(maxCacheSizeInBytes)
           .setLongTailRetryEnabledForCompute(longTailRetryEnabledForCompute)
           .setVsonStore(isVsonStore)
           .setStoreMetadataFetchMode(storeMetadataFetchMode)
@@ -826,10 +977,15 @@ public class ClientConfig<K, V, T extends SpecificRecord> {
           .setProjectionFieldValidationEnabled(projectionFieldValidation)
           .setLongTailRetryBudgetEnforcementWindowInMs(longTailRetryBudgetEnforcementWindowInMs)
           .setHARClusters(harClusters)
-          .setInstanceHealthMonitor(instanceHealthMonitor)
+          .setInstanceHealthMonitorConfig(instanceHealthMonitorConfig)
           .setRetryBudgetEnabled(retryBudgetEnabled)
           .setRetryBudgetPercentage(retryBudgetPercentage)
+          .setHelixGroupRoutingStrategyType(helixGroupRoutingStrategyType)
           .setEnableLeastLoadedRoutingStrategyForHelixGroupRouting(enableLeastLoadedRoutingStrategyForHelixGroupRouting)
+          .setHelixGroupSkewRampExponent(helixGroupSkewRampExponent)
+          .setHelixGroupSizeAwareThresholdMs(helixGroupSizeAwareThresholdMs)
+          .setHelixGroupEvenUntilFraction(helixGroupEvenUntilFraction)
+          .setHelixGroupMinSampleCount(helixGroupMinSampleCount)
           .setStoreLoadControllerEnabled(storeLoadControllerEnabled)
           .setStoreLoadControllerWindowSizeInSec(storeLoadControllerWindowSizeInSec)
           .setStoreLoadControllerRejectionRatioUpdateIntervalInSec(storeLoadControllerRejectionRatioUpdateIntervalInSec)

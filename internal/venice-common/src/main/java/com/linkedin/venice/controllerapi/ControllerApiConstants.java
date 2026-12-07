@@ -156,6 +156,13 @@ public class ControllerApiConstants {
 
   public static final String ETL_ACTIVE_FABRICS = "etl_active_fabrics";
 
+  /** Optional SLA tier for the external ETL service's first onboarding of a store; absent means not provided. */
+  public static final String ETL_INITIAL_SLA_TIER = "etl_initial_sla_tier";
+  /** Optional users the external ETL service grants access to on its first onboarding of a store. */
+  public static final String ETL_INITIAL_GRANT_ACL_USERS = "etl_initial_grant_acl_users";
+  /** Optional ETL workload type for the external ETL service's first onboarding of a store. */
+  public static final String ETL_INITIAL_WORKLOAD_TYPE = "etl_initial_workload_type";
+
   public static final String SKIP_DIV = "skip_div";
 
   public static final String STORE_TYPE = "store_type";
@@ -185,6 +192,16 @@ public class ControllerApiConstants {
   public static final String REGIONS_FILTER = "regions_filter";
 
   public static final String REWIND_TIME_IN_SECONDS_OVERRIDE = "rewind_time_in_seconds_override";
+
+  /**
+   * This epoch is resolved against RT record timestamps, not the ingestion
+   * server's current clock. With Kafka CreateTime, clock skew between the
+   * snapshot timestamp source and RT producers can cause required records
+   * to fall before the selected replay position. Choose an earlier epoch
+   * with a safety margin for clock skew and snapshot-cutoff uncertainty.
+   * Replay is also limited by the RT data still retained.
+   */
+  public static final String REWIND_EPOCH_TIME_IN_SECONDS_OVERRIDE = "rewind_epoch_time_in_seconds_override";
 
   public static final String DEFER_VERSION_SWAP = "defer_version_swap";
 

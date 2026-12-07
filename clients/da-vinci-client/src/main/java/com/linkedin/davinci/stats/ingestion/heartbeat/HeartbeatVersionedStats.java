@@ -45,8 +45,16 @@ public class HeartbeatVersionedStats extends AbstractVeniceAggVersionedStats<Hea
       StatsSupplier<HeartbeatStatReporter> reporterSupplier,
       Map<HeartbeatKey, IngestionTimestampEntry> leaderMonitors,
       Map<HeartbeatKey, IngestionTimestampEntry> followerMonitors,
-      String clusterName) {
-    super(metricsRepository, metadataRepository, statsInitiator, reporterSupplier, true);
+      String clusterName,
+      boolean unregisterMetricForAbsentFutureVersionEnabled) {
+    super(
+        metricsRepository,
+        metadataRepository,
+        statsInitiator,
+        reporterSupplier,
+        true,
+        false,
+        unregisterMetricForAbsentFutureVersionEnabled);
     this.leaderMonitors = leaderMonitors;
     this.followerMonitors = followerMonitors;
     this.clusterName = clusterName;

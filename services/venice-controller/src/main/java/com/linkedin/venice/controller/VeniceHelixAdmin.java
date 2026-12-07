@@ -26,6 +26,7 @@ import static com.linkedin.venice.meta.VersionStatus.PARTIALLY_ONLINE;
 import static com.linkedin.venice.meta.VersionStatus.PUSHED;
 import static com.linkedin.venice.meta.VersionStatus.ROLLED_BACK;
 import static com.linkedin.venice.meta.VersionStatus.STARTED;
+import static com.linkedin.venice.pubsub.PubSubConstants.ETERNAL_TOPIC_RETENTION_POLICY_MS;
 import static com.linkedin.venice.pushmonitor.OfflinePushStatus.HELIX_ASSIGNMENT_COMPLETED;
 import static com.linkedin.venice.serialization.avro.AvroProtocolDefinition.PARTICIPANT_MESSAGE_SYSTEM_STORE_VALUE;
 import static com.linkedin.venice.status.protocol.PushJobDetailsAdditionalMetrics.EXTERNAL_STORAGE_WRITE_TIME_MS;
@@ -299,6 +300,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import org.apache.avro.Schema;
@@ -396,6 +398,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   private final ExecutionIdAccessor executionIdAccessor;
   private final RealTimeTopicSwitcher realTimeTopicSwitcher;
   private final long deprecatedJobTopicRetentionMs;
+  private final long deprecatedRealTimeTopicRetentionMs;
 
   private final long fatalDataValidationFailureRetentionMs;
   private final long deprecatedJobTopicMaxRetentionMs;
@@ -548,6 +551,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     this.kafkaBootstrapServers = multiClusterConfigs.getKafkaBootstrapServers();
     this.kafkaSSLBootstrapServers = multiClusterConfigs.getSslKafkaBootstrapServers();
     this.deprecatedJobTopicRetentionMs = multiClusterConfigs.getDeprecatedJobTopicRetentionMs();
+    this.deprecatedRealTimeTopicRetentionMs = multiClusterConfigs.getDeprecatedRealTimeTopicRetentionMs();
     this.fatalDataValidationFailureRetentionMs = multiClusterConfigs.getFatalDataValidationFailureRetentionMs();
     this.deprecatedJobTopicMaxRetentionMs = multiClusterConfigs.getDeprecatedJobTopicMaxRetentionMs();
     this.backupVersionDefaultRetentionMs = multiClusterConfigs.getBackupVersionDefaultRetentionMs();
@@ -1468,11 +1472,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    */
   void cleanupRealTimeTopicsForStoreDeletion(String clusterName, String storeName, boolean waitOnRTTopicDeletion) {
     List<TopicManager> topicManagers = getTopicManagersForStoreDeletion();
-    long retentionMs = getMultiClusterConfigs().getDeprecatedJobTopicRetentionMs();
-    long maxRetentionMs = getMultiClusterConfigs().getDeprecatedJobTopicMaxRetentionMs();
-    if (retentionMs < 0 || retentionMs > maxRetentionMs) {
-      throw new VeniceException("Invalid deprecated topic retention for store deletion: " + retentionMs);
-    }
+    long retentionMs = getMultiClusterConfigs().getDeprecatedRealTimeTopicRetentionMs();
     VeniceRetriableException failure =
         new VeniceRetriableException("Failed to mark all RT topics for deletion for store: " + storeName);
     for (TopicManager topicManager: topicManagers) {
@@ -1495,9 +1495,11 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         }
         checkControllerLeadershipFor(clusterName);
         try {
-          if (!topicManager.isTopicTruncated(topic, maxRetentionMs)) {
+          LongPredicate isTruncatedRetention =
+              retention -> isTopicTruncatedBasedOnRetention(topic.getName(), retention);
+          if (!topicManager.isTopicTruncated(topic, isTruncatedRetention)) {
             topicManager.updateTopicRetention(topic, retentionMs);
-            if (!topicManager.isTopicTruncated(topic, maxRetentionMs)) {
+            if (!topicManager.isTopicTruncated(topic, isTruncatedRetention)) {
               throw new VeniceRetriableException(
                   "Retention update not confirmed for RT topic: " + topic.getName() + " in "
                       + topicManager.getPubSubClusterAddress());
@@ -2117,6 +2119,9 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             // Before migration ends, dest stores all leaders and followers consume version topics in local fabric.
             version.getPushStreamSourceAddress(),
             version.getHybridStoreConfig() == null ? -1 : version.getHybridStoreConfig().getRewindTimeInSeconds(),
+            version.getHybridStoreConfig() == null
+                ? -1
+                : version.getHybridStoreConfig().getRewindEpochTimeInSecondsOverride(),
             version.getRmdVersionId());
         if (versionResponse.isError()) {
           throw new VeniceException(
@@ -2576,6 +2581,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       PushType pushType,
       String remoteKafkaBootstrapServers,
       long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride,
       int replicationMetadataVersionId,
       boolean versionSwapDeferred,
       int repushSourceVersion,
@@ -2589,6 +2595,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         pushType,
         remoteKafkaBootstrapServers,
         rewindTimeInSecondsOverride,
+        rewindEpochTimeInSecondsOverride,
         replicationMetadataVersionId,
         versionSwapDeferred,
         null,
@@ -2611,6 +2618,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       PushType pushType,
       String remoteKafkaBootstrapServers,
       long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride,
       int replicationMetadataVersionId,
       boolean versionSwapDeferred,
       String targetedRegions,
@@ -2663,6 +2671,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         remoteKafkaBootstrapServers,
         Optional.empty(),
         rewindTimeInSecondsOverride,
+        rewindEpochTimeInSecondsOverride,
         replicationMetadataVersionId,
         Optional.empty(),
         versionSwapDeferred,
@@ -2685,6 +2694,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       PushType pushType,
       String remoteKafkaBootstrapServers,
       long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride,
       int replicationMetadataVersionId) {
     checkControllerLeadershipFor(clusterName);
     try {
@@ -2707,6 +2717,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
               pushType,
               remoteKafkaBootstrapServers,
               rewindTimeInSecondsOverride,
+              rewindEpochTimeInSecondsOverride,
               replicationMetadataVersionId);
           if (response.isError()) {
             // Throw exceptions here to utilize admin channel's retry property to overcome transient errors.
@@ -2729,6 +2740,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             pushType,
             remoteKafkaBootstrapServers,
             rewindTimeInSecondsOverride,
+            rewindEpochTimeInSecondsOverride,
             replicationMetadataVersionId);
         if (response.isError()) {
           throw new VeniceException(
@@ -2764,6 +2776,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       String remoteKafkaBootstrapServers,
       Optional<String> sourceGridFabric,
       long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride,
       int replicationMetadataVersionId,
       Optional<String> emergencySourceRegion,
       boolean versionSwapDeferred,
@@ -2788,6 +2801,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         remoteKafkaBootstrapServers,
         sourceGridFabric,
         rewindTimeInSecondsOverride,
+        rewindEpochTimeInSecondsOverride,
         replicationMetadataVersionId,
         emergencySourceRegion,
         versionSwapDeferred,
@@ -2811,6 +2825,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       PushType pushType,
       String remoteKafkaBootstrapServers,
       long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride,
       int replicationMetadataVersionId,
       int largestUsedRTVersionNumber) {
     checkControllerLeadershipFor(clusterName);
@@ -2857,7 +2872,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         /**
          * Version-level rewind time override.
          */
-        handleRewindTimeOverride(store, version, rewindTimeInSecondsOverride);
+        handleRewindTimeOverride(store, version, rewindTimeInSecondsOverride, rewindEpochTimeInSecondsOverride);
 
         version.setRmdVersionId(replicationMetadataVersionId);
 
@@ -2868,10 +2883,29 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     return version;
   }
 
-  private void handleRewindTimeOverride(Store store, Version version, long rewindTimeInSecondsOverride) {
-    if (store.isHybrid() && rewindTimeInSecondsOverride >= 0
-        && rewindTimeInSecondsOverride != version.getHybridStoreConfig().getRewindTimeInSeconds()) {
-      HybridStoreConfig hybridStoreConfig = version.getHybridStoreConfig();
+  private void handleRewindTimeOverride(
+      Store store,
+      Version version,
+      long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride) {
+    if (!store.isHybrid()) {
+      return;
+    }
+    HybridStoreConfig hybridStoreConfig = version.getHybridStoreConfig();
+    boolean updated = false;
+    // Store epoch if provided — new controllers/servers use this directly
+    if (rewindEpochTimeInSecondsOverride >= 0) {
+      LOGGER.info(
+          "Setting rewind epoch time override: {} for store: {} and version: {}",
+          rewindEpochTimeInSecondsOverride,
+          store.getName(),
+          version.getNumber());
+      hybridStoreConfig.setRewindEpochTimeInSecondsOverride(rewindEpochTimeInSecondsOverride);
+      updated = true;
+    }
+    // Also store relative override if provided — old child controllers read this
+    // from the AddVersion admin message as a backward-compatible fallback
+    if (rewindTimeInSecondsOverride >= 0 && rewindTimeInSecondsOverride != hybridStoreConfig.getRewindTimeInSeconds()) {
       LOGGER.info(
           "Overriding rewind time in seconds: {} for store: {} and version: {} the original rewind time config: {}",
           rewindTimeInSecondsOverride,
@@ -2879,6 +2913,9 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
           version.getNumber(),
           hybridStoreConfig.getRewindTimeInSeconds());
       hybridStoreConfig.setRewindTimeInSeconds(rewindTimeInSecondsOverride);
+      updated = true;
+    }
+    if (updated) {
       version.setHybridStoreConfig(hybridStoreConfig);
     }
   }
@@ -3186,6 +3223,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       String remoteKafkaBootstrapServers,
       Optional<String> sourceGridFabric,
       long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride,
       int replicationMetadataVersionId,
       Optional<String> emergencySourceRegion,
       boolean versionSwapDeferred,
@@ -3207,6 +3245,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         remoteKafkaBootstrapServers,
         sourceGridFabric,
         rewindTimeInSecondsOverride,
+        rewindEpochTimeInSecondsOverride,
         replicationMetadataVersionId,
         emergencySourceRegion,
         versionSwapDeferred,
@@ -3303,6 +3342,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       String remoteKafkaBootstrapServers,
       Optional<String> sourceGridFabric,
       long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride,
       int replicationMetadataVersionId,
       Optional<String> emergencySourceRegion,
       boolean versionSwapDeferred,
@@ -3328,6 +3368,8 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     boolean isRepush = Version.isPushIdRePush(pushJobId);
     VeniceControllerClusterConfig clusterConfig = resources.getConfig();
     BackupStrategy backupStrategy;
+    // Set once the parent controller attempts to create batch topics directly in the NR source fabric.
+    String parentSourceFabricPubSubAddress = null;
 
     try {
       try (AutoCloseableLock ignore = resources.getClusterLockManager().createClusterReadLock()) {
@@ -3492,7 +3534,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             /**
              * Version-level rewind time override.
              */
-            handleRewindTimeOverride(store, version, rewindTimeInSecondsOverride);
+            handleRewindTimeOverride(store, version, rewindTimeInSecondsOverride, rewindEpochTimeInSecondsOverride);
             store.setPersistenceType(PersistenceType.ROCKS_DB);
 
             version.setRmdVersionId(replicationMetadataVersionId);
@@ -3536,6 +3578,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
                         + " and version: " + version.getNumber() + " in cluster: " + clusterName);
               }
               long createBatchTopicInParentTimestamp = System.currentTimeMillis();
+              parentSourceFabricPubSubAddress = sourceKafkaBootstrapServers;
               createBatchTopics(
                   version,
                   pushType,
@@ -3695,6 +3738,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       String errorMessage =
           "Failed to add version: " + failedVersionNumber + " to store: " + storeName + " in cluster: " + clusterName;
       LOGGER.error(errorMessage, e);
+      boolean cleanupFailed = false;
       try {
         if (version != null) {
           failedVersionNumber = version.getNumber();
@@ -3705,17 +3749,94 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
               .recordVersionCreationFailureLatency(LatencyUtils.getElapsedTimeFromMsToMs(createVersionStartTime));
         }
       } catch (Throwable e1) {
+        cleanupFailed = true;
         String handlingErrorMsg = "Exception occurred while handling version " + versionNumber
             + " creation failure for store " + storeName + " in cluster " + clusterName;
         LOGGER.error(handlingErrorMsg, e1);
         errorMessage += "\n" + handlingErrorMsg + ". Error message: " + e1.getMessage();
       }
-      throw new VeniceException(errorMessage + ". Detailed stack trace: " + ExceptionUtils.stackTraceToString(e), e);
+      if (version != null && parentSourceFabricPubSubAddress != null) {
+        /**
+         * The parent created the batch topics in the NR source fabric with infinite retention, but the AddVersion
+         * admin message was never sent, so no child controller knows about this version and none will truncate them.
+         * {@link #deleteOneStoreVersion} skips truncation in the parent, and the TopicCleanupService only deletes
+         * already-truncated topics, so truncate them here or they leak forever.
+         */
+        try {
+          truncateSourceFabricBatchTopicsAfterVersionCreationFailure(
+              getTopicManager(parentSourceFabricPubSubAddress),
+              version,
+              pushType,
+              deprecatedJobTopicRetentionMs);
+        } catch (Throwable e2) {
+          LOGGER.error(
+              "Failed to truncate batch topics in source fabric {} for failed version {} of store {} in cluster {}",
+              parentSourceFabricPubSubAddress,
+              version.getNumber(),
+              storeName,
+              clusterName,
+              e2);
+        }
+      }
+      throw versionCreationFailure(errorMessage, e, cleanupFailed);
     } finally {
       // If topic creation succeeds and version info is persisted to Zk, we should remove the creation time for a topic
       // If topic creation fails or if version persistence fails, we should remove the creation time for a topic
       if (version != null) {
         topicToCreationTime.remove(version.kafkaTopicName());
+      }
+    }
+  }
+
+  /**
+   * Wraps a version creation failure and keeps the {@link ErrorType} of the cause, so a client error such as a disabled
+   * store is returned with its own HTTP status instead of 500. If cleaning up the failed version also failed, the
+   * failure is reported as {@link ErrorType#GENERAL_ERROR}, because the cleanup error is a server-side error.
+   */
+  static VeniceException versionCreationFailure(String errorMessage, Throwable cause, boolean cleanupFailed) {
+    ErrorType errorType = !cleanupFailed && cause instanceof VeniceException
+        ? ((VeniceException) cause).getErrorType()
+        : ErrorType.GENERAL_ERROR;
+    return new VeniceException(
+        errorMessage + ". Detailed stack trace: " + ExceptionUtils.stackTraceToString(cause),
+        cause,
+        errorType);
+  }
+
+  /**
+   * Truncates the batch topics (version topic and, for stream reprocessing, the stream reprocessing topic) that the
+   * parent controller created in the NR source fabric for a version whose creation failed. Missing topics are skipped,
+   * since the creation may have failed before the topic was created.
+   */
+  void truncateSourceFabricBatchTopicsAfterVersionCreationFailure(
+      TopicManager sourceTopicManager,
+      Version version,
+      PushType pushType,
+      long retentionMs) {
+    List<String> topicNames = new ArrayList<>(2);
+    topicNames.add(Version.composeKafkaTopic(version.getStoreName(), version.getNumber()));
+    if (pushType.isStreamReprocessing()) {
+      topicNames.add(Version.composeStreamReprocessingTopic(version.getStoreName(), version.getNumber()));
+    }
+    for (String topicName: topicNames) {
+      try {
+        if (sourceTopicManager.updateTopicRetention(getPubSubTopicRepository().getTopic(topicName), retentionMs)) {
+          LOGGER.info(
+              "Truncated topic {} in {} after version creation failure",
+              topicName,
+              sourceTopicManager.getPubSubClusterAddress());
+        }
+      } catch (PubSubTopicDoesNotExistException e) {
+        LOGGER.info(
+            "Topic {} does not exist in {}, skipping truncation after version creation failure",
+            topicName,
+            sourceTopicManager.getPubSubClusterAddress());
+      } catch (Exception e) {
+        LOGGER.error(
+            "Failed to truncate topic {} in {} after version creation failure",
+            topicName,
+            sourceTopicManager.getPubSubClusterAddress(),
+            e);
       }
     }
   }
@@ -3996,6 +4117,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       Optional<String> sourceGridFabric,
       Optional<X509Certificate> requesterCert,
       long rewindTimeInSecondsOverride,
+      long rewindEpochTimeInSecondsOverride,
       Optional<String> emergencySourceRegion,
       boolean versionSwapDeferred,
       String targetedRegions,
@@ -4030,6 +4152,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             null,
             sourceGridFabric,
             rewindTimeInSecondsOverride,
+            rewindEpochTimeInSecondsOverride,
             replicationMetadataVersionId,
             emergencySourceRegion,
             versionSwapDeferred,
@@ -4820,11 +4943,16 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   /**
    * Check if a kafka topic is absent or truncated.
    * @see ConfigKeys#DEPRECATED_TOPIC_MAX_RETENTION_MS
+   * @see ConfigKeys#DEPRECATED_REAL_TIME_TOPIC_RETENTION_MS
    */
   @Override
   public boolean isTopicTruncated(String kafkaTopicName) {
-    return getTopicManager()
-        .isTopicTruncated(pubSubTopicRepository.getTopic(kafkaTopicName), deprecatedJobTopicMaxRetentionMs);
+    PubSubTopic topic = pubSubTopicRepository.getTopic(kafkaTopicName);
+    if (topic.isRealTime()) {
+      return getTopicManager()
+          .isTopicTruncated(topic, retention -> isTopicTruncatedBasedOnRetention(kafkaTopicName, retention));
+    }
+    return getTopicManager().isTopicTruncated(topic, deprecatedJobTopicMaxRetentionMs);
   }
 
   /**
@@ -4839,7 +4967,8 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   }
 
   /**
-   * Topic should also be considered to get cleaned up if:
+   * RT topics recognize the exact reserved RT retention marker as well as the legacy threshold.
+   * Other topics should also be considered to get cleaned up if:
    * retention is less than the configured {@linkplain ConfigKeys#DEPRECATED_TOPIC_MAX_RETENTION_MS} value.
    * or
    * 1. Topic retention equals fatalDataValidationFailureRetentionMs.
@@ -4848,6 +4977,12 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    */
   @Override
   public boolean isTopicTruncatedBasedOnRetention(String kafkaTopicName, long retentionTime) {
+    if (pubSubTopicRepository.getTopic(kafkaTopicName).isRealTime()) {
+      // Match the reserved RT marker exactly, not a wider threshold that could include active RT topics.
+      // Reject unlimited/unknown retentions before applying the legacy threshold.
+      return retentionTime >= 0 && retentionTime != ETERNAL_TOPIC_RETENTION_POLICY_MS
+          && (retentionTime == deprecatedRealTimeTopicRetentionMs || isTopicTruncatedBasedOnRetention(retentionTime));
+    }
     if (isTopicTruncatedBasedOnRetention(retentionTime)) {
       return true;
     }
@@ -4902,7 +5037,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     if (multiClusterConfigs.isParent()) {
       return truncateKafkaTopicInParentFabrics(kafkaTopicName);
     } else {
-      return truncateKafkaTopic(getTopicManager(), kafkaTopicName, this.deprecatedJobTopicRetentionMs);
+      return truncateKafkaTopic(getTopicManager(), kafkaTopicName, getDeprecatedTopicRetentionMs(kafkaTopicName));
     }
   }
 
@@ -4939,7 +5074,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       allTopicsAreDeleted &= truncateKafkaTopic(
           getTopicManager(kafkaBootstrapServerAddress),
           kafkaTopicName,
-          this.deprecatedJobTopicRetentionMs);
+          getDeprecatedTopicRetentionMs(kafkaTopicName));
     }
     return allTopicsAreDeleted;
   }
@@ -4976,7 +5111,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     if (topicConfigs.containsKey(kafkaTopicName)) {
       if (topicManager.updateTopicRetention(
           pubSubTopicRepository.getTopic(kafkaTopicName),
-          deprecatedJobTopicRetentionMs,
+          getDeprecatedTopicRetentionMs(kafkaTopicName),
           topicConfigs.get(kafkaTopicName))) {
         return true;
       }
@@ -4985,6 +5120,12 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     }
     // return false to indicate the retention config has already been updated.
     return false;
+  }
+
+  private long getDeprecatedTopicRetentionMs(String kafkaTopicName) {
+    return pubSubTopicRepository.getTopic(kafkaTopicName).isRealTime()
+        ? deprecatedRealTimeTopicRetentionMs
+        : deprecatedJobTopicRetentionMs;
   }
 
   /**
@@ -6314,7 +6455,12 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    * {@link VeniceParentHelixAdmin#updateStore(String, String, UpdateStoreQueryParams)}
    * TODO: Remove the method and its usage after the deployment of parent controller updateStore change.
    */
-  public void enableHybridModeOrUpdateSettings(String clusterName, String storeName) {
+  public void enableHybridModeOrUpdateSettings(
+      String clusterName,
+      String storeName,
+      Optional<Boolean> writeQuotaEnabled,
+      Optional<Long> throughputQuotaInBytes,
+      Optional<Long> throughputQuotaInRecords) {
     storeMetadataUpdate(clusterName, storeName, (store, resources) -> {
       HybridStoreConfig hybridStoreConfig = store.getHybridStoreConfig();
       if (hybridStoreConfig == null) {
@@ -6324,6 +6470,9 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
                 DEFAULT_HYBRID_OFFSET_LAG_THRESHOLD,
                 DEFAULT_HYBRID_TIME_LAG_THRESHOLD,
                 null));
+        throughputQuotaInBytes.ifPresent(store::setThroughputQuotaInBytes);
+        throughputQuotaInRecords.ifPresent(store::setThroughputQuotaInRecords);
+        writeQuotaEnabled.ifPresent(store::setWriteQuotaEnabled);
       }
       return store;
     });
@@ -6956,9 +7105,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     int liveStorageNodeCount = 0;
     for (InstanceConfig instanceConfig: instanceConfigs) {
       String instanceName = instanceConfig.getInstanceName();
-      if (routingDataRepository.isLiveInstance(instanceName) && instanceConfig.getInstanceEnabled()
-          && !clusterConfig.getDisabledInstances().containsKey(instanceName)
-          && !clusterConfig.getDisabledInstancesWithInfo().containsKey(instanceName)) {
+      if (routingDataRepository.isLiveInstance(instanceName) && instanceConfig.getInstanceEnabled()) {
         liveStorageNodeCount++;
       }
     }

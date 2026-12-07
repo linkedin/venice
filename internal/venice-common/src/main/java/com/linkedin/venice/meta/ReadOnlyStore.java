@@ -158,6 +158,16 @@ public class ReadOnlyStore implements Store {
     }
 
     @Override
+    public long getRewindEpochTimeInSecondsOverride() {
+      return this.delegate.getRewindEpochTimeInSecondsOverride();
+    }
+
+    @Override
+    public void setRewindEpochTimeInSecondsOverride(long rewindEpochTimeInSecondsOverride) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
     public HybridStoreConfig clone() {
       return this.delegate.clone();
     }
@@ -242,6 +252,36 @@ public class ReadOnlyStore implements Store {
 
     @Override
     public void setEtlActiveFabrics(List<String> etlActiveFabrics) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public String getInitialSlaTier() {
+      return this.delegate.getInitialSlaTier();
+    }
+
+    @Override
+    public void setInitialSlaTier(String initialSlaTier) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public List<String> getInitialGrantAclUsers() {
+      return this.delegate.getInitialGrantAclUsers();
+    }
+
+    @Override
+    public void setInitialGrantAclUsers(List<String> initialGrantAclUsers) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public String getInitialWorkloadType() {
+      return this.delegate.getInitialWorkloadType();
+    }
+
+    @Override
+    public void setInitialWorkloadType(String initialWorkloadType) {
       throw new UnsupportedOperationException();
     }
 
@@ -2014,8 +2054,16 @@ public class ReadOnlyStore implements Store {
     storeETLConfig.setRegularVersionETLEnabled(etlStoreConfig.isRegularVersionETLEnabled());
     storeETLConfig.setFutureVersionETLEnabled(etlStoreConfig.isFutureVersionETLEnabled());
     storeETLConfig.setEtlStrategy(etlStoreConfig.getETLStrategy().getValue());
+    storeETLConfig.setEtlActiveFabrics(toCharSequenceList(etlStoreConfig.getEtlActiveFabrics()));
+    storeETLConfig.setInitialSlaTier(etlStoreConfig.getInitialSlaTier());
+    storeETLConfig.setInitialGrantAclUsers(toCharSequenceList(etlStoreConfig.getInitialGrantAclUsers()));
+    storeETLConfig.setInitialWorkloadType(etlStoreConfig.getInitialWorkloadType());
 
     return storeETLConfig;
+  }
+
+  private static List<CharSequence> toCharSequenceList(List<String> values) {
+    return values == null ? null : new ArrayList<>(values);
   }
 
   private static StorePartitionerConfig convertPartitionerConfig(PartitionerConfig partitionerConfig) {
@@ -2045,6 +2093,7 @@ public class ReadOnlyStore implements Store {
     StoreHybridConfig storeHybridConfig = new StoreHybridConfig();
 
     storeHybridConfig.setRewindTimeInSeconds(hybridStoreConfig.getRewindTimeInSeconds());
+    storeHybridConfig.setRewindEpochTimeInSecondsOverride(hybridStoreConfig.getRewindEpochTimeInSecondsOverride());
     storeHybridConfig.setOffsetLagThresholdToGoOnline(hybridStoreConfig.getOffsetLagThresholdToGoOnline());
     storeHybridConfig.setProducerTimestampLagThresholdToGoOnlineInSeconds(
         hybridStoreConfig.getProducerTimestampLagThresholdToGoOnlineInSeconds());

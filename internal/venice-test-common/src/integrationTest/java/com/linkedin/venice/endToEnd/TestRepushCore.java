@@ -429,7 +429,8 @@ public class TestRepushCore extends AbstractTestRepush {
             .setPartitionCount(2)
             .setNativeReplicationEnabled(true)
             .setActiveActiveReplicationEnabled(true)
-            .setNativeReplicationSourceFabric(dcNames[0])).close();
+            .setNativeReplicationSourceFabric(dcNames[0]))
+        .close();
 
     /*
      * Step 3: Batch push v1 and verify data is present in both DCs.
@@ -559,7 +560,8 @@ public class TestRepushCore extends AbstractTestRepush {
             .setNativeReplicationEnabled(true)
             .setNativeReplicationSourceFabric(dcNames[0])
             .setHybridRewindSeconds(86400L)
-            .setHybridOffsetLagThreshold(10L)).close();
+            .setHybridOffsetLagThreshold(10L))
+        .close();
 
     /*
      * Step 3: Batch push v1 and verify data is present in both DCs.
@@ -697,5 +699,81 @@ public class TestRepushCore extends AbstractTestRepush {
     verifyBatchData(storeName, 50, 0);
     verifyBatchData(storeName, 50, 1);
     LOGGER.info("[{}] testHybridStoreRepushWithCrossFabricInput passed", engine);
+  }
+
+  /**
+   * A batch push carries no RMD, so for an RMD-chunking-enabled store VeniceWriter writes each large value's
+   * manifest with an empty RMD payload. Repushing that version must treat the empty RMD as "no RMD" rather than
+   * trying to decode it as an RMD manifest.
+   */
+  @Test(timeOut = TEST_TIMEOUT_MS, dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testRepushBatchWrittenLargeValuesWithRmdChunking(boolean useSpark) throws Exception {
+    String engine = useSpark ? "Spark" : "MR";
+    String storeName = Utils.getUniqueString("repush-batch-large-rmd-chunking-" + engine.toLowerCase());
+    int recordCount = 3;
+    int valueSize = 2 * 1024 * 1024;
+
+    File inputDir = getTempDataDirectory();
+    Schema recordSchema = TestWriteUtils.writeSimpleAvroFileWithStringToStringSchema(inputDir, recordCount, valueSize);
+    String inputDirPath = "file:" + inputDir.getAbsolutePath();
+    String keySchemaStr = recordSchema.getField(DEFAULT_KEY_FIELD_PROP).schema().toString();
+    String valueSchemaStr = recordSchema.getField(DEFAULT_VALUE_FIELD_PROP).schema().toString();
+
+    Properties batchProps =
+        IntegrationTestPushUtils.defaultVPJProps(multiRegionMultiClusterWrapper, inputDirPath, storeName);
+    batchProps.put(SEND_CONTROL_MESSAGES_DIRECTLY, true);
+    createStoreForJob(
+        CLUSTER_NAME,
+        keySchemaStr,
+        valueSchemaStr,
+        batchProps,
+        new UpdateStoreQueryParams().setStorageQuotaInByte(Store.UNLIMITED_STORAGE_QUOTA)
+            .setPartitionCount(1)
+            .setCompressionStrategy(CompressionStrategy.NO_OP)
+            .setNativeReplicationEnabled(true)
+            .setNativeReplicationSourceFabric(dcNames[0])
+            .setActiveActiveReplicationEnabled(true)
+            .setChunkingEnabled(true)
+            .setRmdChunkingEnabled(true)
+            .setHybridRewindSeconds(86400L)
+            .setHybridOffsetLagThreshold(10L))
+        .close();
+
+    try (VenicePushJob batchPush = new VenicePushJob("batch-push-large-values-" + engine, batchProps)) {
+      batchPush.run();
+    }
+    waitForVersion(storeName, 1);
+
+    Properties repushProps =
+        IntegrationTestPushUtils.defaultVPJProps(multiRegionMultiClusterWrapper, inputDirPath, storeName);
+    repushProps.put(SEND_CONTROL_MESSAGES_DIRECTLY, true);
+    repushProps.put(SOURCE_KAFKA, "true");
+    repushProps.put(KAFKA_INPUT_FABRIC, dcNames[0]);
+    repushProps.put(KAFKA_INPUT_MAX_RECORDS_PER_MAPPER, "5000");
+    repushProps.put(REWIND_TIME_IN_SECONDS_OVERRIDE, 0);
+    if (useSpark) {
+      repushProps.setProperty(DATA_WRITER_COMPUTE_JOB_CLASS, DataWriterSparkJob.class.getCanonicalName());
+    }
+    try (VenicePushJob repushJob = new VenicePushJob(engine + "-repush-large-values", repushProps)) {
+      repushJob.run();
+    }
+    waitForVersion(storeName, 2);
+
+    for (int dcIndex = 0; dcIndex < childDatacenters.size(); dcIndex++) {
+      VeniceClusterWrapper cluster = childDatacenters.get(dcIndex).getClusters().get(CLUSTER_NAME);
+      try (AvroGenericStoreClient<String, Object> reader = ClientFactory.getAndStartGenericAvroClient(
+          ClientConfig.defaultGenericClientConfig(storeName).setVeniceURL(cluster.getRandomRouterURL()))) {
+        int dc = dcIndex;
+        TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, () -> {
+          for (int i = 1; i <= recordCount; i++) {
+            Object value = reader.get(Integer.toString(i)).get();
+            assertNotNull(value, "Key " + i + " is missing in dc-" + dc + " after repush");
+            String valueStr = value.toString();
+            assertEquals(valueStr.length(), valueSize, "Key " + i + " value size in dc-" + dc);
+            assertEquals(valueStr.charAt(0), String.valueOf(i).charAt(0), "Key " + i + " value content in dc-" + dc);
+          }
+        });
+      }
+    }
   }
 }

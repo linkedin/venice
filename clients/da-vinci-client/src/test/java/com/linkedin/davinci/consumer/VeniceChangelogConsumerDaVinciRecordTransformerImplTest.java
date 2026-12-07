@@ -42,21 +42,34 @@ import com.linkedin.davinci.consumer.stats.BasicConsumerStats;
 import com.linkedin.venice.client.exceptions.VeniceClientException;
 import com.linkedin.venice.controllerapi.D2ControllerClient;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.kafka.protocol.ControlMessage;
+import com.linkedin.venice.kafka.protocol.VersionSwap;
+import com.linkedin.venice.kafka.protocol.enums.ControlMessageType;
+import com.linkedin.venice.pubsub.PubSubTopicImpl;
+import com.linkedin.venice.pubsub.PubSubTopicPartitionImpl;
+import com.linkedin.venice.pubsub.adapter.kafka.common.ApacheKafkaOffsetPosition;
+import com.linkedin.venice.pubsub.api.PubSubConsumerAdapter;
 import com.linkedin.venice.pubsub.api.PubSubMessage;
+import com.linkedin.venice.pubsub.api.PubSubPosition;
 import com.linkedin.venice.pubsub.api.PubSubSymbolicPosition;
+import com.linkedin.venice.pubsub.api.PubSubTopic;
+import com.linkedin.venice.pubsub.api.PubSubTopicPartition;
 import com.linkedin.venice.schema.SchemaReader;
 import com.linkedin.venice.stats.dimensions.VeniceResponseStatusCategory;
 import com.linkedin.venice.utils.RedundantExceptionFilter;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.lazy.Lazy;
+import com.linkedin.venice.views.MaterializedView;
 import java.lang.reflect.Field;
 import java.security.AccessController;
 import java.security.PrivilegedAction;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
@@ -65,6 +78,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
@@ -203,6 +217,203 @@ public class VeniceChangelogConsumerDaVinciRecordTransformerImplTest {
 
     verify(mockDaVinciClient).start();
     assertEquals(veniceChangelogConsumer.getSubscribedPartitions(), partitionSet);
+  }
+
+  @Test
+  public void testMonitoringRequiresProcessedNewTopicForActuallyServedVersion() {
+    veniceChangelogConsumer.getSubscribedPartitions().addAll(partitionSet);
+    onStartVersionIngestionHelper(true, true);
+    onStartVersionIngestionHelper(false, false);
+    PubSubTopicPartition oldPartition = monitoringPartition(1, 0);
+    PubSubTopicPartition newPartition = monitoringPartition(2, 0);
+    VersionSwap swap = monitoringSwap(1, 2);
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(oldPartition));
+    assertTrue(
+        veniceChangelogConsumer
+            .isMonitoringTopic(new PubSubTopicPartitionImpl(new PubSubTopicImpl("test_store_rt"), 0)));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+
+    // Prefetch, metadata promotion and EOP are not activation.
+    futureRecordTransformer.onStartVersionIngestion(0, true);
+    futureRecordTransformer.processPut(keys.get(0), lazyValue, 0, recordMetadata);
+    ControlMessage eop = new ControlMessage();
+    eop.setControlMessageType(ControlMessageType.END_OF_PUSH.getValue());
+    futureRecordTransformer.onControlMessage(0, offset(5), eop, 1);
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+
+    recordTransformer.onVersionSwap(oldPartition, swap, offset(11));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(oldPartition));
+
+    futureRecordTransformer
+        .onVersionSwap(new PubSubTopicPartitionImpl(new PubSubTopicImpl("test_store_rt"), 0), swap, offset(10));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+    futureRecordTransformer.onVersionSwap(monitoringPartition(3, 0), swap, offset(12));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+    futureRecordTransformer.onVersionSwap(newPartition, monitoringSwap(2, 1), offset(12));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+
+    // Processing another partition's actual new VT activates only that partition.
+    futureRecordTransformer.onVersionSwap(monitoringPartition(2, 1), swap, offset(12));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(2, 1)));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+    futureRecordTransformer.onVersionSwap(newPartition, swap, offset(13));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(oldPartition));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(1, 2)));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(2, 2)));
+
+    // A message selecting another target cannot enable reporting for that target topic.
+    futureRecordTransformer.onVersionSwap(newPartition, monitoringSwap(2, 3), offset(14));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(3, 0)));
+  }
+
+  @Test
+  public void testMonitoringActivatesWithoutOldTopicWitnessAndSupportsRollback() {
+    veniceChangelogConsumer.getSubscribedPartitions().addAll(partitionSet);
+    onStartVersionIngestionHelper(true, true);
+    onStartVersionIngestionHelper(false, false);
+    PubSubTopicPartition oldPartition = monitoringPartition(1, 0);
+    PubSubTopicPartition newPartition = monitoringPartition(2, 0);
+    VersionSwap replayedSwap = monitoringSwap(1, 2);
+    replayedSwap.setGenerationId(-1L);
+    futureRecordTransformer.onVersionSwap(newPartition, replayedSwap, offset(15));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(oldPartition));
+
+    recordTransformer.onVersionSwap(oldPartition, monitoringSwap(2, 1), offset(21));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(oldPartition));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newPartition));
+  }
+
+  @Test
+  public void testMonitoringResetUsesExistingInitialSelection() {
+    veniceChangelogConsumer.getSubscribedPartitions().addAll(partitionSet);
+    onStartVersionIngestionHelper(true, true);
+    onStartVersionIngestionHelper(false, false);
+    VersionSwap swap = monitoringSwap(1, 2);
+    futureRecordTransformer.onVersionSwap(monitoringPartition(2, 0), swap, offset(10));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(2, 0)));
+
+    veniceChangelogConsumer.clearPartitionState(Collections.singleton(0));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(2, 0)));
+    veniceChangelogConsumer.getSubscribedPartitions().add(0);
+    futureRecordTransformer.onStartVersionIngestion(0, false);
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(2, 0)));
+    futureRecordTransformer.onStartVersionIngestion(0, true);
+    recordTransformer.onStartVersionIngestion(0, true); // Existing selection cannot be overwritten by another start.
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(2, 0)));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(1, 0)));
+    assertTrue(veniceChangelogConsumer.isMonitoringTopic(monitoringPartition(1, 1)));
+  }
+
+  private static PubSubTopicPartition monitoringPartition(int version, int partition) {
+    return new PubSubTopicPartitionImpl(new PubSubTopicImpl("test_store_v" + version), partition);
+  }
+
+  @Test
+  public void testMonitoringExcludesViewTopicsBeforeAndAfterSwap() {
+    changelogClientConfig.setViewName("test_view");
+    veniceChangelogConsumerClientFactory.viewClassGetter =
+        (store, view, controller, retries) -> MaterializedView.class.getCanonicalName();
+    VeniceChangelogConsumerDaVinciRecordTransformerImpl<Integer, Integer> viewConsumer =
+        new VeniceChangelogConsumerDaVinciRecordTransformerImpl<>(
+            changelogClientConfig,
+            veniceChangelogConsumerClientFactory);
+    viewConsumer.getSubscribedPartitions().add(0);
+    VeniceChangelogConsumerDaVinciRecordTransformerImpl<Integer, Integer>.DaVinciRecordTransformerChangelogConsumer current =
+        viewConsumer.new DaVinciRecordTransformerChangelogConsumer(TEST_STORE_NAME, 1, keySchema, valueSchema,
+            valueSchema, mockDaVinciRecordTransformerConfig);
+    VeniceChangelogConsumerDaVinciRecordTransformerImpl<Integer, Integer>.DaVinciRecordTransformerChangelogConsumer future =
+        viewConsumer.new DaVinciRecordTransformerChangelogConsumer(TEST_STORE_NAME, 2, keySchema, valueSchema,
+            valueSchema, mockDaVinciRecordTransformerConfig);
+    PubSubTopicPartition oldTopic = new PubSubTopicPartitionImpl(
+        new PubSubTopicImpl(MaterializedView.composeTopicName(TEST_STORE_NAME, 1, "test_view")),
+        0);
+    PubSubTopicPartition newTopic = new PubSubTopicPartitionImpl(
+        new PubSubTopicImpl(MaterializedView.composeTopicName(TEST_STORE_NAME, 2, "test_view")),
+        0);
+    current.onStartVersionIngestion(0, true);
+    future.onStartVersionIngestion(0, false);
+    assertFalse(viewConsumer.isMonitoringTopic(oldTopic));
+    assertFalse(viewConsumer.isMonitoringTopic(newTopic));
+    assertFalse(veniceChangelogConsumer.isMonitoringTopic(newTopic));
+    assertFalse(
+        viewConsumer.isMonitoringTopic(
+            new PubSubTopicPartitionImpl(
+                new PubSubTopicImpl(MaterializedView.composeTopicName(TEST_STORE_NAME + "_v2_other", 2, "test_view")),
+                1)));
+    assertFalse(
+        viewConsumer.isMonitoringTopic(
+            new PubSubTopicPartitionImpl(
+                new PubSubTopicImpl(MaterializedView.composeTopicName(TEST_STORE_NAME, 2, "another_view")),
+                1)));
+    VersionSwap swap = monitoringSwap(1, 2);
+    current.onVersionSwap(oldTopic, swap, offset(10));
+    future.onVersionSwap(monitoringPartition(2, 0), swap, offset(11));
+    assertFalse(viewConsumer.isMonitoringTopic(newTopic));
+    future.onVersionSwap(newTopic, swap, offset(12));
+    assertFalse(viewConsumer.isMonitoringTopic(newTopic));
+    assertFalse(viewConsumer.isMonitoringTopic(oldTopic));
+  }
+
+  private static VersionSwap monitoringSwap(int oldVersion, int newVersion) {
+    VersionSwap swap = new VersionSwap();
+    swap.setOldServingVersionTopic("test_store_v" + oldVersion);
+    swap.setNewServingVersionTopic("test_store_v" + newVersion);
+    return swap;
+  }
+
+  @Test
+  public void testVersionSwapListener() {
+    veniceChangelogConsumer.start();
+    onStartVersionIngestionHelper(true, true);
+    onStartVersionIngestionHelper(false, false);
+    List<ChangelogVersionSwapNotification> notifications = new ArrayList<>();
+    AtomicBoolean failListener = new AtomicBoolean(true);
+    veniceChangelogConsumer.setVersionSwapListener(notification -> {
+      if (failListener.getAndSet(false)) {
+        throw new IllegalStateException("listener failed");
+      }
+      notifications.add(notification);
+    });
+
+    // A failed delivery drains no records; the swap is redelivered before the new version's record.
+    futureRecordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, 0, offset(10));
+    futureRecordTransformer.processPut(keys.get(0), lazyValue, 0, recordMetadata);
+    assertThrows(VeniceException.class, () -> veniceChangelogConsumer.poll(POLL_TIMEOUT));
+    assertEquals(veniceChangelogConsumer.poll(POLL_TIMEOUT).size(), 1);
+    assertTrue(
+        notifications.contains(
+            new ChangelogVersionSwapNotification(
+                "test_store_v2",
+                Collections.singleton(0),
+                Collections.singletonMap(0, new VeniceChangeCoordinate("test_store_v2", offset(10), 0)))));
+
+    // A repeated swap to the served version is not reported again.
+    int notificationCount = notifications.size();
+    futureRecordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, 0, offset(20));
+    veniceChangelogConsumer.poll(POLL_TIMEOUT);
+    assertEquals(notifications.size(), notificationCount);
+  }
+
+  @Test
+  public void testVersionSwapListenerReportsSeekPosition() {
+    when(mockDaVinciClient.seekToCheckpoint(any())).thenReturn(daVinciClientSubscribeFuture);
+    VeniceChangeCoordinate checkpoint = new VeniceChangeCoordinate("test_store_v1", offset(5), 0);
+    veniceChangelogConsumer.seekToCheckpoint(Collections.singleton(checkpoint));
+    recordTransformer.onStartVersionIngestion(0, true);
+    List<ChangelogVersionSwapNotification> notifications = new ArrayList<>();
+    veniceChangelogConsumer.setVersionSwapListener(notifications::add);
+    veniceChangelogConsumer.poll(POLL_TIMEOUT);
+    assertEquals(
+        notifications,
+        Collections.singletonList(
+            new ChangelogVersionSwapNotification(
+                "test_store_v1",
+                Collections.singleton(0),
+                Collections.singletonMap(0, checkpoint))));
   }
 
   @Test
@@ -494,7 +705,7 @@ public class VeniceChangelogConsumerDaVinciRecordTransformerImplTest {
 
     // Verify only the future version is allowed to perform the version swap
     for (int partitionId = 0; partitionId < PARTITION_COUNT; partitionId++) {
-      recordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, partitionId);
+      recordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, partitionId, null);
       recordTransformer.processPut(keys.get(partitionId), lazyCurrentVersionValueValue, partitionId, recordMetadata);
       futureRecordTransformer
           .processPut(keys.get(partitionId), lazyFutureVersionValueValue, partitionId, recordMetadata);
@@ -503,7 +714,7 @@ public class VeniceChangelogConsumerDaVinciRecordTransformerImplTest {
 
     // Perform a version swap from the future version and verify the buffer only contains FUTURE_STORE_VERSION's values
     for (int partitionId = 0; partitionId < PARTITION_COUNT; partitionId++) {
-      futureRecordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, partitionId);
+      futureRecordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, partitionId, null);
       recordTransformer.processPut(keys.get(partitionId), lazyCurrentVersionValueValue, partitionId, recordMetadata);
       futureRecordTransformer
           .processPut(keys.get(partitionId), lazyFutureVersionValueValue, partitionId, recordMetadata);
@@ -526,7 +737,7 @@ public class VeniceChangelogConsumerDaVinciRecordTransformerImplTest {
 
     assertThrows(
         Exception.class,
-        () -> futureRecordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, 0));
+        () -> futureRecordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, 0, null));
     verify(changeCaptureStats).emitVersionSwapCountMetrics(FAIL);
   }
 
@@ -561,6 +772,66 @@ public class VeniceChangelogConsumerDaVinciRecordTransformerImplTest {
         veniceChangelogConsumer.poll(POLL_TIMEOUT).size(),
         0,
         "Record arriving after partition-state teardown should be skipped, not buffered");
+  }
+
+  @Test
+  public void testPollCommitsLastPolledPositions() throws Exception {
+    // The consumer built in setUp uses the default config, so it must not create a commit consumer.
+    verify(veniceChangelogConsumerClientFactory, never()).getOffsetCommitPubSubConsumer(any());
+    PubSubConsumerAdapter commitConsumer = mock(PubSubConsumerAdapter.class);
+    doReturn(commitConsumer).when(veniceChangelogConsumerClientFactory).getOffsetCommitPubSubConsumer(any());
+    VeniceChangelogConsumerDaVinciRecordTransformerImpl<Integer, Integer> consumer =
+        new VeniceChangelogConsumerDaVinciRecordTransformerImpl<>(
+            changelogClientConfig.setConsumerOffsetCommitEnabled(true).setConsumerOffsetCommitIntervalMs(0),
+            veniceChangelogConsumerClientFactory);
+    Field daVinciClientField =
+        VeniceChangelogConsumerDaVinciRecordTransformerImpl.class.getDeclaredField("daVinciClient");
+    daVinciClientField.setAccessible(true);
+    daVinciClientField.set(consumer, mockDaVinciClient);
+    VeniceChangelogConsumerDaVinciRecordTransformerImpl.DaVinciRecordTransformerChangelogConsumer transformer =
+        consumer.new DaVinciRecordTransformerChangelogConsumer(TEST_STORE_NAME, CURRENT_STORE_VERSION, keySchema,
+            valueSchema, valueSchema, mockDaVinciRecordTransformerConfig);
+    consumer.start();
+    for (int partitionId = 0; partitionId < PARTITION_COUNT; partitionId++) {
+      transformer.onStartVersionIngestion(partitionId, true);
+    }
+
+    transformer.processPut(keys.get(0), lazyValue, 0, new DaVinciRecordTransformerRecordMetadata(0, offset(5), 0));
+    transformer.processPut(keys.get(1), lazyValue, 0, new DaVinciRecordTransformerRecordMetadata(0, offset(6), 0));
+    transformer.processPut(keys.get(2), lazyValue, 2, new DaVinciRecordTransformerRecordMetadata(0, offset(3), 0));
+    // Symbolic positions (e.g. heartbeats) are not committed.
+    transformer.processPut(keys.get(2), lazyValue, 1, recordMetadata);
+    consumer.poll(POLL_TIMEOUT);
+    PubSubTopic topic = new PubSubTopicImpl("test_store_v1");
+    Map<PubSubTopicPartition, PubSubPosition> expected = new HashMap<>();
+    expected.put(new PubSubTopicPartitionImpl(topic, 0), offset(6));
+    expected.put(new PubSubTopicPartitionImpl(topic, 2), offset(3));
+    verify(commitConsumer).commitSync(eq(expected), any());
+    // The tracked positions map is passed by reference, so earlier invocations reflect later retirements.
+    clearInvocations(commitConsumer);
+
+    // Commit failures are swallowed, and an idle partition's old version topic is retired after a version swap.
+    doThrow(new RuntimeException("commit failed")).when(commitConsumer).commitSync(any(), any());
+    VeniceChangelogConsumerDaVinciRecordTransformerImpl.DaVinciRecordTransformerChangelogConsumer futureTransformer =
+        consumer.new DaVinciRecordTransformerChangelogConsumer(TEST_STORE_NAME, FUTURE_STORE_VERSION, keySchema,
+            valueSchema, valueSchema, mockDaVinciRecordTransformerConfig);
+    futureTransformer.onStartVersionIngestion(0, false);
+    futureTransformer.onVersionSwap(monitoringPartition(2, 0), monitoringSwap(1, 2), offset(10));
+    consumer.commitOffsets();
+    verify(commitConsumer)
+        .commitSync(eq(Collections.singletonMap(new PubSubTopicPartitionImpl(topic, 2), offset(3))), any());
+
+    // Unsubscribed partitions are no longer committed.
+    consumer.unsubscribe(Collections.singleton(2));
+    consumer.commitOffsets();
+    verify(commitConsumer).commitSync(any(), any());
+
+    consumer.stop();
+    verify(commitConsumer).close();
+  }
+
+  private static PubSubPosition offset(long offset) {
+    return ApacheKafkaOffsetPosition.of(offset);
   }
 
   @Test
@@ -758,7 +1029,7 @@ public class VeniceChangelogConsumerDaVinciRecordTransformerImplTest {
     assertTrue(veniceChangelogConsumer.getLastHeartbeatPerPartition().get(partitionId) < System.currentTimeMillis());
 
     // Perform version swap on one partition
-    futureRecordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, 0);
+    futureRecordTransformer.onVersionSwap(CURRENT_STORE_VERSION, FUTURE_STORE_VERSION, 0, null);
     clearInvocations(changeCaptureStats);
     futureRecordTransformer.onHeartbeat(partitionId, 2L);
 

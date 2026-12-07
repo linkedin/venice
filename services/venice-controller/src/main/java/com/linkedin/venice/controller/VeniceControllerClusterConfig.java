@@ -147,6 +147,7 @@ import static com.linkedin.venice.ConfigKeys.DEFERRED_VERSION_SWAP_FOR_EMPTY_PUS
 import static com.linkedin.venice.ConfigKeys.DEFERRED_VERSION_SWAP_REGION_ROLL_FORWARD_ORDER;
 import static com.linkedin.venice.ConfigKeys.DEFERRED_VERSION_SWAP_THREAD_POOL_SIZE;
 import static com.linkedin.venice.ConfigKeys.DELAY_TO_REBALANCE_MS;
+import static com.linkedin.venice.ConfigKeys.DEPRECATED_REAL_TIME_TOPIC_RETENTION_MS;
 import static com.linkedin.venice.ConfigKeys.DEPRECATED_TOPIC_MAX_RETENTION_MS;
 import static com.linkedin.venice.ConfigKeys.DEPRECATED_TOPIC_RETENTION_MS;
 import static com.linkedin.venice.ConfigKeys.EMERGENCY_SOURCE_REGION;
@@ -181,6 +182,7 @@ import static com.linkedin.venice.ConfigKeys.KME_REGISTRATION_FROM_MESSAGE_HEADE
 import static com.linkedin.venice.ConfigKeys.LEAKED_PUSH_STATUS_CLEAN_UP_SERVICE_SLEEP_INTERVAL_MS;
 import static com.linkedin.venice.ConfigKeys.LEAKED_RESOURCE_ALLOWED_LINGER_TIME_MS;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_BACKUP_STRATEGY;
+import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_BATCH_VERSION_STALENESS_THRESHOLD_MS;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_DUPLICATE_KEY_THRESHOLD;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_ENABLED;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_INTERVAL_MS;
@@ -245,6 +247,7 @@ import static com.linkedin.venice.VeniceConstants.DEFAULT_PER_ROUTER_READ_QUOTA;
 import static com.linkedin.venice.VeniceConstants.DEFAULT_SSL_FACTORY_CLASS_NAME;
 import static com.linkedin.venice.controller.ParentControllerRegionState.ACTIVE;
 import static com.linkedin.venice.pubsub.PubSubConstants.DEFAULT_KAFKA_REPLICATION_FACTOR;
+import static com.linkedin.venice.pubsub.PubSubConstants.DEFAULT_TOPIC_RETENTION_POLICY_MS;
 import static com.linkedin.venice.pubsub.PubSubConstants.PUBSUB_TOPIC_MANAGER_METADATA_FETCHER_CONSUMER_POOL_SIZE_DEFAULT_VALUE;
 import static com.linkedin.venice.utils.ByteUtils.BYTES_PER_MB;
 import static com.linkedin.venice.utils.ByteUtils.generateHumanReadableByteCountString;
@@ -341,6 +344,7 @@ public class VeniceControllerClusterConfig {
   private final int adminConsumptionMaxWorkerThreadPoolSize;
   private final double storageEngineOverheadRatio;
   private final long deprecatedJobTopicRetentionMs;
+  private final long deprecatedRealTimeTopicRetentionMs;
   private final long pushRetryCooldownMs;
   private final long pushJobSlaMs;
 
@@ -692,6 +696,7 @@ public class VeniceControllerClusterConfig {
   private final int logCompactionThreadCount;
   private final long logCompactionIntervalMS;
   private final long logCompactionVersionStalenessThresholdMS;
+  private final long logCompactionBatchVersionStalenessThresholdMS;
   private final long logCompactionDuplicateKeyThreshold;
 
   /**
@@ -810,7 +815,7 @@ public class VeniceControllerClusterConfig {
     if (pushJobSlaMs <= 0) {
       throw new ConfigurationException(CONTROLLER_PUSH_JOB_SLA_MS + " must be greater than 0.");
     }
-    this.delayToRebalanceMS = props.getLong(DELAY_TO_REBALANCE_MS, TimeUnit.MINUTES.toMillis(30));
+    this.delayToRebalanceMS = props.getLong(DELAY_TO_REBALANCE_MS, TimeUnit.HOURS.toMillis(1));
     if (props.containsKey(PERSISTENCE_TYPE)) {
       this.persistenceType = PersistenceType.valueOf(props.getString(PERSISTENCE_TYPE));
     } else {
@@ -1049,6 +1054,14 @@ public class VeniceControllerClusterConfig {
 
     // The default retention will allow Kafka remove as much data as possible.
     this.deprecatedJobTopicRetentionMs = props.getLong(DEPRECATED_TOPIC_RETENTION_MS, TimeUnit.SECONDS.toMillis(15));
+    this.deprecatedRealTimeTopicRetentionMs =
+        props.getLong(DEPRECATED_REAL_TIME_TOPIC_RETENTION_MS, TimeUnit.DAYS.toMillis(1));
+    if (this.deprecatedRealTimeTopicRetentionMs <= 0
+        || this.deprecatedRealTimeTopicRetentionMs >= DEFAULT_TOPIC_RETENTION_POLICY_MS) {
+      throw new VeniceException(
+          "Config: " + DEPRECATED_REAL_TIME_TOPIC_RETENTION_MS + " must be positive and less than "
+              + DEFAULT_TOPIC_RETENTION_POLICY_MS + " ms");
+    }
     this.deprecatedJobTopicMaxRetentionMs =
         props.getLong(DEPRECATED_TOPIC_MAX_RETENTION_MS, TimeUnit.SECONDS.toMillis(60)); // 1 min
     if (this.deprecatedJobTopicMaxRetentionMs < this.deprecatedJobTopicRetentionMs) {
@@ -1294,6 +1307,8 @@ public class VeniceControllerClusterConfig {
     this.logCompactionVersionStalenessThresholdMS = props.getLong(
         LOG_COMPACTION_VERSION_STALENESS_THRESHOLD_MS,
         props.getLong(LOG_COMPACTION_THRESHOLD_MS, TimeUnit.HOURS.toMillis(24)));
+    this.logCompactionBatchVersionStalenessThresholdMS =
+        props.getLong(LOG_COMPACTION_BATCH_VERSION_STALENESS_THRESHOLD_MS, -1);
     this.logCompactionDuplicateKeyThreshold = props.getLong(LOG_COMPACTION_DUPLICATE_KEY_THRESHOLD, 0);
 
     this.isDeadStoreEndpointEnabled = props.getBoolean(ConfigKeys.CONTROLLER_DEAD_STORE_ENDPOINT_ENABLED, false);
@@ -1442,6 +1457,7 @@ public class VeniceControllerClusterConfig {
     LOGGER.info("\tlogCompactionThreadCount: {}", logCompactionThreadCount);
     LOGGER.info("\tlogCompactionIntervalMS: {}", logCompactionIntervalMS);
     LOGGER.info("\tlogCompactionVersionStalenessThresholdMS: {}", logCompactionVersionStalenessThresholdMS);
+    LOGGER.info("\tlogCompactionBatchVersionStalenessThresholdMS: {}", logCompactionBatchVersionStalenessThresholdMS);
     LOGGER.info("\tlogCompactionDuplicateKeyThreshold: {}", logCompactionDuplicateKeyThreshold);
   }
 
@@ -1834,6 +1850,10 @@ public class VeniceControllerClusterConfig {
 
   public long getDeprecatedJobTopicRetentionMs() {
     return deprecatedJobTopicRetentionMs;
+  }
+
+  public long getDeprecatedRealTimeTopicRetentionMs() {
+    return deprecatedRealTimeTopicRetentionMs;
   }
 
   public long getFatalDataValidationFailureRetentionMs() {
@@ -2595,6 +2615,13 @@ public class VeniceControllerClusterConfig {
 
   public long getLogCompactionVersionStalenessThresholdMS() {
     return logCompactionVersionStalenessThresholdMS;
+  }
+
+  /**
+   * @return staleness threshold for batch-only stores; negative means log compaction is disabled for them
+   */
+  public long getLogCompactionBatchVersionStalenessThresholdMS() {
+    return logCompactionBatchVersionStalenessThresholdMS;
   }
 
   public long getLogCompactionDuplicateKeyThreshold() {

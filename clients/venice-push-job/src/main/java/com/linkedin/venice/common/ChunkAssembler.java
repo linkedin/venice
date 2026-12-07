@@ -127,7 +127,8 @@ public class ChunkAssembler {
           valueChunkKeySuffixes = new ByteBuffer[valueChunkCount];
           extractKeySuffixForChunks(latestChunkedValueManifest, keyBytes.length, valueChunkKeySuffixes);
           latestChunkedValueManifestRMDVersionId = reusedMapperValue.replicationMetadataVersionId;
-          if (!isRmdChunkingEnabled) {
+          if (!isRmdChunkingEnabled || !reusedMapperValue.replicationMetadataPayload.hasRemaining()) {
+            // Batch-written large values carry no RMD even when RMD chunking is enabled.
             latestChunkedValueManifestRMDPayload =
                 ByteBuffer.wrap(ByteUtils.copyByteArray(reusedMapperValue.replicationMetadataPayload));
           } else {
@@ -199,7 +200,7 @@ public class ChunkAssembler {
             String
                 .format("Expect %d byte(s) but got %d byte(s)", latestChunkedValueManifest.size, totalValueByteCount));
       }
-      if (!isRmdChunkingEnabled) {
+      if (latestChunkedRmdManifest == null) {
         return new ValueBytesAndSchemaId(
             concatenateAllChunks(valueChunks, totalValueByteCount),
             latestChunkedValueManifest.schemaId,

@@ -28,6 +28,7 @@ import com.linkedin.venice.fastclient.ClientConfig;
 import com.linkedin.venice.fastclient.stats.ClusterStats;
 import com.linkedin.venice.fastclient.stats.FastClientStats;
 import com.linkedin.venice.fastclient.transport.R2TransportClient;
+import com.linkedin.venice.meta.CurrentVersionType;
 import com.linkedin.venice.meta.ExternalStorageReadMode;
 import com.linkedin.venice.meta.QueryAction;
 import com.linkedin.venice.meta.StorageMode;
@@ -99,7 +100,6 @@ public class RequestBasedMetadataTestUtils {
     doReturn(clusterStats).when(clientConfig).getClusterStats();
     doReturn(ClientRoutingStrategyType.LEAST_LOADED).when(clientConfig).getClientRoutingStrategyType();
     doReturn(mock(FastClientStats.class)).when(clientConfig).getStats(RequestType.SINGLE_GET);
-    doReturn(mock(InstanceHealthMonitor.class)).when(clientConfig).getInstanceHealthMonitor();
     return clientConfig;
   }
 
@@ -258,6 +258,20 @@ public class RequestBasedMetadataTestUtils {
       boolean changeMetadata,
       Schema storeKeySchema,
       Schema storeValueSchema) {
+    return getMockD2TransportClient(
+        storeName,
+        changeMetadata,
+        storeKeySchema,
+        storeValueSchema,
+        CurrentVersionType.BATCH_ONLY);
+  }
+
+  public static D2TransportClient getMockD2TransportClient(
+      String storeName,
+      boolean changeMetadata,
+      Schema storeKeySchema,
+      Schema storeValueSchema,
+      CurrentVersionType currentVersionType) {
     D2TransportClient d2TransportClient = mock(D2TransportClient.class);
 
     Map<String, String> partitionerParams = new HashMap<>();
@@ -287,7 +301,8 @@ public class RequestBasedMetadataTestUtils {
         helixGroupMap,
         150,
         ExternalStorageReadMode.VENICE_ONLY.getValue(),
-        "");
+        "",
+        currentVersionType.getValue());
 
     byte[] metadataBody = SerializerDeserializerFactory.getAvroGenericSerializer(MetadataResponseRecord.SCHEMA$)
         .serialize(metadataResponse);
@@ -379,7 +394,8 @@ public class RequestBasedMetadataTestUtils {
         helixGroupMap,
         150,
         ExternalStorageReadMode.VENICE_ONLY.getValue(),
-        "");
+        "",
+        CurrentVersionType.BATCH_ONLY.getValue());
     return SerializerDeserializerFactory.getAvroGenericSerializer(MetadataResponseRecord.SCHEMA$)
         .serialize(metadataResponse);
   }
@@ -501,7 +517,8 @@ public class RequestBasedMetadataTestUtils {
         helixGroupMap,
         150,
         rawExternalStorageReadMode,
-        "");
+        "",
+        CurrentVersionType.BATCH_ONLY.getValue());
     byte[] body = SerializerDeserializerFactory.getAvroGenericSerializer(MetadataResponseRecord.SCHEMA$)
         .serialize(metadataResponse);
     int metadataResponseSchemaId = AvroProtocolDefinition.SERVER_METADATA_RESPONSE.getCurrentProtocolVersion();
@@ -546,7 +563,8 @@ public class RequestBasedMetadataTestUtils {
         helixGroupMap,
         150,
         ExternalStorageReadMode.EXTERNAL_ONLY.getValue(),
-        "");
+        "",
+        CurrentVersionType.BATCH_ONLY.getValue());
     byte[] body = SerializerDeserializerFactory.getAvroGenericSerializer(MetadataResponseRecord.SCHEMA$)
         .serialize(metadataResponse);
     int metadataResponseSchemaId = AvroProtocolDefinition.SERVER_METADATA_RESPONSE.getCurrentProtocolVersion();
@@ -583,7 +601,8 @@ public class RequestBasedMetadataTestUtils {
         helixGroupMap,
         150,
         ExternalStorageReadMode.VENICE_ONLY.getValue(),
-        "");
+        "",
+        CurrentVersionType.BATCH_ONLY.getValue());
     byte[] body = SerializerDeserializerFactory.getAvroGenericSerializer(MetadataResponseRecord.SCHEMA$)
         .serialize(metadataResponse);
     int metadataResponseSchemaId = AvroProtocolDefinition.SERVER_METADATA_RESPONSE.getCurrentProtocolVersion();
@@ -597,6 +616,29 @@ public class RequestBasedMetadataTestUtils {
     doReturn(MetadataResponseRecord.SCHEMA$).when(metadataResponseSchemaReader).getValueSchema(latestSchemaId);
     doReturn(MetadataResponseRecord.SCHEMA$).when(metadataResponseSchemaReader).getValueSchema(latestSchemaId + 1);
     return metadataResponseSchemaReader;
+  }
+
+  /**
+   * A mocked config from {@link #getMockClientConfig} has no monitor settings, so it gets a mock monitor. A real config
+   * gets a real monitor built from its settings, as in production. Either way the metadata owns and closes it.
+   */
+  static InstanceHealthMonitor newInstanceHealthMonitor(ClientConfig clientConfig) {
+    InstanceHealthMonitorConfig monitorConfig = clientConfig.getInstanceHealthMonitorConfig();
+    return monitorConfig == null ? mock(InstanceHealthMonitor.class) : new InstanceHealthMonitor(monitorConfig);
+  }
+
+  static RequestBasedMetadata newRequestBasedMetadata(ClientConfig clientConfig, D2TransportClient d2TransportClient) {
+    return new RequestBasedMetadata(clientConfig, d2TransportClient, newInstanceHealthMonitor(clientConfig));
+  }
+
+  public static RequestBasedMetadata getMockMetaData(
+      ClientConfig clientConfig,
+      String storeName,
+      D2TransportClient d2TransportClient) {
+    RequestBasedMetadata metadata = newRequestBasedMetadata(clientConfig, d2TransportClient);
+    metadata.setMetadataResponseSchemaReader(getMockRouterBackedSchemaReader());
+    metadata.setD2ServiceDiscovery(getMockD2ServiceDiscovery(d2TransportClient, storeName));
+    return metadata;
   }
 
   public static RequestBasedMetadata getMockMetaData(ClientConfig clientConfig, String storeName)
@@ -666,29 +708,30 @@ public class RequestBasedMetadataTestUtils {
     D2ServiceDiscovery d2ServiceDiscovery = getMockD2ServiceDiscovery(d2TransportClient, storeName);
     RequestBasedMetadata requestBasedMetadata;
     if (mockMetadataUpdateFailure) {
-      requestBasedMetadata = new RequestBasedMetadata(clientConfig, d2TransportClient) {
-        private boolean firstUpdate = true;
+      requestBasedMetadata =
+          new RequestBasedMetadata(clientConfig, d2TransportClient, newInstanceHealthMonitor(clientConfig)) {
+            private boolean firstUpdate = true;
 
-        @Override
-        void discoverD2Service() {
-          // no-op
-        }
+            @Override
+            void discoverD2Service() {
+              // no-op
+            }
 
-        @Override
-        synchronized List<Runnable> updateCache(boolean onDemandRefresh) {
-          if (firstUpdateFails && firstUpdate) {
-            firstUpdate = false;
-            throw new VeniceClientException("update cache exception");
-          }
-          // otherwise no-op; nothing to fire on the deferred-callback list
-          return Collections.emptyList();
-        }
-      };
+            @Override
+            synchronized List<Runnable> updateCache(boolean onDemandRefresh) {
+              if (firstUpdateFails && firstUpdate) {
+                firstUpdate = false;
+                throw new VeniceClientException("update cache exception");
+              }
+              // otherwise no-op; nothing to fire on the deferred-callback list
+              return Collections.emptyList();
+            }
+          };
 
       requestBasedMetadata.setIsReadyLatch(new CountDownLatch(1));
       requestBasedMetadata.setRefreshIntervalInSeconds(RequestBasedMetadata.DEFAULT_REFRESH_INTERVAL_IN_SECONDS);
     } else {
-      requestBasedMetadata = new RequestBasedMetadata(clientConfig, d2TransportClient);
+      requestBasedMetadata = newRequestBasedMetadata(clientConfig, d2TransportClient);
     }
     requestBasedMetadata.setMetadataResponseSchemaReader(routerBackedSchemaReader);
     requestBasedMetadata.setD2ServiceDiscovery(d2ServiceDiscovery);

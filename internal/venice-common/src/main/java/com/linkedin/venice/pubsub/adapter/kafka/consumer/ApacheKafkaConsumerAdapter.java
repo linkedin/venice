@@ -24,6 +24,7 @@ import com.linkedin.venice.pubsub.api.exceptions.PubSubOpTimeoutException;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubTopicAuthorizationException;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubTopicDoesNotExistException;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubUnsubscribedTopicPartitionException;
+import com.linkedin.venice.utils.DaemonThreadFactory;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -35,15 +36,24 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
@@ -74,6 +84,47 @@ public class ApacheKafkaConsumerAdapter implements PubSubConsumerAdapter {
 
   ApacheKafkaConsumerAdapter(ApacheKafkaConsumerConfig config) {
     this(new KafkaConsumer<>(config.getConsumerProperties()), config);
+  }
+
+  ApacheKafkaConsumerAdapter(ApacheKafkaConsumerConfig config, int threadPriority) {
+    this(((Supplier<KafkaConsumer<byte[], byte[]>>) () -> {
+      DaemonThreadFactory threadFactory = new DaemonThreadFactory("kafka-consumer-creator", threadPriority, null);
+      AtomicReference<Thread> worker = new AtomicReference<>();
+      Executor creationExecutor = task -> {
+        Thread creationThread = threadFactory.newThread(task);
+        worker.set(creationThread);
+        creationThread.start();
+      };
+      CompletableFuture<KafkaConsumer<byte[], byte[]>> consumerFuture = CompletableFuture.supplyAsync(() -> {
+        LOGGER.debug("Attempting to create Kafka consumer with priority {}", threadPriority);
+        return new KafkaConsumer<>(config.getConsumerProperties());
+      }, creationExecutor);
+
+      try {
+        if (Thread.interrupted()) {
+          throw new InterruptedException("Caller interrupted before waiting for Kafka consumer creation");
+        }
+        return consumerFuture.get();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        worker.get().interrupt();
+        // Async cleanup must also stay off the caller when construction has already completed.
+        consumerFuture.whenCompleteAsync((consumer, failure) -> {
+          if (failure != null) {
+            LOGGER.warn("Kafka consumer creation failed after caller interruption", failure);
+            return;
+          }
+          try {
+            consumer.close(Duration.ZERO);
+          } catch (Exception closeFailure) {
+            LOGGER.warn("Failed to close Kafka consumer after caller interruption", closeFailure);
+          }
+        }, creationExecutor);
+        throw new PubSubClientException("Interrupted while creating Kafka consumer", e);
+      } catch (ExecutionException e) {
+        throw new CompletionException(e.getCause());
+      }
+    }).get(), config);
   }
 
   ApacheKafkaConsumerAdapter(Consumer<byte[], byte[]> consumer, ApacheKafkaConsumerConfig apacheKafkaConsumerConfig) {
@@ -502,6 +553,66 @@ public class ApacheKafkaConsumerAdapter implements PubSubConsumerAdapter {
         pubSubMessageDeserializer.close();
       }
     } finally {
+      releaseLock();
+    }
+  }
+
+  /**
+   * Commits the positions returned by the last {@link KafkaConsumer#poll(Duration)} for all
+   * assigned partitions to the broker. Monitoring-only — the caller still owns offset state.
+   * Failures are logged and swallowed so a transient broker hiccup doesn't fail the caller.
+   *
+   * <p>If {@code group.id} is not configured the call is a silent no-op — committing without a
+   * group id is meaningless and the underlying Kafka consumer would throw
+   * {@code IllegalStateException}, which would be repeated at every poll cycle and flood logs.
+   * Callers opt in to broker-side monitoring by setting {@code group.id} on the consumer config.
+   *
+   * <p>The try/catch wraps {@link #acquireLockWithTimeout(Duration)} too so a lock-acquisition failure
+   * (timeout, interrupt) doesn't propagate either — this whole code path must obey the
+   * "must not throw" contract. Time spent waiting for the lock counts against {@code timeout}.
+   */
+  @Override
+  public void commitSync(Duration timeout) {
+    commitWithinTimeout(timeout, kafkaConsumer::commitSync);
+  }
+
+  /**
+   * Commits {@code lastConsumedOffset + 1} per partition (+1 is Kafka's next-offset-to-read convention) with the
+   * same no-throw semantics as {@link #commitSync(Duration)}. Committing explicit offsets does not join the group.
+   */
+  @Override
+  public void commitSync(Map<PubSubTopicPartition, PubSubPosition> lastConsumedPositions, Duration timeout) {
+    commitWithinTimeout(timeout, remaining -> {
+      Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>(lastConsumedPositions.size());
+      lastConsumedPositions.forEach(
+          (tp, position) -> offsets.put(
+              new TopicPartition(tp.getTopicName(), tp.getPartitionNumber()),
+              new OffsetAndMetadata(position.getNumericOffset() + 1)));
+      kafkaConsumer.commitSync(offsets, remaining);
+    });
+  }
+
+  private void commitWithinTimeout(Duration timeout, java.util.function.Consumer<Duration> commit) {
+    // The consumer group id is read only here: offsets are committed under it, and committing never joins the group.
+    Properties props = config.getConsumerProperties();
+    if (props == null || props.getProperty(ConsumerConfig.GROUP_ID_CONFIG) == null) {
+      return;
+    }
+    long startNs = System.nanoTime();
+    try {
+      acquireLockWithTimeout(timeout);
+      Duration remaining = timeout.minusNanos(System.nanoTime() - startNs);
+      if (remaining.toMillis() <= 0) {
+        throw new PubSubOpTimeoutException("No time left to commit within " + timeout.toMillis() + " ms");
+      }
+      commit.accept(remaining);
+    } catch (Exception e) {
+      // Monitoring-only path — never propagate to the caller. Log with stack so a real broker
+      // failure is debuggable; we already short-circuited the common "no group.id" case above.
+      LOGGER.warn("Monitoring offset commit failed (non-fatal)", e);
+    } finally {
+      // releaseLock() is safe even if acquireLockWithTimeout() threw — it checks
+      // consumerLock.isHeldByCurrentThread() before unlocking.
       releaseLock();
     }
   }

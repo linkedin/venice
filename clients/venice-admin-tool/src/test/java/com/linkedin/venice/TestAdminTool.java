@@ -41,6 +41,7 @@ import com.linkedin.venice.controllerapi.UpdateDarkClusterConfigQueryParams;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
 import com.linkedin.venice.datarecovery.DataRecoveryClient;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.meta.CurrentVersionType;
 import com.linkedin.venice.meta.ExternalStorageReadMode;
 import com.linkedin.venice.meta.LifecycleHooksRecord;
 import com.linkedin.venice.meta.QueryAction;
@@ -300,6 +301,19 @@ public class TestAdminTool {
 
     Assert.assertTrue(params.getEtlActiveFabrics().isPresent());
     Assert.assertEquals(params.getEtlActiveFabrics().get(), Arrays.asList("dc-0", "dc-1"));
+  }
+
+  @Test
+  public void testAdminUpdateStoreArgEtlInitialOnboardingValues() throws ParseException, IOException {
+    String[] args = { "--update-store", "--url", "http://localhost:7036", "--cluster", "test-cluster", "--store",
+        "testStore", "--etl-initial-sla-tier", "TIER_A", "--etl-initial-grant-acl-users", "user-a,user-b",
+        "--etl-initial-workload-type", "null" };
+    UpdateStoreQueryParams params = AdminTool.getUpdateStoreQueryParams(AdminTool.getCommandLine(args));
+    Assert.assertEquals(params.getEtlInitialSlaTier(), "TIER_A");
+    Assert.assertEquals(params.getEtlInitialGrantAclUsers(), Arrays.asList("user-a", "user-b"));
+    // "null" clears a value.
+    Assert.assertTrue(params.isEtlInitialWorkloadTypeSpecified());
+    Assert.assertNull(params.getEtlInitialWorkloadType());
   }
 
   @Test
@@ -634,6 +648,7 @@ public class TestAdminTool {
         FastSerializerDeserializerFactory.getFastAvroGenericSerializer(MetadataResponseRecord.SCHEMA$);
     MetadataResponseRecord record = new MetadataResponseRecord();
     record.setMultiKeyLongTailRetryThresholdsInMs("");
+    record.setCurrentVersionType(CurrentVersionType.UNKNOWN.getValue());
     record.setRoutingInfo(Collections.singletonMap("0", Collections.singletonList("host1")));
     record.setVersions(Collections.singletonList(1));
     record.setHelixGroupInfo(Collections.emptyMap());

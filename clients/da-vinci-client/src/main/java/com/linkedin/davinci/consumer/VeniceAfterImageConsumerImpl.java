@@ -1,10 +1,15 @@
 package com.linkedin.davinci.consumer;
 
+import static com.linkedin.venice.pubsub.PubSubConstants.PUBSUB_CONSUMER_API_DEFAULT_TIMEOUT_MS;
+import static com.linkedin.venice.pubsub.PubSubConstants.PUBSUB_CONSUMER_API_DEFAULT_TIMEOUT_MS_DEFAULT_VALUE;
+
 import com.linkedin.davinci.repository.NativeMetadataRepositoryViewAdapter;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.kafka.protocol.ControlMessage;
 import com.linkedin.venice.kafka.protocol.VersionSwap;
 import com.linkedin.venice.kafka.protocol.enums.ControlMessageType;
+import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.pubsub.api.DefaultPubSubMessage;
 import com.linkedin.venice.pubsub.api.PubSubConsumerAdapter;
 import com.linkedin.venice.pubsub.api.PubSubMessage;
@@ -13,7 +18,10 @@ import com.linkedin.venice.pubsub.api.PubSubPosition;
 import com.linkedin.venice.pubsub.api.PubSubSymbolicPosition;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.PubSubTopicPartition;
+import com.linkedin.venice.pubsub.api.exceptions.PubSubOpTimeoutException;
+import com.linkedin.venice.utils.VeniceProperties;
 import com.linkedin.venice.utils.lazy.Lazy;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -22,7 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -35,13 +43,16 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
   // TODO: We shouldn't use this in the long run. Once the EOP position is queryable from venice and version
   // swap is produced to VT, then we should remove this as it's no longer needed.
   private final Lazy<PubSubConsumerAdapter> internalSeekConsumer;
-  private final AtomicBoolean versionSwapThreadScheduled = new AtomicBoolean(false);
+  private final long versionSwapSeekLookupTimeoutInMs;
   /*
    * Used to track if the version swap thread encountered an exception. If so, the exception will be reflected
    * in the next call to poll to prevent silent thread termination and fail the process.
    */
   private final AtomicReference<Exception> versionSwapThreadException = new AtomicReference<>();
   private final VersionSwapDataChangeListener<K, V> versionSwapListener;
+  private final Object versionSwapListenerRegistrationLock = new Object();
+  // Guarded by versionSwapListenerRegistrationLock.
+  private boolean versionSwapListenerRegistered;
 
   public VeniceAfterImageConsumerImpl(
       ChangelogClientConfig changelogClientConfig,
@@ -68,6 +79,8 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
       VeniceChangelogConsumerClientFactory veniceChangelogConsumerClientFactory) {
     super(changelogClientConfig, consumer, pubSubMessageDeserializer, veniceChangelogConsumerClientFactory);
     internalSeekConsumer = seekConsumer;
+    versionSwapSeekLookupTimeoutInMs = new VeniceProperties(changelogClientConfig.getConsumerProperties())
+        .getInt(PUBSUB_CONSUMER_API_DEFAULT_TIMEOUT_MS, PUBSUB_CONSUMER_API_DEFAULT_TIMEOUT_MS_DEFAULT_VALUE);
     versionSwapListener = new VersionSwapDataChangeListener<K, V>(
         this,
         storeRepository,
@@ -89,45 +102,35 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
     return internalPoll(timeoutInMs);
   }
 
+  /**
+   * Consumers can start consuming through {@link #subscribe} or any of the seek methods, and the version swap listener
+   * is the only version swap mechanism when version swap by control message is disabled. The shared startup hook
+   * validates reads and subscribes the store before registering this listener at most once per consumer.
+   */
   @Override
-  public CompletableFuture<Void> seekToTimestamps(Map<Integer, Long> timestamps) {
-    if (timestamps.isEmpty()) {
-      return CompletableFuture.completedFuture(null);
+  protected void prepareForConsumption() {
+    super.prepareForConsumption();
+    synchronized (versionSwapListenerRegistrationLock) {
+      if (!versionSwapListenerRegistered) {
+        storeRepository.registerStoreDataChangedListener(versionSwapListener);
+        versionSwapListenerRegistered = true;
+      }
     }
-    return internalSeekToTimestamps(timestamps);
-  }
-
-  @Override
-  public CompletableFuture<Void> subscribe(Set<Integer> partitions) {
-    if (partitions.isEmpty()) {
-      return CompletableFuture.completedFuture(null);
-    }
-    try {
-      storeRepository.subscribe(storeName);
-    } catch (InterruptedException e) {
-      throw new VeniceException("Failed to start bootstrapping changelog consumer with error:", e);
-    }
-    if (!versionSwapThreadScheduled.get()) {
-      // schedule the version swap thread and set up the callback listener
-      this.storeRepository.registerStoreDataChangedListener(versionSwapListener);
-      versionSwapThreadScheduled.set(true);
-    }
-    return super.subscribe(partitions);
   }
 
   protected static void adjustSeekCheckPointsBasedOnHeartbeats(
       Map<Integer, VeniceChangeCoordinate> checkpoints,
-      Map<Integer, Long> currentVersionLastHeartbeat,
+      Map<Integer, Long> heartbeatTimestamps,
       PubSubConsumerAdapter consumerAdapter,
       List<PubSubTopicPartition> topicPartitionList) {
     for (PubSubTopicPartition topicPartition: topicPartitionList) {
-      Long currentVersionTimestamp = currentVersionLastHeartbeat.get(topicPartition.getPartitionNumber());
-      if (currentVersionTimestamp == null) {
+      Long heartbeatTimestamp = heartbeatTimestamps.get(topicPartition.getPartitionNumber());
+      if (heartbeatTimestamp == null) {
         LOGGER.warn("No heartbeat checkpoint found for partition: {}", topicPartition.getPartitionNumber());
         continue;
       }
       PubSubPosition heartbeatTimestampPosition =
-          consumerAdapter.getPositionByTimestamp(topicPartition, currentVersionTimestamp);
+          consumerAdapter.getPositionByTimestamp(topicPartition, heartbeatTimestamp);
       if (checkpoints.get(topicPartition.getPartitionNumber()) == null && heartbeatTimestampPosition == null) {
         LOGGER.warn(
             "No EOP checkpoint OR heartbeat position found for partition: {} seeking to tail",
@@ -150,7 +153,7 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
         LOGGER.warn(
             "Null heartbeat position for partition: {} timestamp: {} starting from EOP!",
             topicPartition.getPartitionNumber(),
-            currentVersionTimestamp);
+            heartbeatTimestamp);
         // No need to do anything here, we already have the EOP checkpoint, so we'll default to that
       } else {
         PubSubPosition eopPosition = checkpoints.get(topicPartition.getPartitionNumber()).getPosition();
@@ -167,8 +170,8 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
   }
 
   /**
-   * Similar to {@link #internalSeekToEndOfPush} exception in addition to finding the EOP of each partition we will also
-   * be looking for the first relevant version swap. This can also be optimized later for a faster find.
+   * Finds the first relevant version swap in each partition, retaining EOP checkpoints encountered along the way.
+   * The opt-in timestamp search falls back to the original full scan for unresolved partitions after its deadline.
    */
   @Override
   protected CompletableFuture<Void> internalFindNewVersionCheckpoints(
@@ -179,9 +182,12 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
     if (partitions.isEmpty()) {
       return CompletableFuture.completedFuture(null);
     }
+    VersionSwapMessageState state = versionSwapMessageState;
+    boolean optimize = versionSwapByControlMessage && changelogClientConfig.isVersionSwapSeekOptimizationEnabled();
     return CompletableFuture.supplyAsync(() -> {
       boolean lockAcquired = false;
-      Map<Integer, VeniceChangeCoordinate> checkpoints = new HashMap<>();
+      Map<Integer, VeniceChangeCoordinate> checkpoints =
+          optimize ? state.getFoundVersionSwapCheckpoints() : new HashMap<>();
       Map<Integer, VeniceChangeCoordinate> eopCheckpoints = new HashMap<>();
       try {
         synchronized (internalSeekConsumer) {
@@ -190,15 +196,29 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
           Map<PubSubTopicPartition, List<DefaultPubSubMessage>> polledResults;
           Map<Integer, Boolean> versionSwapConsumedPerPartitionMap = new HashMap<>();
           for (Integer partition: partitions) {
-            versionSwapConsumedPerPartitionMap.put(partition, false);
+            versionSwapConsumedPerPartitionMap.put(partition, checkpoints.containsKey(partition));
           }
           List<PubSubTopicPartition> topicPartitionList = getPartitionListToSubscribe(
               partitions,
               Collections.EMPTY_SET,
               pubSubTopicRepository.getTopic(newVersionTopic));
 
+          Set<PubSubTopicPartition> optimizedPartitions = new HashSet<>();
+          if (optimize) {
+            state.getOrStartSeekTimeNs(time.getNanoseconds());
+          }
           for (PubSubTopicPartition topicPartition: topicPartitionList) {
-            consumerAdapter.subscribe(topicPartition, PubSubSymbolicPosition.EARLIEST);
+            if (!isSwapPartitionAssigned(state, topicPartition)) {
+              versionSwapConsumedPerPartitionMap.remove(topicPartition.getPartitionNumber());
+              continue;
+            }
+            if (!checkpoints.containsKey(topicPartition.getPartitionNumber())) {
+              if (optimize && subscribeForOptimizedSwap(consumerAdapter, topicPartition, state)) {
+                optimizedPartitions.add(topicPartition);
+              } else if (!optimize) {
+                consumerAdapter.subscribe(topicPartition, PubSubSymbolicPosition.EARLIEST);
+              }
+            }
           }
 
           // Poll until we receive the desired version swap message in the new version topic for each partition
@@ -208,9 +228,42 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
               generationId,
               partitions);
           while (!areAllTrue(versionSwapConsumedPerPartitionMap.values())) {
-            polledResults = consumerAdapter.poll(5000L);
+            if (Thread.currentThread().isInterrupted()) {
+              throw new VeniceException("Interrupted while finding version swap checkpoints");
+            }
+            removeUnsubscribedSwapPartitions(consumerAdapter, state, versionSwapConsumedPerPartitionMap.keySet());
+            optimizedPartitions.removeIf(p -> !versionSwapConsumedPerPartitionMap.containsKey(p.getPartitionNumber()));
+            if (areAllTrue(versionSwapConsumedPerPartitionMap.values())) {
+              break;
+            }
+            fallbackExpiredSwapSeek(consumerAdapter, optimizedPartitions, state);
+            long pollTimeout =
+                optimizedPartitions.isEmpty() ? 5000L : Math.max(1, Math.min(5000L, remainingSwapSeekTimeMs(state)));
+            try {
+              polledResults = consumerAdapter.poll(pollTimeout);
+            } catch (RuntimeException e) {
+              if (optimize) {
+                LOGGER.warn(
+                    "Checkpoint polling failed for version swap generation {} in {} at targetTimestampMs={}, timestampSeekingPartitions={}; propagating for retry with the original search deadline",
+                    generationId,
+                    newVersionTopic,
+                    swapSeekTimestamp(state),
+                    optimizedPartitions,
+                    e);
+              }
+              throw e;
+            }
+            removeUnsubscribedSwapPartitions(consumerAdapter, state, versionSwapConsumedPerPartitionMap.keySet());
+            optimizedPartitions.removeIf(p -> !versionSwapConsumedPerPartitionMap.containsKey(p.getPartitionNumber()));
+            // A broker poll can overrun its timeout. Discard that batch for partitions we rewind.
+            Set<PubSubTopicPartition> expiredPartitions =
+                fallbackExpiredSwapSeek(consumerAdapter, optimizedPartitions, state);
             for (Map.Entry<PubSubTopicPartition, List<DefaultPubSubMessage>> entry: polledResults.entrySet()) {
               PubSubTopicPartition pubSubTopicPartition = entry.getKey();
+              if (expiredPartitions.contains(pubSubTopicPartition)
+                  || !state.isPartitionAssigned(pubSubTopicPartition.getPartitionNumber())) {
+                continue;
+              }
               List<DefaultPubSubMessage> messageList = entry.getValue();
               for (DefaultPubSubMessage message: messageList) {
                 if (message.getKey().isControlMessage()) {
@@ -222,6 +275,9 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
                         message.getPosition(),
                         pubSubTopicPartition.getPartitionNumber());
                     eopCheckpoints.put(pubSubTopicPartition.getPartitionNumber(), eopCoordinate);
+                    if (optimize) {
+                      state.recordEOPCheckpoint(eopCoordinate);
+                    }
                     LOGGER.info(
                         "Found EOP for version swap message with generation id: {} for partition: {}",
                         generationId,
@@ -241,6 +297,10 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
                           message.getPosition(),
                           pubSubTopicPartition.getPartitionNumber());
                       checkpoints.put(pubSubTopicPartition.getPartitionNumber(), coordinate);
+                      if (optimize) {
+                        state.recordVersionSwapCheckpoint(coordinate);
+                        optimizedPartitions.remove(pubSubTopicPartition);
+                      }
                       // We are done with this partition
                       consumerAdapter.unSubscribe(pubSubTopicPartition);
                       LOGGER.info(
@@ -260,6 +320,10 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
               generationId,
               partitions);
         }
+        if (optimize) {
+          // The captured state owns the results across retries; no primary subscription changes are made here.
+          return null;
+        }
         // We cannot change the subscription here because the consumer might not finish polling all the messages in the
         // old version topic yet. We can acquire the lock and update the VersionSwapMessageState.
         subscriptionLock.writeLock().lock();
@@ -275,10 +339,239 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
     }, seekExecutorService);
   }
 
+  private long remainingSwapSeekTimeMs(VersionSwapMessageState state) {
+    long nowNs = time.getNanoseconds();
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(nowNs - state.getOrStartSeekTimeNs(nowNs));
+    return Math.max(0, changelogClientConfig.getVersionSwapSeekOptimizationTimeoutInMs() - elapsedMs);
+  }
+
+  private Set<PubSubTopicPartition> fallbackExpiredSwapSeek(
+      PubSubConsumerAdapter consumer,
+      Set<PubSubTopicPartition> optimizedPartitions,
+      VersionSwapMessageState state) {
+    if (optimizedPartitions.isEmpty() || remainingSwapSeekTimeMs(state) > 0) {
+      return Collections.emptySet();
+    }
+    Set<PubSubTopicPartition> expired = new HashSet<>(optimizedPartitions);
+    for (PubSubTopicPartition partition: expired) {
+      fallbackSwapSeek(consumer, partition, state, "timestamp search deadline expired");
+    }
+    optimizedPartitions.clear();
+    return expired;
+  }
+
+  private void removeUnsubscribedSwapPartitions(
+      PubSubConsumerAdapter consumer,
+      VersionSwapMessageState state,
+      Collection<Integer> partitions) {
+    Set<Integer> removed = new HashSet<>(partitions);
+    removed.removeAll(state.getAssignedPartitions());
+    for (PubSubTopicPartition partition: getPartitionListToSubscribe(
+        removed,
+        Collections.emptySet(),
+        pubSubTopicRepository.getTopic(state.getNewVersionTopic()))) {
+      consumer.unSubscribe(partition);
+      partitions.remove(partition.getPartitionNumber());
+      LOGGER.info(
+          "Stopped checkpoint search for version swap generation {} in {} because the partition was unsubscribed",
+          state.getVersionSwapGenerationId(),
+          partition);
+    }
+  }
+
+  private boolean isSwapPartitionAssigned(VersionSwapMessageState state, PubSubTopicPartition partition) {
+    if (state.isPartitionAssigned(partition.getPartitionNumber())) {
+      return true;
+    }
+    LOGGER.info(
+        "Skipping checkpoint search for version swap generation {} in {} because the partition was unsubscribed",
+        state.getVersionSwapGenerationId(),
+        partition);
+    return false;
+  }
+
+  private long swapSeekTimestamp(VersionSwapMessageState state) {
+    long timestamp = state.getTriggeringMessageTimestamp();
+    return timestamp <= 0
+        ? 0
+        : Math.max(0, timestamp - changelogClientConfig.getVersionSwapSeekOptimizationBufferInMs());
+  }
+
+  private boolean subscribeForOptimizedSwap(
+      PubSubConsumerAdapter consumer,
+      PubSubTopicPartition partition,
+      VersionSwapMessageState state) {
+    if (state.isSeekFallback(partition.getPartitionNumber())) {
+      fallbackSwapSeek(consumer, partition, state, "retaining EARLIEST fallback from a previous attempt");
+      return false;
+    }
+    if (remainingSwapSeekTimeMs(state) == 0) {
+      fallbackSwapSeek(consumer, partition, state, "timestamp search deadline expired");
+      return false;
+    }
+    if (state.getTriggeringMessageTimestamp() <= 0) {
+      fallbackSwapSeek(consumer, partition, state, "invalid trigger timestamp");
+      return false;
+    }
+    long timestamp = swapSeekTimestamp(state);
+    long remainingMs = remainingSwapSeekTimeMs(state);
+    long lookupTimeoutMs = Math.min(versionSwapSeekLookupTimeoutInMs, remainingMs);
+    LOGGER.info(
+        "Looking up timestamp for version swap generation {} from {} to {}: targetTimestampMs={}, triggerTimestampMs={}, bufferMs={}, remainingBudgetMs={}, lookupTimeoutMs={}",
+        state.getVersionSwapGenerationId(),
+        state.getOldVersionTopic(),
+        partition,
+        timestamp,
+        state.getTriggeringMessageTimestamp(),
+        changelogClientConfig.getVersionSwapSeekOptimizationBufferInMs(),
+        remainingMs,
+        lookupTimeoutMs);
+    PubSubPosition position;
+    try {
+      position = consumer.getPositionByTimestamp(partition, timestamp, Duration.ofMillis(lookupTimeoutMs));
+    } catch (PubSubOpTimeoutException e) {
+      fallbackSwapSeek(consumer, partition, state, "timestamp lookup timed out", e);
+      return false;
+    } catch (RuntimeException e) {
+      LOGGER.warn(
+          "Timestamp lookup failed for version swap generation {} in {} at targetTimestampMs={}; propagating for retry with the original search deadline",
+          state.getVersionSwapGenerationId(),
+          partition,
+          timestamp,
+          e);
+      throw e;
+    }
+    if (!isSwapPartitionAssigned(state, partition)) {
+      return false;
+    }
+    if (remainingSwapSeekTimeMs(state) == 0) {
+      fallbackSwapSeek(consumer, partition, state, "timestamp search deadline expired during lookup");
+      return false;
+    }
+    if (position == null) {
+      fallbackSwapSeek(consumer, partition, state, "no position found for target timestamp");
+      return false;
+    }
+    LOGGER.info(
+        "Searching for version swap generation {} in {} from timestamp {} at position {}",
+        state.getVersionSwapGenerationId(),
+        partition,
+        timestamp,
+        position);
+    try {
+      consumer.subscribe(partition, position, true);
+    } catch (RuntimeException e) {
+      LOGGER.warn(
+          "Timestamp subscription failed for version swap generation {} in {} at targetTimestampMs={}, position={}; propagating for retry with the original search deadline",
+          state.getVersionSwapGenerationId(),
+          partition,
+          timestamp,
+          position,
+          e);
+      throw e;
+    }
+    return true;
+  }
+
+  private void fallbackSwapSeek(
+      PubSubConsumerAdapter consumer,
+      PubSubTopicPartition partition,
+      VersionSwapMessageState state,
+      String reason) {
+    fallbackSwapSeek(consumer, partition, state, reason, null);
+  }
+
+  private void fallbackSwapSeek(
+      PubSubConsumerAdapter consumer,
+      PubSubTopicPartition partition,
+      VersionSwapMessageState state,
+      String reason,
+      Throwable cause) {
+    if (!isSwapPartitionAssigned(state, partition)) {
+      return;
+    }
+    state.markSeekFallback(partition.getPartitionNumber());
+    LOGGER.warn(
+        "Falling back to EARLIEST for version swap generation {} from {} to {}: {}; targetTimestampMs={}, triggerTimestampMs={}, bufferMs={}, searchTimeoutMs={}, remainingBudgetMs={}",
+        state.getVersionSwapGenerationId(),
+        state.getOldVersionTopic(),
+        partition,
+        reason,
+        swapSeekTimestamp(state),
+        state.getTriggeringMessageTimestamp(),
+        changelogClientConfig.getVersionSwapSeekOptimizationBufferInMs(),
+        changelogClientConfig.getVersionSwapSeekOptimizationTimeoutInMs(),
+        remainingSwapSeekTimeMs(state),
+        cause);
+    consumer.unSubscribe(partition);
+    if (isSwapPartitionAssigned(state, partition)) {
+      consumer.subscribe(partition, PubSubSymbolicPosition.EARLIEST);
+    }
+  }
+
+  @Override
+  protected CompletableFuture<Void> internalFindNewVersionEOPCheckpoints(
+      VersionSwapMessageState state,
+      Set<Integer> partitions) {
+    return CompletableFuture.runAsync(() -> {
+      synchronized (internalSeekConsumer) {
+        PubSubConsumerAdapter consumer = internalSeekConsumer.get();
+        consumer.batchUnsubscribe(consumer.getAssignment());
+        Set<Integer> remaining = new HashSet<>(partitions);
+        for (PubSubTopicPartition partition: getPartitionListToSubscribe(
+            remaining,
+            Collections.emptySet(),
+            pubSubTopicRepository.getTopic(state.getNewVersionTopic()))) {
+          if (!isSwapPartitionAssigned(state, partition)) {
+            remaining.remove(partition.getPartitionNumber());
+            continue;
+          }
+          LOGGER.info("Recovering EOP from EARLIEST for timed-out version swap in {}", partition);
+          consumer.subscribe(partition, PubSubSymbolicPosition.EARLIEST);
+        }
+        while (!remaining.isEmpty()) {
+          if (Thread.currentThread().isInterrupted()) {
+            throw new VeniceException("Interrupted while recovering version swap EOP checkpoints");
+          }
+          removeUnsubscribedSwapPartitions(consumer, state, remaining);
+          if (remaining.isEmpty()) {
+            break;
+          }
+          for (Map.Entry<PubSubTopicPartition, List<DefaultPubSubMessage>> entry: consumer.poll(5000L).entrySet()) {
+            if (!state.isPartitionAssigned(entry.getKey().getPartitionNumber())) {
+              continue;
+            }
+            for (DefaultPubSubMessage message: entry.getValue()) {
+              if (message.getKey().isControlMessage() && ControlMessageType
+                  .valueOf((ControlMessage) message.getValue().getPayloadUnion()) == ControlMessageType.END_OF_PUSH) {
+                state.recordEOPCheckpoint(
+                    new VeniceChangeCoordinate(
+                        state.getNewVersionTopic(),
+                        message.getPosition(),
+                        message.getPartition()));
+                remaining.remove(message.getPartition());
+                consumer.unSubscribe(entry.getKey());
+                break;
+              }
+            }
+          }
+        }
+      }
+    }, seekExecutorService);
+  }
+
   protected CompletableFuture<Void> internalSeekToEndOfPush(
       Set<Integer> partitions,
       PubSubTopic targetTopic,
       boolean trackHeartbeats) {
+    return internalSeekToEndOfPush(partitions, targetTopic, trackHeartbeats, false);
+  }
+
+  private CompletableFuture<Void> internalSeekToEndOfPush(
+      Set<Integer> partitions,
+      PubSubTopic targetTopic,
+      boolean trackHeartbeats,
+      boolean isUserSeek) {
     if (partitions.isEmpty()) {
       return CompletableFuture.completedFuture(null);
     }
@@ -344,6 +637,11 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
               break;
             }
           }
+          if (!isUserSeek) {
+            // Hold the lock while reading heartbeat progress so a concurrent rewind cannot make it stale.
+            subscriptionLock.writeLock().lock();
+            lockAcquired = true;
+          }
           if (trackHeartbeats) {
             // One last step. We track heartbeats for each partition and check their positions. The time recorded in
             // the
@@ -353,27 +651,69 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
             // first, check and see if all partitions are already after EOP
             adjustSeekCheckPointsBasedOnHeartbeats(
                 checkpoints,
-                getLastHeartbeatPerPartition(),
+                getHeartbeatTimestampsForSwap(targetTopic, partitions),
                 consumerAdapter,
                 topicPartitionList);
           }
           LOGGER.info(
               "Seeking to EOP for partitions: " + partitions.toString() + " for version topic: "
                   + targetTopic.getName());
-          subscriptionLock.writeLock().lock();
-          lockAcquired = true;
-          this.synchronousSeekToCheckpoint(new HashSet<>(checkpoints.values()));
-          LOGGER.info(
-              "Seeked to EOP for partitions: " + partitions.toString() + " for version topic: "
-                  + targetTopic.getName());
+          Runnable seekTask = () -> {
+            synchronousSeekToCheckpoint(new HashSet<>(checkpoints.values()), isUserSeek);
+            LOGGER.info(
+                "Seeked to EOP for partitions: " + partitions.toString() + " for version topic: "
+                    + targetTopic.getName());
+          };
+          if (isUserSeek) {
+            return executeSeekTask(seekTask);
+          }
+          seekTask.run();
         }
       } finally {
         if (lockAcquired) {
           subscriptionLock.writeLock().unlock();
         }
       }
-      return null;
-    }, seekExecutorService);
+      return CompletableFuture.<Void>completedFuture(null);
+    }, seekExecutorService).thenCompose(seekFuture -> seekFuture);
+  }
+
+  /**
+   * Swaps from hybrid version topics resume from the last consumed heartbeat. Without one, a swap between hybrid
+   * version topics could only resume from EOP and replay all nearline data, so the swap fails instead. Sources that
+   * never emit heartbeats (batch-only versions and view topics) resume from the time they were subscribed or sought.
+   * A source version missing from store metadata may have been hybrid, so it is treated as hybrid.
+   */
+  private Map<Integer, Long> getHeartbeatTimestampsForSwap(PubSubTopic targetTopic, Set<Integer> partitions) {
+    Store store = storeRepository.getStore(storeName);
+    boolean hybridTarget = isHybridVersionTopic(store, targetTopic, false);
+    Map<Integer, Long> heartbeatTimestamps = new HashMap<>(consumedHeartbeatTimestampsForSeek);
+    for (PubSubTopicPartition source: getTopicAssignment()) {
+      int partition = source.getPartitionNumber();
+      if (!partitions.contains(partition) || heartbeatTimestamps.containsKey(partition)) {
+        continue;
+      }
+      if (!isHybridVersionTopic(store, source.getPubSubTopic(), true)) {
+        Long subscriptionTimestamp = heartbeatTimestampsForLagMonitoring.get(partition);
+        if (subscriptionTimestamp != null) {
+          heartbeatTimestamps.put(partition, subscriptionTimestamp);
+        }
+      } else if (hybridTarget) {
+        throw new VeniceException(
+            "Refusing version swap to: " + targetTopic.getName() + " for partition: " + partition
+                + " because no heartbeat has been consumed from: " + source.getPubSubTopic().getName()
+                + "; swapping would replay nearline data from end of push");
+      }
+    }
+    return heartbeatTimestamps;
+  }
+
+  private static boolean isHybridVersionTopic(Store store, PubSubTopic topic, boolean hybridIfMissing) {
+    if (topic.isViewTopic()) {
+      return false;
+    }
+    Version version = store.getVersion(Version.parseVersionFromKafkaTopicName(topic.getName()));
+    return version == null ? hybridIfMissing : version.isHybrid();
   }
 
   private boolean areAllTrue(Collection<Boolean> booleanCollections) {
@@ -390,7 +730,8 @@ public class VeniceAfterImageConsumerImpl<K, V> extends VeniceChangelogConsumerI
     if (partitions.isEmpty()) {
       return CompletableFuture.completedFuture(null);
     }
-    return internalSeekToEndOfPush(partitions, getCurrentServingVersionTopic(), false);
+    prepareForConsumption();
+    return internalSeekToEndOfPush(partitions, getCurrentServingVersionTopic(), false, true);
   }
 
   public boolean subscribed() {

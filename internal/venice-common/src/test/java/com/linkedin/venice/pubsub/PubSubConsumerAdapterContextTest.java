@@ -1,6 +1,7 @@
 package com.linkedin.venice.pubsub;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
@@ -13,6 +14,7 @@ import com.linkedin.venice.utils.VeniceProperties;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Properties;
 import java.util.function.Function;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -32,6 +34,7 @@ public class PubSubConsumerAdapterContextTest {
         .setPubSubMessageDeserializer(PubSubMessageDeserializer.createDefaultDeserializer())
         .setPubSubPositionTypeRegistry(registry)
         .setPubSubEncryptionKeyUrnLookup(keyLookup)
+        .setThreadPriority(Thread.MAX_PRIORITY)
         .build();
 
     assertNotNull(context.getConsumerName());
@@ -44,6 +47,31 @@ public class PubSubConsumerAdapterContextTest {
     assertNotNull(context.getPubSubMessageDeserializer());
     assertEquals(context.getPubSubPositionTypeRegistry(), registry);
     assertSame(context.getPubSubEncryptionKeyUrnLookup(), keyLookup);
+    assertEquals(context.getThreadPriority(), Thread.MAX_PRIORITY);
+    assertTrue(context.hasThreadPriority());
+  }
+
+  @DataProvider
+  public Object[][] threadPriorities() {
+    return new Object[][] { { Integer.MIN_VALUE, Thread.MIN_PRIORITY }, { -1, Thread.MIN_PRIORITY },
+        { 0, Thread.MIN_PRIORITY }, { Thread.MIN_PRIORITY, Thread.MIN_PRIORITY },
+        { Thread.NORM_PRIORITY, Thread.NORM_PRIORITY }, { Thread.MAX_PRIORITY, Thread.MAX_PRIORITY },
+        { Thread.MAX_PRIORITY + 1, Thread.MAX_PRIORITY }, { Integer.MAX_VALUE, Thread.MAX_PRIORITY } };
+  }
+
+  @Test(dataProvider = "threadPriorities")
+  public void testThreadPriorityClampingPreservesUnspecifiedDefault(int priority, int expectedPriority) {
+    PubSubConsumerAdapterContext.Builder builder =
+        new PubSubConsumerAdapterContext.Builder().setPubSubBrokerAddress("localhost:1234")
+            .setVeniceProperties(VeniceProperties.empty())
+            .setPubSubPositionTypeRegistry(PubSubPositionTypeRegistry.RESERVED_POSITION_TYPE_REGISTRY);
+    PubSubConsumerAdapterContext context = builder.build();
+    assertEquals(context.getThreadPriority(), Thread.NORM_PRIORITY);
+    assertFalse(context.hasThreadPriority());
+
+    context = builder.setThreadPriority(priority).build();
+    assertEquals(context.getThreadPriority(), expectedPriority);
+    assertTrue(context.hasThreadPriority());
   }
 
   @Test

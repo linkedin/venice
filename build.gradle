@@ -8,7 +8,7 @@ plugins {
   id 'idea'
   id 'java'
   id 'maven-publish'
-  id 'com.diffplug.spotless' version '6.12.0'
+  id 'com.diffplug.spotless' version '6.25.0'
   id 'com.dorongold.task-tree' version '2.1.0'
   id 'com.github.johnrengelman.shadow' version '7.1.2' apply false
   id 'com.github.spotbugs' version '4.8.0' apply false
@@ -75,7 +75,7 @@ ext.libraries = [
     avroUtilSpotbugsPlugin: 'com.linkedin.avroutil1:spotbugs-plugin:0.2.69',
     bouncyCastle: 'org.bouncycastle:bcprov-jdk15on:1.55',
     bouncyCastleBcpkix: 'org.bouncycastle:bcpkix-jdk15on:1.55',
-    caffeine: 'com.github.ben-manes.caffeine:caffeine:2.8.5',
+    caffeine: 'com.github.ben-manes.caffeine:caffeine:3.3.1',
     classgraph: 'io.github.classgraph:classgraph:4.8.60',
     commonsCodec: 'commons-codec:commons-codec:1.4',
     commonsConfiguration: 'commons-configuration:commons-configuration:1.9',
@@ -192,6 +192,8 @@ dependencies {
   alpnAgent libraries.alpnAgent
 }
 
+def minimumJavaVersion = JavaVersion.VERSION_11
+
 subprojects {
   task allDeps(type: DependencyReportTask) {}
 }
@@ -225,18 +227,16 @@ subprojects {
     }
   }
 
-  if (JavaVersion.current() >= JavaVersion.VERSION_1_9) {
-    tasks.withType(JavaCompile) {
-      // Compiler arguments can be injected here...
-      // options.compilerArgs << '-Xlint:unchecked'
-      options.release = 8
-    }
-  }
-
   java {
+    sourceCompatibility = minimumJavaVersion
+    targetCompatibility = minimumJavaVersion
     withSourcesJar()
     // TODO: Enable after we have valid javadocs
     //withJavadocJar()
+  }
+
+  tasks.withType(JavaCompile).configureEach {
+    options.release = minimumJavaVersion.majorVersion.toInteger()
   }
 
   if (isLeafSubModule && isProtoModule) {
@@ -328,10 +328,7 @@ subprojects {
       // Protocol changes should pin the current version via this override and remove the override in a follow-up PR
       // when actually using the new protocol. Example to pin KME to v12 when introducing v13:
       // project(':internal:venice-common').file('src/main/resources/avro/KafkaMessageEnvelope/v12', PathValidation.DIRECTORY)
-      def versionOverrides = [
-          project(':services:venice-controller').file('src/main/resources/avro/AdminOperation/v105', PathValidation.DIRECTORY),
-          project(':internal:venice-common').file('src/main/resources/avro/StoreMetaValue/v50', PathValidation.DIRECTORY)
-      ]
+      def versionOverrides = []
 
       def schemaDirs = [sourceDir]
       sourceDir.eachDir { typeDir ->
@@ -857,7 +854,7 @@ allprojects {
   task printAllDependencies(type: DependencyReportTask) {}
 }
 
-def supportedJdkVersions = [JavaVersion.VERSION_1_8, JavaVersion.VERSION_11, JavaVersion.VERSION_17]
+def supportedJdkVersions = [minimumJavaVersion, JavaVersion.VERSION_17]
 
 task verifyJdkVersion {
   def currentJdkVersion = JavaVersion.current()

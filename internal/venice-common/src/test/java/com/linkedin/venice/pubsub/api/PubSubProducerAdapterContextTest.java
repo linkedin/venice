@@ -14,6 +14,7 @@ import com.linkedin.venice.pubsub.PubSubTopicRepository;
 import com.linkedin.venice.utils.VeniceProperties;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.function.Function;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -33,6 +34,7 @@ public class PubSubProducerAdapterContextTest {
         .setProducerEncryptionEnabled(true)
         .setCompressionType("snappy")
         .setPubSubEncryptionKeyUrnLookup(keyLookup)
+        .setThreadPriority(Thread.MAX_PRIORITY)
         .build();
 
     assertTrue(context.getProducerName().contains("test-producer"));
@@ -41,6 +43,8 @@ public class PubSubProducerAdapterContextTest {
     assertFalse(context.isProducerCompressionEnabled());
     assertTrue(context.isProducerEncryptionEnabled());
     assertSame(context.getPubSubEncryptionKeyUrnLookup(), keyLookup);
+    assertTrue(context.hasThreadPriority());
+    assertEquals(context.getThreadPriority(), Thread.MAX_PRIORITY);
   }
 
   @Test
@@ -67,5 +71,24 @@ public class PubSubProducerAdapterContextTest {
     assertTrue(context.shouldValidateProducerConfigStrictly());
     assertNotNull(context.getPubSubSecurityProtocol());
     assertNotNull(context.getProducerName());
+    assertFalse(context.hasThreadPriority());
+    assertEquals(context.getThreadPriority(), Thread.NORM_PRIORITY);
+  }
+
+  @DataProvider
+  public Object[][] threadPriorities() {
+    return new Object[][] { { Integer.MIN_VALUE, Thread.MIN_PRIORITY }, { -1, Thread.MIN_PRIORITY },
+        { 0, Thread.MIN_PRIORITY }, { Thread.MIN_PRIORITY, Thread.MIN_PRIORITY },
+        { Thread.NORM_PRIORITY, Thread.NORM_PRIORITY }, { Thread.MAX_PRIORITY, Thread.MAX_PRIORITY },
+        { Thread.MAX_PRIORITY + 1, Thread.MAX_PRIORITY }, { Integer.MAX_VALUE, Thread.MAX_PRIORITY } };
+  }
+
+  @Test(dataProvider = "threadPriorities")
+  public void testExplicitThreadPriorityIsClamped(int priority, int expectedPriority) {
+    PubSubProducerAdapterContext context = new PubSubProducerAdapterContext.Builder().setBrokerAddress("localhost:9092")
+        .setThreadPriority(priority)
+        .build();
+    assertTrue(context.hasThreadPriority());
+    assertEquals(context.getThreadPriority(), expectedPriority);
   }
 }

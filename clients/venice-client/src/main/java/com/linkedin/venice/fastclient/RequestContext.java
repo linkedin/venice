@@ -69,6 +69,35 @@ public abstract class RequestContext {
 
   public abstract RequestType getRequestType();
 
+  /**
+   * Logical number of keys in this request, including keys served from cache.
+   */
+  public int getKeyCount() {
+    return 1;
+  }
+
+  /**
+   * Number of keys sent to servers in this attempt, used for group selection and latency attribution.
+   * Multi-key contexts require the dispatcher to prepare their post-cache key set before routing.
+   */
+  public int getRoutingKeyCount() {
+    return getKeyCount();
+  }
+
+  /**
+   * Whether any part of this request failed even though it may have completed normally (partial-success requests).
+   */
+  public boolean hasPartialResponseFailure() {
+    return false;
+  }
+
+  /**
+   * Whether a retry was sent for this request, in which case part of it may have been served by another group.
+   */
+  public boolean isRetryTriggered() {
+    return false;
+  }
+
   public void setServerClusterName(String serverClusterName) {
     this.serverClusterName = serverClusterName;
   }

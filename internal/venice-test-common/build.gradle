@@ -78,19 +78,19 @@ dependencies {
   implementation project(':internal:alpini:router:alpini-router-api')
   implementation project(':internal:alpini:router:alpini-router-base')
 
-  implementation('org.apache.helix:helix-core:1.4.1:jdk8') {
+  implementation('org.apache.helix:helix-core:1.4.1') {
     exclude group: 'org.apache.helix'
   }
-  implementation('org.apache.helix:helix-common:1.4.1:jdk8')  {
+  implementation('org.apache.helix:helix-common:1.4.1')  {
     exclude group: 'org.apache.helix'
   }
-  implementation('org.apache.helix:zookeeper-api:1.4.1:jdk8') {
+  implementation('org.apache.helix:zookeeper-api:1.4.1') {
     exclude group: 'org.apache.helix'
   }
-  implementation('org.apache.helix:metadata-store-directory-common:1.4.1:jdk8') {
+  implementation('org.apache.helix:metadata-store-directory-common:1.4.1') {
     exclude group: 'org.apache.helix'
   }
-  implementation('org.apache.helix:metrics-common:1.4.1:jdk8')
+  implementation('org.apache.helix:metrics-common:1.4.1')
 
   implementation libraries.avroUtilCompatHelper
   implementation libraries.avroUtilFastserde
@@ -129,6 +129,7 @@ dependencies {
   testImplementation project(':clients:venice-admin-tool')
   testImplementation project(':internal:alpini:common:alpini-common-base')
   testImplementation project(':internal:venice-common').sourceSets.test.output
+  testImplementation libraries.caffeine
   testImplementation libraries.log4j2core
   testImplementation libraries.log4j2api
   testImplementation libraries.kafkaClients

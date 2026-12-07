@@ -4,6 +4,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
@@ -23,7 +24,6 @@ import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.helix.HelixReadOnlyStoreConfigRepository;
 import com.linkedin.venice.meta.BufferReplayPolicy;
 import com.linkedin.venice.meta.HybridStoreConfigImpl;
-import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreConfig;
 import com.linkedin.venice.meta.StoreInfo;
 import com.linkedin.venice.meta.Version;
@@ -33,13 +33,14 @@ import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubClientException;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubTopicDoesNotExistException;
 import com.linkedin.venice.pubsub.manager.TopicManager;
-import com.linkedin.venice.utils.TestUtils;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -48,8 +49,7 @@ import org.testng.annotations.Test;
 public class TestRealTimeTopicDeletion {
   private static final String CLUSTER = "test-cluster";
   private static final String STORE = "test-store";
-  private static final long RETENTION = 1000;
-  private static final long MAX_RETENTION = 2000;
+  private static final long RETENTION = TimeUnit.HOURS.toMillis(12);
   private static final PubSubTopicRepository TOPICS = new PubSubTopicRepository();
   private static final PubSubTopic RT = TOPICS.getTopic(STORE + "_rt_v1");
 
@@ -67,23 +67,22 @@ public class TestRealTimeTopicDeletion {
     doReturn(true).when(admin).isLeaderControllerFor(CLUSTER);
     doCallRealMethod().when(admin).checkControllerLeadershipFor(CLUSTER);
     doCallRealMethod().when(admin).cleanupRealTimeTopicsForStoreDeletion(anyString(), anyString(), anyBoolean());
-    doReturn(RETENTION).when(config).getDeprecatedJobTopicRetentionMs();
-    doReturn(MAX_RETENTION).when(config).getDeprecatedJobTopicMaxRetentionMs();
+    doReturn(RETENTION).when(config).getDeprecatedRealTimeTopicRetentionMs();
     doReturn(Collections.singleton(RT)).when(local).listTopics();
-    doReturn(false, true).when(local).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(false, true).when(local).isTopicTruncated(eq(RT), any(LongPredicate.class));
   }
 
   @Test
   public void testAlreadyMarkedAndAbsentTopicsAreSuccessful() {
-    doReturn(true).when(local).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(true).when(local).isTopicTruncated(eq(RT), any(LongPredicate.class));
     admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false);
     verify(local, never()).updateTopicRetention(RT, RETENTION);
 
-    doReturn(false, true).when(local).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(false, true).when(local).isTopicTruncated(eq(RT), any(LongPredicate.class));
     doReturn(false).when(local).updateTopicRetention(RT, RETENTION);
     admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false);
 
-    doReturn(false).when(local).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(false).when(local).isTopicTruncated(eq(RT), any(LongPredicate.class));
     doThrow(new PubSubTopicDoesNotExistException(RT)).when(local).updateTopicRetention(RT, RETENTION);
     admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false);
   }
@@ -91,22 +90,25 @@ public class TestRealTimeTopicDeletion {
   @Test
   public void testUnconfirmedRetentionIsRetried() {
     doReturn(true).when(local).updateTopicRetention(RT, RETENTION);
-    doReturn(false).when(local).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(false).when(local).isTopicTruncated(eq(RT), any(LongPredicate.class));
     VeniceRetriableException failure = expectThrows(
         VeniceRetriableException.class,
         () -> admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false));
     assertEquals(failure.getSuppressed().length, 1);
 
-    doReturn(true).when(local).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(true).when(local).isTopicTruncated(eq(RT), any(LongPredicate.class));
     admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false);
   }
 
   @Test
   public void testReadbackFailureIsNotTreatedAsAbsence() {
-    doThrow(new PubSubClientException("Cannot read retention")).when(local).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(false).doThrow(new PubSubClientException("Cannot read retention"))
+        .when(local)
+        .isTopicTruncated(eq(RT), any(LongPredicate.class));
     expectThrows(
         VeniceRetriableException.class,
         () -> admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false));
+    verify(local).updateTopicRetention(RT, RETENTION);
   }
 
   @Test
@@ -117,7 +119,7 @@ public class TestRealTimeTopicDeletion {
     PubSubTopic version = TOPICS.getTopic(STORE + "_v1");
     doReturn(new LinkedHashSet<>(Arrays.asList(RT, separate, similarStore, systemStore, version))).when(local)
         .listTopics();
-    doReturn(false, true).when(local).isTopicTruncated(separate, MAX_RETENTION);
+    doReturn(false, true).when(local).isTopicTruncated(eq(separate), any(LongPredicate.class));
 
     admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false);
 
@@ -135,8 +137,8 @@ public class TestRealTimeTopicDeletion {
     configureParent(first, second);
     doReturn(Collections.singleton(RT)).when(first).listTopics();
     doReturn(Collections.singleton(RT)).when(second).listTopics();
-    doReturn(false, true).when(first).isTopicTruncated(RT, MAX_RETENTION);
-    doReturn(false, true).when(second).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(false, true).when(first).isTopicTruncated(eq(RT), any(LongPredicate.class));
+    doReturn(false, true).when(second).isTopicTruncated(eq(RT), any(LongPredicate.class));
 
     expectThrows(
         VeniceRetriableException.class,
@@ -154,7 +156,7 @@ public class TestRealTimeTopicDeletion {
     TopicManager second = mock(TopicManager.class);
     configureParent(first, second);
     doReturn(Collections.singleton(RT)).when(second).listTopics();
-    doReturn(false, true).when(second).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(false, true).when(second).isTopicTruncated(eq(RT), any(LongPredicate.class));
 
     admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false);
 
@@ -170,7 +172,7 @@ public class TestRealTimeTopicDeletion {
     configureParent(first, second);
     doThrow(new PubSubClientException("Broker unavailable")).when(first).listTopics();
     doReturn(Collections.singleton(RT)).when(second).listTopics();
-    doReturn(false, true).when(second).isTopicTruncated(RT, MAX_RETENTION);
+    doReturn(false, true).when(second).isTopicTruncated(eq(RT), any(LongPredicate.class));
 
     expectThrows(
         VeniceRetriableException.class,
@@ -195,13 +197,6 @@ public class TestRealTimeTopicDeletion {
   }
 
   @Test
-  public void testInvalidRetentionFailsBeforeTopicMutation() {
-    doReturn(MAX_RETENTION + 1).when(config).getDeprecatedJobTopicRetentionMs();
-    expectThrows(VeniceException.class, () -> admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false));
-    verify(local, never()).updateTopicRetention(any(), anyLong());
-  }
-
-  @Test
   public void testLeadershipLossStopsFurtherMutations() {
     PubSubTopic second = TOPICS.getTopic(STORE + "_rt_v2");
     doReturn(new LinkedHashSet<>(Arrays.asList(RT, second))).when(local).listTopics();
@@ -216,39 +211,24 @@ public class TestRealTimeTopicDeletion {
 
   @DataProvider
   public Object[][] parentDeletionStates() {
-    return new Object[][] { { false, CLUSTER, false, false, false, false },
-        { true, "another-cluster", false, false, false, false }, { true, CLUSTER, true, false, false, false },
-        { true, CLUSTER, false, true, false, false }, { true, CLUSTER, false, false, true, false },
-        { true, CLUSTER, false, false, false, true } };
+    return new Object[][] { { false, CLUSTER, false }, { true, "another-cluster", false }, { true, CLUSTER, true } };
   }
 
   @Test(dataProvider = "parentDeletionStates")
-  public void testParentRequiresOwnedDeletionAndRemovedVersions(
-      boolean deleting,
-      String owningCluster,
-      boolean migrating,
-      boolean hasVersion,
-      boolean enabled,
-      boolean allowed) {
-    Store store = TestUtils.createTestStore(STORE, "owner", 1);
-    if (hasVersion) {
-      store.addVersion(new VersionImpl(STORE, 1, "push"));
-    }
-    store.setEnableReads(enabled);
-    store.setEnableWrites(enabled);
-    store.setMigrating(migrating);
-    VeniceParentHelixAdmin parent = parentWithStore(store, deleting, owningCluster);
+  public void testParentRequiresOwnedDeletion(boolean deleting, String owningCluster, boolean allowed) {
+    VeniceParentHelixAdmin parent = parentWithStoreConfig(deleting, owningCluster);
     doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName());
 
     assertEquals(parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()), allowed);
+    verify(admin, never()).getStore(anyString(), anyString());
     if (!allowed) {
       verify(admin, never()).isRTTopicDeletionPermittedByAllControllers(anyString(), anyString());
     }
   }
 
   @Test
-  public void testParentCanCleanPendingDeletionWithoutStoreMetadata() {
-    VeniceParentHelixAdmin parent = parentWithStore(null, true, CLUSTER);
+  public void testParentRequiresCrossFabricEligibility() {
+    VeniceParentHelixAdmin parent = parentWithStoreConfig(true, CLUSTER);
     doReturn(false).when(admin).isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName());
     assertFalse(parent.isRTTopicDeletionPermittedByAllControllers(CLUSTER, RT.getName()));
 
@@ -293,7 +273,7 @@ public class TestRealTimeTopicDeletion {
     doReturn(second).when(admin).getTopicManager("second-kafka");
   }
 
-  private VeniceParentHelixAdmin parentWithStore(Store store, boolean deleting, String owningCluster) {
+  private VeniceParentHelixAdmin parentWithStoreConfig(boolean deleting, String owningCluster) {
     VeniceParentHelixAdmin parent = mock(VeniceParentHelixAdmin.class);
     HelixReadOnlyStoreConfigRepository repository = mock(HelixReadOnlyStoreConfigRepository.class);
     StoreConfig storeConfig = new StoreConfig(STORE);
@@ -302,7 +282,6 @@ public class TestRealTimeTopicDeletion {
     doReturn(repository).when(parent).getStoreConfigRepo();
     doReturn(Optional.of(storeConfig)).when(repository).getStoreConfig(STORE);
     doReturn(admin).when(parent).getVeniceHelixAdmin();
-    doReturn(store).when(admin).getStore(CLUSTER, STORE);
     doCallRealMethod().when(parent).isRTTopicDeletionPermittedByAllControllers(anyString(), anyString());
     return parent;
   }
