@@ -104,6 +104,14 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
     if (transferredMetadata == null) {
       throw new VeniceException("No transferPartitionMetadata received for topic " + payload.getTopicName());
     }
+    // All metadata writes are keyed by the response's topic and partition, so it must be the requested replica's
+    if (!payload.getTopicName().equals(transferredMetadata.getTopicName())
+        || payload.getPartition() != transferredMetadata.getPartitionId()) {
+      throw new VeniceException(
+          "Received metadata for "
+              + Utils.getReplicaId(transferredMetadata.getTopicName(), transferredMetadata.getPartitionId())
+              + " but requested " + Utils.getReplicaId(payload.getTopicName(), payload.getPartition()));
+    }
 
     metadata = transferredMetadata;
     updateStorePartitionMetadata(storageMetadataService, metadata);
