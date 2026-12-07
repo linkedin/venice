@@ -5,6 +5,7 @@ import static com.linkedin.venice.utils.TestUtils.DEFAULT_PUBSUB_CONTEXT_FOR_UNI
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -55,7 +56,8 @@ public class GlobalRtDivBlobTransferUtilsTest {
 
   /**
    * The receiver's partition state is replaced by the donor's, whether it came from an older lineage or a donor attempt
-   * that later failed. A donor that sends no state (older version, or nothing to send) leaves none behind.
+   * that later failed. A donor that sends no state (older version, or nothing to send) leaves none behind, even when its
+   * metadata update fails partway.
    */
   @Test
   public void testReceiverReplacesStaleStateWithDonorState() throws Exception {
@@ -76,8 +78,14 @@ public class GlobalRtDivBlobTransferUtilsTest {
     }
     assertNull(receiver.getGlobalRtDivMetadata(chunkKey(PARTITION, BROKER_A, "stale", 0)));
 
+    // The previous donor's state is dropped before this donor's offset record is written, even if a later step fails
+    StorageEngineMetadataService failingMetadataService = spy(receiverMetadataService);
+    doThrow(new VeniceException("SVS update failed")).when(failingMetadataService)
+        .computeStoreVersionState(any(), any());
     metadata.setGlobalRtDivState(null);
-    newMetadataHandler().updateStorePartitionMetadata(receiverMetadataService, metadata);
+    assertThrows(
+        VeniceException.class,
+        () -> newMetadataHandler().updateStorePartitionMetadata(failingMetadataService, metadata));
 
     assertTrue(GlobalRtDivBlobTransferUtils.readEntries(receiver, PARTITION, BROKERS).isEmpty());
     assertNull(receiver.getGlobalRtDivMetadata(chunkKey(PARTITION, BROKER_A, "donor", 0)));

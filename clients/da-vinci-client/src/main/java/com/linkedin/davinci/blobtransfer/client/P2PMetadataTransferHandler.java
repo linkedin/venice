@@ -130,11 +130,20 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
         Utils.getReplicaId(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId));
     OffsetRecord transferredOffsetRecord =
         new OffsetRecord(transferredPartitionMetadata.offsetRecord.array(), partitionStateSerializer, null);
-    // 0. reject donor-supplied Global RT DIV records outside this partition's key space before writing anything
+    // 0. reject donor-supplied Global RT DIV records outside this partition's key space before writing anything, then
+    // drop state installed by an earlier donor attempt so it is never paired with this donor's offset record, even if
+    // a later step fails or this donor sends none
     boolean globalRtDivRestoreEnabled = globalRtDivBrokerUrls != null && !globalRtDivBrokerUrls.isEmpty();
-    if (globalRtDivRestoreEnabled && transferredPartitionMetadata.getGlobalRtDivState() != null) {
-      GlobalRtDivBlobTransferUtils.validateEntries(
-          transferredPartitionMetadata.getGlobalRtDivState(),
+    if (globalRtDivRestoreEnabled) {
+      if (transferredPartitionMetadata.getGlobalRtDivState() != null) {
+        GlobalRtDivBlobTransferUtils.validateEntries(
+            transferredPartitionMetadata.getGlobalRtDivState(),
+            transferredPartitionMetadata.partitionId,
+            globalRtDivBrokerUrls);
+      }
+      GlobalRtDivBlobTransferUtils.deleteState(
+          storageMetadataService,
+          transferredPartitionMetadata.topicName,
           transferredPartitionMetadata.partitionId,
           globalRtDivBrokerUrls);
     }
@@ -145,8 +154,8 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
         .put(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId, transferredOffsetRecord);
     // 3. update the metadata SVS
     updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
-    // 4. replace the partition's Global RT DIV state with the donor's so a later promotion pairs the restored data with
-    // matching producer state. Versions without Global RT DIV resolve no broker URLs and never use it.
+    // 4. install the donor's Global RT DIV state so a later promotion pairs the restored data with matching producer
+    // state. Versions without Global RT DIV resolve no broker URLs and never use it.
     if (globalRtDivRestoreEnabled) {
       updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
     }
@@ -158,12 +167,6 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
     List<BlobTransferMetadataEntry> entries = transferredPartitionMetadata.getGlobalRtDivState();
     String replicaId =
         Utils.getReplicaId(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId);
-    // State installed by an earlier donor attempt that later failed must not outlive it, even if this donor sends none
-    GlobalRtDivBlobTransferUtils.deleteState(
-        storageMetadataService,
-        transferredPartitionMetadata.topicName,
-        transferredPartitionMetadata.partitionId,
-        globalRtDivBrokerUrls);
     if (entries == null) {
       LOGGER.info("Donor sent no Global RT DIV state for {}", replicaId);
       return;
