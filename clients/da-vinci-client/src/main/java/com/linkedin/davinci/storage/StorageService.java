@@ -37,6 +37,7 @@ import com.linkedin.venice.utils.LatencyUtils;
 import com.linkedin.venice.utils.ReferenceCounted;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
+import com.linkedin.venice.utils.locks.AutoCloseableLock;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -48,6 +49,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.apache.helix.PropertyKey;
@@ -77,8 +80,14 @@ public class StorageService extends AbstractVeniceService {
   private final ReadOnlyStoreRepository storeRepository;
 
   // Keep partition I/O out of a service-wide lock while serializing each store version's lifecycle.
-  private final LoadingCache<String, Object> storageLifecycleLocks =
-      Caffeine.newBuilder().weakValues().build(topic -> new Object());
+  private final LoadingCache<String, ReentrantLock> storageLifecycleLocks =
+      Caffeine.newBuilder().weakValues().build(topic -> new ReentrantLock());
+  private final ReentrantReadWriteLock shutdownLock = new ReentrantReadWriteLock(true);
+
+  private AutoCloseableLock lockStorageLifecycle(String topic) {
+    // Acquire the shared shutdown lock first, including when a lifecycle operation calls another one.
+    return AutoCloseableLock.ofMany(shutdownLock.readLock(), storageLifecycleLocks.get(topic));
+  }
 
   /**
    * This map tracks the storage engines for which some other component needs to latch onto their lifecycle.
@@ -332,7 +341,7 @@ public class StorageService extends AbstractVeniceService {
       Supplier<StoreVersionState> initialStoreVersionStateSupplier) {
     String topicName = storeConfig.getStoreVersionName();
     LOGGER.info("Opening store for {} partition {}", topicName, partitionId);
-    synchronized (storageLifecycleLocks.get(topicName)) {
+    try (AutoCloseableLock ignored = lockStorageLifecycle(topicName)) {
       StorageEngine engine = openStoreUnderLock(storeConfig, initialStoreVersionStateSupplier, topicName);
       engine.addStoragePartitionIfAbsent(partitionId);
       LOGGER.info("Opened store for {} partition {}", topicName, partitionId);
@@ -347,7 +356,7 @@ public class StorageService extends AbstractVeniceService {
       StoragePartitionConfig storagePartitionConfig) {
     String topicName = storeConfig.getStoreVersionName();
     LOGGER.info("Opening store for replica: {}", Utils.getReplicaId(topicName, partitionId));
-    synchronized (storageLifecycleLocks.get(topicName)) {
+    try (AutoCloseableLock ignored = lockStorageLifecycle(topicName)) {
       StorageEngine engine = openStoreUnderLock(storeConfig, initialStoreVersionStateSupplier, topicName);
       engine.addStoragePartition(storagePartitionConfig);
       LOGGER.info("Opened store for replica: {}", Utils.getReplicaId(topicName, partitionId));
@@ -390,7 +399,7 @@ public class StorageService extends AbstractVeniceService {
       VeniceStoreVersionConfig storeConfig,
       Supplier<StoreVersionState> initialStoreVersionStateSupplier) {
     String topicName = storeConfig.getStoreVersionName();
-    synchronized (storageLifecycleLocks.get(topicName)) {
+    try (AutoCloseableLock ignored = lockStorageLifecycle(topicName)) {
       return openStoreUnderLock(storeConfig, initialStoreVersionStateSupplier, topicName);
     }
   }
@@ -453,7 +462,7 @@ public class StorageService extends AbstractVeniceService {
     }
     for (StorageEngine storageEngine: getStorageEngineRepository().getAllLocalStorageEngines()) {
       String storeName = storageEngine.getStoreVersionName();
-      synchronized (storageLifecycleLocks.get(storeName)) {
+      try (AutoCloseableLock ignored = lockStorageLifecycle(storeName)) {
         StorageEngine currentEngine = storageEngineRepository.getLocalStorageEngine(storeName);
         if (currentEngine != null) {
           checkWhetherStoragePartitionsShouldBeKeptOrNot(manager, storeName, currentEngine);
@@ -528,7 +537,7 @@ public class StorageService extends AbstractVeniceService {
       int partition,
       boolean removeEmptyStorageEngine) {
     String kafkaTopic = storeConfig.getStoreVersionName();
-    synchronized (storageLifecycleLocks.get(kafkaTopic)) {
+    try (AutoCloseableLock ignored = lockStorageLifecycle(kafkaTopic)) {
       StorageEngine storageEngine = storageEngineRepository.getLocalStorageEngine(kafkaTopic);
       if (storageEngine == null) {
         LOGGER.warn("Storage engine {} does not exist, directly deleting DB files.", kafkaTopic);
@@ -555,7 +564,7 @@ public class StorageService extends AbstractVeniceService {
   }
 
   public void removeStorageEngine(String kafkaTopic) {
-    synchronized (storageLifecycleLocks.get(kafkaTopic)) {
+    try (AutoCloseableLock ignored = lockStorageLifecycle(kafkaTopic)) {
       StorageEngine storageEngine = storageEngineRepository.removeLocalStorageEngine(kafkaTopic);
       if (storageEngine == null) {
         LOGGER.warn("Storage engine {} does not exist, ignoring remove request.", kafkaTopic);
@@ -578,13 +587,13 @@ public class StorageService extends AbstractVeniceService {
    * {@link StorageEngine}
    */
   public void forceStorageEngineCleanup(String kafkaTopic) {
-    synchronized (storageLifecycleLocks.get(kafkaTopic)) {
+    try (AutoCloseableLock ignored = lockStorageLifecycle(kafkaTopic)) {
       persistenceTypeToStorageEngineFactoryMap.values().forEach(factory -> factory.removeStorageEngine(kafkaTopic));
     }
   }
 
   public void closeStorageEngine(String kafkaTopic) {
-    synchronized (storageLifecycleLocks.get(kafkaTopic)) {
+    try (AutoCloseableLock ignored = lockStorageLifecycle(kafkaTopic)) {
       StorageEngine storageEngine = storageEngineRepository.removeLocalStorageEngine(kafkaTopic);
       if (storageEngine == null) {
         LOGGER.warn("Storage engine {} does not exist, ignoring close request.", kafkaTopic);
@@ -601,6 +610,12 @@ public class StorageService extends AbstractVeniceService {
   }
 
   public void cleanupAllStores(VeniceConfigLoader configLoader) {
+    try (AutoCloseableLock ignored = AutoCloseableLock.of(shutdownLock.readLock())) {
+      restoreAndDeleteAllStores(configLoader);
+    }
+  }
+
+  private void restoreAndDeleteAllStores(VeniceConfigLoader configLoader) {
     // Load local storage and delete them safely.
     // TODO Just clean the data dir in case loading and deleting is too slow.
     restoreAllStores(configLoader, true, true, s -> true);
@@ -695,6 +710,12 @@ public class StorageService extends AbstractVeniceService {
 
   @Override
   public void stopInner() throws VeniceException {
+    try (AutoCloseableLock ignored = AutoCloseableLock.of(shutdownLock.writeLock())) {
+      closeStorageResources();
+    }
+  }
+
+  private void closeStorageResources() {
     VeniceException lastException = null;
     try {
       this.storageEngineRepository.close();

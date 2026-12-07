@@ -112,7 +112,7 @@ public class VeniceVersionedStats<STATS, STATS_REPORTER extends AbstractVeniceSt
     return new IntOpenHashSet(versionedStats.keySet());
   }
 
-  protected STATS getStats(int version) {
+  protected synchronized STATS getStats(int version) {
     STATS stats = versionedStats.get(version);
     if (stats == null) {
       LOGGER.debug(

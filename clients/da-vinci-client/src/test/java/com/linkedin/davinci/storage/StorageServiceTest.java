@@ -3,6 +3,7 @@ package com.linkedin.davinci.storage;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -48,6 +49,7 @@ import org.apache.helix.PropertyKey;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.internal.util.collections.Sets;
 import org.testng.Assert;
 import org.testng.annotations.Test;
@@ -223,7 +225,7 @@ public class StorageServiceTest {
       TestUtils.waitForNonDeterministicAssertion(
           10,
           TimeUnit.SECONDS,
-          () -> Assert.assertEquals(reopenThread.getState(), Thread.State.BLOCKED));
+          () -> Assert.assertEquals(reopenThread.getState(), Thread.State.WAITING));
       finishDrop.countDown();
       drop.get(10, TimeUnit.SECONDS);
       Assert.assertSame(reopen.get(10, TimeUnit.SECONDS), storageService.getStorageEngine(topic));
@@ -232,6 +234,57 @@ public class StorageServiceTest {
       finishDrop.countDown();
       dropExecutor.shutdownNow();
       reopenThread.join(TimeUnit.SECONDS.toMillis(10));
+    }
+  }
+
+  @Test
+  public void testStopWaitsForPartitionOpenBeforeClosingStorage() throws Exception {
+    String topic = "test_store_v1";
+    VeniceStoreVersionConfig config = mock(VeniceStoreVersionConfig.class);
+    when(config.getStoreVersionName()).thenReturn(topic);
+    StorageEngineFactory factory = mock(StorageEngineFactory.class);
+    StorageService storageService =
+        createStorageService(storeRepository, createConfigLoader(mock(VeniceServerConfig.class)), factory);
+    StorageEngine engine = mockStorageEngine(topic);
+    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(engine));
+
+    CountDownLatch openingPartition = new CountDownLatch(1);
+    CountDownLatch finishOpen = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      openingPartition.countDown();
+      Assert.assertTrue(finishOpen.await(30, TimeUnit.SECONDS));
+      return null;
+    }).when(engine).addStoragePartitionIfAbsent(0);
+
+    storageService.start();
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    FutureTask<Void> stop = new FutureTask<>(() -> {
+      storageService.stop();
+      return null;
+    });
+    Thread stopThread = new Thread(stop, "test-stop-storage");
+    try {
+      Future<StorageEngine> open =
+          executor.submit(() -> storageService.openStoreForNewPartition(config, 0, () -> null));
+      Assert.assertTrue(openingPartition.await(10, TimeUnit.SECONDS));
+      stopThread.start();
+      TestUtils.waitForNonDeterministicAssertion(
+          10,
+          TimeUnit.SECONDS,
+          () -> Assert.assertEquals(stopThread.getState(), Thread.State.WAITING));
+      verify(engine, never()).close();
+      verify(factory, never()).close();
+
+      finishOpen.countDown();
+      open.get(10, TimeUnit.SECONDS);
+      stop.get(10, TimeUnit.SECONDS);
+      InOrder order = inOrder(engine, factory);
+      order.verify(engine).close();
+      order.verify(factory).close();
+    } finally {
+      finishOpen.countDown();
+      executor.shutdownNow();
+      stopThread.join(TimeUnit.SECONDS.toMillis(10));
     }
   }
 
