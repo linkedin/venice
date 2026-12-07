@@ -2481,6 +2481,14 @@ public class ConfigKeys {
   public static final String SERVER_BLOB_TRANSFER_CLIENT_CAPACITY_PERCENT =
       "server.blob.transfer.client.capacity.percent";
 
+  /**
+   * Whether to register the per-store Tehuti blob transfer metrics ({@code <store>_current}, {@code <store>_future}
+   * and {@code <store>_total}). When false, none of them is registered; the blob transfer OpenTelemetry metrics are
+   * not affected. Default is true.
+   */
+  public static final String SERVER_BLOB_TRANSFER_TEHUTI_METRICS_ENABLED =
+      "server.blob.transfer.tehuti.metrics.enabled";
+
   // Port used by peer-to-peer transfer service. It should be used by both server and client
   public static final String DAVINCI_P2P_BLOB_TRANSFER_SERVER_PORT = "davinci.p2p.blob.transfer.server.port";
   // Ideally this config should NOT be used but for testing purpose on a single host, we need to separate the ports.
