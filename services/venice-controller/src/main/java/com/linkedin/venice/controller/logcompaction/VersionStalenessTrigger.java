@@ -20,17 +20,25 @@ public class VersionStalenessTrigger implements RepushCandidateTrigger {
   private static final Logger LOGGER = LogManager.getLogger(VersionStalenessTrigger.class);
 
   private final Map<String, Long> versionStalenessThresholdsByCluster = new HashMap<>();
+  private final Map<String, Long> batchVersionStalenessThresholdsByCluster = new HashMap<>();
 
   public VersionStalenessTrigger(VeniceControllerMultiClusterConfig multiClusterConfig) {
     for (String clusterName: multiClusterConfig.getClusters()) {
       VeniceControllerClusterConfig config = multiClusterConfig.getControllerConfig(clusterName);
       this.versionStalenessThresholdsByCluster.put(clusterName, config.getLogCompactionVersionStalenessThresholdMS());
+      this.batchVersionStalenessThresholdsByCluster
+          .put(clusterName, config.getLogCompactionBatchVersionStalenessThresholdMS());
     }
   }
 
   @Override
   public boolean apply(String clusterName, StoreInfo storeInfo) {
-    return isLatestVersionStale(getVersionStalenessThresholdMs(storeInfo, clusterName), storeInfo);
+    long thresholdMs = getVersionStalenessThresholdMs(storeInfo, clusterName);
+    // A negative threshold means staleness-based compaction is disabled for this store type.
+    if (thresholdMs < 0) {
+      return false;
+    }
+    return isLatestVersionStale(thresholdMs, storeInfo);
   }
 
   /**
@@ -83,15 +91,19 @@ public class VersionStalenessTrigger implements RepushCandidateTrigger {
 
   /**
    * Gets the version staleness threshold from the store config or cluster config.
-   * If the store-level threshold is default ({@code -1}), uses the cluster config.
+   * If the store-level threshold is default ({@code -1}), uses the cluster config for the store type
+   * (hybrid or batch-only).
    *
    * @param storeInfo the store to check the threshold for
    * @param clusterName the cluster to get the default threshold from
-   * @return compactionThresholdMs
+   * @return compactionThresholdMs; negative means disabled
    */
   private long getVersionStalenessThresholdMs(StoreInfo storeInfo, String clusterName) {
-    return storeInfo.getCompactionThreshold() > -1
-        ? storeInfo.getCompactionThreshold()
-        : this.versionStalenessThresholdsByCluster.get(clusterName);
+    if (storeInfo.getCompactionThreshold() > -1) {
+      return storeInfo.getCompactionThreshold();
+    }
+    return storeInfo.getHybridStoreConfig() != null
+        ? this.versionStalenessThresholdsByCluster.get(clusterName)
+        : this.batchVersionStalenessThresholdsByCluster.get(clusterName);
   }
 }

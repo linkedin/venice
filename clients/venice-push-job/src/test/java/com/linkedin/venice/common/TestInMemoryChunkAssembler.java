@@ -73,6 +73,30 @@ public class TestInMemoryChunkAssembler {
     Assert.assertEquals(assembledValue.getReplicationMetadataVersionId(), 1);
   }
 
+  // A batch-written large value has an empty RMD on its manifest, even when RMD chunking is enabled.
+  @Test
+  public void testAssembleLargeValueWithoutRmdWhenRmdChunkingEnabled() {
+    final int totalChunkCount = 10;
+    final int eachCountSizeInBytes = 20;
+    final byte[] serializedKey = createChunkBytes(0, 5);
+
+    List<byte[]> values = createKafkaInputMapperValues(
+        serializedKey,
+        new ChunkInfo(totalChunkCount, eachCountSizeInBytes),
+        null,
+        12,
+        34,
+        VALUE_SCHEMA_ID,
+        0);
+    ChunkAssembler.ValueBytesAndSchemaId assembledValue =
+        rmdChunkingEnabledChunkAssembler.assembleAndGetValue(serializedKey, values.iterator());
+
+    Assert.assertNotNull(assembledValue);
+    Assert.assertEquals(assembledValue.getSchemaID(), VALUE_SCHEMA_ID);
+    Assert.assertEquals(assembledValue.getBytes(), createChunkBytes(0, totalChunkCount * eachCountSizeInBytes));
+    Assert.assertEquals(assembledValue.getReplicationMetadataPayload().remaining(), 0);
+  }
+
   // E.g. value_chunk_0, value_chunk_1, ..., value_chunk_N, rmd_chunk_0, rmd_chunk1, ..., rmd_chunk_M, chunk_manifest
   @Test
   public void testAssembleOneCompleteLargeValueWithRmdChunking() {

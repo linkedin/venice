@@ -297,8 +297,20 @@ public class TopicCleanupService extends AbstractVeniceService {
         continue;
       }
 
-      if (!topic.isRealTime() || admin.isRTTopicDeletionPermittedByAllControllers(clusterDiscovered, topic.getName())) {
-        // delete if it is a VT topic or an RT topic eligible for deletion by the above condition
+      boolean isDeletionPermitted;
+      try {
+        isDeletionPermitted =
+            !topic.isRealTime() || admin.isRTTopicDeletionPermittedByAllControllers(clusterDiscovered, topic.getName());
+      } catch (VeniceException e) {
+        if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
+          throw e;
+        }
+        LOGGER
+            .warn("Skipping deletion of RT {} because the eligibility check failed: {}", topic.getName(), e.toString());
+        continue;
+      }
+
+      if (isDeletionPermitted) {
         deleteTopic(topic, topicManager);
       } else {
         LOGGER.warn("Topic deletion for topic: {} is delayed.", topic.getName());
