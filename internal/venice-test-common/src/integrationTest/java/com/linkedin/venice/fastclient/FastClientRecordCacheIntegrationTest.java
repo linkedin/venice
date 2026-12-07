@@ -15,7 +15,6 @@ import com.linkedin.venice.client.store.AvroGenericStoreClient;
 import com.linkedin.venice.client.store.transport.D2TransportClient;
 import com.linkedin.venice.client.store.transport.TransportClientResponse;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
-import com.linkedin.venice.fastclient.cache.FastClientRecordCache;
 import com.linkedin.venice.fastclient.factory.ClientFactory;
 import com.linkedin.venice.fastclient.meta.InstanceHealthMonitorConfig;
 import com.linkedin.venice.fastclient.meta.RequestBasedMetadata;
@@ -29,11 +28,11 @@ import com.linkedin.venice.read.protocol.request.router.MultiGetRouterRequestKey
 import com.linkedin.venice.samza.VeniceSystemProducer;
 import com.linkedin.venice.serializer.RecordDeserializer;
 import com.linkedin.venice.serializer.SerializerDeserializerFactory;
+import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.EncodingUtils;
 import com.linkedin.venice.utils.IntegrationTestPushUtils;
 import com.linkedin.venice.utils.Utils;
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -57,8 +56,9 @@ import org.testng.annotations.Test;
 
 
 /**
- * End-to-end checks for the Fast Client record cache against a real cluster: hit/miss attribution on the wire,
- * byte-budget admission and eviction, hybrid entry age, nearline staleness, version swaps and long-tail retries.
+ * End-to-end checks for the Fast Client record cache against a real cluster: hits and misses on the wire, byte-budget
+ * wiring, hybrid nearline staleness bounded by metadata refreshes, version swaps and long-tail retries. The exact
+ * admission, eviction and expiry boundaries are covered by the unit tests in {@code FastClientRecordCacheTest}.
  *
  * Each cached client is layered like {@link ClientFactory} builds it, except that a {@link RecordingTransportClient}
  * sits in front of the R2 transport (so tests can see which keys go to servers and hold one response) and a
@@ -66,13 +66,19 @@ import org.testng.annotations.Test;
  */
 public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEndSetup {
   private static final long CACHE_BUDGET_IN_BYTES = 1024 * 1024;
+  /**
+   * An entry weighs its key and value bytes plus a fixed allowance of a few hundred bytes, so this budget holds only
+   * a few of the ten keys the eviction check reads.
+   */
+  private static final long SMALL_CACHE_BUDGET_IN_BYTES = 1024;
   private static final long HYBRID_ENTRY_AGE_IN_NS = TimeUnit.SECONDS.toNanos(120);
   /** Long enough that no periodic metadata refresh runs while a test executes. */
   private static final long NO_REFRESH_INTERVAL_IN_SECONDS = 3600;
   /** Long enough to fit a warm, write and stale-read round between two refreshes. */
   private static final long HYBRID_REFRESH_INTERVAL_IN_SECONDS = 20;
   private static final long REFRESH_WAIT_MS = TimeUnit.SECONDS.toMillis(2 * HYBRID_REFRESH_INTERVAL_IN_SECONDS);
-  private static final int MAX_STALENESS_ROUNDS = 3;
+  /** How often a check that a metadata refresh can invalidate is repeated before the test gives up. */
+  private static final int MAX_REFRESH_FREE_ATTEMPTS = 3;
   /** Well above a local read's latency, so only the held request is retried. */
   private static final int RETRY_THRESHOLD_IN_MICROS = (int) TimeUnit.MILLISECONDS.toMicros(500);
   private static final int KEY_COUNT = 10;
@@ -81,7 +87,7 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       SerializerDeserializerFactory.getAvroSpecificDeserializer(MultiGetRouterRequestKeyV1.class);
 
   @Test(timeOut = TIME_OUT)
-  public void testCacheHitsAndMixedBatchGetRequestOnlyMissingKeys() throws Exception {
+  public void testCacheServesHitsAndBatchGetFetchesOnlyMissesWithinByteBudget() throws Exception {
     try (CachedClient cached = startCachedClient(storeName, CACHE_BUDGET_IN_BYTES, NO_REFRESH_INTERVAL_IN_SECONDS)) {
       assertEquals(cached.metadata.getCurrentVersionType(), CurrentVersionType.BATCH_ONLY);
       for (String key: keys(0, 2)) {
@@ -110,84 +116,35 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       assertEquals(cached.transport.postedKeysSince(postedKeysBefore), keys(4, 6));
       assertEquals(cached.transport.getCount(), 2, "batchGet must not issue single gets");
     }
-  }
 
-  @Test(timeOut = TIME_OUT)
-  public void testCacheAdmissionAndEvictionFollowConfiguredByteBudget() throws Exception {
-    // key_10..key_19 serialize to the same length and their values to one byte, so every entry weighs the same.
-    List<String> sameWeightKeys = keys(10, 20);
-    String key = sameWeightKeys.get(0);
-    long entryWeight = entryWeight(key, 10);
-
-    try (CachedClient cached = startCachedClient(storeName, entryWeight, NO_REFRESH_INTERVAL_IN_SECONDS)) {
-      assertValue(cached.get(key), 10);
-      assertValue(cached.get(key), 10);
-      assertEquals(cached.transport.getCount(key), 1, "An entry exactly at the budget must be served from cache");
+    // A zero budget leaves the cache off, so every read reaches a server.
+    try (CachedClient uncached = startCachedClient(storeName, 0, NO_REFRESH_INTERVAL_IN_SECONDS)) {
+      String key = keyPrefix + 0;
+      assertValue(uncached.get(key), 0);
+      assertValue(uncached.get(key), 0);
+      assertEquals(uncached.transport.getCount(key), 2, "A client with a zero budget must not cache");
+      Set<String> batchKeys = new HashSet<>(keys(0, 4));
+      assertBatchValues(uncached.client.batchGet(batchKeys).get(), batchKeys);
+      assertBatchValues(uncached.client.batchGet(batchKeys).get(), batchKeys);
+      assertEquals(uncached.transport.postedKeyCount(), 2 * batchKeys.size(), "Every batchGet must post every key");
     }
 
-    try (CachedClient cached = startCachedClient(storeName, entryWeight - 1, NO_REFRESH_INTERVAL_IN_SECONDS)) {
-      assertValue(cached.get(key), 10);
-      assertValue(cached.get(key), 10);
-      assertEquals(cached.transport.getCount(key), 2, "An entry one byte over the budget must not be cached");
-    }
-
-    try (CachedClient cached = startCachedClient(storeName, 3 * entryWeight, NO_REFRESH_INTERVAL_IN_SECONDS)) {
-      for (String k: sameWeightKeys) {
-        assertValue(cached.get(k), valueOf(k));
+    // A small budget holds only a few entries, so after ten reads a batchGet finds some keys cached and posts the rest.
+    try (CachedClient small =
+        startCachedClient(storeName, SMALL_CACHE_BUDGET_IN_BYTES, NO_REFRESH_INTERVAL_IN_SECONDS)) {
+      List<String> evictionKeys = keys(10, 20);
+      for (String key: evictionKeys) {
+        assertValue(small.get(key), valueOf(key));
       }
       // A batchGet looks up every key before it requests the misses, so the keys it does not post are exactly the
       // ones in the cache. Caffeine evicts during asynchronous maintenance, so give it time to catch up.
-      Set<String> allKeys = new HashSet<>(sameWeightKeys);
+      Set<String> allKeys = new HashSet<>(evictionKeys);
       waitForNonDeterministicAssertion(10, TimeUnit.SECONDS, () -> {
-        int postedKeysBefore = cached.transport.postedKeyCount();
-        assertBatchValues(cached.client.batchGet(allKeys).get(), allKeys);
-        int cachedEntries = allKeys.size() - cached.transport.postedKeysSince(postedKeysBefore).size();
-        assertTrue(cachedEntries >= 1 && cachedEntries <= 3, "Entries served from cache: " + cachedEntries);
+        int postedKeysBefore = small.transport.postedKeyCount();
+        assertBatchValues(small.client.batchGet(allKeys).get(), allKeys);
+        int cachedEntries = allKeys.size() - small.transport.postedKeysSince(postedKeysBefore).size();
+        assertTrue(cachedEntries >= 1 && cachedEntries < allKeys.size(), "Entries served from cache: " + cachedEntries);
       });
-    }
-
-    try (CachedClient uncached = startCachedClient(storeName, 0, NO_REFRESH_INTERVAL_IN_SECONDS)) {
-      assertValue(uncached.get(key), 10);
-      assertValue(uncached.get(key), 10);
-      assertEquals(uncached.transport.getCount(key), 2, "A client without a budget must not cache");
-    }
-  }
-
-  @Test(timeOut = 2 * TIME_OUT)
-  public void testHybridCacheEntryExpiresExactlyAtTtl() throws Exception {
-    String hybridStore = createStore(true);
-    String key = keyPrefix + 0;
-    AtomicLong nanos = new AtomicLong();
-    try (
-        CachedClient cached =
-            startCachedClient(hybridStore, CACHE_BUDGET_IN_BYTES, NO_REFRESH_INTERVAL_IN_SECONDS, nanos::get);
-        AvroGenericStoreClient<String, GenericRecord> control = startUncachedClient(hybridStore)) {
-      assertEquals(cached.metadata.getCurrentVersionType(), CurrentVersionType.HYBRID);
-      assertValue(cached.get(key), 1);
-      assertValue(cached.get(key), 1);
-      assertEquals(cached.transport.getCount(key), 1);
-
-      writeNearline(hybridStore, Collections.singletonMap(key, NEARLINE_VALUE_BASE));
-      waitForValue(control, key, NEARLINE_VALUE_BASE);
-
-      nanos.set(HYBRID_ENTRY_AGE_IN_NS - 1);
-      assertValue(cached.get(key), 1);
-      assertEquals(cached.transport.getCount(key), 1, "An entry younger than the TTL must be served from cache");
-      nanos.set(HYBRID_ENTRY_AGE_IN_NS);
-      assertValue(cached.get(key), NEARLINE_VALUE_BASE);
-      assertEquals(cached.transport.getCount(key), 2, "An entry at the TTL must be refetched");
-
-      writeNearline(hybridStore, Collections.singletonMap(key, null));
-      waitForValue(control, key, null);
-
-      nanos.set(2 * HYBRID_ENTRY_AGE_IN_NS - 1);
-      assertValue(cached.get(key), NEARLINE_VALUE_BASE);
-      assertEquals(cached.transport.getCount(key), 2);
-      nanos.set(2 * HYBRID_ENTRY_AGE_IN_NS);
-      assertNull(cached.get(key));
-      assertEquals(cached.transport.getCount(key), 3);
-      assertNull(cached.get(key));
-      assertEquals(cached.transport.getCount(key), 4, "A missing key must not be cached");
     }
   }
 
@@ -234,59 +191,43 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     }
   }
 
-  @Test(timeOut = TIME_OUT)
-  public void testRetryWinnerFillsCacheWhileOriginalSingleGetIsHeld() throws Exception {
-    String key = keyPrefix + 30;
+  /** Runs once with single gets and once with batchGet; the original request is held and the retry must win. */
+  @Test(timeOut = TIME_OUT, dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testRetryWinnerFillsCacheWhileOriginalIsHeld(boolean batchGet) throws Exception {
+    String singleGetKey = keyPrefix + 30;
+    Set<String> keys = batchGet ? new HashSet<>(keys(40, 44)) : Collections.singleton(singleGetKey);
     try (CachedClient cached = startRetryingCachedClient()) {
       CompletableFuture<Void> release = new CompletableFuture<>();
-      HeldResponse held = cached.transport.holdNextGet(key, release);
-      // The original is still held, so a value here must come from the retry.
-      assertValue(cached.client.get(key).get(10, TimeUnit.SECONDS), 30);
-      assertEquals(cached.transport.getCount(key), 2, "Expected the original request and one retry");
-      assertValue(cached.get(key), 30);
-      assertEquals(cached.transport.getCount(key), 2, "The retry must fill the cache while the original is held");
-
-      held.serverResponded.get(TIME_OUT, TimeUnit.MILLISECONDS);
-      release.complete(null);
-      held.response.get(TIME_OUT, TimeUnit.MILLISECONDS);
-      // The held response only reaches the transport future; the losing original is decoded afterwards on the
-      // deserialization executor. Wait for both responses to be handled before checking what the cache kept.
-      cached.deserialization.awaitCompleted(2);
-      assertEquals(cached.deserialization.submitted(), 2);
-      assertValue(cached.get(key), 30);
-      assertEquals(cached.transport.getCount(key), 2, "The retry's value must be served from cache");
-    }
-  }
-
-  @Test(timeOut = TIME_OUT)
-  public void testRetryWinnerFillsCacheWhileOriginalBatchGetIsHeld() throws Exception {
-    Set<String> batchKeys = new HashSet<>(keys(40, 44));
-    try (CachedClient cached = startRetryingCachedClient()) {
-      CompletableFuture<Void> release = new CompletableFuture<>();
-      HeldResponse held = cached.transport.holdNextPost(release);
-      // The original route is still held, so its keys must come from the retry.
-      assertBatchValues(cached.client.batchGet(batchKeys).get(10, TimeUnit.SECONDS), batchKeys);
+      HeldResponse held =
+          batchGet ? cached.transport.holdNextPost(release) : cached.transport.holdNextGet(singleGetKey, release);
+      // The original is still held, so the values of its keys must come from the retry.
+      assertBatchValues(read(cached, batchGet, keys), keys);
       assertFalse(held.keys.isEmpty());
       for (String key: held.keys) {
-        assertEquals(cached.transport.postCount(key), 2, "Expected the original request and one retry for " + key);
+        assertEquals(cached.transport.requestCount(key), 2, "Expected the original request and one retry for " + key);
       }
-      int postsWhileHeld = cached.transport.postCount();
-      assertBatchValues(cached.client.batchGet(batchKeys).get(TIME_OUT, TimeUnit.MILLISECONDS), batchKeys);
+      int requestsWhileHeld = cached.transport.requestCount();
+      assertBatchValues(read(cached, batchGet, keys), keys);
       assertEquals(
-          cached.transport.postCount(),
-          postsWhileHeld,
+          cached.transport.requestCount(),
+          requestsWhileHeld,
           "The retry must fill the cache while the original is held");
 
       held.serverResponded.get(TIME_OUT, TimeUnit.MILLISECONDS);
       release.complete(null);
-      held.response.get(TIME_OUT, TimeUnit.MILLISECONDS);
-      int posts = cached.transport.postCount();
-      assertBatchValues(cached.client.batchGet(batchKeys).get(TIME_OUT, TimeUnit.MILLISECONDS), batchKeys);
-      assertEquals(cached.transport.postCount(), posts, "The retry's values must be served from cache");
-      for (String key: batchKeys) {
+      // A batch response is decoded inside the transport future's handlers, which have run once it is delivered. A
+      // single get decodes on the deserialization executor, so also wait for its queued task before checking the cache.
+      held.delivered.get(TIME_OUT, TimeUnit.MILLISECONDS);
+      cached.deserialization.awaitIdle();
+      assertEquals(
+          cached.deserialization.submitted(),
+          batchGet ? 0 : 2,
+          "Only single gets decode on the deserialization executor, once for the retry and once for the original");
+      assertBatchValues(read(cached, batchGet, keys), keys);
+      for (String key: keys) {
         assertValue(cached.get(key), valueOf(key));
       }
-      assertEquals(cached.transport.getCount(), 0, "Single gets of the batch keys must be served from cache");
+      assertEquals(cached.transport.requestCount(), requestsWhileHeld, "The retry's values must be served from cache");
     }
   }
 
@@ -297,23 +238,31 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     Map<String, Integer> expected = new HashMap<>();
     allKeys.forEach(key -> expected.put(key, 1));
     Set<String> nearlineKeys = new HashSet<>();
+    AtomicLong nanos = new AtomicLong();
 
     try (
         CachedClient cached = startCachedClient(
             retryFreeConfig(hybridStore, CACHE_BUDGET_IN_BYTES, HYBRID_REFRESH_INTERVAL_IN_SECONDS),
-            Ticker.disabledTicker(),
+            nanos::get,
             new RefreshTrackingExecutor());
         AvroGenericStoreClient<String, GenericRecord> control = startUncachedClient(hybridStore)) {
       MonotonicReader reader = new MonotonicReader(cached);
       assertEquals(cached.metadata.getCurrentVersionType(), CurrentVersionType.HYBRID);
-      // The ticker is frozen, so only a metadata refresh can drop an entry. A refresh that starts inside the stale
-      // window proves nothing, so that round is repeated with newer values.
+      // The ticker stays still here, so only a metadata refresh can drop an entry. A refresh that starts inside the
+      // stale window proves nothing, so that round is repeated with newer values.
       int round = 1;
       while (!servesStaleValuesUntilNextRefresh(cached, control, reader, expected, nearlineKeys, round)) {
         assertTrue(
-            ++round <= MAX_STALENESS_ROUNDS,
+            ++round <= MAX_REFRESH_FREE_ATTEMPTS,
             "A metadata refresh started inside every stale window; refreshes succeeded at (ms) "
                 + cached.refreshes.succeededAtMs);
+      }
+
+      // Between refreshes, a hybrid entry still ages out: once the ticker passes the entry age, the key is refetched.
+      String agedKey = keyPrefix + 0;
+      int attempt = 1;
+      while (!expiresByAge(cached, reader, nanos, agedKey, expected.get(agedKey))) {
+        assertTrue(++attempt <= MAX_REFRESH_FREE_ATTEMPTS, "A metadata refresh started inside every entry age check");
       }
 
       int newVersion = pushVersion(hybridStore, 2);
@@ -334,6 +283,29 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       // Checked outside the retry loops above, which would otherwise hide a regression.
       assertTrue(reader.regressions.isEmpty(), "Cached values went backwards: " + reader.regressions);
     }
+  }
+
+  /**
+   * Warms {@code key}, moves the ticker past the hybrid entry age and expects the next read to reach a server.
+   *
+   * @return false if a metadata refresh started during the check, since that refresh could have dropped the entry.
+   */
+  private static boolean expiresByAge(
+      CachedClient cached,
+      MonotonicReader reader,
+      AtomicLong nanos,
+      String key,
+      int value) throws Exception {
+    RefreshTrackingExecutor refreshes = cached.refreshes;
+    return withinRefreshPeriod(refreshes, refreshes.started(), () -> {
+      assertValue(reader.read(key), value);
+      int fetches = cached.transport.getCount(key);
+      assertValue(reader.read(key), value);
+      assertEquals(cached.transport.getCount(key), fetches, "Expected a cache hit for " + key);
+      nanos.addAndGet(HYBRID_ENTRY_AGE_IN_NS);
+      assertValue(reader.read(key), value);
+      assertEquals(cached.transport.getCount(key), fetches + 1, "An entry past the hybrid entry age must be refetched");
+    });
   }
 
   /**
@@ -562,7 +534,8 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
           metadata::getMultiKeyLongTailRetryThresholds);
     }
     AvroGenericStoreClient<String, GenericRecord> client = new StatsAvroGenericStoreClient<>(innerClient, config);
-    client.start();
+    // Created before start() so a failed start (discovery, first metadata fetch or the wait below) still closes the
+    // client's executors and the refresh executor; start() itself only closes the cache.
     CachedClient cached = new CachedClient(
         config.getStoreName(),
         client,
@@ -570,17 +543,22 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
         transport,
         (CountingExecutor) config.getDeserializationExecutor(),
         refreshes);
-    if (config.isCacheEnabled()) {
-      // If the first fetch fails, the retry on the refresh executor releases start() before it runs the callback.
-      try {
+    try {
+      client.start();
+      if (config.isCacheEnabled()) {
+        // If the first fetch fails, the retry on the refresh executor releases start() before it runs the callback.
         waitForNonDeterministicAssertion(
             10,
             TimeUnit.SECONDS,
             () -> assertTrue(cacheConfigured.isDone(), "The cache was not configured by a successful refresh"));
-      } catch (AssertionError e) {
-        cached.close();
-        throw e;
       }
+    } catch (RuntimeException | Error e) {
+      try {
+        cached.close();
+      } catch (RuntimeException | Error closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
     }
     return cached;
   }
@@ -597,14 +575,10 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       String store,
       long budgetInBytes,
       long refreshIntervalInSeconds) {
-    ClientConfig.ClientConfigBuilder builder = clientConfigBuilder(store, refreshIntervalInSeconds)
+    return clientConfigBuilder(store, refreshIntervalInSeconds).setMaxCacheSizeInBytes(budgetInBytes)
         // Generous, so a response the test holds is not timed out by the client.
         .setInstanceHealthMonitorConfig(
             InstanceHealthMonitorConfig.builder().setRoutingRequestDefaultTimeoutMS(2 * TIME_OUT).build());
-    if (budgetInBytes > 0) {
-      builder.setMaxCacheSizeInBytes(budgetInBytes);
-    }
-    return builder;
   }
 
   private AvroGenericStoreClient<String, GenericRecord> startUncachedClient(String store) {
@@ -620,19 +594,17 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
         .setMetadataRefreshIntervalInSeconds(refreshIntervalInSeconds);
   }
 
-  /**
-   * The weight the record cache charges for one entry of the shared store: the serialized key, the value bytes as
-   * the server returns them (the shared store is uncompressed) and the cache's fixed per-entry allowance.
-   */
-  private long entryWeight(String key, int value) throws ReflectiveOperationException {
-    Field entryOverhead = FastClientRecordCache.class.getDeclaredField("ENTRY_OVERHEAD_IN_BYTES");
-    entryOverhead.setAccessible(true);
-    return keySerializer.serialize(null, key).length + valueSerializer.serialize(null, record(value)).length
-        + entryOverhead.getInt(null);
-  }
-
-  private static void waitForValue(AvroGenericStoreClient<String, GenericRecord> client, String key, Integer value) {
-    waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, () -> assertValue(client.get(key).get(), value));
+  /** Reads {@code keys} with one batchGet, or with one single get per key. */
+  private static Map<String, GenericRecord> read(CachedClient cached, boolean batchGet, Set<String> keys)
+      throws Exception {
+    if (batchGet) {
+      return cached.client.batchGet(keys).get(10, TimeUnit.SECONDS);
+    }
+    Map<String, GenericRecord> values = new HashMap<>();
+    for (String key: keys) {
+      values.put(key, cached.client.get(key).get(10, TimeUnit.SECONDS));
+    }
+    return values;
   }
 
   private static void waitForValues(
@@ -745,12 +717,13 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       }
     }
 
-    private void awaitCompleted(int count) throws InterruptedException {
+    /** Waits until every task submitted so far has finished. */
+    private void awaitIdle() throws InterruptedException {
       long deadline = System.currentTimeMillis() + TIME_OUT;
       synchronized (lock) {
-        while (completed < count) {
+        while (completed < submitted) {
           long remainingMs = deadline - System.currentTimeMillis();
-          assertTrue(remainingMs > 0, "Timed out waiting for task " + count + "; " + completed + " completed");
+          assertTrue(remainingMs > 0, "Timed out waiting for " + submitted + " tasks; " + completed + " completed");
           lock.wait(remainingMs);
         }
       }
@@ -812,15 +785,23 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     }
   }
 
-  /** A response the transport holds back from the client until the test releases it. */
+  /**
+   * A response the transport holds back from the client until the test releases it. Only a request sent from the
+   * thread that set up the hold can take it: client dispatch is synchronous, so that is the caller's original request,
+   * while a long-tail retry is sent from the retry scheduler and always passes through.
+   */
   private static final class HeldResponse {
     private final boolean post;
     private final String pathSuffix;
     private final CompletableFuture<Void> release;
+    private final Thread owner = Thread.currentThread();
     /** Completed once the server has returned a value for the held request; fails if the request did not. */
     private final CompletableFuture<Void> serverResponded = new CompletableFuture<>();
-    /** Completed once the held value has been handed back to the client; fails if the request did not succeed. */
-    private final CompletableFuture<Void> response = new CompletableFuture<>();
+    /**
+     * Completed after the held value has been handed to the client and the client's non-async handlers on the
+     * transport future have returned; fails if the request did not succeed.
+     */
+    private final CompletableFuture<Void> delivered = new CompletableFuture<>();
     private volatile List<String> keys = Collections.emptyList();
 
     private HeldResponse(boolean post, String pathSuffix, CompletableFuture<Void> release) {
@@ -830,7 +811,8 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     }
 
     private boolean matches(boolean isPost, String requestPath) {
-      return post == isPost && (pathSuffix == null || requestPath.endsWith(pathSuffix));
+      return Thread.currentThread() == owner && post == isPost
+          && (pathSuffix == null || requestPath.endsWith(pathSuffix));
     }
 
     /**
@@ -838,11 +820,21 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
      * signals, so a test cannot pass through an error retry while believing it held a successful original.
      */
     private CompletableFuture<TransportClientResponse> hold(CompletableFuture<TransportClientResponse> serverResponse) {
-      serverResponse.whenComplete((value, throwable) -> complete(serverResponded, value, throwable));
-      CompletableFuture<TransportClientResponse> held =
-          serverResponse.thenCompose(value -> release.thenApply(ignored -> value));
-      held.whenComplete((value, throwable) -> complete(response, value, throwable));
-      return held;
+      CompletableFuture<TransportClientResponse> toClient = new CompletableFuture<>();
+      serverResponse.whenComplete((value, throwable) -> {
+        complete(serverResponded, value, throwable);
+        CompletableFuture<Void> handOver = throwable == null ? release : CompletableFuture.completedFuture(null);
+        handOver.thenRun(() -> {
+          if (throwable != null) {
+            toClient.completeExceptionally(throwable);
+          } else {
+            toClient.complete(value);
+          }
+          // Nothing else completes toClient, so its non-async dependents have run on this thread by now.
+          complete(delivered, value, throwable);
+        });
+      });
+      return toClient;
     }
 
     private static void complete(CompletableFuture<Void> signal, TransportClientResponse value, Throwable throwable) {
@@ -873,14 +865,15 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       this.store = store;
     }
 
-    /** Holds the response to the next single get of {@code key}; later requests pass through. */
+    /** Holds the response to the next single get of {@code key} sent from this thread; others pass through. */
     private HeldResponse holdNextGet(String key, CompletableFuture<Void> release) {
       HeldResponse held = new HeldResponse(false, pathSuffix(key), release);
+      held.keys = Collections.singletonList(key);
       nextHold.set(held);
       return held;
     }
 
-    /** Holds the response to the next batch post; later requests pass through. */
+    /** Holds the response to the next batch post sent from this thread; others pass through. */
     private HeldResponse holdNextPost(CompletableFuture<Void> release) {
       HeldResponse held = new HeldResponse(true, null, release);
       nextHold.set(held);
@@ -890,7 +883,9 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     @Override
     public CompletableFuture<TransportClientResponse> get(String requestPath, Map<String, String> headers) {
       getPaths.add(requestPath);
-      return holdIfRequested(false, requestPath, Collections.emptyList(), delegate.get(requestPath, headers));
+      HeldResponse held = claimHold(false, requestPath);
+      CompletableFuture<TransportClientResponse> serverResponse = delegate.get(requestPath, headers);
+      return held == null ? serverResponse : held.hold(serverResponse);
     }
 
     @Override
@@ -906,20 +901,18 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
         keys.add(keySerializer.deserialize(null, keyBytes).toString());
       }
       postedKeys.addAll(keys);
-      return holdIfRequested(true, requestPath, keys, delegate.post(requestPath, headers, requestBody));
+      HeldResponse held = claimHold(true, requestPath);
+      if (held != null) {
+        held.keys = keys;
+      }
+      CompletableFuture<TransportClientResponse> serverResponse = delegate.post(requestPath, headers, requestBody);
+      return held == null ? serverResponse : held.hold(serverResponse);
     }
 
-    private CompletableFuture<TransportClientResponse> holdIfRequested(
-        boolean isPost,
-        String requestPath,
-        List<String> keys,
-        CompletableFuture<TransportClientResponse> serverResponse) {
+    /** Claims the pending hold before the request is sent, so the claim does not depend on when the send returns. */
+    private HeldResponse claimHold(boolean isPost, String requestPath) {
       HeldResponse held = nextHold.get();
-      if (held == null || !held.matches(isPost, requestPath) || !nextHold.compareAndSet(held, null)) {
-        return serverResponse;
-      }
-      held.keys = keys;
-      return held.hold(serverResponse);
+      return held != null && held.matches(isPost, requestPath) && nextHold.compareAndSet(held, null) ? held : null;
     }
 
     private int getCount() {
@@ -941,8 +934,13 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       return (int) postCount.get();
     }
 
-    private int postCount(String key) {
-      return Collections.frequency(postedKeys, key);
+    /** Requests that carried {@code key}: single gets plus batch posts. */
+    private int requestCount(String key) {
+      return getCount(key) + Collections.frequency(postedKeys, key);
+    }
+
+    private int requestCount() {
+      return getCount() + postCount();
     }
 
     private Set<String> postedKeys() {
