@@ -4065,32 +4065,14 @@ public class VeniceParentHelixAdmin implements Admin {
   }
 
   @Override
-  public boolean isAdminTopic(String topicName) {
-    return getVeniceHelixAdmin().isAdminTopic(topicName);
-  }
-
-  @Override
-  public boolean isRTTopicDeletionPermittedByAllControllers(
-      Optional<String> clusterName,
-      String rtTopicName,
-      boolean alreadyDeprecated) {
-    return clusterName.isPresent()
-        ? isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName)
-        : getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName, alreadyDeprecated);
-  }
-
-  @Override
-  public boolean isRTTopicDeletionPermittedByAllControllers(Optional<String> clusterName, String rtTopicName) {
-    if (!clusterName.isPresent()) {
-      return getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName);
-    }
+  public boolean isRTTopicDeletionPermittedByAllControllers(String clusterName, String rtTopicName) {
     String storeName = Version.parseStoreFromRealTimeTopic(rtTopicName);
     Optional<StoreConfig> storeConfig = getStoreConfigRepo().getStoreConfig(storeName);
     if (!storeConfig.isPresent() || !storeConfig.get().isDeleting()
-        || !clusterName.get().equals(storeConfig.get().getCluster())) {
+        || !clusterName.equals(storeConfig.get().getCluster())) {
       return false;
     }
-    Store store = getVeniceHelixAdmin().getStore(clusterName.get(), storeName);
+    Store store = getVeniceHelixAdmin().getStore(clusterName, storeName);
     if (store != null && (store.isMigrating() || !store.getVersions().isEmpty()
         || (!VeniceSystemStoreUtils.isUserSystemStore(storeName)
             && (store.isEnableReads() || store.isEnableWrites())))) {
@@ -4099,6 +4081,11 @@ public class VeniceParentHelixAdmin implements Admin {
     // Store deletion waits for RT removal before dropping StoreConfig. Permit cleanup while that tombstone exists,
     // but only after local version removal and the existing cross-fabric hybrid-version safety checks.
     return getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName);
+  }
+
+  @Override
+  public boolean isOrphanRealTimeTopic(String rtTopicName) {
+    return getVeniceHelixAdmin().isOrphanRealTimeTopic(rtTopicName);
   }
 
   /**

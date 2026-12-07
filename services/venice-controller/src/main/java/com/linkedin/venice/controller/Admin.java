@@ -573,22 +573,13 @@ public interface Admin extends AutoCloseable, Closeable {
       List<String> toBeStoppedInstances,
       boolean isSSLEnabled);
 
-  /**
-   * A known cluster uses the normal unused-RT checks. An absent cluster is not permitted without deprecated
-   * retention; see {@link #isRTTopicDeletionPermittedByAllControllers(Optional, String, boolean)}.
-   */
-  boolean isRTTopicDeletionPermittedByAllControllers(Optional<String> clusterName, String rtTopicName);
+  boolean isRTTopicDeletionPermittedByAllControllers(String clusterName, String rtTopicName);
 
   /**
-   * Deprecated retention authorizes regional cleanup after deletion has removed StoreConfig and graveyard metadata.
-   * Live regional metadata and RT references still prevent deletion.
+   * Whether a real-time topic in this region is left behind by a deleted store and has no remaining local owner or
+   * reference, so it can be marked with deprecated retention for later cleanup.
    */
-  boolean isRTTopicDeletionPermittedByAllControllers(
-      Optional<String> clusterName,
-      String rtTopicName,
-      boolean alreadyDeprecated);
-
-  boolean isAdminTopic(String topicName);
+  boolean isOrphanRealTimeTopic(String rtTopicName);
 
   /**
    * Check if this controller itself is the leader controller for a given cluster or not. Note that the controller can be
