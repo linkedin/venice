@@ -1,0 +1,74 @@
+# Rust Fast Client
+
+The Rust Fast Client is a Rust implementation of the [Fast Client](fast-client.md): it keeps the store's metadata, sends
+each request directly to a server that holds the key's partition, and speaks the same protocol, so it needs no server
+change. It is published on crates.io as [`venice-client`](https://crates.io/crates/venice-client) from
+`clients/venice-client-rust`, and described in [VIP-7](../../contributing/proposals/vip-7.md).
+
+Its API is not stable yet.
+
+## Usage
+
+### Dependency
+
+```toml
+[dependencies]
+venice-client = { version = "0.1", features = ["zookeeper"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+### Creating a Client
+
+The client finds a store's cluster through two named services: the cluster discovery service (`venice-discovery`), which
+routers announce, and the server service of each cluster, which servers announce. With the `zookeeper` feature it reads
+them from the D2 registry in ZooKeeper, where routers and servers announce themselves when `router.d2.announce.enabled`
+and `server.d2.announce.enabled` are set, as in the Docker quickstart.
+
+```rust
+use std::sync::Arc;
+
+use venice_client::client::{AvroFastClient, VeniceKey};
+use venice_client::config::ClientConfig;
+use venice_client::discovery::{ZkD2Config, ZkD2ServiceTransportFactory};
+use venice_client::transport::NoContext;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let discovery = ZkD2ServiceTransportFactory::connect(ZkD2Config::new("localhost:2181")).await?;
+    let config = ClientConfig::builder()
+        .store_name("test-store")
+        .service_transport_factory(Arc::new(discovery))
+        .build()?;
+    let client = AvroFastClient::new(config).await?;
+    client.start().await?;
+
+    let value = client.get(&VeniceKey::new("1".to_string()), &NoContext).await?;
+    println!("{value:?}");
+
+    client.close().await?;
+    Ok(())
+}
+```
+
+Values are `apache_avro::types::Value`s, decoded with the schema each value was written with. `batch_get` returns the
+keys that were found with their values.
+
+Without ZooKeeper, `discovery::StaticServiceTransportFactory` takes a fixed list of hosts per service, for example
+routers and servers behind load balancers. Other registries can be plugged in by implementing
+`transport::ServiceTransportFactory`.
+
+## Configuration
+
+`ClientConfig::builder()` mirrors the Java client's settings: routing strategy, long-tail retry, instance health
+tracking, metadata refresh interval and request timeouts, with the same defaults.
+
+By default the client uses HTTP/2 when a TLS server negotiates it and HTTP/1.1 otherwise. Servers accept HTTP/2 only
+with SSL enabled, so a plaintext deployment such as the quickstart is read over HTTP/1.1. `http_protocol` can require
+either version. For `https://` hosts, pass a `rustls::ClientConfig` with `tls_config`, including a client certificate
+for mutual TLS.
+
+## Metrics
+
+The client records the Java Fast Client's OpenTelemetry metrics, with the same names and dimensions, on the global
+OpenTelemetry meter provider. Names are snake case (`venice.fast_client.call_count`) by default; `metric_naming_format`
+switches them to camel or Pascal case.

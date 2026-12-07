@@ -1,0 +1,2145 @@
+//! Avro Generic Store Client - Main client implementation for Venice Fast Client
+//!
+//! This module provides the core client functionality for reading from Venice stores.
+//!
+//! **Java reference**: `com.linkedin.venice.fastclient.DispatchingAvroGenericStoreClient`
+//! Location: `/venice/clients/venice-client/src/main/java/com/linkedin/venice/fastclient/DispatchingAvroGenericStoreClient.java`
+
+use super::serialize_compute_request;
+use super::serialize_multi_get_request;
+use super::types::{EntityResponse, VeniceResponseMap};
+use crate::client::StreamingHandle;
+use crate::client::VeniceKeyBound;
+use crate::client::request_context::{
+    BatchGetRequestContext, ComputeRequestContext, GetRequestContext, KeyInfo,
+    MultiKeyRequestContext, RequestType,
+};
+use crate::config::ClientConfig;
+use crate::error::{VeniceError, VeniceResult};
+use crate::meta::{RequestBasedMetadata, StoreMetadata};
+use crate::metrics::{
+    AbandonSignal, ClientMetrics, RejectionReason, RequestOutcome, RouteRequestOutcome, SC_GONE,
+    SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS,
+    app_http_status_from_error, extract_hostname, route_http_status_from_error,
+};
+use crate::schema::deserialize_multi_get_response;
+use crate::schema::{compute_protocol_schemas, deserialize_compute_response};
+use crate::transport::{
+    CallContext, CompressionStrategy, RequestExtension, TransportClient, TransportClientResponse,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE as BASE64};
+use bytes::Bytes;
+use log::error;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
+
+/// Result of processing a single route's transport response.
+///
+/// Returned by the per-request-type response handler closure passed to
+/// `multi_key_streaming_request`. Lets the shared method distinguish
+/// success, route-level failure, and streaming footer errors.
+enum RouteResponseResult<K, V> {
+    /// Successfully processed records: `(key, value)` pairs to send on the channel,
+    /// plus the count of successful (found) keys for metrics.
+    Ok {
+        items: Vec<(K, V)>,
+        success_key_count: u32,
+    },
+
+    /// Route-level error (transport, deserialization, protocol validation).
+    /// The route is marked as failed.
+    RouteError(VeniceError),
+
+    /// Streaming footer error from server. Any items produced before the footer
+    /// are included so they can still be sent, but the route is marked failed.
+    FooterError {
+        status: i32,
+        detail: String,
+        items: Vec<(K, V)>,
+    },
+}
+
+/// Map a panicked/aborted response-handler `spawn_blocking` task into a
+/// route-level error so the route fails cleanly instead of aborting the whole
+/// multi-key request. The caller keeps the original `route_keys` (the handler
+/// only borrowed a clone), so the downstream error-fallback path still emits a
+/// per-key entry for every key on the route.
+fn route_error_from_handler_panic<K, V>(
+    join_err: tokio::task::JoinError,
+) -> RouteResponseResult<K, V> {
+    error!("Response handler task panicked: {}", join_err);
+    RouteResponseResult::RouteError(VeniceError::ClientException(format!(
+        "Response handler task panicked: {}",
+        join_err
+    )))
+}
+
+/// URI separator constant
+/// **Java**: `private static final String URI_SEPARATOR = "/";` (line 67)
+pub(crate) const URI_SEPARATOR: &str = "/";
+
+/// Storage type constant for URI composition
+/// **Java**: `AbstractAvroStoreClient.TYPE_STORAGE` (line 146)
+pub(crate) const TYPE_STORAGE: &str = "storage";
+
+/// Compute type constant for URI composition
+/// **Java**: `AbstractAvroStoreClient.TYPE_COMPUTE`
+pub(crate) const TYPE_COMPUTE: &str = "compute";
+
+/// Base64 format suffix for keys
+/// **Java**: `AbstractAvroStoreClient.B64_FORMAT` (line 147)
+const B64_FORMAT: &str = "?f=b64";
+
+// ---------------------------------------------------------------------------
+// Venice HTTP header constants
+// **Java**: `com.linkedin.venice.HttpConstants`
+// ---------------------------------------------------------------------------
+
+/// Header key for Venice API version.
+const HEADER_API_VERSION: &str = "X-VENICE-API-VERSION";
+
+/// Header key for the number of keys in a multi-key request.
+const HEADER_KEY_COUNT: &str = "X-VENICE-KEY-COUNT";
+
+/// Header key signaling a streaming response is expected.
+/// **Java**: `HttpConstants.VENICE_STREAMING`
+const HEADER_STREAMING: &str = "X-VENICE-STREAMING";
+
+/// Header key for the value schema ID in compute requests.
+/// **Java**: `HttpConstants.VENICE_COMPUTE_VALUE_SCHEMA_ID`
+const HEADER_COMPUTE_VALUE_SCHEMA_ID: &str = "X-VENICE-COMPUTE-VALUE-SCHEMA-ID";
+
+/// API version for multi-get requests (protocol version 1).
+/// **Java**: `ReadAvroProtocolDefinition.MULTI_GET_CLIENT_REQUEST_V1.getProtocolVersion()`
+const API_VERSION_MULTI_GET: &str = "1";
+
+/// API version for compute requests (protocol version 3, ComputeRequestV3).
+/// **Java**: `ReadAvroProtocolDefinition.COMPUTE_REQUEST_V3.getProtocolVersion()`
+const API_VERSION_COMPUTE: &str = "3";
+
+/// Dispatching Avro Generic Store Client
+///
+/// This client handles routing, serialization, and deserialization for Venice store operations.
+///
+/// **Java equivalent**: `DispatchingAvroGenericStoreClient<K, V>`
+/// (DispatchingAvroGenericStoreClient.java lines 65-794)
+pub struct AvroGenericStoreClient {
+    /// Store metadata for routing and schema information
+    /// **Java**: `protected final StoreMetadata metadata;` (line 73)
+    metadata: Arc<RequestBasedMetadata>,
+
+    /// Client configuration
+    /// **Java**: `private final ClientConfig config;` (line 75)
+    #[allow(dead_code)]
+    config: ClientConfig,
+
+    /// Transport client for Venice storage GET requests
+    /// **Java**: `private final TransportClient transportClient;` (line 76)
+    transport_client: Arc<dyn TransportClient>,
+
+    /// Application-level OTel metrics (CallCount, CallTime).
+    /// **Java equivalent**: `StatsAvroGenericStoreClient` wraps the dispatching client.
+    client_metrics: ClientMetrics,
+}
+
+/// The first route failure of a multi-key fan-out: the message the caller is given and the
+/// app-level status its metrics report. Java derives both from one `partialResponseException`,
+/// so they are captured together rather than raced for independently.
+struct RouteFailure {
+    message: String,
+    app_status: u16,
+}
+
+/// The replica an in-flight speculative attempt selected, published so its sibling can avoid it.
+///
+/// The invariant: an attempt's decision is resolved here before any sibling routes. Both attempts
+/// run in spawned tasks and either may reach routing first, so a sibling blocks on
+/// [`wait`](Self::wait) until this slot holds a decision. Java gets that ordering for free —
+/// `super.get(...)` routes synchronously before the retry task is scheduled, and
+/// `createRetryRequestContext` aliases the original's live `routeRequestMap` rather than copying
+/// it, so the exclusion is always populated by the time the retry runs.
+///
+/// [`resolve_without_route`](Self::resolve_without_route) keeps the wait bounded: an attempt that
+/// fails before selecting a replica must still release its sibling.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedRoute(Arc<(OnceLock<Option<RoutingDecision>>, Notify)>);
+
+/// What an attempt chose, published so its sibling can avoid repeating it.
+#[derive(Clone, Debug)]
+pub(crate) struct RoutingDecision {
+    /// The replica this attempt selected.
+    pub(crate) route: String,
+    /// The Helix group it was drawn from, or `-1` when Helix routing is not in use. The sibling
+    /// passes this to `get_helix_group_id`, which then steps to a different group.
+    pub(crate) helix_group_id: i32,
+}
+
+impl Default for SelectedRoute {
+    fn default() -> Self {
+        Self(Arc::new((OnceLock::new(), Notify::new())))
+    }
+}
+
+impl SelectedRoute {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn set(&self, route: Option<RoutingDecision>) {
+        // First writer wins, matching the single routing decision an attempt makes. `notify_waiters`
+        // only wakes tasks already waiting, so the `OnceLock` is what a later waiter reads.
+        if self.0.0.set(route).is_ok() {
+            self.0.1.notify_waiters();
+        }
+    }
+
+    fn publish(&self, route: &str, helix_group_id: i32) {
+        self.set(Some(RoutingDecision {
+            route: route.to_string(),
+            helix_group_id,
+        }));
+    }
+
+    /// Record that this attempt will never select a replica, so a sibling waiting on it can
+    /// proceed instead of blocking until its own timeout.
+    pub(crate) fn resolve_without_route(&self) {
+        self.set(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_for_test(&self, route: &str) {
+        self.publish(route, -1);
+    }
+
+    /// Wait until the sibling attempt has either selected a replica or determined it never will.
+    ///
+    /// Bounded by [`RouteSlotGuard`], which resolves the slot when the sibling ends. A sibling
+    /// stuck in transport has already routed, so it resolves this before it hangs.
+    pub(crate) async fn wait(&self) -> Option<RoutingDecision> {
+        loop {
+            // Construct the future before reading the slot. `notified()` captures the current
+            // `notify_waiters` generation at construction, so a publish landing between this
+            // read and the first poll still completes it.
+            let notified = self.0.1.notified();
+            if let Some(route) = self.0.0.get() {
+                return route.clone();
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Resolves an attempt's route slot when the attempt ends, whatever the reason.
+///
+/// Held across the whole attempt rather than placed on the routing path, so the paths that end
+/// before a replica is chosen release the sibling too.
+struct RouteSlotGuard<'a>(Option<&'a SelectedRoute>);
+
+impl Drop for RouteSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            slot.resolve_without_route();
+        }
+    }
+}
+
+/// What `RetriableAvroGenericStoreClient`'s long-tail-retry race supplies to one attempt.
+#[derive(Default)]
+pub(crate) struct SpeculativeAttempt<'a> {
+    /// Marks this attempt as the discarded side of the race, so it records no app-level
+    /// metrics and a single caller-visible request yields one `CallCount`.
+    pub(crate) abandon_signal: Option<&'a AbandonSignal>,
+
+    /// Slot to publish this attempt's selected replica into.
+    pub(crate) publish_route: Option<&'a SelectedRoute>,
+
+    /// The sibling attempt's slot, whose replica this attempt must not select.
+    pub(crate) exclude_route: Option<&'a SelectedRoute>,
+}
+
+impl AvroGenericStoreClient {
+    /// Create a new AvroGenericStoreClient
+    ///
+    /// **Java constructor**: `DispatchingAvroGenericStoreClient(StoreMetadata metadata, ClientConfig config)`
+    /// (DispatchingAvroGenericStoreClient.java lines 106-128)
+    pub fn new(
+        metadata: Arc<RequestBasedMetadata>,
+        config: impl Into<ClientConfig>,
+    ) -> VeniceResult<Self> {
+        let config = config.into();
+        let transport_client: Arc<dyn TransportClient> =
+            Arc::clone(&config.http_client) as Arc<dyn TransportClient>;
+        let client_metrics =
+            ClientMetrics::with_settings(config.store_name(), &config.metrics_settings());
+        Ok(Self {
+            metadata,
+            config,
+            transport_client,
+            client_metrics,
+        })
+    }
+
+    /// Create a new AvroGenericStoreClient with a custom transport client.
+    ///
+    /// This is intended for testing with mock transport clients.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn new_with_transport(
+        metadata: Arc<RequestBasedMetadata>,
+        config: impl Into<ClientConfig>,
+        transport_client: Arc<dyn TransportClient>,
+    ) -> Self {
+        let config = config.into();
+        let client_metrics =
+            ClientMetrics::with_settings(config.store_name(), &config.metrics_settings());
+        Self {
+            metadata,
+            config,
+            transport_client,
+            client_metrics,
+        }
+    }
+
+    /// Like [`new_with_transport`](Self::new_with_transport), but records into `meter` instead
+    /// of the global one, so a test asserting on metrics stays isolated from the sibling tests
+    /// sharing this process.
+    #[cfg(test)]
+    pub(crate) fn new_with_transport_and_meter(
+        metadata: Arc<RequestBasedMetadata>,
+        config: impl Into<ClientConfig>,
+        transport_client: Arc<dyn TransportClient>,
+        meter: opentelemetry::metrics::Meter,
+    ) -> Self {
+        let config = config.into();
+        let client_metrics = ClientMetrics::with_meter_and_names(
+            config.store_name(),
+            meter,
+            config.metrics_settings().names(),
+        );
+        Self {
+            metadata,
+            config,
+            transport_client,
+            client_metrics,
+        }
+    }
+
+    /// Get a reference to the store metadata.
+    #[doc(hidden)]
+    pub fn metadata(&self) -> &Arc<RequestBasedMetadata> {
+        &self.metadata
+    }
+
+    /// Get a reference to the client-level metrics.
+    pub(crate) fn client_metrics(&self) -> &ClientMetrics {
+        &self.client_metrics
+    }
+
+    /// Get a single value by key
+    ///
+    /// **Java method**: `protected CompletableFuture<V> get(GetRequestContext<K> requestContext, K key)`
+    /// (DispatchingAvroGenericStoreClient.java lines 180-279)
+    ///
+    /// This method:
+    /// 1. Verifies metadata is initialized
+    /// 2. Routes the request to determine partition and replica
+    /// 3. Composes the URI for the storage request
+    /// 4. Makes an HTTP GET request via transport client
+    /// 5. Decompresses and deserializes the response
+    /// 6. Returns the deserialized value or error
+    ///
+    /// # Arguments
+    /// * `key` - The key to retrieve (serialized via the store's key schema)
+    ///
+    /// # Returns
+    /// The value bytes if found, or None if not found
+    ///
+    /// # Errors
+    /// Returns error if:
+    /// - Metadata is not ready
+    /// - No route available for the key
+    /// - Transport/network error
+    /// - Decompression/deserialization error
+    pub async fn get<K: VeniceKeyBound>(
+        &self,
+        key: &K,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<Option<EntityResponse>> {
+        self.get_speculative(key, &CallContext::new(ctx), SpeculativeAttempt::default())
+            .await
+    }
+
+    /// Same as [`get`](Self::get), but for one side of `RetriableAvroGenericStoreClient`'s
+    /// long-tail-retry race.
+    ///
+    /// See [`SpeculativeAttempt`] for what the race supplies.
+    pub(crate) async fn get_speculative<K: VeniceKeyBound>(
+        &self,
+        key: &K,
+        call_context: &CallContext,
+        attempt: SpeculativeAttempt<'_>,
+    ) -> VeniceResult<Option<EntityResponse>> {
+        // A sibling may be waiting on this attempt's routing decision, so every exit path has to
+        // release it. Metadata not being ready and key serialization failure both end the attempt
+        // before a replica is chosen, publishing nothing, and the sibling would otherwise wait out
+        // its own timeout for a decision that will never come.
+        let _route_slot_guard = RouteSlotGuard(attempt.publish_route);
+        let abandon_signal = attempt.abandon_signal;
+        // Start application-level metrics guard.
+        // Java: StatsAvroGenericStoreClient.get() captures startTimeInNS before delegating.
+        let mut metrics_guard = self
+            .client_metrics
+            .start_request(RequestType::SingleGet, abandon_signal);
+
+        // 1. Verify metadata initialized
+        // **Java**: verifyMetadataInitialized(); (line 181)
+        self.verify_metadata_initialized()?;
+
+        // 2. Create request context and serialize the key upfront
+        // **Java**: requestContext.key = key; (line 182)
+        let serialization_start = Instant::now();
+        let key_serializer = self.metadata.build_key_serializer().await?;
+        let transcode_start = matches!(key_serializer, crate::client::KeySerializer::Transcoder(_))
+            .then(Instant::now);
+        let serialized = key.serialize_for_routing(&key_serializer)?;
+        let transcode_time_ns = transcode_start
+            .map(|s| s.elapsed().as_nanos() as i64)
+            .unwrap_or(0);
+        let serialization_time_ms = serialization_start.elapsed().as_secs_f64() * 1000.0;
+        let mut request_context: GetRequestContext<K> = GetRequestContext::new();
+        request_context.set_key(key.clone());
+        request_context.set_serialized_key(serialized);
+        // Seed the route map with the replica this attempt must avoid; `route_request` treats the
+        // map's keys as `excluded_instances`, so this attempt selects a different replica.
+        //
+        // This waits for the sibling's routing decision rather than sampling it. The sibling
+        // routes inside a spawned task, so sampling could find the slot empty and leave this
+        // attempt free to re-select the very replica it exists to escape. Java has no such
+        // window: it routes the original synchronously before scheduling the retry.
+        if let Some(slot) = attempt.exclude_route
+            && let Some(decision) = slot.wait().await
+        {
+            request_context
+                .base_mut()
+                .get_route_request_map_mut()
+                .insert(decision.route, Box::pin(std::future::ready(0)));
+            // Carried alongside the exclusion so `get_helix_group_id` steps to a different group,
+            // as it does in Java where the retry context copies `helixGroupId`. Excluding only the
+            // host would leave the retry free to pick another replica in the same group.
+            request_context
+                .base_mut()
+                .set_helix_group_id(decision.helix_group_id);
+        }
+
+        // Track start time for latency measurement
+        // **Java**: long nanoTsBeforeSendingRequest = System.nanoTime(); (line 186)
+        let start_time = Instant::now();
+
+        // 3. Route the request: sets current_version, request_id, helix_group_id,
+        // partition_id, and route on the context via the configured routing strategy.
+        // **Java**: metadata.routeRequest(requestContext, keySerializer); (line 188)
+        self.metadata.route_request(&mut request_context).await?;
+
+        // **Java**: if (requestContext.hasNonAvailablePartition()) { ... } (line 189)
+        if request_context.base().has_non_available_partition() {
+            if attempt.exclude_route.is_some() {
+                // A retry that excluded the only usable replica never reaches a server, so it is
+                // not a request the store failed to serve. Java's stats layer sits above the
+                // retry layer and only ever observes the original request context
+                // (`StatsAvroGenericStoreClient.recordRequestMetrics` reads
+                // `requestContext.noAvailableReplica`), so it records nothing here for either
+                // retry type. Keying off the exclusion rather than the abandon signal matches
+                // that: both the long-tail retry and the error retry carry one.
+                metrics_guard.abandon();
+                return Err(VeniceError::ClientException(format!(
+                    "No available route for store: {}, version: {}, partition: {}",
+                    self.metadata.get_store_name(),
+                    request_context.base().get_current_version(),
+                    request_context.get_partition_id(),
+                )));
+            }
+            // **Java**: clientStats.recordNoAvailableReplicaRequest();
+            // Note: metrics_guard will also fire on Drop (unhealthy 500 CallCount).
+            // This is intentional — Java records both RejectionCount and CallCount.
+            self.client_metrics.record_request_rejection(
+                RequestType::SingleGet,
+                RejectionReason::NoReplicasAvailable,
+            );
+            return Err(VeniceError::ClientException(format!(
+                "No available route for store: {}, version: {}, partition: {}",
+                self.metadata.get_store_name(),
+                request_context.base().get_current_version(),
+                request_context.get_partition_id(),
+            )));
+        }
+
+        let current_version = request_context.base().get_current_version();
+        let route = request_context.get_route().to_string();
+        if let Some(slot) = attempt.publish_route {
+            slot.publish(&route, request_context.base().get_helix_group_id());
+        }
+
+        // 4. Compose URI for single get (also caches it on the context)
+        // **Java**: String url = requestContext.route + composeURIForSingleGet(requestContext); (line 218)
+        let uri = self.compose_uri_for_single_get(&mut request_context)?;
+        let url = format!("{}{}", route, uri);
+
+        // Record request sent timestamp right before transport call
+        // **Java**: requestContext.requestSentTimestampNS = System.nanoTime(); (line 217)
+        // Java's `System.nanoTime()` is monotonic, so this is nanoseconds elapsed from the
+        // request's own origin rather than a wall-clock epoch: the batch path stores the same
+        // thing in this field, and a clock adjustment must not skew a value derived from it.
+        request_context
+            .base_mut()
+            .set_request_sent_timestamp_ns(start_time.elapsed().as_nanos() as i64);
+
+        // 5. Make transport request with tracking health
+        // **Java**: routeRequestFuture = metadata.trackHealthBasedOnRequestToInstance(route, version, partitionId, transportFuture);
+        let mut request_tracker = self
+            .metadata
+            .track_health_based_on_request_to_instance(&route);
+        // Mark this route as in-use so speculative retry queries pick a different replica.
+        // When a retry calls metadata.route_request(), it collects route_request_map keys
+        // as excluded_instances and passes them to get_replica() (request_metadata.rs:714-719),
+        // ensuring the same server instance is not selected twice for the same key.
+        // **Java**: requestContext.routeRequestMap.put(route, routeRequestFuture); (line 228)
+        request_context
+            .base_mut()
+            .get_route_request_map_mut()
+            .insert(route.clone(), Box::pin(std::future::ready(0)));
+
+        // Start route-level timer right before transport call (not at request start)
+        // so it measures transport latency only, matching Java's per-route future timing.
+        let route_start = Instant::now();
+
+        // **Java**: CompletableFuture<TransportClientResponse> transportFuture = transportClient.get(url);
+        // Race the transport call against `request_tracker.timed_out()` so a stuck route fails
+        // at `routing_request_default_timeout_ms` rather than the much larger transport-level
+        // `request_timeout`, matching Java's `transportFuture.completeExceptionally(SC_GONE)`
+        // (InstanceHealthMonitor.java).
+        //
+        // `biased` polls the transport first so a response that already arrived wins the race
+        // rather than being discarded in favour of a timeout that fired in the same wakeup.
+        let response_result = tokio::select! {
+            biased;
+            result = self.transport_client.get_with_context(&url, call_context) => result,
+            _ = request_tracker.timed_out() => Err(VeniceError::RoutingTimeout),
+        };
+
+        // See `AbandonSignal::is_marked`: a discarded attempt records nothing.
+        let record_metrics = !abandon_signal.is_some_and(|s| s.is_marked());
+
+        // Record time spent inside the transport layer (wire + hyper body collect).
+        // Captured immediately after the transport await returns so subsequent
+        // venice-client processing does not contaminate the measurement.
+        if record_metrics {
+            self.client_metrics.record_transport_time(
+                RequestType::SingleGet,
+                route_start.elapsed().as_secs_f64() * 1000.0,
+                &response_result,
+            );
+        }
+
+        // Record submission-to-response-handling time
+        // **Java**: requestContext.requestSubmissionToResponseHandlingTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeSendingRequest); (line 232-233)
+        let elapsed_ms = start_time.elapsed().as_micros() as f64 / 1000.0;
+        request_context
+            .base_mut()
+            .set_request_submission_to_response_handling_time(elapsed_ms);
+
+        // 6. Handle response
+        // **Java**: transportFuture.whenCompleteAsync((response, throwable) -> { ... (line 231)
+        let (route_http_status, route_is_healthy, result) = match response_result {
+            // Key not found (HTTP 404): server has no value for this key
+            // **Java**: else if (response == null) { routeRequestFutureFinal.complete(SC_NOT_FOUND); valueFuture.complete(null); } (line 237-239)
+            Err(VeniceError::KeyNotFound) => {
+                request_tracker.complete(SC_NOT_FOUND);
+                // Java: healthy request with keyCount=0 → HTTP 404
+                metrics_guard.complete(RequestOutcome {
+                    is_healthy: true,
+                    http_status: SC_NOT_FOUND as u16,
+                    request_key_count: 1,
+                    response_key_count: 0,
+                });
+                (SC_NOT_FOUND as u16, true, Ok(None))
+            }
+            Err(VeniceError::RoutingTimeout) => {
+                // Route exceeded `routing_request_default_timeout_ms` before responding.
+                // **Java**: transportFuture.completeExceptionally(new VeniceClientHttpException("Request timed out", SC_GONE)) (InstanceHealthMonitor.java)
+                let http_status = SC_GONE as u16;
+                request_tracker.complete(SC_GONE);
+                metrics_guard.complete(RequestOutcome {
+                    is_healthy: false,
+                    http_status,
+                    request_key_count: 1,
+                    response_key_count: 0,
+                });
+                (http_status, false, Err(VeniceError::RoutingTimeout))
+            }
+            Err(VeniceError::RateExceeded) => {
+                // HTTP 429: rate-limited by server. Propagate as-is so the retry layer
+                // can detect it without string matching.
+                // **Java**: VeniceClientRateExceededException propagated through the future
+                let http_status = SC_TOO_MANY_REQUESTS as u16;
+                request_tracker.complete(SC_TOO_MANY_REQUESTS);
+                metrics_guard.complete(RequestOutcome {
+                    is_healthy: false,
+                    http_status,
+                    request_key_count: 1,
+                    response_key_count: 0,
+                });
+                (http_status, false, Err(VeniceError::RateExceeded))
+            }
+            Err(e) => {
+                // **Java**: routeRequestFutureFinal.completeExceptionally(throwable); (line 235)
+                // The server's own status must reach the health monitor and the per-instance
+                // load controller, which both key off it: a `RoutingTimeout` has to arrive as
+                // SC_GONE for the delayed pending-counter reset, and a 529 has to arrive as 529
+                // for shedding to engage.
+                let route_status = route_http_status_from_error(&e);
+                request_tracker.complete(route_status as i32);
+                // The caller-facing metric takes Java's app-level fallback, which differs from
+                // the route metrics' for a failure that carries no status of its own.
+                metrics_guard.complete(RequestOutcome {
+                    is_healthy: false,
+                    http_status: app_http_status_from_error(&e),
+                    request_key_count: 1,
+                    response_key_count: 0,
+                });
+                // **Java**: LOGGER.error("Received exception while sending request to route: {}", requestContext.route, e); (line 268)
+                error!(
+                    "Received exception while sending request to route {}: {}",
+                    route, e
+                );
+                // **Java**: if (throwable != null) { valueFuture.completeExceptionally(throwable); } (line 234-236)
+                // Java hands the caller its `VeniceClientHttpException` with the status intact, so
+                // a server status is propagated rather than flattened into a transport error.
+                let err = match e {
+                    e @ VeniceError::HttpStatus { .. } => e,
+                    e => VeniceError::TransportError(anyhow::anyhow!(
+                        "Transport error for route {}: {}",
+                        route,
+                        e
+                    )),
+                };
+                (route_status, false, Err(err))
+            }
+            Ok(response) => {
+                // **Java**: routeRequestFutureFinal.complete(SC_OK); (line 242)
+                request_tracker.complete(SC_OK);
+
+                // 7. Decompress record
+                // **Java**: ByteBuffer data = decompressRecord(...) (line 245-249)
+                let decompression_start = Instant::now();
+                let decompressed_data = self.decompress_record(
+                    response.compression_strategy,
+                    &response.body,
+                    current_version,
+                )?;
+
+                // Track decompression time
+                // **Java**: requestContext.decompressionTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeDecompression); (line 250)
+                request_context
+                    .base_mut()
+                    .set_decompression_time(decompression_start.elapsed().as_secs_f64() * 1000.0);
+
+                // Deserialize the decompressed bytes using the schema ID from the response (Executed in response mapper)
+                // header once AvroStoreDeserializerCache is implemented. This requires:
+                //   1. get_data_record_deserializer(response.venice_avro_schema_id) to look up the deserializer
+                //   2. try_to_deserialize(deserializer, data, response.venice_avro_schema_id, key) to decode
+                //   3. Record responseDeserializationTime on the request context
+                // **Java**: RecordDeserializer<V> deserializer = getDataRecordDeserializer(response.getSchemaId()); (line 252)
+                // **Java**: V value = tryToDeserialize(deserializer, data, response.getSchemaId(), key); (line 253)
+                // **Java**: requestContext.responseDeserializationTime = LatencyUtils.getElapsedTimeFromNSToMS(...); (line 254)
+
+                // Increment success key count
+                // **Java**: requestContext.successRequestKeyCount.incrementAndGet(); (line 256)
+                request_context.base().increment_success_key_count();
+
+                // Java: healthy request with keyCount>=1 → HTTP 200
+                metrics_guard.complete(RequestOutcome {
+                    is_healthy: true,
+                    http_status: SC_OK as u16,
+                    request_key_count: 1,
+                    response_key_count: 1,
+                });
+
+                // **Java**: valueFuture.complete(value); (line 257)
+                (
+                    SC_OK as u16,
+                    true,
+                    Ok(Some(EntityResponse {
+                        avro_key: request_context.get_serialized_key().to_vec(),
+                        venice_avro_schema_id: response.schema_id,
+                        avro_value: decompressed_data,
+                    })),
+                )
+            }
+        };
+
+        // 7. Record per-route metrics
+        // **Java**: StatsAvroGenericStoreClient.recordPerRouteMetrics() (line 244)
+        let health_monitor = self.metadata.get_instance_health_monitor();
+        let cluster_name = request_context
+            .base()
+            .get_server_cluster_name()
+            .unwrap_or("")
+            .to_string();
+        self.client_metrics
+            .record_route_request(RouteRequestOutcome {
+                cluster_name,
+                route_name: extract_hostname(&route).to_string(),
+                request_type: RequestType::SingleGet,
+                http_status: route_http_status,
+                is_healthy: route_is_healthy,
+                latency_ms: route_start.elapsed().as_secs_f64() * 1000.0,
+                pending_request_count: health_monitor.get_pending_request_counter(&route),
+                rejection_ratio: health_monitor.get_rejection_ratio(&route),
+            });
+
+        if record_metrics {
+            // **Java**: clusterStats.recordBlockedInstanceCount / recordUnhealthyInstanceCount /
+            // recordOverloadedInstanceCount, once per caller-visible request from
+            // StatsAvroGenericStoreClient.recordPerRouteMetrics -- which sits above the retry
+            // layer and so never sees an individual attempt.
+            self.metadata
+                .get_cluster_metrics()
+                .record_instance_error_counts(
+                    health_monitor.get_blocked_instance_count(),
+                    health_monitor.get_unhealthy_instance_count(),
+                    health_monitor.get_overloaded_instance_count(),
+                );
+
+            // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
+            self.client_metrics
+                .record_request_serialization_time(RequestType::SingleGet, serialization_time_ms);
+
+            // **Rust-only**: Report the key transcoding time to the metadata extension.
+            // transcode_time_ns is 0 without a key transcoder (timing skipped above).
+            if transcode_time_ns > 0
+                && let Some(extension) = self.metadata.extension()
+            {
+                extension.on_request_transcoded(
+                    RequestType::SingleGet,
+                    transcode_time_ns as f64 / 1_000_000.0,
+                );
+            }
+
+            // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
+            let submission_to_handling = request_context
+                .base()
+                .get_request_submission_to_response_handling_time();
+            if submission_to_handling > 0.0 {
+                self.client_metrics.record_call_submission_to_handling_time(
+                    RequestType::SingleGet,
+                    submission_to_handling,
+                );
+            }
+
+            // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
+            let decompression_time = request_context.base().get_decompression_time();
+            if decompression_time > 0.0 {
+                self.client_metrics
+                    .record_response_decompression_time(RequestType::SingleGet, decompression_time);
+            }
+        }
+
+        result
+    }
+
+    /// Batch get: scatter-gather multi-key request returning all results at once.
+    ///
+    /// Keys are provided as typed `K` and serialized internally (like `get(&K)`).
+    /// Keys not found in the store are absent from the returned map.
+    /// Partial success is NOT allowed — if any route fails, the entire request
+    /// fails (matching Java's `batchGet` which passes `isPartialSuccessAllowed=false`).
+    ///
+    /// **Java method**: `InternalAvroStoreClient.batchGet(Set<K> keys)`
+    /// (`InternalAvroStoreClient.java` lines 43-45)
+    pub async fn batch_get<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<HashMap<K, EntityResponse>> {
+        let call_context = CallContext::new(ctx);
+        // Java: new BatchGetRequestContext<>(keys.size(), false) (line 45)
+        let ctx = BatchGetRequestContext::<K>::new(keys.len(), false);
+        let (mut rx, task, _) = self
+            .stream_batch_get_internal(
+                keys,
+                ctx,
+                RequestType::MultiGetStreaming,
+                &call_context,
+                None,
+            )
+            .await?;
+
+        let mut results = HashMap::new();
+        let mut loop_error: Option<VeniceError> = None;
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok((key, maybe_response)) => {
+                    if let Some(response) = maybe_response {
+                        results.insert(key, response);
+                    }
+                }
+                Err(e) => {
+                    loop_error = Some(e);
+                    break;
+                }
+            }
+        }
+
+        // Surface orchestrator panics that may have occurred after the channel closed.
+        Self::surface_orchestrator_panic(task.await, "batch_get")?;
+
+        if let Some(e) = loop_error {
+            Err(e)
+        } else {
+            Ok(results)
+        }
+    }
+
+    /// Streaming batch get: scatter-gather multi-key request that returns a
+    /// channel receiver, yielding `(K, Option<EntityResponse>)` results as
+    /// they arrive from each route.
+    ///
+    /// Records are sent through the channel as soon as each route's response
+    /// is deserialized — the caller can start processing before all routes
+    /// have completed. The channel closes when every route has finished.
+    /// Partial success IS allowed (`isPartialSuccessAllowed=true`).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let mut handle = client.stream_batch_get_with_receiver(keys, &NoContext).await?;
+    /// while let Some(result) = handle.rx.recv().await {
+    ///     match result? {
+    ///         (key, Some(response)) => {
+    ///             // Process found record as soon as it arrives
+    ///             println!("key {:?} => venice_avro_schema_id={}, avro_value_len={}", key, response.venice_avro_schema_id, response.avro_value.len());
+    ///         }
+    ///         (key, None) => {
+    ///             // Key not found in the store
+    ///             println!("key {:?} not found", key);
+    ///         }
+    ///     }
+    /// }
+    /// // Channel closed — all routes have completed.
+    /// ```
+    ///
+    /// **Java method**: `InternalAvroStoreClient.streamingBatchGet(Set<K> keys, StreamingCallback)`
+    /// (`InternalAvroStoreClient.java` lines 64-65)
+    pub async fn stream_batch_get_with_receiver<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<StreamingHandle<K, EntityResponse>> {
+        let call_context = CallContext::new(ctx);
+        // Java: new BatchGetRequestContext<>(keys.size(), true) (line 65)
+        let ctx = BatchGetRequestContext::<K>::new(keys.len(), true);
+        let (rx, task, _) = self
+            .stream_batch_get_internal(
+                keys,
+                ctx,
+                RequestType::MultiGetStreaming,
+                &call_context,
+                None,
+            )
+            .await?;
+        Ok(StreamingHandle::new(rx, task))
+    }
+
+    /// Streaming batch get that collects all results into a `VeniceResponseMap`.
+    ///
+    /// Contains found values, non-existing keys, and whether all keys received
+    /// a response. Partial success IS allowed (`isPartialSuccessAllowed=true`).
+    ///
+    /// **Java method**: `InternalAvroStoreClient.streamingBatchGet(Set<K> keys)`
+    /// (`InternalAvroStoreClient.java` lines 69-101)
+    pub async fn stream_batch_get<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<VeniceResponseMap<K>> {
+        let call_context = CallContext::new(ctx);
+        // Java: new BatchGetRequestContext<>(keys.size(), true) (line 70)
+        let key_count = keys.len();
+        let ctx = BatchGetRequestContext::<K>::new(key_count, true);
+        let (mut rx, task, _) = self
+            .stream_batch_get_internal(
+                keys,
+                ctx,
+                RequestType::MultiGetStreaming,
+                &call_context,
+                None,
+            )
+            .await?;
+
+        // Java: VeniceConcurrentHashMap<K, V> valueMap (line 79)
+        // Java: Queue<K> nonExistingKeys (line 78)
+        let mut value_map = HashMap::new();
+        let mut non_existing_keys = Vec::new();
+
+        let mut loop_error: Option<VeniceError> = None;
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                Err(e) => {
+                    loop_error = Some(e);
+                    break;
+                }
+                Ok((key, maybe_response)) => {
+                    // Java: if (value == null) { nonExistingKeys.add(key); }
+                    //       else { valueMap.put(key, value); }
+                    // (InternalAvroStoreClient.java lines 87-90)
+                    match maybe_response {
+                        Some(response) => {
+                            value_map.insert(key, response);
+                        }
+                        None => {
+                            non_existing_keys.push(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Surface orchestrator panics that may have occurred after the channel closed.
+        Self::surface_orchestrator_panic(task.await, "stream_batch_get")?;
+
+        let is_full_response = (value_map.len() + non_existing_keys.len()) == key_count;
+
+        if let Some(e) = loop_error {
+            Err(e)
+        } else {
+            Ok(VeniceResponseMap {
+                value_map,
+                non_existing_keys,
+                is_full_response,
+            })
+        }
+    }
+
+    /// Internal scatter-gather compute request.
+    ///
+    /// Dispatches a pre-serialized `ComputeRequestV3` across all routes that own
+    /// the given keys and collects the raw Avro result bytes per key.
+    ///
+    /// Uses the shared `multi_key_streaming_request` method (like Java's
+    /// `multiKeyStreamingRequest`) with compute-specific URI, headers, serializer,
+    /// and response handler.
+    ///
+    /// **Java method**: `DispatchingAvroGenericStoreClient.compute()`
+    /// (`DispatchingAvroGenericStoreClient.java`)
+    ///
+    /// # Returns
+    ///
+    /// `HashMap<K, Vec<u8>>` — raw Avro-encoded compute result bytes per key.
+    /// The caller must deserialize these bytes using the `resultSchemaStr` from
+    /// the `ComputeRequestV3` they passed in as `compute_request_bytes`.
+    /// Phase 2 will introduce a typed wrapper (like Java's `ComputeGenericRecord`)
+    /// that bundles the result schema with the bytes.
+    ///
+    /// `body_transcode_time_ns` is the time the caller spent transcoding the
+    /// request body into `compute_request_bytes` (0 if none); it is added to the
+    /// key transcoding time reported through
+    /// [`MetadataExtension::on_request_transcoded`](crate::meta::MetadataExtension::on_request_transcoded).
+    #[doc(hidden)]
+    pub async fn compute<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<HashMap<K, Vec<u8>>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let call_context = CallContext::new(ctx);
+        let mut ctx = ComputeRequestContext::<K>::new(keys.len(), false);
+        if body_transcode_time_ns > 0 {
+            ctx.inner_mut()
+                .base_mut()
+                .add_transcode_time_ns(body_transcode_time_ns);
+        }
+        let (rx, task, _retry_ctx) = self
+            .compute_internal(
+                keys,
+                ctx,
+                compute_request_bytes,
+                value_schema_id,
+                &call_context,
+                None,
+            )
+            .await?;
+        let drain_result = Self::drain_compute_receiver(rx).await;
+        // Surface orchestrator panics that may have occurred after the channel closed.
+        Self::surface_orchestrator_panic(task.await, "compute")?;
+        drain_result
+    }
+
+    /// Internal compute that returns the retry context alongside results.
+    ///
+    /// Used by the retry layer to get a retry context with `routes_for_partition`
+    /// for replica exclusion.
+    pub(crate) async fn compute_internal<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        request_context: ComputeRequestContext<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        call_context: &CallContext,
+        abandon_signal: Option<&AbandonSignal>,
+    ) -> VeniceResult<(
+        mpsc::Receiver<VeniceResult<(K, Vec<u8>)>>,
+        tokio::task::JoinHandle<()>,
+        Option<ComputeRequestContext<K>>,
+    )> {
+        // Verify metadata before schema lookups — schemas depend on metadata being ready.
+        // Java: verifyMetadataInitialized(); (called before schema access)
+        self.verify_metadata_initialized()?;
+
+        let key_count = keys.len();
+
+        // Compute headers (Java: RequestHeadersProvider.getStreamingComputeHeaderMap)
+        let mut request_headers = HashMap::new();
+        request_headers.insert(
+            HEADER_API_VERSION.to_string(),
+            API_VERSION_COMPUTE.to_string(),
+        );
+        request_headers.insert(HEADER_KEY_COUNT.to_string(), key_count.to_string());
+        request_headers.insert(
+            HEADER_COMPUTE_VALUE_SCHEMA_ID.to_string(),
+            value_schema_id.to_string(),
+        );
+        request_headers.insert(HEADER_STREAMING.to_string(), "1".to_string());
+
+        // The compute protocol schemas are embedded copies of the Venice
+        // protocol definitions, parsed once per process. Each closure below
+        // holds its own `Arc` so it owns its captured state.
+        let compute_schemas = compute_protocol_schemas()?;
+        let request_schemas = Arc::clone(&compute_schemas);
+        let response_schemas = compute_schemas;
+
+        // Request serializer: compute_request_bytes prefix + per-key records
+        let request_serializer = move |route_keys: &[KeyInfo<K>]| -> VeniceResult<Vec<u8>> {
+            serialize_compute_request(
+                &request_schemas.router_key,
+                &compute_request_bytes,
+                route_keys,
+            )
+        };
+
+        // Response handler: validates protocol, deserializes compute records
+        let route_response_handler = move |route_keys: &[KeyInfo<K>],
+                                           response: &TransportClientResponse,
+                                           store_name: &str,
+                                           _current_version: i32|
+              -> RouteResponseResult<K, Vec<u8>> {
+            // Java enforces CompressionStrategy::NO_OP for compute responses.
+            if response.compression_strategy != CompressionStrategy::NoOp {
+                return RouteResponseResult::RouteError(VeniceError::ClientException(format!(
+                    "Unexpected compression {:?} in compute response for store {}",
+                    response.compression_strategy, store_name
+                )));
+            }
+
+            // Java: ComputeRecordStreamDecoder.getEnvelopeDeserializer()
+            // validates response schema ID matches MULTI_GET_RESPONSE_V1
+            // protocol version (1) before decoding the envelope.
+            const EXPECTED_RESPONSE_PROTOCOL_VERSION: i32 = 1;
+            if response.schema_id != EXPECTED_RESPONSE_PROTOCOL_VERSION {
+                return RouteResponseResult::RouteError(VeniceError::ClientException(format!(
+                    "Compute response schema ID {} is not expected, should be {} for store {}",
+                    response.schema_id, EXPECTED_RESPONSE_PROTOCOL_VERSION, store_name
+                )));
+            }
+
+            let records = match deserialize_compute_response(
+                &response_schemas.response_record,
+                &response.body,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    return RouteResponseResult::RouteError(VeniceError::DeserializationError(
+                        format!(
+                            "Failed to deserialize compute response for store {}: {}",
+                            store_name, e
+                        ),
+                    ));
+                }
+            };
+
+            let mut items = Vec::new();
+            let mut footer_error: Option<(i32, String)> = None;
+            let mut received_keys = std::collections::HashSet::new();
+            let mut success_key_count = 0u32;
+
+            for record in records {
+                let key_index = record.key_index;
+
+                if key_index == crate::schema::KEY_ID_FOR_STREAMING_FOOTER {
+                    match crate::schema::deserialize_streaming_footer(
+                        &response_schemas.streaming_footer,
+                        &record.value,
+                    ) {
+                        Ok((status, detail)) => {
+                            footer_error = Some((status, detail));
+                        }
+                        Err(e) => {
+                            footer_error = Some((500, format!("Unparseable footer: {}", e)));
+                        }
+                    }
+                    break;
+                }
+
+                let abs_idx = key_index.unsigned_abs() as usize;
+                if abs_idx >= route_keys.len() {
+                    return RouteResponseResult::RouteError(VeniceError::ClientException(format!(
+                        "Invalid keyIndex {} in compute response for store {} (expected [0, {}))",
+                        key_index,
+                        store_name,
+                        route_keys.len()
+                    )));
+                }
+
+                if !received_keys.insert(abs_idx) {
+                    continue;
+                }
+
+                // Empty-value / negative-keyIndex handling mirrors
+                // `AbstractRecordStreamDecoder.onDataReceived` in
+                // venice-thin-client: a negative keyIndex is the "key does
+                // not exist" sentinel; keyIndex=0 with an empty value is
+                // the same signal for index 0 (since 0 < 0 is false, the
+                // server can't negate it); any other keyIndex arriving
+                // with an empty value is a protocol violation that Java
+                // raises as `VeniceClientException("Expected to receive
+                // non-null value for key: ...")`. We drop the not-found
+                // rows instead of inserting null (compute callers check
+                // map presence, so the semantics are equivalent) and
+                // surface the protocol violation as a route error.
+                if key_index < 0 {
+                    continue;
+                }
+
+                if record.value.is_empty() {
+                    if key_index != 0 {
+                        return RouteResponseResult::RouteError(VeniceError::ClientException(
+                            format!(
+                                "Empty value for non-zero keyIndex {} in compute response for store {}",
+                                key_index, store_name
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+
+                let ki = &route_keys[abs_idx];
+                success_key_count += 1;
+                items.push((ki.get_key().clone(), record.value));
+            }
+
+            if let Some((status, detail)) = footer_error {
+                return RouteResponseResult::FooterError {
+                    status,
+                    detail,
+                    items,
+                };
+            }
+            RouteResponseResult::Ok {
+                items,
+                success_key_count,
+            }
+        };
+
+        let (rx, task, retry_ctx) = self
+            .multi_key_streaming_request(
+                keys,
+                request_context.into_inner(),
+                RequestType::ComputeStreaming,
+                TYPE_COMPUTE,
+                request_headers,
+                request_serializer,
+                route_response_handler,
+                call_context,
+                abandon_signal,
+            )
+            .await?;
+
+        Ok((rx, task, retry_ctx.map(ComputeRequestContext::from_inner)))
+    }
+
+    /// Convert a `JoinHandle<()>` await result into a `VeniceResult`, surfacing
+    /// panics or aborts in the spawned orchestrator task as
+    /// `VeniceError::ClientException`. Centralised so that batch_get,
+    /// stream_batch_get, compute, and the retry-wrapper paths share one
+    /// panic-detection code path — covered by a single unit test rather than
+    /// each call site needing to exercise a panicking orchestrator.
+    pub(crate) fn surface_orchestrator_panic(
+        task_result: Result<(), tokio::task::JoinError>,
+        operation: &str,
+    ) -> VeniceResult<()> {
+        if let Err(e) = task_result {
+            return Err(VeniceError::ClientException(format!(
+                "{operation} orchestrator task died: {e}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Drain a compute receiver into a HashMap, propagating the first error.
+    pub(crate) async fn drain_compute_receiver<K: VeniceKeyBound>(
+        rx: mpsc::Receiver<VeniceResult<(K, Vec<u8>)>>,
+    ) -> VeniceResult<HashMap<K, Vec<u8>>> {
+        match Self::drain_compute_receiver_partial(rx).await {
+            (_, Some(e)) => Err(e),
+            (results, None) => Ok(results),
+        }
+    }
+
+    /// Drain a compute stream, keeping whatever it answered alongside the first error.
+    ///
+    /// The retry layer needs both: a key the retry answered is settled, and Java's
+    /// `getComputeDecoderForRoute.onRecordReceived` hands it straight to the caller's callback,
+    /// so a route failing later in the fan-out cannot take it back. Callers that can only return
+    /// a complete map use [`drain_compute_receiver`](Self::drain_compute_receiver) instead.
+    pub(crate) async fn drain_compute_receiver_partial<K: VeniceKeyBound>(
+        mut rx: mpsc::Receiver<VeniceResult<(K, Vec<u8>)>>,
+    ) -> (HashMap<K, Vec<u8>>, Option<VeniceError>) {
+        let mut results = HashMap::new();
+        let mut first_error: Option<VeniceError> = None;
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok((key, value)) => {
+                    results.insert(key, value);
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        (results, first_error)
+    }
+
+    /// Internal implementation shared by `batch_get` and `stream_batch_get`.
+    ///
+    /// Sets keys on the context and delegates to `multi_key_streaming_request`
+    /// with batch-get-specific headers, serializer, and response handler.
+    ///
+    /// # Java mapping
+    ///
+    /// | Rust                        | Java method / lines                                                  |
+    /// |-----------------------------|----------------------------------------------------------------------|
+    /// | `stream_batch_get_internal` | `streamingBatchGet()` (lines 293-309) → `multiKeyStreamingRequest()` |
+    pub(crate) async fn stream_batch_get_internal<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        request_context: BatchGetRequestContext<K>,
+        request_type: RequestType,
+        call_context: &CallContext,
+        abandon_signal: Option<&AbandonSignal>,
+    ) -> VeniceResult<(
+        mpsc::Receiver<VeniceResult<(K, Option<EntityResponse>)>>,
+        tokio::task::JoinHandle<()>,
+        Option<BatchGetRequestContext<K>>,
+    )> {
+        // Verify metadata before schema lookups below.
+        self.verify_metadata_initialized()?;
+
+        // If keys is empty, return an empty channel and the original context
+        // unchanged (no routing state to copy).
+        if keys.is_empty() {
+            let (_tx, rx) = mpsc::channel(1);
+            // Synthetic no-op spawn keeps the JoinHandle type uniform across all
+            // return paths. Cost is one tokio task slot for one tick.
+            let task = tokio::spawn(async {});
+            return Ok((rx, task, None));
+        }
+
+        let key_count = keys.len();
+
+        // Java: RequestHeadersProvider.getStreamingBatchGetHeaders(keys.size()) (line 303)
+        let mut request_headers = HashMap::new();
+        request_headers.insert(
+            HEADER_API_VERSION.to_string(),
+            API_VERSION_MULTI_GET.to_string(),
+        );
+        request_headers.insert(HEADER_KEY_COUNT.to_string(), key_count.to_string());
+
+        let request_schema = self
+            .metadata
+            .get_multi_get_request_schema()
+            .ok_or_else(|| {
+                VeniceError::SchemaError(
+                    "MultiGetRouterRequestKeyV1 schema not initialized".to_string(),
+                )
+            })?;
+        let response_schema = self
+            .metadata
+            .get_multi_get_response_schema()
+            .ok_or_else(|| {
+                VeniceError::SchemaError(
+                    "MultiGetResponseRecordV1 schema not initialized".to_string(),
+                )
+            })?;
+
+        // Request serializer: multi-get key records
+        let request_serializer = move |route_keys: &[KeyInfo<K>]| -> VeniceResult<Vec<u8>> {
+            serialize_multi_get_request(&request_schema, route_keys)
+        };
+
+        // Response handler: decompress + return EntityResponse per record.
+        // Capture metadata for decompression (needs compressor lookup by version).
+        // current_version is captured from the request context BEFORE dispatch so
+        // that in-flight version transitions don't cause wrong-dictionary decompression.
+        let metadata_for_handler = Arc::clone(&self.metadata);
+        let decompression_ns = request_context.inner().decompression_ns_accumulator();
+        let deserialization_ns = request_context.inner().deserialization_ns_accumulator();
+        let route_response_handler =
+            move |route_keys: &[KeyInfo<K>],
+                  response: &TransportClientResponse,
+                  _store_name: &str,
+                  current_version: i32|
+                  -> RouteResponseResult<K, Option<EntityResponse>> {
+                let deserialization_start = Instant::now();
+                let records = match deserialize_multi_get_response(&response_schema, &response.body)
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        error!("Failed to deserialize batch-get response: {}", e);
+                        return RouteResponseResult::RouteError(VeniceError::DeserializationError(
+                            format!("Failed to deserialize batch-get response: {}", e),
+                        ));
+                    }
+                };
+                deserialization_ns.fetch_add(
+                    deserialization_start.elapsed().as_nanos() as i64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let mut items = Vec::new();
+                let mut keys_seen = std::collections::HashSet::new();
+                let mut success_key_count = 0u32;
+
+                for record in &records {
+                    // Java batch_get uses keyIndex as a direct non-negative index into
+                    // the route's key list. Negative keyIndex handling only exists in
+                    // the compute path (via AbstractRecordStreamDecoder).
+                    // Java: batchGetTransportRequestCompletionHandler uses record.keyIndex
+                    // directly — no Math.abs(), no negative-index protocol.
+                    let idx = record.key_index as usize;
+                    if idx >= route_keys.len() {
+                        continue;
+                    }
+                    keys_seen.insert(idx);
+                    let ki = &route_keys[idx];
+
+                    let decompression_start = Instant::now();
+                    let decompressed_value =
+                        if response.compression_strategy == CompressionStrategy::NoOp {
+                            record.value.clone()
+                        } else {
+                            match metadata_for_handler
+                                .get_compressor(response.compression_strategy, current_version)
+                                .and_then(|c| c.decompress(&record.value))
+                            {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    error!("Failed to decompress record at index {}: {}", idx, e);
+                                    items.push((ki.get_key().clone(), None));
+                                    continue;
+                                }
+                            }
+                        };
+                    decompression_ns.fetch_add(
+                        decompression_start.elapsed().as_nanos() as i64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+
+                    success_key_count += 1;
+                    items.push((
+                        ki.get_key().clone(),
+                        Some(EntityResponse {
+                            avro_key: ki.get_serialized_key().to_vec(),
+                            venice_avro_schema_id: record.schema_id,
+                            // Vec<u8> -> Bytes is a no-cost move (Bytes::from(Vec)
+                            // takes ownership of the existing allocation). The
+                            // batch-get path produces decompressed_value via Avro
+                            // decoding, which already allocated; wrapping into
+                            // Bytes adds zero overhead.
+                            avro_value: decompressed_value.into(),
+                        }),
+                    ));
+                }
+
+                // Keys not in response -> not found
+                for (i, ki) in route_keys.iter().enumerate() {
+                    if !keys_seen.contains(&i) {
+                        items.push((ki.get_key().clone(), None));
+                    }
+                }
+                RouteResponseResult::Ok {
+                    items,
+                    success_key_count,
+                }
+            };
+
+        let (rx, task, retry_inner) = self
+            .multi_key_streaming_request(
+                keys,
+                request_context.into_inner(),
+                request_type,
+                TYPE_STORAGE,
+                request_headers,
+                request_serializer,
+                route_response_handler,
+                call_context,
+                abandon_signal,
+            )
+            .await?;
+        Ok((
+            rx,
+            task,
+            retry_inner.map(BatchGetRequestContext::from_inner),
+        ))
+    }
+
+    /// Shared scatter-gather method for multi-key requests (batch_get and compute).
+    ///
+    /// Implements the same flow as Java's `multiKeyStreamingRequest()`: verifies
+    /// metadata, checks batch limit, routes keys, fans out POST requests to all
+    /// routes, and collects results via a channel. The request-type-specific
+    /// behavior is injected via closures:
+    ///
+    /// * `request_serializer` — serializes route keys into the POST body
+    /// * `route_response_handler` — processes a route's transport response into
+    ///   `(K, V)` items
+    ///
+    /// **Java method**: `DispatchingAvroGenericStoreClient.multiKeyStreamingRequest()`
+    /// (`DispatchingAvroGenericStoreClient.java` lines 340-452)
+    #[allow(clippy::too_many_arguments)]
+    async fn multi_key_streaming_request<K, V, S, H>(
+        &self,
+        keys: HashSet<K>,
+        mut request_context: MultiKeyRequestContext<K>,
+        request_type: RequestType,
+        uri_type: &str,
+        request_headers: HashMap<String, String>,
+        request_serializer: S,
+        route_response_handler: H,
+        call_context: &CallContext,
+        abandon_signal: Option<&AbandonSignal>,
+    ) -> VeniceResult<(
+        mpsc::Receiver<VeniceResult<(K, V)>>,
+        tokio::task::JoinHandle<()>,
+        Option<MultiKeyRequestContext<K>>,
+    )>
+    where
+        K: VeniceKeyBound,
+        V: Send + 'static,
+        S: Fn(&[KeyInfo<K>]) -> VeniceResult<Vec<u8>> + Send + 'static,
+        H: Fn(&[KeyInfo<K>], &TransportClientResponse, &str, i32) -> RouteResponseResult<K, V>
+            + Send
+            + Sync
+            + 'static,
+    {
+        // Start application-level metrics guard for the request.
+        let mut metrics_guard = self
+            .client_metrics
+            .start_request(request_type, abandon_signal);
+
+        // Track streaming progress (TTFR, P50, P90) for batch stream progress time metric.
+        // Created before metadata verification and routing to match Java's
+        // StreamingResponseTracker (created in StatsAvroGenericStoreClient.streamingBatchGet()
+        // before delegating to the dispatching client). Shares the guard's abandon signal so a
+        // discarded attempt's progress stays out of the metric.
+        let streaming_tracker = Arc::new(self.client_metrics.create_streaming_response_tracker(
+            request_type,
+            keys.len(),
+            abandon_signal,
+        ));
+
+        // Java: verifyMetadataInitialized(); (line 350)
+        self.verify_metadata_initialized()?;
+
+        // Java: if (keyCnt > metadata.getBatchGetLimit()) { ... } (lines 352-357)
+        let key_count = keys.len();
+        let batch_limit = self.metadata.get_batch_get_limit();
+        if i32::try_from(key_count).unwrap_or(i32::MAX) > batch_limit {
+            return Err(VeniceError::ClientException(format!(
+                "Key count {} exceeds batch-get limit {} for store {}",
+                key_count,
+                batch_limit,
+                self.metadata.get_store_name()
+            )));
+        }
+
+        // Java: requestContext.setKeys(keys); (line 358)
+        request_context.set_keys(keys);
+
+        // Java: metadata.routeRequest(multiKeyRequestContext, keySerializer); (line 366)
+        let key_serializer = self.metadata.build_key_serializer().await?;
+        self.metadata
+            .route_batch_request(&mut request_context, &key_serializer)
+            .await?;
+
+        // Create retry context only if the caller signaled retry is configured
+        // (by calling init_retry_context() before passing the context in).
+        // This avoids the cost of copy_state_to_retry_context on non-retry paths.
+        // **Java**: createRetryRequestContext is called inside retryTask (line 347),
+        // only when retry actually fires.
+        let retry_context = if request_context.get_retry_context().is_some() {
+            let mut ctx = MultiKeyRequestContext::new(
+                key_count,
+                request_context.is_partial_success_allowed(),
+            );
+            request_context.copy_state_to_retry_context(&mut ctx);
+            Some(ctx)
+        } else {
+            None
+        };
+
+        // Java: int currentVersion = requestContext.currentVersion; (line 367)
+        let current_version = request_context.base().get_current_version();
+
+        // Java: Set<Integer> partitionsWithNoRoutes (line 368)
+        let partitions_with_no_routes = request_context
+            .base()
+            .get_non_available_replica_partitions()
+            .clone();
+        let has_unavailable_partitions = !partitions_with_no_routes.is_empty();
+
+        // Java: if (!partitionsWithNoRoutes.isEmpty()) { ... } (lines 399-415)
+        if has_unavailable_partitions {
+            let error_message = format!(
+                "No available route for store: {}, version: {}, partitions: {:?}",
+                self.metadata.get_store_name(),
+                current_version,
+                partitions_with_no_routes
+            );
+            error!("{}", error_message);
+            request_context.set_partial_response_error_if_absent(error_message);
+            self.client_metrics
+                .record_request_rejection(request_type, RejectionReason::NoReplicasAvailable);
+        }
+
+        // Java: composeURIForMultiKeyRequest(requestContext) (line 373)
+        let multi_key_uri = format!(
+            "{}{}{}{}",
+            URI_SEPARATOR,
+            uri_type,
+            URI_SEPARATOR,
+            self.get_resource_name(current_version)
+        );
+
+        let routes: Vec<String> = request_context.get_routes().cloned().collect();
+        let (tx, rx) = mpsc::channel(key_count.max(1) + routes.len() + 1);
+
+        let transport = Arc::clone(&self.transport_client);
+        let metadata = Arc::clone(&self.metadata);
+        let store_name = self.metadata.get_store_name().to_string();
+        let health_monitor = self.metadata.get_instance_health_monitor();
+        let client_metrics = self.client_metrics.clone();
+        let cluster_name = request_context
+            .base()
+            .get_server_cluster_name()
+            .unwrap_or("")
+            .to_string();
+        let call_context = call_context.clone();
+        let route_response_handler = Arc::new(route_response_handler);
+        let response_timestamp_recorder = request_context.response_received_timestamp_recorder();
+        // Shared first-error capture for the completion check message.
+        // Java: requestContext.setPartialResponseExceptionIfNull(...)
+        // Java carries both of these on a single `partialResponseException`, so they are stored
+        // together: the message the caller is given and the status `CallCount` reports must
+        // describe the same route, which selecting them separately would not guarantee.
+        // `OnceLock` gives that first-writer-wins capture without a lock on the fan-out path.
+        let shared_route_failure: Arc<OnceLock<RouteFailure>> = Arc::new(OnceLock::new());
+        // Cloned so the orchestrator task, which outlives this frame, can tell whether the
+        // racing layer discarded this attempt before it records anything.
+        let abandon_signal_for_task = abandon_signal.cloned();
+
+        let orchestrator_handle = tokio::spawn(async move {
+            let abandon_marked = || {
+                abandon_signal_for_task
+                    .as_ref()
+                    .is_some_and(|s| s.is_marked())
+            };
+            // Individual JoinHandles intentionally detach when the orchestrator is cancelled.
+            // This lets in-flight routes preserve their routing-timeout health signals.
+            let mut route_tasks = Vec::with_capacity(routes.len());
+            // Set when the fan-out is aborted with a definite cause, so the generic
+            // "route did not complete" error below does not mask it.
+            let mut fatal_error_sent = false;
+            let route_results: Arc<tokio::sync::Mutex<Vec<bool>>> =
+                Arc::new(tokio::sync::Mutex::new(vec![false; routes.len()]));
+            let success_key_counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+            for (route_index, route) in routes.iter().enumerate() {
+                let route_keys: Vec<KeyInfo<K>> = request_context.keys_for_route(route).to_vec();
+
+                // Java: long nanoTsBeforeSerialization = System.nanoTime(); (line 378)
+                let serialization_start = Instant::now();
+
+                // Java: byte[] serializedRequest = requestSerializer.apply(keysForRoutes); (line 380)
+                let body = match request_serializer(&route_keys) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        error!("Failed to serialize request for route {}: {}", route, e);
+                        let _ = shared_route_failure.set(RouteFailure {
+                            message: format!("Serialization error: {}", e),
+                            app_status: SC_INTERNAL_SERVER_ERROR as u16,
+                        });
+                        // Java does not guard `requestSerializer.apply`, so a serialization
+                        // failure aborts the whole fan-out. Surface it as the stream's error and
+                        // stop dispatching rather than resolving this route's keys, which would
+                        // report them as confirmed-not-found and drop them from the retry.
+                        let _ = tx.send(Err(e)).await;
+                        fatal_error_sent = true;
+                        break;
+                    }
+                };
+
+                // Java: requestContext.recordRequestSerializationTime(route, ...) (line 381)
+                request_context.record_request_serialization_time(
+                    route,
+                    serialization_start.elapsed().as_nanos() as i64,
+                );
+
+                // Java: requestContext.recordRequestSentTimeStamp(route); (line 382)
+                request_context.record_request_sent_timestamp();
+
+                // Java: routeRequestFuture = metadata.trackHealthBasedOnRequestToInstance(...) (line 385-386)
+                let mut request_tracker = metadata.track_health_based_on_request_to_instance(route);
+
+                // Java: requestContext.routeRequestMap.put(route, routeRequestFuture.getOriginalFuture()); (line 387)
+                request_context
+                    .base_mut()
+                    .get_route_request_map_mut()
+                    .insert(route.clone(), Box::pin(std::future::ready(0)));
+
+                let url = format!("{}{}", route, multi_key_uri);
+                let transport = Arc::clone(&transport);
+                let headers = request_headers.clone();
+                let route_results = Arc::clone(&route_results);
+                let success_key_counter = Arc::clone(&success_key_counter);
+                let call_context = call_context.clone();
+                let client_metrics = client_metrics.clone();
+                let health_monitor = Arc::clone(&health_monitor);
+                let cluster_name = cluster_name.clone();
+                let route_for_metrics = route.clone();
+                let route_response_handler = Arc::clone(&route_response_handler);
+                let route_abandon_signal = abandon_signal_for_task.clone();
+                let shared_route_failure = Arc::clone(&shared_route_failure);
+                let response_timestamp_recorder = response_timestamp_recorder.clone();
+                let streaming_tracker = Arc::clone(&streaming_tracker);
+                let store_name = store_name.clone();
+
+                let tx = tx.clone();
+                let route_task = tokio::spawn(async move {
+                    let route_start = Instant::now();
+
+                    // Transport call; convert transport error to RouteResponseResult
+                    // so all failure paths share the same handling below. Raced against
+                    // `request_tracker.timed_out()` so a stuck route fails at
+                    // `routing_request_default_timeout_ms` rather than the much larger
+                    // transport-level `request_timeout` (InstanceHealthMonitor.java).
+                    // `biased` lets an already-arrived response win the race.
+                    let transport_result = tokio::select! {
+                        biased;
+                        result = transport.post_with_context(&url, &call_context, headers, body) => result,
+                        _ = request_tracker.timed_out() => Err(VeniceError::RoutingTimeout),
+                    };
+
+                    // Java records this in transportFuture.whenComplete before
+                    // dispatching to the route response handler.
+                    response_timestamp_recorder.record_now();
+
+                    // Record time spent inside the transport layer per route POST.
+                    // Captured immediately after await returns so subsequent
+                    // route_response_handler work does not contaminate the
+                    // measurement. Emitted for every outcome — Ok and all Err
+                    // variants — so timeout/error tail latencies are visible,
+                    // except for an attempt the racing layer already discarded.
+                    if !route_abandon_signal.as_ref().is_some_and(|s| s.is_marked()) {
+                        client_metrics.record_transport_time(
+                            request_type,
+                            route_start.elapsed().as_secs_f64() * 1000.0,
+                            &transport_result,
+                        );
+                    }
+
+                    // Deserialize + decompress of the route response is
+                    // CPU-bound. Run it on a blocking thread so it cannot
+                    // starve the h2 connection-driver task that shares the
+                    // async worker pool.
+                    let result = match transport_result {
+                        Ok(response) => {
+                            let handler = Arc::clone(&route_response_handler);
+                            let keys_for_handler = route_keys;
+                            let store_name_for_handler = store_name.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                handler(
+                                    &keys_for_handler,
+                                    &response,
+                                    &store_name_for_handler,
+                                    current_version,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(join_err) => route_error_from_handler_panic(join_err),
+                            }
+                        }
+                        Err(VeniceError::RateExceeded) => {
+                            RouteResponseResult::RouteError(VeniceError::RateExceeded)
+                        }
+                        Err(VeniceError::RoutingTimeout) => {
+                            RouteResponseResult::RouteError(VeniceError::RoutingTimeout)
+                        }
+                        Err(VeniceError::Timeout) => {
+                            RouteResponseResult::RouteError(VeniceError::Timeout)
+                        }
+                        Err(e @ VeniceError::HttpStatus { .. }) => {
+                            RouteResponseResult::RouteError(e)
+                        }
+                        Err(e) => RouteResponseResult::RouteError(VeniceError::TransportError(
+                            anyhow::anyhow!("Transport error for route {}: {}", url, e),
+                        )),
+                    };
+
+                    match result {
+                        RouteResponseResult::Ok {
+                            items,
+                            success_key_count,
+                        } => {
+                            for (key, value) in items {
+                                let _ = tx.send(Ok((key, value))).await;
+                                streaming_tracker.record_received();
+                            }
+                            success_key_counter
+                                .fetch_add(success_key_count, std::sync::atomic::Ordering::Relaxed);
+                            request_tracker.complete(SC_OK);
+                            route_results.lock().await[route_index] = true;
+                            client_metrics.record_route_request(RouteRequestOutcome {
+                                cluster_name,
+                                route_name: extract_hostname(&route_for_metrics).to_string(),
+                                request_type,
+                                http_status: SC_OK as u16,
+                                is_healthy: true,
+                                latency_ms: route_start.elapsed().as_secs_f64() * 1000.0,
+                                pending_request_count: health_monitor
+                                    .get_pending_request_counter(&route_for_metrics),
+                                rejection_ratio: health_monitor
+                                    .get_rejection_ratio(&route_for_metrics),
+                            });
+                        }
+                        RouteResponseResult::RouteError(e) => {
+                            let is_rate_exceeded = matches!(e, VeniceError::RateExceeded);
+                            let err_msg = format!("{}", e);
+                            error!("Route {} error: {}", url, err_msg);
+                            let _ = shared_route_failure.set(RouteFailure {
+                                message: err_msg,
+                                app_status: app_http_status_from_error(&e),
+                            });
+                            if is_rate_exceeded {
+                                // Send RateExceeded through the channel so the retry
+                                // layer can detect 429 and suppress retry. The keys stay
+                                // unresolved so the caller can distinguish a quota
+                                // rejection from a genuine key-not-found.
+                                // **Java**: savedException.compareAndSet(null, exception)
+                                // in getStreamingCallback.onCompletion (line 459)
+                                let _ = tx.send(Err(VeniceError::RateExceeded)).await;
+                            } else {
+                                // Emit nothing for this route's keys, matching Java's
+                                // `batchGetTransportRequestCompletionHandler`, which returns
+                                // on any transport exception without invoking a per-key
+                                // callback. Leaving them unresolved keeps them retriable:
+                                // `RetriableAvroGenericStoreClient` derives
+                                // `pending_keys = all_keys - answered - non_existing`, so
+                                // resolving them here would permanently exclude them from
+                                // retry. Route failure is still reported via `route_results`.
+                            }
+                            // The server's own status must reach the health monitor and the
+                            // per-instance load controller: a routing timeout has to arrive as
+                            // SC_GONE for the delayed pending-counter reset, and a 529 has to
+                            // arrive as 529 for shedding to engage.
+                            let route_http_status = route_http_status_from_error(&e) as i32;
+                            request_tracker.complete(route_http_status);
+                            route_results.lock().await[route_index] = false;
+                            // Java's `recordPerRouteMetrics` records a failed route the same way
+                            // as a successful one, with the throwable's status and
+                            // `VeniceResponseStatusCategory.FAIL`.
+                            client_metrics.record_route_request(RouteRequestOutcome {
+                                cluster_name: cluster_name.clone(),
+                                route_name: extract_hostname(&route_for_metrics).to_string(),
+                                request_type,
+                                http_status: route_http_status as u16,
+                                is_healthy: false,
+                                latency_ms: route_start.elapsed().as_secs_f64() * 1000.0,
+                                pending_request_count: health_monitor
+                                    .get_pending_request_counter(&route_for_metrics),
+                                rejection_ratio: health_monitor
+                                    .get_rejection_ratio(&route_for_metrics),
+                            });
+                        }
+                        RouteResponseResult::FooterError {
+                            status,
+                            detail,
+                            items,
+                        } => {
+                            // Send any items produced before the footer
+                            for (key, value) in items {
+                                let _ = tx.send(Ok((key, value))).await;
+                                streaming_tracker.record_received();
+                            }
+                            let footer_msg = format!(
+                                "Venice backend error for store {} (HTTP {}): {}",
+                                store_name, status, detail
+                            );
+                            error!(
+                                "Streaming footer error from {} for store {}: status={}, detail={}",
+                                url, store_name, status, detail
+                            );
+                            let _ = shared_route_failure.set(RouteFailure {
+                                message: footer_msg,
+                                app_status: status as u16,
+                            });
+                            request_tracker.complete(status);
+                            route_results.lock().await[route_index] = false;
+                            client_metrics.record_route_request(RouteRequestOutcome {
+                                cluster_name: cluster_name.clone(),
+                                route_name: extract_hostname(&route_for_metrics).to_string(),
+                                request_type,
+                                http_status: status as u16,
+                                is_healthy: false,
+                                latency_ms: route_start.elapsed().as_secs_f64() * 1000.0,
+                                pending_request_count: health_monitor
+                                    .get_pending_request_counter(&route_for_metrics),
+                                rejection_ratio: health_monitor
+                                    .get_rejection_ratio(&route_for_metrics),
+                            });
+                            let _ = tx
+                                .send(Err(VeniceError::ClientException(format!(
+                                    "Venice backend error for store {} (HTTP {}): {}",
+                                    store_name, status, detail
+                                ))))
+                                .await;
+                        }
+                    }
+                });
+                route_tasks.push(route_task);
+            }
+
+            // Wait for all routes to complete.
+            for route_task in route_tasks {
+                if let Err(e) = route_task.await {
+                    error!("Route task panicked: {}", e);
+                    let _ = tx
+                        .send(Err(VeniceError::ClientException(format!(
+                            "Route task panicked for store {}: {}",
+                            store_name, e
+                        ))))
+                        .await;
+                }
+            }
+
+            // Java: requestContext.complete(); (line 418)
+            request_context.complete();
+
+            // Determine overall success/failure
+            let results = route_results.lock().await;
+            let any_route_failed =
+                has_unavailable_partitions || results.iter().any(|success| !success);
+
+            // Record application-level metrics
+            let success_key_count =
+                success_key_counter.load(std::sync::atomic::Ordering::Relaxed) as u64;
+            if any_route_failed {
+                // Java reports a multi-key request with any failed route as unhealthy and takes
+                // the status from `partialResponseException`, so a route that failed with an
+                // explicit code — a routing timeout's 410, a server's 529 — reports that code
+                // here. Only a failure carrying no status of its own falls back, and it falls
+                // back to Java's app-level 500 rather than the 503 the route metrics use.
+                let app_status = shared_route_failure
+                    .get()
+                    .map(|f| f.app_status)
+                    .unwrap_or(SC_INTERNAL_SERVER_ERROR as u16);
+                metrics_guard.complete(RequestOutcome {
+                    is_healthy: false,
+                    http_status: app_status,
+                    request_key_count: key_count as u64,
+                    response_key_count: success_key_count,
+                });
+            } else {
+                metrics_guard.complete(RequestOutcome {
+                    is_healthy: true,
+                    http_status: SC_OK as u16,
+                    request_key_count: key_count as u64,
+                    response_key_count: success_key_count,
+                });
+            }
+
+            // See `AbandonSignal::is_marked`: a discarded attempt records nothing.
+            if !abandon_marked() {
+                // **Java**: clusterStats.recordBlockedInstanceCount /
+                // recordUnhealthyInstanceCount / recordOverloadedInstanceCount, once per
+                // caller-visible request from
+                // StatsAvroGenericStoreClient.recordPerRouteMetrics -- which sits above the
+                // retry layer and so never sees an individual attempt.
+                metadata.get_cluster_metrics().record_instance_error_counts(
+                    health_monitor.get_blocked_instance_count(),
+                    health_monitor.get_unhealthy_instance_count(),
+                    health_monitor.get_overloaded_instance_count(),
+                );
+
+                // **Java**: clientStats.recordFanoutSize(multiKeyRequestContext.getFanoutSize());
+                client_metrics.record_fanout_size(request_type, request_context.get_fanout_size());
+
+                // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
+                client_metrics.record_request_serialization_time(
+                    request_type,
+                    request_context.base().get_request_serialization_time(),
+                );
+
+                // **Rust-only**: Report the request's transcoding time to the metadata
+                // extension. A positive value means route_batch_request timed a key transcoder
+                // (the `time_transcode` guard) or a compute caller reported body transcoding.
+                let transcode_ns = request_context.base().get_transcode_time_ns();
+                if transcode_ns > 0
+                    && let Some(extension) = metadata.extension()
+                {
+                    extension
+                        .on_request_transcoded(request_type, transcode_ns as f64 / 1_000_000.0);
+                }
+
+                // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
+                let submission_to_handling = request_context
+                    .base()
+                    .get_request_submission_to_response_handling_time();
+                if submission_to_handling > 0.0 {
+                    client_metrics.record_call_submission_to_handling_time(
+                        request_type,
+                        submission_to_handling,
+                    );
+                }
+
+                // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
+                let decompression_time = request_context.base().get_decompression_time();
+                if decompression_time > 0.0 {
+                    client_metrics
+                        .record_response_decompression_time(request_type, decompression_time);
+                }
+
+                // **Java**: clientStats.recordResponseDeserializationTime(requestContext.responseDeserializationTime);
+                let deserialization_time =
+                    request_context.base().get_response_deserialization_time();
+                if deserialization_time > 0.0 {
+                    client_metrics
+                        .record_response_deserialization_time(request_type, deserialization_time);
+                }
+            }
+
+            // Java: if (failedOverall && !requestContext.isPartialSuccessAllowed) { ... } (lines 438-451)
+            if any_route_failed
+                && !request_context.is_partial_success_allowed()
+                && !fatal_error_sent
+            {
+                // Prefer specific route error, then request context error, then generic.
+                let error_msg = shared_route_failure
+                    .get()
+                    .map(|f| f.message.clone())
+                    .or_else(|| request_context.get_partial_response_error())
+                    .unwrap_or_else(|| "At least one route did not complete".to_string());
+                let _ = tx
+                    .send(Err(VeniceError::ClientException(format!(
+                        "At least one route did not complete for store {}: {}",
+                        store_name, error_msg
+                    ))))
+                    .await;
+            }
+        });
+
+        Ok((rx, orchestrator_handle, retry_context))
+    }
+
+    /// Compose URI for single GET request
+    ///
+    /// **Java method**: `private String composeURIForSingleGet(GetRequestContext<K> requestContext)`
+    /// (DispatchingAvroGenericStoreClient.java lines 134-150)
+    ///
+    /// Format: `/storage/{store_name}_v{version}/{partition_id}/{base64_key}?f=b64`
+    fn compose_uri_for_single_get<K>(
+        &self,
+        request_context: &mut GetRequestContext<K>,
+    ) -> VeniceResult<String> {
+        // Check if URI is already cached
+        // **Java**: if (uri != null) { return uri; } (line 136-138)
+        if let Some(cached_uri) = request_context.get_request_uri() {
+            return Ok(cached_uri.to_string());
+        }
+
+        // Get version and construct resource name
+        // **Java**: int currentVersion = requestContext.getCurrentVersion(); (line 140)
+        let current_version = request_context.base().get_current_version();
+
+        // **Java**: String resourceName = getResourceName(currentVersion); (line 141)
+        let resource_name = self.get_resource_name(current_version);
+
+        // Get key bytes
+        // **Java**: byte[] keyBytes = requestContext.serializedKey; (line 142)
+        let key_bytes = request_context.get_serialized_key();
+
+        // Get partition ID
+        // **Java**: int partitionId = requestContext.getPartitionId(); (line 143)
+        let partition_id = request_context.get_partition_id();
+
+        // Base64 encode key
+        // **Java**: String b64EncodedKeyBytes = EncodingUtils.base64EncodeToString(keyBytes); (line 144)
+        let b64_encoded_key_bytes = BASE64.encode(key_bytes);
+
+        // Compose URI
+        // **Java**: uri = URI_SEPARATOR + AbstractAvroStoreClient.TYPE_STORAGE + URI_SEPARATOR + resourceName + URI_SEPARATOR
+        //          + partitionId + URI_SEPARATOR + b64EncodedKeyBytes + AbstractAvroStoreClient.B64_FORMAT; (lines 146-147)
+        let uri = format!(
+            "{}{}{}{}{}{}{}{}",
+            URI_SEPARATOR,
+            TYPE_STORAGE,
+            URI_SEPARATOR,
+            resource_name,
+            URI_SEPARATOR,
+            partition_id,
+            URI_SEPARATOR,
+            b64_encoded_key_bytes
+        ) + B64_FORMAT;
+
+        // Cache URI on the context for potential reuse
+        // **Java**: requestContext.requestUri = uri; (line 148)
+        request_context.set_request_uri(uri.clone());
+
+        Ok(uri)
+    }
+
+    /// Get resource name from version
+    ///
+    /// **Java method**: `private String getResourceName(int currentVersion)`
+    /// (DispatchingAvroGenericStoreClient.java lines 170-172)
+    ///
+    /// Format: `{store_name}_v{version}`
+    fn get_resource_name(&self, current_version: i32) -> String {
+        // **Java**: return metadata.getStoreName() + "_v" + currentVersion; (line 171)
+        format!("{}_v{}", self.metadata.get_store_name(), current_version)
+    }
+
+    /// Decompress a record using the specified compression strategy
+    ///
+    /// **Java method**: `private ByteBuffer decompressRecord(CompressionStrategy compressionStrategy, ByteBuffer data, int version, VeniceCompressor compressor)`
+    /// (DispatchingAvroGenericStoreClient.java lines 693-717)
+    /// Decompress a record using the compressor resolved from metadata.
+    ///
+    /// For `NO_OP` the bytes are returned unchanged.  For all other strategies the
+    /// appropriate compressor is fetched from `RequestBasedMetadata` (which holds the
+    /// `CompressorFactory` and the per-version ZSTD dictionary map) and used to
+    /// decompress the payload.
+    ///
+    /// **Java equivalent**: `DispatchingAvroGenericStoreClient.decompressRecord()`
+    /// (DispatchingAvroGenericStoreClient.java lines 693-717)
+    fn decompress_record(
+        &self,
+        compression_strategy: CompressionStrategy,
+        data: &Bytes,
+        version: i32,
+    ) -> VeniceResult<Bytes> {
+        // Fast path: no decompression needed.
+        // **Java**: handled implicitly — NoopCompressor.decompress() is a pass-through.
+        //
+        // Returns a refcount-bumped clone of the input `Bytes` — no heap copy.
+        // Eliminates the second 10 KiB-class allocation per Medium request that
+        // (combined with the `read_venice_response` body copy) drove the
+        // BenchMediumStore deep-tail cgroup memory pressure.
+        if compression_strategy == CompressionStrategy::NoOp {
+            return Ok(data.clone());
+        }
+
+        // Resolve the compressor from metadata (includes ZSTD dictionary lookup).
+        // **Java**: metadata.getCompressor(compressionStrategy, requestContext.currentVersion) (line 248-249)
+        let compressor = self
+            .metadata
+            .get_compressor(compression_strategy, version)
+            .map_err(|_| {
+                VeniceError::ClientException(format!(
+                    "Expected to find compressor in metadata but found null, \
+                     compressionStrategy:{}, store:{}, version:{}",
+                    compression_strategy,
+                    self.metadata.get_store_name(),
+                    version,
+                ))
+            })?;
+
+        // Decompress and propagate any codec error with store/version context.
+        // The compressor returns `Vec<u8>`; wrap into `Bytes` (zero-copy move
+        // of the buffer ownership).
+        // **Java**: compressor.decompress(data) wrapped in try/catch (lines 707-714)
+        compressor.decompress(data).map(Bytes::from).map_err(|e| {
+            VeniceError::ClientException(format!(
+                "Unable to decompress the record, compressionStrategy:{} store:{} version:{}: {}",
+                compression_strategy,
+                self.metadata.get_store_name(),
+                version,
+                e,
+            ))
+        })
+    }
+
+    /// Verify metadata is initialized
+    ///
+    /// **Java method**: `void verifyMetadataInitialized()`
+    /// (DispatchingAvroGenericStoreClient.java lines 740-748)
+    fn verify_metadata_initialized(&self) -> VeniceResult<()> {
+        // **Java**: if (!metadata.isReady()) { throw new VeniceClientException(...) } (line 741-743)
+        if !self.metadata.is_ready() {
+            return Err(VeniceError::MetadataError(format!(
+                "{} metadata is not ready yet, retry in sometime",
+                self.metadata.get_store_name()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Get the store name
+    ///
+    /// **Java method**: `public String getStoreName()`
+    /// (DispatchingAvroGenericStoreClient.java lines 775-777)
+    pub fn get_store_name(&self) -> &str {
+        self.metadata.get_store_name()
+    }
+
+    /// Start the client (initializes metadata)
+    ///
+    /// **Java method**: `public void start()`
+    /// (DispatchingAvroGenericStoreClient.java lines 751-753)
+    pub async fn start(&self) -> VeniceResult<()> {
+        // **Java**: metadata.start(); (line 752)
+        self.metadata.start().await
+    }
+
+    /// Close the client
+    ///
+    /// **Java method**: `public void close()`
+    /// (DispatchingAvroGenericStoreClient.java lines 766-772)
+    pub async fn close(&self) -> VeniceResult<()> {
+        // **Java**: metadata.close(); (line 768)
+        self.metadata.close().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "avro_generic_store_client_tests.rs"]
+mod tests;

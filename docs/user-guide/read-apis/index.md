@@ -14,6 +14,8 @@ These clients read the current value for a given key:
 
 All point-in-time clients share the same read APIs (`get`, `batchGet`, `compute`), making migration straightforward.
 
+The Fast Client is also available for Rust applications: see the [Rust Fast Client](rust-fast-client.md).
+
 ## Change Data Capture
 
 For streaming all changes to a store:

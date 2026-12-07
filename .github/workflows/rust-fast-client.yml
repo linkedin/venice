@@ -1,0 +1,166 @@
+name: Rust Fast Client
+
+# CI for the Rust Fast Client crate (clients/venice-client-rust, see VIP-7). It runs only when the crate, its protocol
+# schema sources or this workflow change; the Java workflows are unaffected.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'clients/venice-client-rust/**'
+      - 'internal/venice-common/src/main/resources/avro/**'
+      - 'internal/venice-client-common/src/main/resources/avro/**'
+      - '.github/workflows/rust-fast-client.yml'
+  pull_request:
+    paths:
+      - 'clients/venice-client-rust/**'
+      - 'internal/venice-common/src/main/resources/avro/**'
+      - 'internal/venice-client-common/src/main/resources/avro/**'
+      - '.github/workflows/rust-fast-client.yml'
+  # Daily on main, to catch server changes that break the client: the path filters above only see the crate.
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-fast-client-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    working-directory: clients/venice-client-rust
+
+jobs:
+  check:
+    name: Lint, test and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      # The same ZooKeeper image as the Docker quickstart. The ZooKeeper discovery tests read VENICE_TEST_ZOOKEEPER
+      # and are skipped when it is unset.
+      zookeeper:
+        image: venicedb/apache-zookeeper:3.9.0
+        ports:
+          - 2181:2181
+        options: >-
+          --health-cmd "echo ruok | nc localhost 2181"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      VENICE_TEST_ZOOKEEPER: 127.0.0.1:2181
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/venice-client-rust/target
+          key: rust-fast-client-${{ runner.os }}-${{ hashFiles('clients/venice-client-rust/Cargo.lock') }}
+          restore-keys: rust-fast-client-${{ runner.os }}-
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check embedded protocol schemas match their sources
+        run: ./scripts/check-protocol-schemas.sh
+
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (all features)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Test (default features)
+        run: cargo test --locked
+
+      - name: Test (all features, with ZooKeeper)
+        run: cargo test --locked --all-features
+
+      - name: Build docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --all-features --no-deps
+
+      - name: Check the crate packages and builds on its own
+        run: cargo publish --locked --dry-run
+
+  e2e:
+    name: End-to-end test against venice-standalone
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VENICE_E2E_DIR: ${{ github.workspace }}/clients/venice-client-rust/target/e2e
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up JDK and Gradle
+        uses: ./.github/actions/gradle-test-setup
+        with:
+          java-version: 17
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # Builds venice-standalone, the admin tool and the push job from this commit, starts ZooKeeper, Kafka and
+      # venice-standalone with D2 announcements, and pushes the test stores.
+      - name: Start a single-node Venice cluster
+        run: ./scripts/standalone-cluster.sh start
+
+      - name: Run the end-to-end test
+        run: |
+          source "${VENICE_E2E_DIR}/env"
+          # The test skips itself without these variables; make sure it runs.
+          test -n "${VENICE_TEST_E2E_ZOOKEEPER}" && test -n "${VENICE_TEST_E2E_STORES}"
+          cargo test --locked --all-features --test e2e
+
+      - name: Stop the cluster
+        if: always()
+        run: ./scripts/standalone-cluster.sh stop
+
+      - name: Upload the cluster logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: rust-fast-client-e2e-logs
+          path: clients/venice-client-rust/target/e2e/logs
+          if-no-files-found: ignore
+
+  deny:
+    name: Licenses and advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny@0.22.3
+
+      - name: Check dependencies
+        run: cargo deny --all-features check

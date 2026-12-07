@@ -1,0 +1,78 @@
+[package]
+name = "venice-client"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-2-Clause"
+description = "Async client for Venice, a derived data platform"
+repository = "https://github.com/linkedin/venice"
+homepage = "https://venicedb.org"
+documentation = "https://docs.rs/venice-client"
+readme = "README.md"
+keywords = ["venice", "key-value", "avro", "client", "async"]
+categories = ["database", "asynchronous"]
+# Development scripts stay in the repository.
+exclude = ["scripts/"]
+
+[lib]
+name = "venice_client"
+
+[features]
+# ZooKeeper D2 service discovery (`discovery::ZkD2ServiceTransportFactory`).
+zookeeper = ["dep:zookeeper-client"]
+# Exposes test helpers (in-process transports, insecure HTTP clients and the
+# `RequestBasedMetadata` routing-state setters) to downstream test code.
+test-util = []
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+anyhow = "1.0.103"
+apache-avro = "0.17"
+arc-swap = "1"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1.12.1"
+dashmap = "6.2"
+flate2 = "1.1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1.10", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+log = "0.4.33"
+md5 = "0.8"
+num_cpus = "1.17"
+opentelemetry = { version = "0.24", default-features = false, features = ["metrics"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+url = "2.5"
+zstd = "0.14.3"
+zookeeper-client = { version = "0.11.3", features = ["tokio"], optional = true }
+
+[dev-dependencies]
+# Logging in the examples and the end-to-end test
+env_logger = "0.11"
+# In-process HTTP/1.1 and HTTP/2 servers for transport tests
+hyper = { version = "1.10", features = ["server", "http1", "http2"] }
+# In-memory metric reader for asserting recorded client metrics in tests
+opentelemetry_sdk = { version = "0.24", default-features = false, features = ["metrics"] }
+# Certificates for the TLS servers in the HTTP protocol tests, generated at test time
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+# Paused clock, local listeners, raw socket I/O and the multi-threaded runtime in tests and examples
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "test-util"] }
+# TLS servers in the HTTP protocol tests
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[[example]]
+name = "read_store"
+required-features = ["zookeeper"]
+
+[[test]]
+name = "e2e"
+required-features = ["zookeeper"]

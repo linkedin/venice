@@ -1,0 +1,2762 @@
+use super::*;
+use crate::client::types::VeniceKey;
+use crate::config::ClientConfig;
+use crate::config::client_config::{
+    DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME, DEFAULT_REFRESH_INTERVAL_SECS,
+};
+use crate::meta::store_metadata::StoreMetadata;
+use crate::meta::{D2ServiceDiscoveryResponse, INVALID_VALUE_SCHEMA_ID, VersionProperties};
+use async_trait::async_trait;
+
+struct MockHttpClient;
+
+#[async_trait]
+impl TransportClient for MockHttpClient {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            vec![],
+        ))
+    }
+}
+
+#[test]
+fn test_metadata_config() {
+    let config = ClientConfig::for_test();
+    assert_eq!(config.store_name, "test_store");
+    assert_eq!(
+        config.metadata_refresh_interval.as_secs(),
+        DEFAULT_REFRESH_INTERVAL_SECS
+    );
+}
+
+#[test]
+fn test_version_partition_map_key() {
+    let key = RequestBasedMetadata::get_version_partition_map_key(5, 3);
+    assert_eq!(key, "5_3");
+}
+
+#[test]
+fn test_version_from_key() {
+    let version = RequestBasedMetadata::get_version_from_key("5_3");
+    assert_eq!(version, 5);
+}
+
+#[tokio::test]
+async fn test_request_based_metadata_creation() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    assert_eq!(metadata.get_store_name(), "test_store");
+    assert!(!metadata.is_ready());
+    // Should return DEFAULT_BATCH_GET_LIMIT (500) when not set by server
+    assert_eq!(metadata.get_batch_get_limit(), DEFAULT_BATCH_GET_LIMIT);
+}
+
+struct MockDiscoveryHttpClient;
+
+#[async_trait]
+impl TransportClient for MockDiscoveryHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        // Return mock D2 service discovery response
+        if request_path.contains("discover_cluster") {
+            let response = D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: Some("test_store".to_string()),
+                error: None,
+                error_type: None,
+                d2_service: Some(DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME.to_string()),
+                server_d2_service: Some("venice-server".to_string()),
+                zk_address: Some("zk1:2181,zk2:2181".to_string()),
+                kafka_bootstrap_servers: Some("kafka1:9092,kafka2:9092".to_string()),
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                vec![],
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_discover_d2_service() {
+    let config = ClientConfig::for_test();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockDiscoveryHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    // Pre-set metadata transport client so discover_d2_service skips real D2TransportClient creation
+    metadata.set_metadata_transport_client(client);
+
+    // Before discovery, server D2 service name should be empty
+    assert_eq!(metadata.get_cluster_name(), "");
+
+    // Perform D2 service discovery
+    metadata.discover_d2_service().await.unwrap();
+
+    // After discovery, server D2 service name should be set
+    // Note: serverClusterName in Java actually stores the serverD2Service, not the cluster
+    assert_eq!(metadata.get_cluster_name(), "venice-server");
+}
+
+struct MockEmptyServerD2ServiceHttpClient;
+
+#[async_trait]
+impl TransportClient for MockEmptyServerD2ServiceHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("discover_cluster") {
+            // Return response with empty server D2 service
+            let response = D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: None,
+                error: None,
+                error_type: None,
+                d2_service: None,
+                server_d2_service: Some("".to_string()),
+                zk_address: None,
+                kafka_bootstrap_servers: None,
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                vec![],
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_discover_d2_service_empty_server_d2_service() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockEmptyServerD2ServiceHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Discovery should fail with ServiceDiscovery error for empty serverD2Service
+    let result = metadata.discover_d2_service().await;
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        VeniceError::ServiceDiscovery(msg) => {
+            assert!(msg.contains("empty serverD2Service"));
+        }
+        e => panic!("Expected ServiceDiscovery error, got: {:?}", e),
+    }
+}
+
+struct MockFailingHttpClient;
+
+#[async_trait]
+impl TransportClient for MockFailingHttpClient {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Err(VeniceError::ClientException("Network error".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn test_discover_d2_service_network_failure() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockFailingHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Discovery should fail with ServiceDiscovery error after retries
+    let result = metadata.discover_d2_service().await;
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        VeniceError::ServiceDiscovery(msg) => {
+            assert!(msg.contains("Failed to find D2 service for store 'test_store' after"));
+        }
+        e => panic!("Expected ServiceDiscovery, got: {:?}", e),
+    }
+}
+
+struct MockInvalidJsonHttpClient;
+
+#[async_trait]
+impl TransportClient for MockInvalidJsonHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("discover_cluster") {
+            // Return invalid JSON
+            let body = b"not valid json".to_vec();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                vec![],
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_discover_d2_service_invalid_json() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockInvalidJsonHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Discovery should fail with ServiceDiscovery error for invalid JSON
+    let result = metadata.discover_d2_service().await;
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        VeniceError::ServiceDiscovery(msg) => {
+            assert!(msg.contains("Failed to parse D2 service discovery response"));
+        }
+        e => panic!("Expected ServiceDiscovery, got: {:?}", e),
+    }
+}
+
+struct MockErrorResponseHttpClient;
+
+#[async_trait]
+impl TransportClient for MockErrorResponseHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("discover_cluster") {
+            // Return response with error field set
+            let response = D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: Some("test_store".to_string()),
+                error: Some("Store not found".to_string()),
+                error_type: Some("NO_STORE".to_string()),
+                d2_service: None,
+                server_d2_service: None,
+                zk_address: None,
+                kafka_bootstrap_servers: None,
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                vec![],
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_discover_d2_service_error_response() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockErrorResponseHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Discovery should fail with ServiceDiscovery error when response has error field
+    let result = metadata.discover_d2_service().await;
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        VeniceError::ServiceDiscovery(msg) => {
+            assert!(msg.contains("Store not found"));
+            assert!(msg.contains("NO_STORE"));
+        }
+        e => panic!("Expected ServiceDiscovery error, got: {:?}", e),
+    }
+}
+
+#[test]
+fn test_schema_data_new() {
+    let schema_data = SchemaData::new("test_store".to_string());
+    assert_eq!(schema_data.store_name, "test_store");
+    assert!(schema_data.key_schema.is_none());
+    assert_eq!(schema_data.value_schemas.len(), 0);
+    assert_eq!(schema_data.max_value_schema_id, -1);
+}
+
+#[test]
+fn test_schema_data_set_key_schema() {
+    let mut schema_data = SchemaData::new("test_store".to_string());
+    schema_data.set_key_schema(SchemaEntry::new(
+        1,
+        "\"string\"".to_string(),
+        Schema::String,
+    ));
+    assert!(schema_data.get_key_schema().is_some());
+    assert!(matches!(
+        schema_data.get_key_schema(),
+        Some(&Schema::String)
+    ));
+}
+
+#[test]
+fn test_schema_data_add_value_schema() {
+    let mut schema_data = SchemaData::new("test_store".to_string());
+    schema_data.add_value_schema(SchemaEntry::new(1, "\"int\"".to_string(), Schema::Int));
+    schema_data.add_value_schema(SchemaEntry::new(
+        2,
+        "\"string\"".to_string(),
+        Schema::String,
+    ));
+    schema_data.add_value_schema(SchemaEntry::new(5, "\"long\"".to_string(), Schema::Long));
+
+    assert_eq!(schema_data.max_value_schema_id, 5);
+    assert!(matches!(
+        schema_data.get_value_schema(1),
+        Some(&Schema::Int)
+    ));
+    assert!(matches!(
+        schema_data.get_value_schema(2),
+        Some(&Schema::String)
+    ));
+    assert!(matches!(
+        schema_data.get_value_schema(5),
+        Some(&Schema::Long)
+    ));
+    assert!(schema_data.get_value_schema(99).is_none());
+}
+
+#[test]
+fn test_schema_data_get_schema_id() {
+    let mut schema_data = SchemaData::new("test_store".to_string());
+    schema_data.add_value_schema(SchemaEntry::new(1, "\"int\"".to_string(), Schema::Int));
+    schema_data.add_value_schema(SchemaEntry::new(
+        2,
+        "\"string\"".to_string(),
+        Schema::String,
+    ));
+
+    // Find existing schema
+    assert_eq!(schema_data.get_schema_id(&Schema::Int), Some(1));
+    assert_eq!(schema_data.get_schema_id(&Schema::String), Some(2));
+
+    // Non-existent schema
+    assert_eq!(schema_data.get_schema_id(&Schema::Long), None);
+}
+
+#[test]
+fn test_schema_data_get_max_value_schema_id() {
+    let mut schema_data = SchemaData::new("test_store".to_string());
+    assert_eq!(schema_data.get_max_value_schema_id(), -1);
+
+    schema_data.add_value_schema(SchemaEntry::new(3, "\"int\"".to_string(), Schema::Int));
+    assert_eq!(schema_data.get_max_value_schema_id(), 3);
+
+    schema_data.add_value_schema(SchemaEntry::new(
+        1,
+        "\"string\"".to_string(),
+        Schema::String,
+    ));
+    assert_eq!(schema_data.get_max_value_schema_id(), 3);
+
+    schema_data.add_value_schema(SchemaEntry::new(10, "\"long\"".to_string(), Schema::Long));
+    assert_eq!(schema_data.get_max_value_schema_id(), 10);
+}
+
+#[tokio::test]
+async fn test_get_current_store_version_not_ready() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Should fail when not ready
+    let result = metadata.get_current_store_version();
+    assert!(result.is_err());
+    assert!(matches!(result.unwrap_err(), VeniceError::MetadataError(_)));
+}
+
+#[test]
+fn test_get_batch_get_limit() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Should return DEFAULT_BATCH_GET_LIMIT (500) when not set
+    assert_eq!(metadata.get_batch_get_limit(), DEFAULT_BATCH_GET_LIMIT);
+    assert_eq!(metadata.get_batch_get_limit(), 500);
+
+    // Set a custom value
+    metadata.batch_get_limit.store(1000, Ordering::Release);
+    assert_eq!(metadata.get_batch_get_limit(), 1000);
+
+    // Reset to 0 should return default again
+    metadata.batch_get_limit.store(0, Ordering::Release);
+    assert_eq!(metadata.get_batch_get_limit(), DEFAULT_BATCH_GET_LIMIT);
+}
+
+#[test]
+fn test_get_compression_strategy_not_set() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // No entries inserted yet — every version should return None
+    assert_eq!(metadata.get_compression_strategy(1), None);
+    assert_eq!(metadata.get_compression_strategy(0), None);
+    assert_eq!(metadata.get_compression_strategy(-1), None);
+}
+
+#[test]
+fn test_get_compression_strategy_returns_inserted_value() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    metadata
+        .version_compression_strategy_map
+        .insert(1, CompressionStrategy::Zstd);
+    metadata
+        .version_compression_strategy_map
+        .insert(3, CompressionStrategy::NoOp);
+
+    assert_eq!(
+        metadata.get_compression_strategy(1),
+        Some(CompressionStrategy::Zstd)
+    );
+    assert_eq!(
+        metadata.get_compression_strategy(3),
+        Some(CompressionStrategy::NoOp)
+    );
+    // Unrelated version is still absent
+    assert_eq!(metadata.get_compression_strategy(2), None);
+}
+
+#[test]
+fn test_has_compression_dictionary_absent() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    assert!(!metadata.has_compression_dictionary(1));
+    assert!(!metadata.has_compression_dictionary(0));
+}
+
+#[test]
+fn test_has_compression_dictionary_present() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    metadata
+        .version_zstd_dictionary_map
+        .insert(1, b"dict-bytes".to_vec());
+
+    assert!(metadata.has_compression_dictionary(1));
+    // Other versions are unaffected
+    assert!(!metadata.has_compression_dictionary(2));
+}
+
+#[test]
+fn test_get_latest_value_schema_id() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    assert_eq!(metadata.get_latest_value_schema_id(), -1);
+}
+
+#[test]
+fn test_is_ready() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    assert!(!metadata.is_ready());
+}
+
+#[test]
+fn test_is_stale() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Should be stale when not ready
+    assert!(metadata.is_stale());
+}
+
+#[test]
+fn test_metadata_age() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    let age = metadata.metadata_age();
+    assert_eq!(age, Duration::from_secs(0));
+}
+
+#[test]
+fn test_get_partition_count() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Initially 0 since no metadata is loaded
+    assert_eq!(metadata.get_partition_count(), 0);
+}
+
+#[test]
+fn test_get_replication_factor() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Initially 0 since no metadata is loaded
+    assert_eq!(metadata.get_replication_factor(), 0);
+}
+
+#[test]
+fn test_get_partition_id_unknown_version() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Should return error for unknown version (no partitioner loaded yet)
+    let result = metadata.get_partition_id(1, b"test_key");
+    assert!(result.is_err());
+    let err = result.unwrap_err();
+    assert!(matches!(err, VeniceError::ClientException(_)));
+    assert!(err.to_string().contains("Unknown version number"));
+}
+
+#[test]
+fn test_get_partition_id_with_partitioner() {
+    use crate::partitioner::DefaultVenicePartitioner;
+
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Manually insert a partitioner and partition count for version 1
+    let partitioner = Arc::new(DefaultVenicePartitioner::new());
+    metadata.version_partitioner_map.insert(1, partitioner);
+    metadata.version_partition_count_map.insert(1, 10);
+
+    // Now get_partition_id should work
+    let result = metadata.get_partition_id(1, b"test_key");
+    assert!(result.is_ok());
+    let partition_id = result.unwrap();
+    assert!((0..10).contains(&partition_id));
+
+    // Same key should always map to same partition
+    let partition_id2 = metadata.get_partition_id(1, b"test_key").unwrap();
+    assert_eq!(partition_id, partition_id2);
+
+    // Different key should potentially map to different partition
+    let partition_id3 = metadata.get_partition_id(1, b"different_key").unwrap();
+    assert!((0..10).contains(&partition_id3));
+}
+
+#[test]
+fn test_create_partitioner_with_unknown_class() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Test with unknown partitioner class - should return error
+    let result = metadata.create_partitioner(
+        "com.linkedin.venice.partitioner.UnknownPartitioner",
+        &HashMap::new(),
+    );
+    assert!(result.is_err());
+    match result {
+        Err(VeniceError::ClientException(msg)) => {
+            assert!(msg.contains("Unknown or unsupported"));
+            assert!(msg.contains("UnknownPartitioner"));
+        }
+        _ => panic!("Expected ClientException error"),
+    }
+}
+
+#[test]
+fn test_create_partitioner_with_default_class() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Test with DEFAULT_PARTITIONER_CLASS - should succeed
+    let result = metadata.create_partitioner(DEFAULT_PARTITIONER_CLASS, &HashMap::new());
+    assert!(result.is_ok());
+
+    // Test with class name containing "DefaultVenicePartitioner" - should succeed
+    let result = metadata.create_partitioner(
+        "com.linkedin.venice.partitioner.DefaultVenicePartitioner",
+        &HashMap::new(),
+    );
+    assert!(result.is_ok());
+}
+
+#[test]
+fn test_version_properties_deserialization() {
+    let json = r#"{
+        "currentVersion": 5,
+        "compressionStrategy": 1,
+        "partitionCount": 100,
+        "partitionerClass": "com.linkedin.venice.partitioner.DefaultVenicePartitioner",
+        "partitionerParams": {"key1": "value1"},
+        "amplificationFactor": 2
+    }"#;
+
+    let props: VersionProperties = serde_json::from_str(json).unwrap();
+    assert_eq!(props.current_version, 5);
+    assert_eq!(props.compression_strategy, 1);
+    assert_eq!(props.partition_count, 100);
+    assert_eq!(
+        props.partitioner_class,
+        "com.linkedin.venice.partitioner.DefaultVenicePartitioner"
+    );
+    assert_eq!(props.amplification_factor, 2);
+}
+
+#[test]
+fn test_metadata_response_record_deserialization() {
+    let json = r#"{
+        "versionMetadata": {
+            "currentVersion": 1,
+            "compressionStrategy": 0,
+            "partitionCount": 4,
+            "partitionerClass": "com.linkedin.venice.partitioner.DefaultVenicePartitioner",
+            "partitionerParams": {}
+        },
+        "versions": [1, 2, 3],
+        "keySchema": {"1": "string"},
+        "valueSchemas": {"1": "int"},
+        "routingInfo": {"1_0": ["http://host1:8080"]},
+        "helixGroupInfo": {"host1": 1},
+        "batchGetLimit": 100,
+        "latestSuperSetValueSchemaId": 3
+    }"#;
+
+    let record: MetadataResponseRecord = serde_json::from_str(json).unwrap();
+    assert!(record.version_properties.is_some());
+    assert_eq!(record.versions.len(), 3);
+    assert_eq!(record.batch_get_limit, 100);
+    assert_eq!(record.latest_super_set_value_schema_id, 3);
+}
+
+#[tokio::test]
+async fn test_from_config_non_server_based_mode() {
+    use crate::config::client_config::StoreMetadataFetchMode;
+    let config = ClientConfig::test_builder()
+        .store_metadata_fetch_mode(StoreMetadataFetchMode::DaVinciBased)
+        .build()
+        .expect("Failed to build config");
+
+    let result = RequestBasedMetadata::from_config(config).await;
+    assert!(result.is_err());
+    assert!(matches!(result, Err(VeniceError::ConfigError(_))));
+}
+
+#[tokio::test]
+async fn test_from_config_missing_cluster_discovery_service() {
+    let config = ClientConfig::test_builder()
+        .cluster_discovery_d2_service("")
+        .build()
+        .expect("Failed to build config");
+
+    let result = RequestBasedMetadata::from_config(config).await;
+    assert!(result.is_err());
+    match result {
+        Err(VeniceError::ConfigError(msg)) => {
+            assert!(msg.contains("cluster_discovery_d2_service"));
+        }
+        _ => panic!("Expected ConfigError"),
+    }
+}
+
+#[tokio::test]
+async fn test_from_config_missing_service_transport_factory() {
+    let config = ClientConfig::for_test();
+
+    // No service transport factory by default — from_config should reject it
+    assert!(config.service_transport_factory.is_none());
+
+    let result = RequestBasedMetadata::from_config(config).await;
+    assert!(result.is_err());
+    match result {
+        Err(VeniceError::ConfigError(msg)) => {
+            assert!(msg.contains("service_transport_factory"));
+        }
+        _ => panic!("Expected ConfigError for missing service_transport_factory"),
+    }
+}
+
+#[test]
+fn test_constants() {
+    assert_eq!(DEFAULT_REFRESH_INTERVAL_SECS, 60);
+    assert_eq!(INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS, 5);
+    assert_eq!(ZSTD_DICT_FETCH_TIMEOUT_SECS, 10);
+    assert_eq!(VERSION_PARTITION_SEPARATOR, "_");
+}
+
+// Mock client that returns complete metadata response
+struct MockMetadataHttpClient {
+    return_discovery: bool,
+}
+
+/// Body of the metadata response the mocks serve, parameterised by the value
+/// schema definition so a test can vary it between refreshes.
+fn mock_metadata_body(value_schema_def: &str) -> Vec<u8> {
+    let mut key_schema_map = HashMap::new();
+    key_schema_map.insert("1".to_string(), "\"string\"".to_string());
+
+    let mut value_schemas_map = HashMap::new();
+    value_schemas_map.insert("1".to_string(), value_schema_def.to_string());
+
+    let mut routing_info = HashMap::new();
+    routing_info.insert("0".to_string(), vec!["http://host1:8080".to_string()]);
+    routing_info.insert("1".to_string(), vec!["http://host2:8080".to_string()]);
+
+    let response = MetadataResponseRecord {
+        version_properties: Some(VersionProperties {
+            current_version: 1,
+            compression_strategy: 0,
+            partition_count: 2,
+            partitioner_class: DEFAULT_PARTITIONER_CLASS.to_string(),
+            partitioner_params: HashMap::new(),
+            amplification_factor: 1,
+            storage_mode: 0,
+        }),
+        versions: vec![1],
+        key_schema: Some(key_schema_map),
+        value_schemas: Some(value_schemas_map),
+        routing_info: Some(routing_info),
+        helix_group_info: None,
+        batch_get_limit: 100,
+        latest_super_set_value_schema_id: 1,
+        external_storage_read_mode: 0,
+    };
+    serde_json::to_vec(&response).unwrap()
+}
+
+/// Serves a different value schema definition on each metadata call, so a test
+/// can drive a genuine schema change through `update_cache` itself rather than
+/// reaching around it with a test-only setter.
+struct MockEvolvingSchemaClient {
+    inner: MockMetadataHttpClient,
+    definitions: Vec<&'static str>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl TransportClient for MockEvolvingSchemaClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if !request_path.contains("/metadata/") {
+            return self.inner.get(request_path).await;
+        }
+        let n = self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .min(self.definitions.len() - 1);
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            mock_metadata_body(self.definitions[n]),
+        ))
+    }
+}
+
+#[async_trait]
+impl TransportClient for MockMetadataHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("discover_cluster") && self.return_discovery {
+            // Return D2 service discovery response
+            let response = D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: Some("test_store".to_string()),
+                error: None,
+                error_type: None,
+                d2_service: Some(DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME.to_string()),
+                server_d2_service: Some("venice-server".to_string()),
+                zk_address: Some("zk1:2181".to_string()),
+                kafka_bootstrap_servers: Some("kafka1:9092".to_string()),
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else if request_path.contains("/metadata/") {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                mock_metadata_body("\"int\""),
+            ))
+        } else {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                vec![],
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_update_cache_success() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockMetadataHttpClient {
+        return_discovery: true,
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    metadata.set_metadata_transport_client(client);
+
+    // First discover the D2 service
+    metadata.discover_d2_service().await.unwrap();
+
+    // Now update cache should succeed
+    let result = metadata.update_cache(false).await;
+    assert!(result.is_ok());
+
+    // Verify batch get limit was updated
+    assert_eq!(metadata.get_batch_get_limit(), 100);
+
+    // Verify version was set
+    assert_eq!(
+        metadata
+            .current_version
+            .load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_refresh_reuses_allocations_for_unchanged_value_schemas() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockMetadataHttpClient {
+        return_discovery: true,
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    metadata.set_metadata_transport_client(client);
+    metadata.discover_d2_service().await.unwrap();
+
+    // The mock returns the same value schema on every call, so the second
+    // refresh must not reallocate it.
+    metadata.update_cache(false).await.unwrap();
+    let first = metadata.schemas.load().value_schema_arc(1).unwrap();
+
+    metadata.update_cache(false).await.unwrap();
+    let second = metadata.schemas.load().value_schema_arc(1).unwrap();
+
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "a value schema whose definition did not change must keep its allocation \
+         across a refresh: transcoders downstream cache decode plans keyed on the \
+         address of the borrowed Schema, so reallocating an identical schema lets a \
+         later schema reuse the address and silently inherit the wrong plan"
+    );
+}
+
+#[tokio::test]
+async fn test_refresh_reuses_allocation_for_unchanged_key_schema() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockMetadataHttpClient {
+        return_discovery: true,
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    metadata.set_metadata_transport_client(client);
+    metadata.discover_d2_service().await.unwrap();
+
+    // `get_key_schema` is public and hands out this Arc, so refreshing an
+    // unchanged key schema must not hand callers a different allocation.
+    metadata.update_cache(false).await.unwrap();
+    let first = metadata.get_key_schema().unwrap();
+
+    metadata.update_cache(false).await.unwrap();
+    let second = metadata.get_key_schema().unwrap();
+
+    assert!(Arc::ptr_eq(&first, &second));
+}
+
+#[tokio::test]
+async fn test_refresh_replaces_allocation_when_value_schema_changes() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    // The definition served for id 1 changes between the two refreshes, so the
+    // replace path inside `update_cache` is what is under test here — reuse must
+    // be keyed on the definition, not merely on the id.
+    let client: Arc<dyn TransportClient> = Arc::new(MockEvolvingSchemaClient {
+        inner: MockMetadataHttpClient {
+            return_discovery: true,
+        },
+        definitions: vec!["\"int\"", "\"long\""],
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    metadata.set_metadata_transport_client(client);
+    metadata.discover_d2_service().await.unwrap();
+
+    metadata.update_cache(false).await.unwrap();
+    let first = metadata.schemas.load().value_schema_arc(1).unwrap();
+    assert_eq!(first.as_ref(), &Schema::Int);
+
+    metadata.update_cache(false).await.unwrap();
+    let changed = metadata.schemas.load().value_schema_arc(1).unwrap();
+
+    assert!(
+        !Arc::ptr_eq(&first, &changed),
+        "a value schema whose definition changed must be re-parsed and republished"
+    );
+    assert_eq!(changed.as_ref(), &Schema::Long);
+}
+
+#[tokio::test]
+async fn test_update_cache_without_discovery_fails() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockMetadataHttpClient {
+        return_discovery: false,
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Update cache without discovery should fail
+    let result = metadata.update_cache(true).await;
+    assert!(result.is_err());
+    assert!(matches!(result.unwrap_err(), VeniceError::MetadataError(_)));
+}
+
+#[tokio::test]
+async fn test_start_completes_successfully() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockMetadataHttpClient {
+        return_discovery: true,
+    });
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config,
+        client.clone(),
+    ));
+    metadata.set_metadata_transport_client(client);
+
+    // Start should complete successfully
+    let metadata_clone = Arc::clone(&metadata);
+    let start_task = tokio::spawn(async move { metadata_clone.start().await });
+
+    // Wait a bit for start to complete
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Verify metadata is ready
+    assert!(metadata.is_ready());
+
+    // Cleanup
+    metadata.close().await;
+
+    // Cancel the start task if still running
+    start_task.abort();
+}
+
+#[tokio::test]
+async fn test_close_clears_caches() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockMetadataHttpClient {
+        return_discovery: true,
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    metadata.set_metadata_transport_client(client);
+
+    // Discover and update cache to populate data
+    metadata.discover_d2_service().await.unwrap();
+    metadata.update_cache(false).await.unwrap();
+
+    // Verify some data exists
+    assert_eq!(metadata.get_batch_get_limit(), 100);
+
+    // Close should clear all caches
+    metadata.close().await;
+
+    // Verify caches are cleared
+    assert!(metadata.ready_to_serve_instances_map.is_empty());
+    assert!(metadata.version_partition_count_map.is_empty());
+    assert!(metadata.helix_group_info.is_empty());
+}
+
+#[tokio::test]
+async fn test_start_and_close() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockMetadataHttpClient {
+        return_discovery: true,
+    });
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config,
+        client.clone(),
+    ));
+    metadata.set_metadata_transport_client(client);
+
+    let metadata_clone = Arc::clone(&metadata);
+    let start_task = tokio::spawn(async move { metadata_clone.start().await });
+
+    // Wait for metadata to be ready
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Should be ready after start
+    assert!(metadata.is_ready());
+
+    // Close should stop the refresh loop
+    metadata.close().await;
+
+    // Cancel start task
+    start_task.abort();
+}
+
+#[test]
+fn test_whether_to_switch_to_fetched_current_version() {
+    use std::collections::HashSet;
+
+    let mut active_versions = HashSet::new();
+    active_versions.insert(1);
+    active_versions.insert(2);
+
+    let mut routing_info = HashMap::new();
+    routing_info.insert(0, vec!["host1".to_string()]);
+    routing_info.insert(1, vec!["host2".to_string()]);
+
+    // Same version - no switch
+    assert!(
+        !RequestBasedMetadata::whether_to_switch_to_fetched_current_version(
+            "test",
+            &active_versions,
+            1,
+            1,
+            2,
+            &routing_info
+        )
+    );
+
+    // Current not active - should switch
+    assert!(
+        RequestBasedMetadata::whether_to_switch_to_fetched_current_version(
+            "test",
+            &active_versions,
+            99,
+            2,
+            2,
+            &routing_info
+        )
+    );
+
+    // Partitions ready - should switch
+    assert!(
+        RequestBasedMetadata::whether_to_switch_to_fetched_current_version(
+            "test",
+            &active_versions,
+            1,
+            2,
+            2,
+            &routing_info
+        )
+    );
+}
+
+#[test]
+fn test_is_partition_resources_ready() {
+    let mut routing_info = HashMap::new();
+
+    // Empty routing - not ready
+    assert!(!RequestBasedMetadata::is_partition_resources_ready(
+        1,
+        2,
+        &routing_info
+    ));
+
+    // Add partitions
+    routing_info.insert(0, vec!["host1".to_string()]);
+    routing_info.insert(1, vec!["host2".to_string()]);
+
+    // All partitions present - ready
+    assert!(RequestBasedMetadata::is_partition_resources_ready(
+        1,
+        2,
+        &routing_info
+    ));
+
+    // Missing partition - not ready
+    assert!(!RequestBasedMetadata::is_partition_resources_ready(
+        1,
+        3,
+        &routing_info
+    ));
+
+    // Empty replica list - not ready
+    routing_info.insert(2, vec![]);
+    assert!(!RequestBasedMetadata::is_partition_resources_ready(
+        1,
+        3,
+        &routing_info
+    ));
+}
+
+#[tokio::test]
+async fn test_get_replicas() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Add some replicas manually for testing
+    metadata
+        .ready_to_serve_instances_map
+        .insert("1_0".to_string(), vec!["host1:8080".to_string()]);
+
+    let replicas = metadata.get_replicas(1, 0);
+    assert_eq!(replicas.len(), 1);
+    assert_eq!(replicas[0], "host1:8080");
+
+    // Non-existent partition
+    let replicas = metadata.get_replicas(1, 99);
+    assert_eq!(replicas.len(), 0);
+}
+
+#[test]
+fn test_get_key_schema() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Initially None
+    assert!(metadata.get_key_schema().is_none());
+
+    // Set a key schema via the ArcSwap test helper.
+    metadata.set_key_schema_for_test("\"string\"");
+
+    // Now should return the schema
+    assert!(metadata.get_key_schema().is_some());
+}
+
+#[test]
+fn test_get_value_schema() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Add value schema via the ArcSwap test helper.
+    metadata.insert_value_schema_str_for_test(1, "\"int\"".to_string());
+
+    // Should return the schema
+    assert!(metadata.get_value_schema(1).is_some());
+    assert!(metadata.get_value_schema(99).is_none());
+}
+
+#[test]
+fn test_get_value_schema_id() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Add value schema via the ArcSwap test helper.
+    metadata.insert_value_schema_str_for_test(5, "\"string\"".to_string());
+
+    // Should find the schema ID
+    assert_eq!(metadata.get_value_schema_id(&Schema::String), Some(5));
+    assert_eq!(metadata.get_value_schema_id(&Schema::Int), None);
+}
+
+#[test]
+fn test_get_compressor_noop() {
+    use crate::compression::CompressionStrategy;
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+    let result = metadata.get_compressor(CompressionStrategy::NoOp, 1);
+    assert!(result.is_ok());
+    assert_eq!(
+        result.unwrap().compression_strategy(),
+        CompressionStrategy::NoOp
+    );
+}
+
+#[test]
+fn test_get_compressor_gzip() {
+    use crate::compression::CompressionStrategy;
+    let config = ClientConfig::for_test();
+
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+    let result = metadata.get_compressor(CompressionStrategy::Gzip, 1);
+    assert!(result.is_ok());
+    assert_eq!(
+        result.unwrap().compression_strategy(),
+        CompressionStrategy::Gzip
+    );
+}
+
+#[test]
+fn test_get_compressor_zstd_with_dict_no_dictionary_returns_error() {
+    use crate::compression::CompressionStrategy;
+    let config = ClientConfig::for_test();
+
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+    // No dictionary stored — must return an error.
+    let result = metadata.get_compressor(CompressionStrategy::ZstdWithDict, 1);
+    assert!(matches!(result, Err(VeniceError::ClientException(_))));
+}
+
+#[test]
+fn test_get_compressor_zstd_with_dict_with_dictionary() {
+    use crate::compression::CompressionStrategy;
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Insert a real dictionary so the factory can create the compressor.
+    let samples: Vec<Vec<u8>> = (0..50)
+        .map(|i| format!("sample_data_{:04}", i).into_bytes())
+        .collect();
+    let sample_refs: Vec<&[u8]> = samples.iter().map(|s| s.as_slice()).collect();
+    let dict =
+        zstd::dict::from_samples(&sample_refs, 1024).expect("failed to build test dictionary");
+
+    metadata.version_zstd_dictionary_map.insert(3, dict);
+
+    let result = metadata.get_compressor(CompressionStrategy::ZstdWithDict, 3);
+    assert!(result.is_ok());
+    assert_eq!(
+        result.unwrap().compression_strategy(),
+        CompressionStrategy::ZstdWithDict
+    );
+}
+
+#[tokio::test]
+async fn test_deserialize_metadata_response_with_valid_avro() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // A metadata response written with schema id 1, which selects the v2
+    // writer schema.
+    let schema = crate::schema::load_metadata_response_schema_for_id(1).unwrap();
+    let (payload, _) = crate::schema::test_schemas::SyntheticStore::small().encode(&schema);
+
+    // Create response with valid schema ID
+    let response = TransportClientResponse {
+        schema_id: 1,
+        compression_strategy: CompressionStrategy::NoOp,
+        body: payload.into(),
+    };
+
+    let result = metadata.deserialize_metadata_response(&response).await;
+    assert!(result.is_ok());
+
+    let metadata_record = result.unwrap();
+    assert!(metadata_record.version_properties.is_some());
+    assert_eq!(metadata_record.batch_get_limit, 500);
+}
+
+/// An open-source Venice server answers `/metadata` with
+/// `X-VENICE-SCHEMA-ID: 6`. Versions 5 and 6 of `MetadataResponseRecord`
+/// only append fields at the end of the top-level record, so the client reads
+/// the response with v4, the newest schema it embeds: the v4 fields decode and
+/// the appended bytes are left unread. The response here is written with v4
+/// plus two appended top-level fields, standing in for v5 and v6.
+#[tokio::test]
+async fn test_deserialize_metadata_response_from_a_newer_server() {
+    use apache_avro::types::Value;
+
+    let config = ClientConfig::for_test();
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+
+    let v4 = crate::schema::load_metadata_response_schema_for_id(4).unwrap();
+    let (v4_bytes, expected) = crate::schema::test_schemas::SyntheticStore::small().encode(&v4);
+
+    let mut newer: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/resources/schema/MetadataResponseRecordV4.avsc"
+    )))
+    .unwrap();
+    newer["fields"].as_array_mut().unwrap().extend([
+        serde_json::json!({"name": "appendedLong", "type": "long", "default": 0}),
+        serde_json::json!({"name": "appendedText", "type": ["null", "string"], "default": null}),
+    ]);
+    let newer = apache_avro::Schema::parse_str(&newer.to_string()).unwrap();
+
+    let Value::Record(mut fields) =
+        apache_avro::from_avro_datum(&v4, &mut v4_bytes.as_slice(), None).unwrap()
+    else {
+        panic!("MetadataResponseRecord is a record");
+    };
+    fields.push(("appendedLong".to_string(), Value::Long(1_234_567)));
+    fields.push((
+        "appendedText".to_string(),
+        Value::Union(1, Box::new(Value::String("appended".to_string()))),
+    ));
+    let newer_bytes = apache_avro::to_avro_datum(&newer, Value::Record(fields)).unwrap();
+    // Reading it with v4 consumes the v4 part and leaves the appended fields.
+    let mut cursor = std::io::Cursor::new(newer_bytes.as_slice());
+    apache_avro::from_avro_datum(&v4, &mut cursor, None).unwrap();
+    assert_eq!(cursor.position() as usize, v4_bytes.len());
+    assert!(newer_bytes.len() > v4_bytes.len());
+
+    let response = TransportClientResponse {
+        schema_id: 6,
+        compression_strategy: CompressionStrategy::NoOp,
+        body: newer_bytes.into(),
+    };
+    let record = metadata
+        .deserialize_metadata_response(&response)
+        .await
+        .expect("a schema id 6 response decodes with v4");
+    assert_eq!(serde_json::to_value(&record).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn test_deserialize_metadata_response_with_invalid_schema_id() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Create JSON response with invalid schema ID (should use JSON path)
+    let json_data = r#"{
+        "versionMetadata": {
+            "currentVersion": 1,
+            "compressionStrategy": 0,
+            "partitionCount": 2,
+            "partitionerClass": "com.linkedin.venice.partitioner.DefaultVenicePartitioner",
+            "partitionerParams": {},
+            "amplificationFactor": 1
+        },
+        "versions": [1],
+        "keySchema": null,
+        "valueSchemas": null,
+        "latestSuperSetValueSchemaId": -1,
+        "routingInfo": null,
+        "helixGroupInfo": null,
+        "batchGetLimit": 150
+    }"#;
+
+    let response = TransportClientResponse {
+        schema_id: -1, // Invalid schema ID, should trigger JSON path
+        compression_strategy: CompressionStrategy::NoOp,
+        body: json_data.as_bytes().to_vec().into(),
+    };
+
+    let result = metadata.deserialize_metadata_response(&response).await;
+    assert!(result.is_ok());
+
+    let metadata_record = result.unwrap();
+    assert!(metadata_record.version_properties.is_some());
+    assert_eq!(metadata_record.batch_get_limit, 150);
+}
+
+#[tokio::test]
+async fn test_deserialize_metadata_response_avro_fallback_to_json() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Create JSON response with valid schema ID but non-Avro data
+    // This should try Avro first, fail, then fall back to JSON
+    let json_data = r#"{
+        "versionMetadata": {
+            "currentVersion": 2,
+            "compressionStrategy": 1,
+            "partitionCount": 3,
+            "partitionerClass": "com.linkedin.venice.partitioner.DefaultVenicePartitioner",
+            "partitionerParams": {"key": "value"},
+            "amplificationFactor": 2
+        },
+        "versions": [1, 2],
+        "keySchema": {"1": "test_schema"},
+        "valueSchemas": {"1": "value_schema"},
+        "latestSuperSetValueSchemaId": 2,
+        "routingInfo": {"0": ["host1:8080"]},
+        "helixGroupInfo": {"host1": 0},
+        "batchGetLimit": 200
+    }"#;
+
+    let response = TransportClientResponse {
+        schema_id: 1, // Valid schema ID, will try Avro first
+        compression_strategy: CompressionStrategy::NoOp,
+        body: json_data.as_bytes().to_vec().into(),
+    };
+
+    let result = metadata.deserialize_metadata_response(&response).await;
+    assert!(result.is_ok());
+
+    let metadata_record = result.unwrap();
+    assert!(metadata_record.version_properties.is_some());
+    let version_properties = metadata_record.version_properties.unwrap();
+    assert_eq!(version_properties.current_version, 2);
+    assert_eq!(metadata_record.batch_get_limit, 200);
+}
+
+#[tokio::test]
+async fn test_deserialize_metadata_response_invalid_json() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Create response with invalid JSON data
+    let invalid_data = b"not valid json or avro";
+
+    let response = TransportClientResponse {
+        schema_id: -1, // Invalid schema ID, will use JSON path
+        compression_strategy: CompressionStrategy::NoOp,
+        body: invalid_data.to_vec().into(),
+    };
+
+    let result = metadata.deserialize_metadata_response(&response).await;
+    assert!(result.is_err());
+    match result {
+        Err(VeniceError::InvalidMetadataResponse(_)) => {
+            // Expected error
+        }
+        _ => panic!("Expected InvalidMetadataResponse error"),
+    }
+}
+
+#[tokio::test]
+async fn test_deserialize_metadata_response_json_fallback_with_valid_schema_id() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Create response with valid schema ID but data that will cause issues
+    // We'll use JSON data that should fall back after Avro fails
+    let json_data = r#"{
+        "versionMetadata": null,
+        "versions": [],
+        "keySchema": null,
+        "valueSchemas": null,
+        "latestSuperSetValueSchemaId": -1,
+        "routingInfo": null,
+        "helixGroupInfo": null,
+        "batchGetLimit": 150
+    }"#;
+
+    let response = TransportClientResponse {
+        schema_id: 5, // Valid schema ID
+        compression_strategy: CompressionStrategy::NoOp,
+        body: json_data.as_bytes().to_vec().into(),
+    };
+
+    // Should successfully fall back to JSON even with valid schema ID
+    let result = metadata.deserialize_metadata_response(&response).await;
+    assert!(result.is_ok());
+
+    let metadata_record = result.unwrap();
+    assert!(metadata_record.version_properties.is_none());
+    assert_eq!(metadata_record.versions.len(), 0);
+    assert_eq!(metadata_record.batch_get_limit, 150);
+}
+
+#[tokio::test]
+async fn test_route_request() {
+    use crate::partitioner::DefaultVenicePartitioner;
+
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Setup: Add partitioner and replicas
+    let partitioner = Arc::new(DefaultVenicePartitioner::new());
+    metadata
+        .version_partitioner_map
+        .insert(1, partitioner.clone());
+    metadata.version_partition_count_map.insert(1, 3);
+
+    // Add replica instances for all partitions (0, 1, 2)
+    let mut all_replicas = Vec::new();
+    for partition_id in 0..3 {
+        let key = RequestBasedMetadata::get_version_partition_map_key(1, partition_id);
+        let replicas = vec![
+            format!("http://host1-p{}:8080", partition_id),
+            format!("http://host2-p{}:8080", partition_id),
+        ];
+        all_replicas.extend(replicas.clone());
+        metadata.ready_to_serve_instances_map.insert(key, replicas);
+    }
+
+    // Setup helix group info for routing strategy
+    let mut helix_info = std::collections::HashMap::new();
+    for (idx, replica) in all_replicas.iter().enumerate() {
+        helix_info.insert(replica.clone(), idx as i32);
+    }
+    metadata
+        .routing_strategy
+        .update_helix_group_info(helix_info);
+
+    // Test routing a key
+    let test_key = b"test_key";
+    let mut request_context: GetRequestContext<VeniceKey<String>> = GetRequestContext::new();
+    request_context.set_serialized_key(test_key.to_vec());
+    request_context.base_mut().set_current_version(1);
+
+    let result = metadata.route_request(&mut request_context).await;
+
+    assert!(result.is_ok());
+    let partition_id = request_context.get_partition_id();
+    let replica = request_context.get_route();
+    assert!((0..3).contains(&partition_id));
+    // Check that replica is not empty and matches one of the expected replicas
+    assert!(!replica.is_empty());
+    assert!(replica.starts_with("http://"));
+    assert!(replica.contains(&format!("-p{}", partition_id)));
+}
+
+#[tokio::test]
+async fn test_route_request_no_replicas() {
+    use crate::partitioner::DefaultVenicePartitioner;
+
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Setup: Add partitioner but NO replicas
+    let partitioner = Arc::new(DefaultVenicePartitioner::new());
+    metadata
+        .version_partitioner_map
+        .insert(1, partitioner.clone());
+    metadata.version_partition_count_map.insert(1, 3);
+
+    // Test routing a key - should fail with no replicas
+    let test_key = b"test_key";
+    let mut request_context: GetRequestContext<VeniceKey<String>> = GetRequestContext::new();
+    request_context.set_serialized_key(test_key.to_vec());
+    request_context.base_mut().set_current_version(1);
+
+    let result = metadata.route_request(&mut request_context).await;
+
+    // Should succeed but route should be empty (non-available partition added)
+    assert!(result.is_ok());
+    // Check that the partition is marked as non-available
+    assert!(
+        request_context
+            .base()
+            .get_non_available_replica_partitions()
+            .contains(&request_context.get_partition_id())
+    );
+}
+
+#[tokio::test]
+async fn test_route_request_auto_serializes_key() {
+    use crate::partitioner::DefaultVenicePartitioner;
+
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Set a string key schema via the ArcSwap test helper.
+    metadata.set_key_schema_for_test("\"string\"");
+
+    // Setup partitioner and replicas
+    let partitioner = Arc::new(DefaultVenicePartitioner::new());
+    metadata.version_partitioner_map.insert(1, partitioner);
+    metadata.version_partition_count_map.insert(1, 3);
+
+    let mut all_replicas = Vec::new();
+    for partition_id in 0..3 {
+        let key = RequestBasedMetadata::get_version_partition_map_key(1, partition_id);
+        let replicas = vec![
+            format!("http://host1-p{}:8080", partition_id),
+            format!("http://host2-p{}:8080", partition_id),
+        ];
+        all_replicas.extend(replicas.clone());
+        metadata.ready_to_serve_instances_map.insert(key, replicas);
+    }
+    let mut helix_info = std::collections::HashMap::new();
+    for (idx, replica) in all_replicas.iter().enumerate() {
+        helix_info.insert(replica.clone(), idx as i32);
+    }
+    metadata
+        .routing_strategy
+        .update_helix_group_info(helix_info);
+
+    // Create request context with a typed key but NO serialized_key set
+    let mut request_context: GetRequestContext<VeniceKey<String>> = GetRequestContext::new();
+    request_context.set_key(VeniceKey::from_string("my_store_key".to_string()));
+    request_context.base_mut().set_current_version(1);
+    assert!(
+        request_context.get_serialized_key().is_empty(),
+        "serialized_key should be empty before route_request"
+    );
+
+    let result = metadata.route_request(&mut request_context).await;
+
+    assert!(result.is_ok(), "route_request failed: {:?}", result);
+    assert!(
+        !request_context.get_serialized_key().is_empty(),
+        "serialized_key should be populated after route_request"
+    );
+    assert!(request_context.get_partition_id() >= 0);
+    assert!(!request_context.get_route().is_empty());
+}
+
+#[test]
+fn test_get_replica() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Setup: Add replica instances
+    let key = RequestBasedMetadata::get_version_partition_map_key(1, 0);
+    let replicas = vec![
+        "http://host1:8080".to_string(),
+        "http://host2:8080".to_string(),
+        "http://host3:8080".to_string(),
+    ];
+    metadata
+        .ready_to_serve_instances_map
+        .insert(key, replicas.clone());
+
+    // Setup helix group info for routing strategy
+    let mut helix_info = HashMap::new();
+    helix_info.insert("http://host1:8080".to_string(), 0);
+    helix_info.insert("http://host2:8080".to_string(), 1);
+    helix_info.insert("http://host3:8080".to_string(), 2);
+    metadata
+        .routing_strategy
+        .update_helix_group_info(helix_info);
+
+    // Test without exclusions
+    let excluded = std::collections::HashSet::new();
+    let result = metadata.get_replica(12345, None, 1, 0, &excluded);
+    assert!(result.is_ok());
+
+    // Test with exclusions
+    let mut excluded = std::collections::HashSet::new();
+    excluded.insert("http://host1:8080".to_string());
+    let result = metadata.get_replica(12345, None, 1, 0, &excluded);
+    assert!(result.is_ok());
+    let replica = result.unwrap();
+    assert_ne!(replica, "http://host1:8080");
+    assert!(replica == "http://host2:8080" || replica == "http://host3:8080");
+}
+
+#[test]
+fn test_get_replica_all_excluded() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Setup: Add replica instances
+    let key = RequestBasedMetadata::get_version_partition_map_key(1, 0);
+    metadata.ready_to_serve_instances_map.insert(
+        key,
+        vec![
+            "http://host1:8080".to_string(),
+            "http://host2:8080".to_string(),
+        ],
+    );
+
+    // Test with all instances excluded
+    let mut excluded = std::collections::HashSet::new();
+    excluded.insert("http://host1:8080".to_string());
+    excluded.insert("http://host2:8080".to_string());
+    let result = metadata.get_replica(12345, None, 1, 0, &excluded);
+
+    assert!(result.is_err());
+    match result {
+        Err(VeniceError::ClientException(msg)) => {
+            assert!(msg.contains("No available replicas"));
+            assert!(msg.contains("after filtering"));
+        }
+        _ => panic!("Expected ClientException error"),
+    }
+}
+
+#[test]
+fn test_get_replica_request_id_distribution() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Setup: Add replica instances
+    let key = RequestBasedMetadata::get_version_partition_map_key(1, 0);
+    let replicas = vec![
+        "http://host1:8080".to_string(),
+        "http://host2:8080".to_string(),
+        "http://host3:8080".to_string(),
+    ];
+    metadata
+        .ready_to_serve_instances_map
+        .insert(key, replicas.clone());
+
+    // Setup helix group info for routing strategy
+    let mut helix_info = HashMap::new();
+    helix_info.insert("http://host1:8080".to_string(), 0);
+    helix_info.insert("http://host2:8080".to_string(), 1);
+    helix_info.insert("http://host3:8080".to_string(), 2);
+    metadata
+        .routing_strategy
+        .update_helix_group_info(helix_info);
+
+    let excluded = std::collections::HashSet::new();
+
+    // Test that different request IDs can select different replicas
+    let replica1 = metadata.get_replica(0, None, 1, 0, &excluded).unwrap();
+    let replica2 = metadata.get_replica(1, None, 1, 0, &excluded).unwrap();
+    let replica3 = metadata.get_replica(2, None, 1, 0, &excluded).unwrap();
+
+    // All should be valid replicas
+    let valid_replicas = [
+        "http://host1:8080",
+        "http://host2:8080",
+        "http://host3:8080",
+    ];
+    assert!(valid_replicas.contains(&replica1.as_str()));
+    assert!(valid_replicas.contains(&replica2.as_str()));
+    assert!(valid_replicas.contains(&replica3.as_str()));
+}
+
+#[test]
+fn test_get_routing_strategy() {
+    let config = ClientConfig::test_builder()
+        .least_loaded_routing_strategy_for_helix_group_routing(false)
+        .build()
+        .expect("Failed to build config");
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Get the routing strategy
+    let strategy = &metadata.routing_strategy;
+
+    // Setup replicas
+    let replicas = vec![
+        "http://host1:8080".to_string(),
+        "http://host2:8080".to_string(),
+    ];
+
+    // Test that strategy can select replicas
+    // Note: Will return None since no helix group info is set up
+    let result = strategy.get_replicas(12345, 0, &replicas);
+    // Without helix group info, should return None
+    assert!(result.is_none());
+
+    // Setup helix group info
+    let mut helix_info = HashMap::new();
+    helix_info.insert("http://host1:8080".to_string(), 0);
+    helix_info.insert("http://host2:8080".to_string(), 1);
+    strategy.update_helix_group_info(helix_info);
+
+    // Now should be able to select a replica
+    let result = strategy.get_replicas(12345, 0, &replicas);
+    assert!(result.is_some());
+    let selected = result.unwrap();
+    assert!(selected == "http://host1:8080" || selected == "http://host2:8080");
+}
+
+// ========== fetch_compression_dictionary tests ==========
+
+struct MockDictionaryHttpClient {
+    dictionary_body: Vec<u8>,
+}
+
+#[async_trait]
+impl TransportClient for MockDictionaryHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/dictionary/") {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                self.dictionary_body.clone(),
+            ))
+        } else {
+            Err(VeniceError::TransportError(anyhow::anyhow!(
+                "Unexpected request path: {}",
+                request_path
+            )))
+        }
+    }
+}
+
+struct MockFailingDictionaryHttpClient;
+
+#[async_trait]
+impl TransportClient for MockFailingDictionaryHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/dictionary/") {
+            Err(VeniceError::TransportError(anyhow::anyhow!(
+                "Problem fetching zstd compression dictionary from URL:{}",
+                request_path
+            )))
+        } else {
+            Err(VeniceError::TransportError(anyhow::anyhow!(
+                "Unexpected request path: {}",
+                request_path
+            )))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_fetch_compression_dictionary_success() {
+    let config = ClientConfig::for_test();
+
+    let dictionary_data = b"mock-zstd-dictionary-data".to_vec();
+    let client: Arc<dyn TransportClient> = Arc::new(MockDictionaryHttpClient {
+        dictionary_body: dictionary_data.clone(),
+    });
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+    metadata.set_metadata_transport_client(client);
+
+    let result = metadata.fetch_compression_dictionary(5).await;
+    assert!(result.is_ok());
+
+    // Verify dictionary was stored in the map
+    let stored = metadata.version_zstd_dictionary_map.get(&5);
+    assert!(stored.is_some());
+    assert_eq!(*stored.unwrap(), dictionary_data);
+}
+
+#[tokio::test]
+async fn test_fetch_compression_dictionary_stores_correct_version() {
+    let config = ClientConfig::for_test();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockDictionaryHttpClient {
+        dictionary_body: b"dict-v1".to_vec(),
+    });
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+    metadata.set_metadata_transport_client(client);
+
+    // Fetch dictionaries for two different versions
+    metadata.fetch_compression_dictionary(1).await.unwrap();
+    metadata.fetch_compression_dictionary(2).await.unwrap();
+
+    // Both should be stored independently
+    assert!(metadata.version_zstd_dictionary_map.contains_key(&1));
+    assert!(metadata.version_zstd_dictionary_map.contains_key(&2));
+    assert!(!metadata.version_zstd_dictionary_map.contains_key(&3));
+}
+
+#[tokio::test]
+async fn test_fetch_compression_dictionary_transport_error() {
+    let config = ClientConfig::for_test();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockFailingDictionaryHttpClient);
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+    metadata.set_metadata_transport_client(client);
+
+    let result = metadata.fetch_compression_dictionary(5).await;
+    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        VeniceError::TransportError(_)
+    ));
+
+    // Dictionary should NOT be stored on failure
+    assert!(!metadata.version_zstd_dictionary_map.contains_key(&5));
+}
+
+#[tokio::test]
+async fn test_fetch_compression_dictionary_without_discovery() {
+    let config = ClientConfig::for_test();
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+    // Do NOT set metadata_transport_client — simulates missing discovery
+
+    let result = metadata.fetch_compression_dictionary(1).await;
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        VeniceError::MetadataError(msg) => {
+            assert!(msg.contains("D2 service discovery has not been completed"));
+        }
+        other => panic!("Expected MetadataError, got: {:?}", other),
+    }
+}
+
+struct MockHangingDictionaryHttpClient;
+
+#[async_trait]
+impl TransportClient for MockHangingDictionaryHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/dictionary/") {
+            // Simulate a hung request that never completes
+            tokio::time::sleep(std::time::Duration::MAX).await;
+            unreachable!()
+        } else {
+            Err(VeniceError::TransportError(anyhow::anyhow!(
+                "Unexpected request path: {}",
+                request_path
+            )))
+        }
+    }
+}
+
+/// `fetch_compression_dictionary_with_timeout` should succeed and store the dictionary
+/// when the inner fetch completes within the deadline.
+#[tokio::test]
+async fn test_fetch_compression_dictionary_with_timeout_success() {
+    let config = ClientConfig::for_test();
+
+    let dictionary_data = b"timeout-test-dict".to_vec();
+    let client: Arc<dyn TransportClient> = Arc::new(MockDictionaryHttpClient {
+        dictionary_body: dictionary_data.clone(),
+    });
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+    metadata.set_metadata_transport_client(client);
+
+    let result = metadata.fetch_compression_dictionary_with_timeout(7).await;
+    assert!(result.is_ok());
+
+    let stored = metadata.version_zstd_dictionary_map.get(&7);
+    assert!(stored.is_some());
+    assert_eq!(*stored.unwrap(), dictionary_data);
+}
+
+/// `fetch_compression_dictionary_with_timeout` should return a `ClientException`
+/// whose message includes the timeout duration, store name, and version when the
+/// inner fetch does not complete within `ZSTD_DICT_FETCH_TIMEOUT_SECS`.
+#[tokio::test(start_paused = true)]
+async fn test_fetch_compression_dictionary_with_timeout_fires() {
+    let config = ClientConfig::for_test();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockHangingDictionaryHttpClient);
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config,
+        Arc::new(MockHttpClient),
+    ));
+    metadata.set_metadata_transport_client(client);
+
+    // Spawn so we can advance mock time while the future is pending
+    let metadata_clone = Arc::clone(&metadata);
+    let task = tokio::spawn(async move {
+        metadata_clone
+            .fetch_compression_dictionary_with_timeout(3)
+            .await
+    });
+
+    // Advance mock clock past the deadline to fire the timeout
+    tokio::time::advance(std::time::Duration::from_secs(
+        ZSTD_DICT_FETCH_TIMEOUT_SECS + 1,
+    ))
+    .await;
+
+    let result = task.await.expect("task panicked");
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        VeniceError::ClientException(msg) => {
+            assert!(
+                msg.contains("Dictionary fetch timed out after"),
+                "unexpected message: {msg}"
+            );
+            assert!(
+                msg.contains(&ZSTD_DICT_FETCH_TIMEOUT_SECS.to_string()),
+                "timeout seconds missing from message: {msg}"
+            );
+            assert!(msg.contains("test_store"), "store name missing: {msg}");
+            assert!(
+                msg.contains('3'.to_string().as_str()),
+                "version missing: {msg}"
+            );
+        }
+        other => panic!("Expected ClientException, got: {other:?}"),
+    }
+
+    // Dictionary must NOT be stored when the fetch timed out
+    assert!(!metadata.version_zstd_dictionary_map.contains_key(&3));
+}
+
+/// Mock that returns metadata with ZstdWithDict compression and also handles dictionary URLs.
+struct MockZstdDictMetadataHttpClient;
+
+#[async_trait]
+impl TransportClient for MockZstdDictMetadataHttpClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("discover_cluster") {
+            let response = D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: Some("test_store".to_string()),
+                error: None,
+                error_type: None,
+                d2_service: Some(DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME.to_string()),
+                server_d2_service: Some("venice-server".to_string()),
+                zk_address: Some("zk1:2181".to_string()),
+                kafka_bootstrap_servers: Some("kafka1:9092".to_string()),
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else if request_path.contains("/metadata/") {
+            let mut key_schema_map = HashMap::new();
+            key_schema_map.insert("1".to_string(), "\"string\"".to_string());
+            let mut value_schemas_map = HashMap::new();
+            value_schemas_map.insert("1".to_string(), "\"int\"".to_string());
+            let mut routing_info = HashMap::new();
+            routing_info.insert("0".to_string(), vec!["http://host1:8080".to_string()]);
+            routing_info.insert("1".to_string(), vec!["http://host2:8080".to_string()]);
+
+            let response = MetadataResponseRecord {
+                version_properties: Some(VersionProperties {
+                    current_version: 1,
+                    compression_strategy: CompressionStrategy::ZstdWithDict as i32,
+                    partition_count: 2,
+                    partitioner_class: DEFAULT_PARTITIONER_CLASS.to_string(),
+                    partitioner_params: HashMap::new(),
+                    amplification_factor: 1,
+                    storage_mode: 0,
+                }),
+                versions: vec![1],
+                key_schema: Some(key_schema_map),
+                value_schemas: Some(value_schemas_map),
+                routing_info: Some(routing_info),
+                helix_group_info: None,
+                batch_get_limit: 100,
+                latest_super_set_value_schema_id: 1,
+                external_storage_read_mode: 0,
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else if request_path.contains("/dictionary/") {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                b"zstd-dictionary-bytes".to_vec(),
+            ))
+        } else {
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                vec![],
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_update_cache_fetches_dictionary_for_zstd_with_dict() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockZstdDictMetadataHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    metadata.set_metadata_transport_client(client);
+
+    // Discover D2 service first
+    metadata.discover_d2_service().await.unwrap();
+
+    // Dictionary should not exist yet
+    assert!(!metadata.version_zstd_dictionary_map.contains_key(&1));
+
+    // update_cache should trigger dictionary fetch for ZstdWithDict
+    metadata.update_cache(false).await.unwrap();
+
+    // Dictionary should now be stored
+    let stored = metadata.version_zstd_dictionary_map.get(&1);
+    assert!(stored.is_some());
+    assert_eq!(*stored.unwrap(), b"zstd-dictionary-bytes");
+}
+
+#[tokio::test]
+async fn test_update_cache_skips_dictionary_if_already_cached() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    let client: Arc<dyn TransportClient> = Arc::new(MockZstdDictMetadataHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    metadata.set_metadata_transport_client(client);
+
+    metadata.discover_d2_service().await.unwrap();
+
+    // Pre-populate the dictionary cache
+    metadata
+        .version_zstd_dictionary_map
+        .insert(1, b"existing-dict".to_vec());
+
+    // update_cache should skip dictionary fetch since version 1 is already cached
+    metadata.update_cache(false).await.unwrap();
+
+    // Should still have the original dictionary, not the mock one
+    let stored = metadata.version_zstd_dictionary_map.get(&1);
+    assert_eq!(*stored.unwrap(), b"existing-dict");
+}
+
+#[test]
+fn test_get_instance_health_monitor() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    // Get the instance health monitor
+    let monitor = metadata.get_instance_health_monitor();
+
+    // Verify it's the expected type (Arc<InstanceHealthMonitor>)
+    assert!(Arc::strong_count(&monitor) >= 1);
+}
+
+// -----------------------------------------------------------------------
+// route_batch_request tests
+// -----------------------------------------------------------------------
+
+/// Helper: build a `RequestBasedMetadata` with ready routing tables and
+/// a "string" key schema for batch-get testing with `String` keys.
+async fn make_batch_routable_metadata(partition_count: i32) -> RequestBasedMetadata {
+    make_batch_routable_metadata_with_config(partition_count, ClientConfig::for_test()).await
+}
+
+async fn make_batch_routable_metadata_with_config(
+    partition_count: i32,
+    config: ClientConfig,
+) -> RequestBasedMetadata {
+    use crate::partitioner::DefaultVenicePartitioner;
+
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(
+        1,
+        partition_count,
+        Arc::new(DefaultVenicePartitioner::new()),
+    );
+
+    // Set "string" key schema so route_batch_request can serialize String keys.
+    metadata.set_key_schema_for_test("\"string\"");
+
+    let mut helix_info = std::collections::HashMap::new();
+    for p in 0..partition_count {
+        let replica = format!("http://host-p{p}:8080");
+        metadata.insert_replicas_for_test(1, p, vec![replica.clone()]);
+        helix_info.insert(replica, 0);
+    }
+    metadata.update_helix_group_info_for_test(helix_info);
+
+    metadata
+}
+
+#[tokio::test]
+async fn test_route_batch_request_groups_keys_by_route() {
+    let metadata = make_batch_routable_metadata(1).await;
+
+    // All keys land on partition 0 (single partition) → same route
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(3, false);
+    ctx.set_keys(
+        [
+            VeniceKey::from_string("k1".into()),
+            VeniceKey::from_string("k2".into()),
+            VeniceKey::from_string("k3".into()),
+        ]
+        .into_iter()
+        .collect(),
+    );
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(ctx.get_fanout_size(), 1, "single partition → one route");
+    let routes: Vec<&String> = ctx.get_routes().collect();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(ctx.keys_for_route(routes[0]).len(), 3);
+
+    // get_keys() must still return the original keys after routing
+    let keys = ctx.get_keys();
+    assert_eq!(keys.len(), 3);
+    assert!(keys.contains(&VeniceKey::from_string("k1".to_string())));
+    assert!(keys.contains(&VeniceKey::from_string("k2".to_string())));
+    assert!(keys.contains(&VeniceKey::from_string("k3".to_string())));
+}
+
+#[tokio::test]
+async fn test_route_batch_request_sets_version_and_ids() {
+    let metadata = make_batch_routable_metadata(1).await;
+
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(1, false);
+    ctx.set_keys([VeniceKey::from_string("key".into())].into_iter().collect());
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(ctx.base().get_current_version(), 1);
+    assert!(ctx.base().get_request_id() >= 0);
+    assert!(ctx.base().get_helix_group_id() >= 0);
+}
+
+#[tokio::test]
+async fn test_route_batch_request_multiple_partitions() {
+    // With 4 partitions, different keys should fan out to different routes
+    let metadata = make_batch_routable_metadata(4).await;
+
+    // Generate enough keys that at least two will hash to different partitions
+    let keys: std::collections::HashSet<VeniceKey<String>> = (0..20)
+        .map(|i| VeniceKey::from_string(format!("key_{i}")))
+        .collect();
+
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(keys.len(), false);
+    ctx.set_keys(keys);
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    // With 20 keys and 4 partitions, we expect at least 2 distinct routes
+    assert!(
+        ctx.get_fanout_size() >= 2,
+        "20 keys across 4 partitions should fan out to at least 2 routes, got {}",
+        ctx.get_fanout_size()
+    );
+    // No partitions should be unavailable
+    assert!(!ctx.base().has_non_available_partition());
+}
+
+#[tokio::test]
+async fn test_route_batch_request_partition_with_no_replica() {
+    use crate::partitioner::DefaultVenicePartitioner;
+
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    metadata.set_ready_with_version(1);
+    // 1 partition, but NO replicas inserted → routing should mark it unavailable
+    metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.update_helix_group_info_for_test(std::collections::HashMap::new());
+    // Set "string" key schema via the ArcSwap test helper.
+    metadata.set_key_schema_for_test("\"string\"");
+
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(1, false);
+    ctx.set_keys([VeniceKey::from_string("key".into())].into_iter().collect());
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    // Key's partition has no replicas → should be flagged
+    assert!(ctx.base().has_non_available_partition());
+    assert_eq!(ctx.get_fanout_size(), 0);
+}
+
+#[tokio::test]
+async fn test_route_batch_request_empty_keys() {
+    let metadata = make_batch_routable_metadata(1).await;
+
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(0, false);
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(ctx.get_fanout_size(), 0);
+    assert!(!ctx.base().has_non_available_partition());
+}
+
+#[tokio::test]
+async fn test_route_batch_request_retry_inherits_version() {
+    let metadata = make_batch_routable_metadata(1).await;
+
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(1, false);
+    ctx.base_mut().set_current_version(1);
+    ctx.set_keys([VeniceKey::from_string("key".into())].into_iter().collect());
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    // Version should not change for retry
+    assert_eq!(ctx.base().get_current_version(), 1);
+}
+
+#[tokio::test]
+async fn test_route_batch_request_partition_route_reuse() {
+    // Two keys on the same partition should use the same route
+    let metadata = make_batch_routable_metadata(1).await;
+
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(2, false);
+    ctx.set_keys(
+        [
+            VeniceKey::from_string("a".into()),
+            VeniceKey::from_string("b".into()),
+        ]
+        .into_iter()
+        .collect(),
+    );
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    // Single partition → single route, both keys grouped under it
+    let routes: Vec<&String> = ctx.get_routes().collect();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(ctx.keys_for_route(routes[0]).len(), 2);
+}
+
+/// Mock transport that simulates a transient dictionary 404: metadata always
+/// succeeds (with ZstdWithDict compression), but the `/dictionary/` fetch
+/// fails the first N times before succeeding. This reproduces the real-world
+/// scenario where a store's dictionary is temporarily unavailable.
+struct MockDictFailThenSucceedClient {
+    dict_call_count: std::sync::atomic::AtomicU32,
+    dict_failures_before_success: u32,
+}
+
+impl MockDictFailThenSucceedClient {
+    fn new(dict_failures_before_success: u32) -> Self {
+        Self {
+            dict_call_count: std::sync::atomic::AtomicU32::new(0),
+            dict_failures_before_success,
+        }
+    }
+}
+
+#[async_trait]
+impl TransportClient for MockDictFailThenSucceedClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("discover_cluster") {
+            let response = D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: Some("test_store".to_string()),
+                error: None,
+                error_type: None,
+                d2_service: Some(DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME.to_string()),
+                server_d2_service: Some("venice-server".to_string()),
+                zk_address: Some("zk1:2181".to_string()),
+                kafka_bootstrap_servers: Some("kafka1:9092".to_string()),
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else if request_path.contains("/dictionary/") {
+            let call = self
+                .dict_call_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if call < self.dict_failures_before_success {
+                // Simulate transient dictionary 404
+                Err(VeniceError::TransportError(anyhow::anyhow!(
+                    "GET {} on service venice-server returned non-success status 404 Not Found",
+                    request_path
+                )))
+            } else {
+                // Return a valid (dummy) zstd dictionary
+                Ok(TransportClientResponse::new(
+                    INVALID_VALUE_SCHEMA_ID,
+                    CompressionStrategy::NoOp,
+                    vec![0u8; 16],
+                ))
+            }
+        } else if request_path.contains("/metadata/") {
+            // Always return valid metadata requiring ZstdWithDict compression,
+            // so that update_cache triggers a /dictionary/ fetch.
+            let mut key_schema_map = HashMap::new();
+            key_schema_map.insert("1".to_string(), "\"string\"".to_string());
+            let mut value_schemas_map = HashMap::new();
+            value_schemas_map.insert("1".to_string(), "\"int\"".to_string());
+            let mut routing_info = HashMap::new();
+            routing_info.insert("0".to_string(), vec!["http://host1:8080".to_string()]);
+
+            let response = MetadataResponseRecord {
+                version_properties: Some(VersionProperties {
+                    current_version: 1,
+                    compression_strategy: CompressionStrategy::ZstdWithDict as i32,
+                    partition_count: 1,
+                    partitioner_class: DEFAULT_PARTITIONER_CLASS.to_string(),
+                    partitioner_params: HashMap::new(),
+                    amplification_factor: 1,
+                    storage_mode: 0,
+                }),
+                versions: vec![1],
+                key_schema: Some(key_schema_map),
+                value_schemas: Some(value_schemas_map),
+                routing_info: Some(routing_info),
+                helix_group_info: None,
+                batch_get_limit: 100,
+                latest_super_set_value_schema_id: 1,
+                external_storage_read_mode: 0,
+            };
+            let body = serde_json::to_vec(&response).unwrap();
+            Ok(TransportClientResponse::new(
+                INVALID_VALUE_SCHEMA_ID,
+                CompressionStrategy::NoOp,
+                body,
+            ))
+        } else {
+            Err(VeniceError::ClientException(format!(
+                "Unexpected request path in MockDictFailThenSucceedClient: {}",
+                request_path
+            )))
+        }
+    }
+}
+
+/// Regression test: `start()` must not deadlock when the initial
+/// `refresh_internal()` fails due to a dictionary 404. The background
+/// refresh loop should retry and eventually unblock `start()` once
+/// the dictionary becomes available.
+#[tokio::test(start_paused = true)]
+async fn test_start_does_not_deadlock_when_initial_refresh_fails() {
+    let config = ClientConfig::for_test_no_warmup();
+
+    // First dictionary fetch returns 404, second succeeds.
+    let client: Arc<dyn TransportClient> = Arc::new(MockDictFailThenSucceedClient::new(1));
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config,
+        client.clone(),
+    ));
+    metadata.set_metadata_transport_client(client);
+
+    // With `start_paused = true`, Tokio auto-advances simulated time when
+    // all tasks are blocked on timers. The flow is:
+    //   1. start() calls refresh_internal() → metadata OK, dictionary 404 → fails
+    //   2. start() calls start_refresh_loop() → spawns background task
+    //   3. start() enters `while !is_ready() { ready_notify.notified().await }`
+    //   4. Background loop sleeps INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
+    //      → auto-advanced instantly → retries → dictionary succeeds → notifies
+    //   5. start() wakes up and returns Ok
+    let timeout_duration = Duration::from_secs(INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS * 3);
+    let result = tokio::time::timeout(timeout_duration, metadata.start()).await;
+
+    assert!(
+        result.is_ok(),
+        "start() should not deadlock — it must complete after background retry succeeds"
+    );
+    assert!(result.unwrap().is_ok(), "start() should succeed");
+    assert!(metadata.is_ready(), "metadata must be ready after start()");
+
+    metadata.close().await;
+}
+
+#[tokio::test]
+async fn test_warmup_succeeds_with_default_http_client() {
+    let config = ClientConfig::for_test();
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+
+    // warmup_connection_to_instances should succeed using the http_client
+    // built during config construction, even though there are no replicas
+    // to warm up.
+    let result = metadata.warmup_connection_to_instances(1, 1).await;
+    assert!(result.is_ok());
+}
+
+// -----------------------------------------------------------------------
+// route_batch_request transcode timing tests
+// -----------------------------------------------------------------------
+
+/// Primitive-key store: no key transcoder → transcode_time_ns stays 0.
+#[tokio::test]
+async fn test_route_batch_request_transcode_time_zero_for_primitive_key_store() {
+    let metadata = make_batch_routable_metadata(1).await;
+
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(3, false);
+    ctx.set_keys(
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|s| VeniceKey::from_string(s.to_string()))
+            .collect(),
+    );
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    // No key transcoder → time_transcode is false → transcode time not accumulated
+    assert_eq!(ctx.base().get_transcode_time_ns(), 0);
+}
+
+/// Transcode timing is derived from the `key_serializer` variant, not the
+/// `has_key_transcoder()` flag. Passing `KeySerializer::Schema` means
+/// `time_transcode = false` even if a key transcoder exists on metadata,
+/// so no transcode time is accumulated.
+#[tokio::test]
+async fn test_route_batch_request_transcode_time_zero_when_schema_serializer_used() {
+    let metadata = make_batch_routable_metadata_with_config(1, config_with_key_transcoder()).await;
+    assert!(
+        metadata
+            .extension()
+            .and_then(|extension| extension.key_transcoder())
+            .is_some()
+    );
+
+    let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(3, false);
+    ctx.set_keys(
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|s| VeniceKey::from_string(s.to_string()))
+            .collect(),
+    );
+
+    metadata
+        .route_batch_request(
+            &mut ctx,
+            &crate::client::KeySerializer::Schema(std::sync::Arc::new(
+                Schema::parse_str("\"string\"").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    // Schema serializer → time_transcode is false → no transcode time accumulated
+    assert_eq!(ctx.base().get_transcode_time_ns(), 0);
+}
+
+/// `abort_refresh_loop` is what a `Drop` reaches, so it has to stop the task
+/// without awaiting it.
+#[tokio::test]
+async fn abort_refresh_loop_stops_the_background_task() {
+    let config = ClientConfig::for_test();
+    let client = Arc::new(MockHttpClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+
+    metadata.start_refresh_loop().await;
+
+    let task = metadata
+        .refresh_task
+        .write()
+        .await
+        .take()
+        .expect("start_refresh_loop should record a task handle");
+    assert!(
+        !task.is_finished(),
+        "refresh loop should be running before it is aborted"
+    );
+
+    metadata.abort_refresh_loop();
+
+    // Awaiting the handle drives the cancellation to completion. Polling
+    // `is_finished` after a yield would instead depend on the runtime choosing
+    // to poll the aborted task, which it does not promise to do. The deadline
+    // keeps a regression reporting as a failure rather than stalling the run.
+    let joined = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("abort_refresh_loop must stop the task the loop runs on");
+
+    assert!(
+        joined
+            .expect_err("an aborted task should not report success")
+            .is_cancelled(),
+        "the task should end through cancellation"
+    );
+}
+
+// ========== Extension points: ServiceTransportFactory and MetadataExtension ==========
+
+use crate::client::KeySerializer;
+use crate::meta::metadata_extension::test_support::{
+    PrefixKeyTranscoder, RecordingExtensionFactory, recording_extension,
+};
+use crate::transport::ServiceTransportFactory;
+
+/// A store whose metadata extension provides a key transcoder.
+fn config_with_key_transcoder() -> ClientConfig {
+    ClientConfig::test_builder()
+        .metadata_extension_factory(Arc::new(RecordingExtensionFactory {
+            with_key_transcoder: true,
+        }))
+        .build()
+        .expect("valid config")
+}
+
+/// Hands out `transport` for every service name, recording the names and the
+/// HTTP client it was given.
+struct RecordingServiceFactory {
+    transport: Arc<dyn TransportClient>,
+    requested: std::sync::Mutex<Vec<String>>,
+    http_clients: std::sync::Mutex<Vec<Arc<dyn TransportClient>>>,
+}
+
+#[async_trait]
+impl ServiceTransportFactory for RecordingServiceFactory {
+    async fn create(
+        &self,
+        service_name: &str,
+        http_client: Arc<dyn TransportClient>,
+    ) -> VeniceResult<Arc<dyn TransportClient>> {
+        self.requested
+            .lock()
+            .unwrap()
+            .push(service_name.to_string());
+        self.http_clients.lock().unwrap().push(http_client);
+        Ok(Arc::clone(&self.transport))
+    }
+}
+
+#[tokio::test]
+async fn test_service_transport_factory_creates_the_discovery_and_server_transports() {
+    let factory = Arc::new(RecordingServiceFactory {
+        transport: Arc::new(MockMetadataHttpClient {
+            return_discovery: true,
+        }),
+        requested: Default::default(),
+        http_clients: Default::default(),
+    });
+    let config = ClientConfig::test_builder()
+        .is_metadata_conn_warmup_enabled(false)
+        .cluster_discovery_d2_service("my-discovery")
+        .service_transport_factory(factory.clone())
+        .build()
+        .unwrap();
+    let own_http_client = Arc::clone(&config.http_client);
+
+    let metadata = RequestBasedMetadata::from_config(config).await.unwrap();
+    assert_eq!(*factory.requested.lock().unwrap(), vec!["my-discovery"]);
+
+    // Discovery names the server service; its transport comes from the factory too.
+    metadata.discover_d2_service().await.unwrap();
+    assert_eq!(
+        *factory.requested.lock().unwrap(),
+        vec!["my-discovery", "venice-server"]
+    );
+    // Both times the factory received the client's own HTTP transport.
+    for http_client in factory.http_clients.lock().unwrap().iter() {
+        assert!(std::ptr::addr_eq(
+            Arc::as_ptr(http_client),
+            Arc::as_ptr(&own_http_client)
+        ));
+    }
+
+    // The metadata fetch goes through the server transport.
+    metadata.update_cache(false).await.unwrap();
+    assert_eq!(metadata.get_batch_get_limit(), 100);
+}
+
+#[tokio::test]
+async fn test_metadata_extension_is_notified_after_each_refresh() {
+    let config = ClientConfig::test_builder()
+        .is_metadata_conn_warmup_enabled(false)
+        .metadata_extension_factory(Arc::new(RecordingExtensionFactory::default()))
+        .build()
+        .unwrap();
+    let client: Arc<dyn TransportClient> = Arc::new(MockMetadataHttpClient {
+        return_discovery: true,
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
+    metadata.set_metadata_transport_client(client);
+    metadata.discover_d2_service().await.unwrap();
+
+    let extension = recording_extension(&metadata);
+    assert_eq!(extension.store_name, "test_store");
+    assert!(extension.refreshed.lock().unwrap().is_empty());
+
+    metadata.update_cache(false).await.unwrap();
+    metadata.update_cache(false).await.unwrap();
+
+    let max_value_schema_id = metadata.schemas.load().get_max_value_schema_id();
+    assert_eq!(max_value_schema_id, 1);
+    assert_eq!(
+        *extension.refreshed.lock().unwrap(),
+        vec![max_value_schema_id, max_value_schema_id]
+    );
+}
+
+#[tokio::test]
+async fn test_key_serializer_uses_the_extensions_key_transcoder() {
+    let metadata = make_batch_routable_metadata_with_config(1, config_with_key_transcoder()).await;
+    match metadata.build_key_serializer().await.unwrap() {
+        KeySerializer::Transcoder(transcoder) => assert_eq!(
+            transcoder.transcode_key(b"k").unwrap(),
+            vec![PrefixKeyTranscoder::PREFIX, b'k']
+        ),
+        KeySerializer::Schema(_) => panic!("expected the extension's key transcoder"),
+    }
+
+    // Without one the key schema is used.
+    let metadata = make_batch_routable_metadata(1).await;
+    assert!(matches!(
+        metadata.build_key_serializer().await.unwrap(),
+        KeySerializer::Schema(_)
+    ));
+}
+
+use crate::meta::metadata_extension::test_support::TranscodedKey;
+
+/// Routing a batch with the extension's key transcoder transcodes every key
+/// and records the transcoding time.
+#[tokio::test]
+async fn test_route_batch_request_with_key_transcoder_records_transcode_time() {
+    let metadata = make_batch_routable_metadata_with_config(1, config_with_key_transcoder()).await;
+    let serializer = metadata.build_key_serializer().await.unwrap();
+
+    let mut ctx = MultiKeyRequestContext::<TranscodedKey>::new(2, false);
+    ctx.set_keys(
+        [TranscodedKey(b"a".to_vec()), TranscodedKey(b"b".to_vec())]
+            .into_iter()
+            .collect(),
+    );
+    metadata
+        .route_batch_request(&mut ctx, &serializer)
+        .await
+        .unwrap();
+
+    assert!(ctx.base().get_transcode_time_ns() > 0);
+}
