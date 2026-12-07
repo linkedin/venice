@@ -7,11 +7,6 @@ import static com.linkedin.venice.fastclient.meta.RequestBasedMetadataTestUtils.
 import static com.linkedin.venice.fastclient.meta.RequestBasedMetadataTestUtils.REPLICA2_NAME;
 import static com.linkedin.venice.fastclient.meta.RequestBasedMetadataTestUtils.getMockR2Client;
 import static com.linkedin.venice.fastclient.meta.RequestBasedMetadataTestUtils.getMockRouterBackedSchemaReader;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_ENTRY_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_HIT_CALL_TIME;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_HIT_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_READ_FAILURE_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_SIZE;
 import static com.linkedin.venice.schema.Utils.loadSchemaFileAsString;
 import static com.linkedin.venice.stats.ClientType.FAST_CLIENT;
 import static com.linkedin.venice.stats.VeniceMetricsRepository.getVeniceMetricsRepository;
@@ -32,6 +27,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
@@ -61,7 +57,6 @@ import com.linkedin.venice.fastclient.meta.HelixLatencyAdaptiveGroupRoutingStrat
 import com.linkedin.venice.fastclient.meta.InstanceHealthMonitorConfig;
 import com.linkedin.venice.fastclient.meta.RequestBasedMetadataTestUtils;
 import com.linkedin.venice.fastclient.meta.StoreMetadata;
-import com.linkedin.venice.fastclient.stats.FastClientMetricEntity;
 import com.linkedin.venice.fastclient.stats.FastClientStats;
 import com.linkedin.venice.fastclient.transport.TransportClientResponseForRoute;
 import com.linkedin.venice.fastclient.utils.ClientTestUtils;
@@ -77,18 +72,14 @@ import com.linkedin.venice.serializer.RecordDeserializer;
 import com.linkedin.venice.serializer.RecordSerializer;
 import com.linkedin.venice.serializer.SerializerDeserializerFactory;
 import com.linkedin.venice.serializer.VeniceSerializationException;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
-import com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions;
 import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.InMemoryLogAppender;
 import com.linkedin.venice.utils.RedundantExceptionFilter;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Time;
-import io.opentelemetry.api.common.AttributeKey;
-import io.opentelemetry.sdk.metrics.data.ExponentialHistogramPointData;
-import io.opentelemetry.sdk.metrics.data.LongPointData;
-import io.opentelemetry.sdk.metrics.data.PointData;
-import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.tehuti.Metric;
 import io.tehuti.metrics.MetricsRepository;
 import java.io.IOException;
@@ -188,10 +179,6 @@ public class DispatchingAvroGenericStoreClientTest {
   private DispatchingAvroGenericStoreClient dispatchingAvroGenericStoreClient;
   private StatsAvroGenericStoreClient statsAvroGenericStoreClient = null;
   private Map<String, ? extends Metric> metrics;
-  private static final AttributeKey<String> REQUEST_METHOD_KEY =
-      AttributeKey.stringKey(VeniceMetricsDimensions.VENICE_REQUEST_METHOD.getDimensionNameInDefaultFormat());
-  /** OTel reader for record cache fixtures; record cache metrics are OTel-only. */
-  private InMemoryMetricReader cacheMetricReader;
   private StoreMetadata storeMetadata = null;
   private TransportClient mockedTransportClient;
 
@@ -303,9 +290,14 @@ public class DispatchingAvroGenericStoreClientTest {
                 .setRoutingRequestDefaultTimeoutMS(routingRequestDefaultTimeOutMS)
                 .setRoutingPendingRequestCounterInstanceBlockThreshold(1)
                 .build());
-    cacheMetricReader = maxCacheSizeInBytes > 0 ? InMemoryMetricReader.create() : null;
     VeniceMetricsRepository metricsRepository = maxCacheSizeInBytes > 0
-        ? ClientTestUtils.createFastClientOtelMetricsRepository(cacheMetricReader)
+        ? new VeniceMetricsRepository(
+            new VeniceMetricsConfig.Builder().setServiceName(FAST_CLIENT.getName())
+                .setMetricPrefix(FAST_CLIENT.getMetricsPrefix())
+                .setMetricEntities(CLIENT_METRIC_ENTITIES)
+                .setEmitOtelMetrics(true)
+                .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+                .build())
         : getVeniceMetricsRepository(FAST_CLIENT, CLIENT_METRIC_ENTITIES, true);
     metrics = metricsRepository.metrics();
 
@@ -760,9 +752,8 @@ public class DispatchingAvroGenericStoreClientTest {
   public void testRecordCacheUsesVersionCompressionStrategy(boolean batchGet) throws Exception {
     try {
       setUpClient(false, false, false, true, TimeUnit.SECONDS.toMillis(30), 1024 * 1024);
-      for (RequestType type: new RequestType[] { RequestType.SINGLE_GET, RequestType.MULTI_GET_STREAMING }) {
-        assertEquals(recordCacheCount(RECORD_CACHE_HIT_CALL_TIME, type), 0);
-      }
+      assertTrue(Double.isNaN(metrics.get(".test_store--cache_hit_latency.Avg").value()));
+      assertTrue(Double.isNaN(metrics.get(".test_store--multiget_streaming_cache_hit_latency.Avg").value()));
       byte[] compressed = storeMetadata.getCompressor(CompressionStrategy.ZSTD_WITH_DICT, 1)
           .compress(VALUE_SERIALIZER.serialize(SINGLE_GET_VALUE_RESPONSE));
       String key = "test_key";
@@ -802,9 +793,10 @@ public class DispatchingAvroGenericStoreClientTest {
       for (RequestType type: new RequestType[] { RequestType.SINGLE_GET, RequestType.MULTI_GET_STREAMING }) {
         verify(clientConfig.getStats(type)).recordCacheHitLatency(anyDouble());
         verify(clientConfig.getStats(type), never()).recordCacheReadFailure();
-        assertEquals(recordCacheCount(RECORD_CACHE_HIT_CALL_TIME, type), 1, type.name());
-        assertEquals(recordCacheCount(RECORD_CACHE_HIT_COUNT, type), 1, type.name());
-        assertEquals(recordCacheCount(RECORD_CACHE_READ_FAILURE_COUNT, type), 0, type.name());
+        String prefix = ClientTestUtils.getMetricPrefix(STORE_NAME, type);
+        assertTrue(metrics.get(prefix + "cache_hit_latency.Avg").value() >= 0);
+        assertTrue(metrics.get(prefix + "cache_hit_latency.50thPercentile").value() >= 0);
+        assertTrue(metrics.get(prefix + "cache_hit_latency.99thPercentile").value() >= 0);
       }
     } finally {
       tearDown();
@@ -813,8 +805,8 @@ public class DispatchingAvroGenericStoreClientTest {
 
   @Test(timeOut = TEST_TIMEOUT)
   public void testStartupFailureDisablesCacheAndLeavesNoGauges() {
-    cacheMetricReader = InMemoryMetricReader.create();
-    MetricsRepository repository = ClientTestUtils.createFastClientOtelMetricsRepository(cacheMetricReader);
+    MetricsRepository repository =
+        new MetricsRepository(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig());
     try {
       ClientConfig<?, ?, ?> config = spy(
           new ClientConfig.ClientConfigBuilder<>().setStoreName(STORE_NAME)
@@ -843,8 +835,10 @@ public class DispatchingAvroGenericStoreClientTest {
         cache.put(key, new byte[] { 2 }, 1, 1);
         assertEquals(cache.getEntryCount(), 0);
         assertNull(cache.get(key, 1));
-        assertEquals(recordCacheGaugeValues(RECORD_CACHE_ENTRY_COUNT), Collections.emptyList());
-        assertEquals(recordCacheGaugeValues(RECORD_CACHE_SIZE), Collections.emptyList());
+        String gaugePrefix = ".test_store--cache_";
+        assertNull(repository.getMetric(gaugePrefix + "estimated_entry_count.Gauge"));
+        assertNull(repository.getMetric(gaugePrefix + "estimated_weight_in_bytes.Gauge"));
+        assertNull(repository.getMetric(gaugePrefix + "configured_budget_in_bytes.Gauge"));
       }
     } finally {
       repository.close();
@@ -863,21 +857,12 @@ public class DispatchingAvroGenericStoreClientTest {
       FastClientRecordCache oldCache = cacheCaptor.getValue();
       doReturn(CurrentVersionType.BATCH_ONLY).when(storeMetadata).getCurrentVersionType();
       oldCache.onMetadataRefresh();
-      // Cached reads decode with the version's compression strategy, so the server response must use it too.
-      byte[] compressed = storeMetadata.getCompressor(CompressionStrategy.ZSTD_WITH_DICT, 1)
-          .compress(VALUE_SERIALIZER.serialize(SINGLE_GET_VALUE_RESPONSE));
-      doReturn(
-          CompletableFuture
-              .completedFuture(new TransportClientResponse(1, CompressionStrategy.ZSTD_WITH_DICT, compressed)))
-          .when(mockedTransportClient)
-          .get(any());
       assertEquals(statsAvroGenericStoreClient.get("test_key").get(), SINGLE_GET_VALUE_RESPONSE);
-      assertEquals(statsAvroGenericStoreClient.get("test_key").get(), SINGLE_GET_VALUE_RESPONSE);
-      verify(mockedTransportClient, times(1)).get(any());
       assertEquals(oldCache.getEntryCount(), 1);
-      assertEquals(recordCacheGaugeValues(RECORD_CACHE_ENTRY_COUNT), Collections.singletonList(1L));
-      assertEquals(recordCacheCount(RECORD_CACHE_HIT_COUNT, RequestType.SINGLE_GET), 1);
-      assertEquals(recordCacheCount(RECORD_CACHE_READ_FAILURE_COUNT, RequestType.SINGLE_GET), 0);
+      String gaugePrefix = ".test_store--cache_";
+      Metric oldGauge = repository.getMetric(gaugePrefix + "estimated_entry_count.Gauge");
+      assertNotNull(oldGauge);
+      Metric hitRate = repository.getMetric(".test_store--cache_hit_key_count.Rate");
       DispatchingAvroGenericStoreClient oldClient = dispatchingAvroGenericStoreClient;
       if (metadataCloseFails) {
         doThrow(new IOException("metadata close failed")).doCallRealMethod().when(storeMetadata).close();
@@ -886,10 +871,10 @@ public class DispatchingAvroGenericStoreClientTest {
         oldClient.close();
       }
       assertEquals(oldCache.getEntryCount(), 0);
-      // Closing the cache removes only its size gauges; the shared repository keeps the other cache metrics.
-      assertEquals(recordCacheGaugeValues(RECORD_CACHE_ENTRY_COUNT), Collections.emptyList());
-      assertEquals(recordCacheGaugeValues(RECORD_CACHE_SIZE), Collections.emptyList());
-      assertEquals(recordCacheCount(RECORD_CACHE_HIT_COUNT, RequestType.SINGLE_GET), 1);
+      assertNull(repository.getMetric(gaugePrefix + "estimated_entry_count.Gauge"));
+      assertNull(repository.getMetric(gaugePrefix + "estimated_weight_in_bytes.Gauge"));
+      assertNull(repository.getMetric(gaugePrefix + "configured_budget_in_bytes.Gauge"));
+      assertSame(repository.getMetric(".test_store--cache_hit_key_count.Rate"), hitRate);
       tearDown();
 
       if (!reuseConfig) {
@@ -911,41 +896,17 @@ public class DispatchingAvroGenericStoreClientTest {
       oldClient.close();
       assertEquals(statsAvroGenericStoreClient.get("new_key_1").get(), SINGLE_GET_VALUE_RESPONSE);
       assertEquals(statsAvroGenericStoreClient.get("new_key_2").get(), SINGLE_GET_VALUE_RESPONSE);
-      // Exactly one series: the closed cache's gauges did not come back or leak alongside the new cache's.
-      TestUtils.waitForNonDeterministicAssertion(
-          5,
-          TimeUnit.SECONDS,
-          () -> assertEquals(recordCacheGaugeValues(RECORD_CACHE_ENTRY_COUNT), Collections.singletonList(2L)));
+      Metric newGauge = repository.getMetric(gaugePrefix + "estimated_entry_count.Gauge");
+      assertNotNull(newGauge);
+      assertTrue(newGauge != oldGauge);
+      TestUtils.waitForNonDeterministicAssertion(5, TimeUnit.SECONDS, () -> assertEquals(newGauge.value(), 2.0));
+      assertNull(repository.getMetric(gaugePrefix + "configured_budget_in_bytes.Gauge"));
     } finally {
       tearDown();
       if (repository != null) {
         repository.close();
       }
     }
-  }
-
-  /** Counter total, or histogram sample count, for one request method, summed over cluster series. */
-  private long recordCacheCount(FastClientMetricEntity entity, RequestType type) {
-    long total = 0;
-    for (PointData point: ClientTestUtils
-        .getFastClientMetricPoints(cacheMetricReader.collectAllMetrics(), entity.getMetricEntity())) {
-      if (!type.getDimensionValue().equals(point.getAttributes().get(REQUEST_METHOD_KEY))) {
-        continue;
-      }
-      if (point instanceof LongPointData) {
-        total += ((LongPointData) point).getValue();
-      } else if (point instanceof ExponentialHistogramPointData) {
-        total += ((ExponentialHistogramPointData) point).getCount();
-      } else {
-        throw new AssertionError("Unexpected point type for " + entity + ": " + point);
-      }
-    }
-    return total;
-  }
-
-  /** One value per emitted gauge series; a leaked or closed-but-still-registered cache shows up as an extra value. */
-  private List<Long> recordCacheGaugeValues(FastClientMetricEntity entity) {
-    return ClientTestUtils.getFastClientLongValues(cacheMetricReader.collectAllMetrics(), entity.getMetricEntity());
   }
 
   @DataProvider
@@ -1514,7 +1475,9 @@ public class DispatchingAvroGenericStoreClientTest {
   private void assertCacheFailureMetrics(RequestType type) {
     FastClientStats stats = clientConfig.getStats(type);
     verify(stats).recordCacheReadFailure();
-    assertEquals(recordCacheCount(RECORD_CACHE_READ_FAILURE_COUNT, type), 1);
+    assertTrue(
+        metrics.get(ClientTestUtils.getMetricPrefix(STORE_NAME, type) + "cache_read_failure.OccurrenceRate")
+            .value() > 0);
   }
 
   @Test(timeOut = TEST_TIMEOUT)
@@ -1589,11 +1552,11 @@ public class DispatchingAvroGenericStoreClientTest {
       assertFalse(result.isDone());
       assertEquals(context.successRequestKeyCount.get(), 0);
       String prefix = ClientTestUtils.getMetricPrefix(STORE_NAME, RequestType.SINGLE_GET);
-      assertEquals(recordCacheCount(RECORD_CACHE_HIT_COUNT, RequestType.SINGLE_GET), 0);
+      assertEquals(metrics.get(prefix + "cache_hit_key_count.Rate").value(), 0.0);
       verify(mockedTransportClient, times(2)).get(any());
       assertTrue(context.requestUri.contains("/test_store_v1/"), "Fallback must keep the routed version");
       verify(clientConfig.getStats(RequestType.SINGLE_GET), never()).recordCacheHitLatency(anyDouble());
-      assertEquals(recordCacheCount(RECORD_CACHE_HIT_CALL_TIME, RequestType.SINGLE_GET), 0);
+      assertTrue(Double.isNaN(metrics.get(prefix + "cache_hit_latency.Avg").value()));
 
       if ("error".equals(remoteOutcome)) {
         VeniceClientException transportFailure = new VeniceClientException("Fallback transport failed");
@@ -1734,7 +1697,7 @@ public class DispatchingAvroGenericStoreClientTest {
       }
       assertEquals(callback.completionCount, 1);
       String prefix = ClientTestUtils.getMetricPrefix(STORE_NAME, RequestType.MULTI_GET_STREAMING);
-      assertEquals(recordCacheCount(RECORD_CACHE_HIT_COUNT, RequestType.MULTI_GET_STREAMING), 1);
+      assertTrue(metrics.get(prefix + "cache_hit_key_count.Rate").value() > 0);
       assertTrue(
           metrics.get(prefix + (transportFails ? "unhealthy" : "healthy") + "_request.OccurrenceRate").value() > 0);
       verify(mockedTransportClient).post(any(), any(), any());

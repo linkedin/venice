@@ -1,8 +1,7 @@
 package com.linkedin.venice.fastclient.stats;
 
+import static com.linkedin.venice.client.stats.BasicClientStats.CLIENT_METRIC_ENTITIES;
 import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.*;
-import static com.linkedin.venice.fastclient.utils.ClientTestUtils.createFastClientOtelMetricsRepository;
-import static com.linkedin.venice.fastclient.utils.ClientTestUtils.getFastClientMetricPoints;
 import static com.linkedin.venice.read.RequestType.SINGLE_GET;
 import static com.linkedin.venice.stats.ClientType.FAST_CLIENT;
 import static com.linkedin.venice.stats.dimensions.RejectionReason.NO_REPLICAS_AVAILABLE;
@@ -14,233 +13,88 @@ import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENIC
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_METHOD;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_REJECTION_REASON;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
-import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateExponentialHistogramPointData;
 import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateHistogramPointData;
 import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateLongPointDataFromCounter;
-import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
 
 import com.linkedin.venice.fastclient.cache.FastClientRecordCache;
+import com.linkedin.venice.fastclient.utils.ClientTestUtils;
 import com.linkedin.venice.read.RequestType;
 import com.linkedin.venice.stats.OpenTelemetryMetricsSetup;
 import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
+import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
-import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
-import io.opentelemetry.api.common.AttributesBuilder;
-import io.opentelemetry.sdk.metrics.data.LongPointData;
 import io.opentelemetry.sdk.metrics.data.MetricData;
-import io.opentelemetry.sdk.metrics.data.PointData;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import io.tehuti.Metric;
 import io.tehuti.metrics.MetricsRepository;
-import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.testng.annotations.Test;
 
 
 public class FastClientStatsTest {
-  private static final String CACHE_STORE = "test_store";
-
   @Test
-  public void testRecordCacheReadMetricsAreEmittedOnlyForCacheRequestTypes() {
-    InMemoryMetricReader reader = InMemoryMetricReader.create();
-    try (VeniceMetricsRepository repository = createFastClientOtelMetricsRepository(reader)) {
+  public void testCacheReadFailureUsesOneRatePerSupportedRequestType() {
+    MetricsRepository repository =
+        new MetricsRepository(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig());
+    try {
       for (RequestType type: RequestType.values()) {
-        FastClientStats stats = FastClientStats.getClientStats(repository, "", CACHE_STORE, type, false, false);
-        stats.recordCacheHitKeyCount(2);
-        stats.recordCacheHitLatency(5.0);
+        FastClientStats stats = FastClientStats.getClientStats(repository, "", "cache_store", type, false, false);
         stats.recordCacheReadFailure();
-      }
-
-      for (RequestType type: new RequestType[] { SINGLE_GET, RequestType.MULTI_GET_STREAMING }) {
-        Attributes attributes = cacheAttributes(OpenTelemetryMetricsSetup.UNKNOWN_CLUSTER_NAME, type);
-        validateLongPointDataFromCounter(
-            reader,
-            2,
-            attributes,
-            RECORD_CACHE_HIT_COUNT.getMetricEntity().getMetricName(),
-            FAST_CLIENT.getMetricsPrefix());
-        validateLongPointDataFromCounter(
-            reader,
-            1,
-            attributes,
-            RECORD_CACHE_READ_FAILURE_COUNT.getMetricEntity().getMetricName(),
-            FAST_CLIENT.getMetricsPrefix());
-        validateExponentialHistogramPointData(
-            reader,
-            5.0,
-            5.0,
-            1,
-            5.0,
-            attributes,
-            RECORD_CACHE_HIT_CALL_TIME.getMetricEntity().getMetricName(),
-            FAST_CLIENT.getMetricsPrefix());
-      }
-      // Every other request type is a no-op: only the two cache request methods appear.
-      Collection<MetricData> metricsData = reader.collectAllMetrics();
-      Set<String> expectedMethods = new HashSet<>(
-          Arrays.asList(SINGLE_GET.getDimensionValue(), RequestType.MULTI_GET_STREAMING.getDimensionValue()));
-      for (FastClientMetricEntity entity: new FastClientMetricEntity[] { RECORD_CACHE_HIT_COUNT,
-          RECORD_CACHE_HIT_CALL_TIME, RECORD_CACHE_READ_FAILURE_COUNT }) {
-        Set<String> methods = new HashSet<>();
-        for (PointData point: recordCachePoints(metricsData, entity)) {
-          methods.add(
-              point.getAttributes()
-                  .get(AttributeKey.stringKey(VENICE_REQUEST_METHOD.getDimensionNameInDefaultFormat())));
+        Metric metric = repository
+            .getMetric(ClientTestUtils.getMetricPrefix("cache_store", type) + "cache_read_failure.OccurrenceRate");
+        if (type == SINGLE_GET || type == RequestType.MULTI_GET_STREAMING) {
+          assertTrue(metric.value() > 0);
+        } else {
+          assertNull(metric);
         }
-        assertEquals(methods, expectedMethods, entity.name());
       }
-      // The size gauges belong to registerCacheGauges, not to the read path.
-      assertTrue(recordCachePoints(metricsData, RECORD_CACHE_ENTRY_COUNT).isEmpty());
-      assertTrue(recordCachePoints(metricsData, RECORD_CACHE_SIZE).isEmpty());
-      // Tehuti/RRD no longer carries any record cache metric.
-      assertTrue(
-          repository.metrics().keySet().stream().noneMatch(name -> name.contains("cache_")),
-          repository.metrics().keySet().toString());
+      assertEquals(
+          repository.metrics().keySet().stream().filter(name -> name.contains("cache_read_failure")).count(),
+          2L);
+    } finally {
+      repository.close();
     }
   }
 
   @Test
-  public void testRecordCacheMetricsAreNoopsWhenOtelIsDisabled() {
-    MetricsRepository[] repositories = { new VeniceMetricsRepository(
-        new VeniceMetricsConfig.Builder().setServiceName(FAST_CLIENT.getName())
-            .setMetricPrefix(FAST_CLIENT.getMetricsPrefix())
-            .setEmitOtelMetrics(false)
-            .build()),
-        new MetricsRepository(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig()) };
-    for (MetricsRepository repository: repositories) {
-      try {
-        FastClientStats stats = FastClientStats.getClientStats(repository, "", CACHE_STORE, SINGLE_GET, false, false);
-        FastClientRecordCache cache = mock(FastClientRecordCache.class);
-        stats.registerCacheGauges(cache);
-        stats.recordCacheHitKeyCount(1);
-        stats.recordCacheHitLatency(1);
-        stats.recordCacheReadFailure();
-        stats.onClusterNameUpdated("venice-cluster-A");
-        stats.unregisterCacheGauges(cache);
-        assertTrue(repository.metrics().keySet().stream().noneMatch(name -> name.contains("cache_")));
-        verifyNoInteractions(cache);
-      } finally {
-        repository.close();
-      }
-    }
-  }
-
-  @Test
-  public void testRecordCacheGaugesReportRegisteredCacheUntilUnregistered() {
-    InMemoryMetricReader reader = InMemoryMetricReader.create();
-    try (VeniceMetricsRepository repository = createFastClientOtelMetricsRepository(reader)) {
-      FastClientStats stats = FastClientStats.getClientStats(repository, "", CACHE_STORE, SINGLE_GET, false, false);
-      assertNoRecordCacheGauges(reader.collectAllMetrics());
-
-      FastClientRecordCache cache = mockCache(3, 300);
-      FastClientRecordCache otherCache = mockCache(7, 700);
+  public void testCacheMetricsAreNoopsWhenTehutiIsDisabled() {
+    try (VeniceMetricsRepository repository =
+        new VeniceMetricsRepository(new VeniceMetricsConfig.Builder().emitTehutiMetrics(false).build())) {
+      FastClientStats stats = FastClientStats.getClientStats(repository, "", "cache_store", SINGLE_GET, false, false);
+      FastClientRecordCache cache = mock(FastClientRecordCache.class);
       stats.registerCacheGauges(cache);
-      stats.registerCacheGauges(otherCache); // Registered once per shared cache: the second call is ignored.
-      expectThrows(
-          IllegalStateException.class,
-          () -> FastClientStats
-              .getClientStats(repository, "", CACHE_STORE, RequestType.MULTI_GET_STREAMING, false, false)
-              .registerCacheGauges(cache));
-      stats.unregisterCacheGauges(otherCache); // Not the registered cache: must not remove its gauges.
-      assertRecordCacheGauges(reader.collectAllMetrics(), OpenTelemetryMetricsSetup.UNKNOWN_CLUSTER_NAME, 3, 300);
-      verifyNoInteractions(otherCache);
-
-      stats.unregisterCacheGauges(cache);
-      clearInvocations(cache);
-      assertNoRecordCacheGauges(reader.collectAllMetrics());
-      // The closed instruments' callbacks are gone, so the SDK no longer reads (or references) the closed cache.
-      verifyNoInteractions(cache);
-
-      // A replacement cache (for example after close and recreate) reports on its own.
-      stats.registerCacheGauges(otherCache);
-      assertRecordCacheGauges(reader.collectAllMetrics(), OpenTelemetryMetricsSetup.UNKNOWN_CLUSTER_NAME, 7, 700);
+      stats.recordCacheHitLatency(1);
+      stats.recordCacheReadFailure();
+      assertTrue(repository.metrics().keySet().stream().noneMatch(name -> name.contains("--cache_")));
       verifyNoInteractions(cache);
     }
-  }
-
-  @Test
-  public void testRecordCacheMetricsFollowClusterUpdatesWithoutLeakingGauges() {
-    InMemoryMetricReader reader = InMemoryMetricReader.create();
-    try (VeniceMetricsRepository repository = createFastClientOtelMetricsRepository(reader)) {
-      FastClientStats stats = FastClientStats.getClientStats(repository, "", CACHE_STORE, SINGLE_GET, false, false);
-      FastClientRecordCache cache = mockCache(3, 300);
-      stats.registerCacheGauges(cache);
-      stats.onClusterNameUpdated("venice-cluster-A");
-      stats.onClusterNameUpdated("venice-cluster-B");
-      stats.recordCacheHitKeyCount(1);
-
-      // One point per gauge: the unknown-cluster and cluster-A instruments were closed on each rebuild.
-      assertRecordCacheGauges(reader.collectAllMetrics(), "venice-cluster-B", 3, 300);
-      validateLongPointDataFromCounter(
-          reader,
-          1,
-          cacheAttributes("venice-cluster-B", SINGLE_GET),
-          RECORD_CACHE_HIT_COUNT.getMetricEntity().getMetricName(),
-          FAST_CLIENT.getMetricsPrefix());
-
-      stats.unregisterCacheGauges(cache);
-      stats.onClusterNameUpdated("venice-cluster-C"); // A rebuild after unregister must not bring the gauges back.
-      assertNoRecordCacheGauges(reader.collectAllMetrics());
-    }
-  }
-
-  private static FastClientRecordCache mockCache(long entryCount, long weightInBytes) {
-    FastClientRecordCache cache = mock(FastClientRecordCache.class);
-    doReturn(entryCount).when(cache).getEntryCount();
-    doReturn(weightInBytes).when(cache).getEstimatedWeightInBytes();
-    return cache;
-  }
-
-  private static Attributes cacheAttributes(String clusterName, RequestType type) {
-    AttributesBuilder builder = Attributes.builder()
-        .put(VENICE_STORE_NAME.getDimensionNameInDefaultFormat(), CACHE_STORE)
-        .put(VENICE_CLUSTER_NAME.getDimensionNameInDefaultFormat(), clusterName);
-    if (type != null) {
-      builder.put(VENICE_REQUEST_METHOD.getDimensionNameInDefaultFormat(), type.getDimensionValue());
-    }
-    return builder.build();
-  }
-
-  private static List<PointData> recordCachePoints(Collection<MetricData> metricsData, FastClientMetricEntity entity) {
-    return getFastClientMetricPoints(metricsData, entity.getMetricEntity());
-  }
-
-  private static void assertRecordCacheGauges(
-      Collection<MetricData> metricsData,
-      String clusterName,
-      long entryCount,
-      long weightInBytes) {
-    Attributes attributes = cacheAttributes(clusterName, null);
-    for (FastClientMetricEntity entity: new FastClientMetricEntity[] { RECORD_CACHE_ENTRY_COUNT, RECORD_CACHE_SIZE }) {
-      List<PointData> points = recordCachePoints(metricsData, entity);
-      assertEquals(points.size(), 1, entity.name() + " points: " + points);
-      LongPointData point = (LongPointData) points.get(0);
-      assertEquals(point.getAttributes(), attributes);
-      assertEquals(point.getValue(), entity == RECORD_CACHE_ENTRY_COUNT ? entryCount : weightInBytes, entity.name());
-    }
-  }
-
-  private static void assertNoRecordCacheGauges(Collection<MetricData> metricsData) {
-    assertEquals(recordCachePoints(metricsData, RECORD_CACHE_ENTRY_COUNT), Collections.emptyList());
-    assertEquals(recordCachePoints(metricsData, RECORD_CACHE_SIZE), Collections.emptyList());
   }
 
   private FastClientStats createStats(InMemoryMetricReader inMemoryMetricReader) {
-    return FastClientStats
-        .getClientStats(createFastClientOtelMetricsRepository(inMemoryMetricReader), "", "test_store", SINGLE_GET);
+    String storeName = "test_store";
+    Set<MetricEntity> allMetricEntities = new HashSet<>(CLIENT_METRIC_ENTITIES);
+    for (FastClientMetricEntity entity: FastClientMetricEntity.values()) {
+      allMetricEntities.add(entity.getMetricEntity());
+    }
+    VeniceMetricsRepository metricsRepository = new VeniceMetricsRepository(
+        new VeniceMetricsConfig.Builder().setServiceName(FAST_CLIENT.getName())
+            .setMetricPrefix(FAST_CLIENT.getMetricsPrefix())
+            .setMetricEntities(allMetricEntities)
+            .setEmitOtelMetrics(true)
+            .setOtelAdditionalMetricsReader(inMemoryMetricReader)
+            .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+            .build());
+    return FastClientStats.getClientStats(metricsRepository, "", storeName, SINGLE_GET);
   }
 
   @Test

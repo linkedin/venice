@@ -1,11 +1,6 @@
 package com.linkedin.venice.fastclient;
 
 import static com.linkedin.venice.fastclient.meta.StoreMetadataFetchMode.SERVER_BASED_METADATA;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_ENTRY_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_HIT_CALL_TIME;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_HIT_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_READ_FAILURE_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_SIZE;
 import static com.linkedin.venice.utils.TestUtils.assertCommand;
 import static com.linkedin.venice.utils.TestUtils.waitForNonDeterministicAssertion;
 import static org.testng.Assert.assertEquals;
@@ -20,38 +15,27 @@ import com.linkedin.venice.client.store.AvroGenericStoreClient;
 import com.linkedin.venice.client.store.transport.D2TransportClient;
 import com.linkedin.venice.client.store.transport.TransportClientResponse;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
+import com.linkedin.venice.fastclient.cache.FastClientRecordCache;
 import com.linkedin.venice.fastclient.factory.ClientFactory;
 import com.linkedin.venice.fastclient.meta.InstanceHealthMonitorConfig;
 import com.linkedin.venice.fastclient.meta.RequestBasedMetadata;
-import com.linkedin.venice.fastclient.stats.FastClientMetricEntity;
 import com.linkedin.venice.fastclient.transport.InternalTransportClient;
 import com.linkedin.venice.fastclient.transport.R2TransportClient;
 import com.linkedin.venice.fastclient.utils.AbstractClientEndToEndSetup;
-import com.linkedin.venice.fastclient.utils.ClientTestUtils;
 import com.linkedin.venice.integration.utils.VeniceRouterWrapper;
 import com.linkedin.venice.meta.CurrentVersionType;
 import com.linkedin.venice.meta.Version;
-import com.linkedin.venice.read.RequestType;
 import com.linkedin.venice.read.protocol.request.router.MultiGetRouterRequestKeyV1;
 import com.linkedin.venice.samza.VeniceSystemProducer;
 import com.linkedin.venice.serializer.RecordDeserializer;
 import com.linkedin.venice.serializer.SerializerDeserializerFactory;
-import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.EncodingUtils;
 import com.linkedin.venice.utils.IntegrationTestPushUtils;
-import com.linkedin.venice.utils.OpenTelemetryDataTestUtils;
 import com.linkedin.venice.utils.Utils;
-import io.opentelemetry.api.common.Attributes;
-import io.opentelemetry.sdk.metrics.data.ExponentialHistogramPointData;
-import io.opentelemetry.sdk.metrics.data.LongPointData;
-import io.opentelemetry.sdk.metrics.data.MetricData;
-import io.opentelemetry.sdk.metrics.data.PointData;
-import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
-import io.tehuti.metrics.MetricsRepository;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.util.AbstractMap;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -119,10 +103,12 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       assertValue(cached.get(keyPrefix + 2), 2);
       assertEquals(cached.transport.getCount(keyPrefix + 2), 0);
 
-      // Single gets: the second read of key_0 and key_1, then key_2. Batch gets: key_0..key_1, then key_0..key_3.
-      cached.assertReadMetrics(RequestType.SINGLE_GET, 3);
-      cached.assertReadMetrics(RequestType.MULTI_GET_STREAMING, 6);
-      assertEquals(cached.gauge(RECORD_CACHE_ENTRY_COUNT), 4);
+      // Exactly key_0..key_3 are cached, so a wider batchGet must request only the two new keys.
+      Set<String> widerBatchKeys = new HashSet<>(keys(0, 6));
+      int postedKeysBefore = cached.transport.postedKeyCount();
+      assertBatchValues(cached.client.batchGet(widerBatchKeys).get(), widerBatchKeys);
+      assertEquals(cached.transport.postedKeysSince(postedKeysBefore), keys(4, 6));
+      assertEquals(cached.transport.getCount(), 2, "batchGet must not issue single gets");
     }
   }
 
@@ -131,52 +117,39 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     // key_10..key_19 serialize to the same length and their values to one byte, so every entry weighs the same.
     List<String> sameWeightKeys = keys(10, 20);
     String key = sameWeightKeys.get(0);
-    long entryWeight;
-    try (CachedClient cached = startCachedClient(storeName, CACHE_BUDGET_IN_BYTES, NO_REFRESH_INTERVAL_IN_SECONDS)) {
-      assertValue(cached.get(key), 10);
-      assertEquals(cached.gauge(RECORD_CACHE_ENTRY_COUNT), 1);
-      // Caffeine updates the weighted size during asynchronous maintenance, unlike the entry count.
-      waitForNonDeterministicAssertion(10, TimeUnit.SECONDS, () -> assertTrue(cached.gauge(RECORD_CACHE_SIZE) > 0));
-      entryWeight = cached.gauge(RECORD_CACHE_SIZE);
-    }
+    long entryWeight = entryWeight(key, 10);
 
     try (CachedClient cached = startCachedClient(storeName, entryWeight, NO_REFRESH_INTERVAL_IN_SECONDS)) {
       assertValue(cached.get(key), 10);
       assertValue(cached.get(key), 10);
       assertEquals(cached.transport.getCount(key), 1, "An entry exactly at the budget must be served from cache");
-      waitForNonDeterministicAssertion(
-          10,
-          TimeUnit.SECONDS,
-          () -> assertEquals(cached.gauge(RECORD_CACHE_SIZE), entryWeight));
     }
 
     try (CachedClient cached = startCachedClient(storeName, entryWeight - 1, NO_REFRESH_INTERVAL_IN_SECONDS)) {
       assertValue(cached.get(key), 10);
       assertValue(cached.get(key), 10);
-      assertEquals(cached.transport.getCount(key), 2, "An entry over the budget must not be cached");
-      assertEquals(cached.gauge(RECORD_CACHE_ENTRY_COUNT), 0);
+      assertEquals(cached.transport.getCount(key), 2, "An entry one byte over the budget must not be cached");
     }
 
-    long budget = 3 * entryWeight;
-    try (CachedClient cached = startCachedClient(storeName, budget, NO_REFRESH_INTERVAL_IN_SECONDS)) {
+    try (CachedClient cached = startCachedClient(storeName, 3 * entryWeight, NO_REFRESH_INTERVAL_IN_SECONDS)) {
       for (String k: sameWeightKeys) {
         assertValue(cached.get(k), valueOf(k));
       }
+      // A batchGet looks up every key before it requests the misses, so the keys it does not post are exactly the
+      // ones in the cache. Caffeine evicts during asynchronous maintenance, so give it time to catch up.
+      Set<String> allKeys = new HashSet<>(sameWeightKeys);
       waitForNonDeterministicAssertion(10, TimeUnit.SECONDS, () -> {
-        long entries = cached.gauge(RECORD_CACHE_ENTRY_COUNT);
-        long weight = cached.gauge(RECORD_CACHE_SIZE);
-        assertTrue(entries >= 1 && entries <= 3, "Entries after eviction: " + entries);
-        assertEquals(weight, entries * entryWeight);
-        assertTrue(weight <= budget, "Weight " + weight + " exceeds budget " + budget);
+        int postedKeysBefore = cached.transport.postedKeyCount();
+        assertBatchValues(cached.client.batchGet(allKeys).get(), allKeys);
+        int cachedEntries = allKeys.size() - cached.transport.postedKeysSince(postedKeysBefore).size();
+        assertTrue(cachedEntries >= 1 && cachedEntries <= 3, "Entries served from cache: " + cachedEntries);
       });
     }
 
     try (CachedClient uncached = startCachedClient(storeName, 0, NO_REFRESH_INTERVAL_IN_SECONDS)) {
-      uncached.assertNoCacheMetrics();
       assertValue(uncached.get(key), 10);
       assertValue(uncached.get(key), 10);
       assertEquals(uncached.transport.getCount(key), 2, "A client without a budget must not cache");
-      uncached.assertNoCacheMetrics();
     }
   }
 
@@ -270,7 +243,8 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       // The original is still held, so a value here must come from the retry.
       assertValue(cached.client.get(key).get(10, TimeUnit.SECONDS), 30);
       assertEquals(cached.transport.getCount(key), 2, "Expected the original request and one retry");
-      assertEquals(cached.gauge(RECORD_CACHE_ENTRY_COUNT), 1);
+      assertValue(cached.get(key), 30);
+      assertEquals(cached.transport.getCount(key), 2, "The retry must fill the cache while the original is held");
 
       held.serverResponded.get(TIME_OUT, TimeUnit.MILLISECONDS);
       release.complete(null);
@@ -281,8 +255,6 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       assertEquals(cached.deserialization.submitted(), 2);
       assertValue(cached.get(key), 30);
       assertEquals(cached.transport.getCount(key), 2, "The retry's value must be served from cache");
-      assertEquals(cached.gauge(RECORD_CACHE_ENTRY_COUNT), 1);
-      cached.assertReadMetrics(RequestType.SINGLE_GET, 1);
     }
   }
 
@@ -298,7 +270,12 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       for (String key: held.keys) {
         assertEquals(cached.transport.postCount(key), 2, "Expected the original request and one retry for " + key);
       }
-      assertEquals(cached.gauge(RECORD_CACHE_ENTRY_COUNT), batchKeys.size());
+      int postsWhileHeld = cached.transport.postCount();
+      assertBatchValues(cached.client.batchGet(batchKeys).get(TIME_OUT, TimeUnit.MILLISECONDS), batchKeys);
+      assertEquals(
+          cached.transport.postCount(),
+          postsWhileHeld,
+          "The retry must fill the cache while the original is held");
 
       held.serverResponded.get(TIME_OUT, TimeUnit.MILLISECONDS);
       release.complete(null);
@@ -309,10 +286,7 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       for (String key: batchKeys) {
         assertValue(cached.get(key), valueOf(key));
       }
-      assertEquals(cached.transport.getCount(), 0);
-      assertEquals(cached.gauge(RECORD_CACHE_ENTRY_COUNT), batchKeys.size());
-      cached.assertReadMetrics(RequestType.MULTI_GET_STREAMING, batchKeys.size());
-      cached.assertReadMetrics(RequestType.SINGLE_GET, batchKeys.size());
+      assertEquals(cached.transport.getCount(), 0, "Single gets of the batch keys must be served from cache");
     }
   }
 
@@ -591,11 +565,9 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
     client.start();
     CachedClient cached = new CachedClient(
         config.getStoreName(),
-        veniceCluster.getClusterName(),
         client,
         metadata,
         transport,
-        (VeniceMetricsRepository) config.getMetricsRepository(),
         (CountingExecutor) config.getDeserializationExecutor(),
         refreshes);
     if (config.isCacheEnabled()) {
@@ -625,10 +597,7 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       String store,
       long budgetInBytes,
       long refreshIntervalInSeconds) {
-    ClientConfig.ClientConfigBuilder builder = clientConfigBuilder(
-        store,
-        refreshIntervalInSeconds,
-        ClientTestUtils.createFastClientOtelMetricsRepository(InMemoryMetricReader.create()))
+    ClientConfig.ClientConfigBuilder builder = clientConfigBuilder(store, refreshIntervalInSeconds)
         // Generous, so a response the test holds is not timed out by the client.
         .setInstanceHealthMonitorConfig(
             InstanceHealthMonitorConfig.builder().setRoutingRequestDefaultTimeoutMS(2 * TIME_OUT).build());
@@ -639,20 +608,27 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
   }
 
   private AvroGenericStoreClient<String, GenericRecord> startUncachedClient(String store) {
-    return ClientFactory.getAndStartGenericStoreClient(clientConfigBuilder(store, 1, new MetricsRepository()).build());
+    return ClientFactory.getAndStartGenericStoreClient(clientConfigBuilder(store, 1).build());
   }
 
-  private ClientConfig.ClientConfigBuilder clientConfigBuilder(
-      String store,
-      long refreshIntervalInSeconds,
-      MetricsRepository metricsRepository) {
+  private ClientConfig.ClientConfigBuilder clientConfigBuilder(String store, long refreshIntervalInSeconds) {
     return new ClientConfig.ClientConfigBuilder<>().setStoreName(store)
         .setR2Client(r2Client)
         .setD2Client(d2Client)
         .setClusterDiscoveryD2Service(VeniceRouterWrapper.CLUSTER_DISCOVERY_D2_SERVICE_NAME)
         .setStoreMetadataFetchMode(SERVER_BASED_METADATA)
-        .setMetadataRefreshIntervalInSeconds(refreshIntervalInSeconds)
-        .setMetricsRepository(metricsRepository);
+        .setMetadataRefreshIntervalInSeconds(refreshIntervalInSeconds);
+  }
+
+  /**
+   * The weight the record cache charges for one entry of the shared store: the serialized key, the value bytes as
+   * the server returns them (the shared store is uncompressed) and the cache's fixed per-entry allowance.
+   */
+  private long entryWeight(String key, int value) throws ReflectiveOperationException {
+    Field entryOverhead = FastClientRecordCache.class.getDeclaredField("ENTRY_OVERHEAD_IN_BYTES");
+    entryOverhead.setAccessible(true);
+    return keySerializer.serialize(null, key).length + valueSerializer.serialize(null, record(value)).length
+        + entryOverhead.getInt(null);
   }
 
   private static void waitForValue(AvroGenericStoreClient<String, GenericRecord> client, String key, Integer value) {
@@ -701,32 +677,23 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
 
   private static final class CachedClient implements AutoCloseable {
     private final String store;
-    private final String clusterName;
     private final AvroGenericStoreClient<String, GenericRecord> client;
     private final RequestBasedMetadata metadata;
     private final RecordingTransportClient transport;
-    private final VeniceMetricsRepository metricsRepository;
-    private final InMemoryMetricReader metricReader;
     private final CountingExecutor deserialization;
     private final RefreshTrackingExecutor refreshes;
 
     private CachedClient(
         String store,
-        String clusterName,
         AvroGenericStoreClient<String, GenericRecord> client,
         RequestBasedMetadata metadata,
         RecordingTransportClient transport,
-        VeniceMetricsRepository metricsRepository,
         CountingExecutor deserialization,
         RefreshTrackingExecutor refreshes) {
       this.store = store;
-      this.clusterName = clusterName;
       this.client = client;
       this.metadata = metadata;
       this.transport = transport;
-      this.metricsRepository = metricsRepository;
-      this.metricReader =
-          (InMemoryMetricReader) metricsRepository.getVeniceMetricsConfig().getOtelAdditionalMetricsReader();
       this.deserialization = deserialization;
       this.refreshes = refreshes;
     }
@@ -735,67 +702,14 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
       return client.get(key).get(TIME_OUT, TimeUnit.MILLISECONDS);
     }
 
-    /** The value of a record cache gauge, which must be a single series tagged with this store and cluster. */
-    private long gauge(FastClientMetricEntity entity) {
-      List<PointData> points = points(metricReader.collectAllMetrics(), entity);
-      assertEquals(points.size(), 1, "Expected exactly one series of " + entity + ": " + points);
-      assertEquals(points.get(0).getAttributes(), attributes(null), entity.name());
-      return ((LongPointData) points.get(0)).getValue();
-    }
-
-    /** Exact hit count, one latency sample per hit and no read failures for one request method. */
-    private void assertReadMetrics(RequestType requestType, long hits) {
-      Collection<MetricData> metricsData = metricReader.collectAllMetrics();
-      assertEquals(sum(metricsData, RECORD_CACHE_HIT_COUNT, requestType), hits, requestType + " hits");
-      assertEquals(sum(metricsData, RECORD_CACHE_HIT_CALL_TIME, requestType), hits, requestType + " hit latencies");
-      assertEquals(sum(metricsData, RECORD_CACHE_READ_FAILURE_COUNT, requestType), 0, requestType + " failures");
-    }
-
-    private void assertNoCacheMetrics() {
-      Collection<MetricData> metricsData = metricReader.collectAllMetrics();
-      for (FastClientMetricEntity entity: new FastClientMetricEntity[] { RECORD_CACHE_HIT_COUNT,
-          RECORD_CACHE_HIT_CALL_TIME, RECORD_CACHE_READ_FAILURE_COUNT, RECORD_CACHE_ENTRY_COUNT, RECORD_CACHE_SIZE }) {
-        assertEquals(points(metricsData, entity), Collections.emptyList(), entity.name());
-      }
-    }
-
-    /** Counter value or histogram sample count; every series must carry this store, cluster and method. */
-    private long sum(Collection<MetricData> metricsData, FastClientMetricEntity entity, RequestType requestType) {
-      long total = 0;
-      for (PointData point: points(metricsData, entity)) {
-        if (!point.getAttributes().equals(attributes(requestType))) {
-          continue;
-        }
-        total += point instanceof LongPointData
-            ? ((LongPointData) point).getValue()
-            : ((ExponentialHistogramPointData) point).getCount();
-      }
-      return total;
-    }
-
-    private Attributes attributes(RequestType requestType) {
-      return new OpenTelemetryDataTestUtils.OpenTelemetryAttributesBuilder().setStoreName(store)
-          .setClusterName(clusterName)
-          .setRequestType(requestType)
-          .build();
-    }
-
-    private static List<PointData> points(Collection<MetricData> metricsData, FastClientMetricEntity entity) {
-      return ClientTestUtils.getFastClientMetricPoints(metricsData, entity.getMetricEntity());
-    }
-
     @Override
     public void close() {
       try {
         client.close();
       } finally {
-        try {
-          // The metadata does not shut down an executor it was given.
-          if (refreshes != null) {
-            refreshes.shutdownNow();
-          }
-        } finally {
-          metricsRepository.close();
+        // The metadata does not shut down an executor it was given.
+        if (refreshes != null) {
+          refreshes.shutdownNow();
         }
       }
     }
@@ -1033,6 +947,18 @@ public class FastClientRecordCacheIntegrationTest extends AbstractClientEndToEnd
 
     private Set<String> postedKeys() {
       return new HashSet<>(postedKeys);
+    }
+
+    /** Number of keys posted so far, counting a key once per post that carried it. */
+    private int postedKeyCount() {
+      return postedKeys.size();
+    }
+
+    /** Keys posted after the first {@code from} posted keys, sorted and with one entry per post that carried them. */
+    private List<String> postedKeysSince(int from) {
+      List<String> keys = new ArrayList<>(postedKeys.subList(from, postedKeys.size()));
+      Collections.sort(keys);
+      return keys;
     }
 
     private String pathSuffix(String key) {

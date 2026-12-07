@@ -2,35 +2,26 @@ package com.linkedin.venice.fastclient.stats;
 
 import static com.linkedin.venice.client.stats.ClientMetricEntity.RETRY_CALL_COUNT;
 import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.METADATA_STALENESS_DURATION;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_ENTRY_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_HIT_CALL_TIME;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_HIT_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_READ_FAILURE_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_SIZE;
 import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.REQUEST_FANOUT_COUNT;
 import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RETRY_REQUEST_WIN_COUNT;
 import static com.linkedin.venice.stats.ClientType.FAST_CLIENT;
 import static com.linkedin.venice.stats.dimensions.RequestRetryType.ERROR_RETRY;
 import static com.linkedin.venice.stats.dimensions.RequestRetryType.LONG_TAIL_RETRY;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_CLUSTER_NAME;
-import static com.linkedin.venice.stats.metrics.ModuleMetricEntityInterface.getUniqueMetricEntities;
 
-import com.linkedin.venice.client.stats.BasicClientStats;
 import com.linkedin.venice.client.stats.ClientStats;
 import com.linkedin.venice.fastclient.cache.FastClientRecordCache;
 import com.linkedin.venice.read.RequestType;
+import com.linkedin.venice.stats.AbstractVeniceStats;
 import com.linkedin.venice.stats.OpenTelemetryMetricsSetup;
 import com.linkedin.venice.stats.TehutiUtils;
-import com.linkedin.venice.stats.VeniceOpenTelemetryMetricsRepository;
 import com.linkedin.venice.stats.dimensions.RejectionReason;
 import com.linkedin.venice.stats.dimensions.RequestFanoutType;
 import com.linkedin.venice.stats.dimensions.RequestRetryType;
 import com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions;
 import com.linkedin.venice.stats.metrics.AsyncMetricEntityStateBase;
-import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.stats.metrics.MetricEntityStateBase;
 import com.linkedin.venice.stats.metrics.MetricEntityStateOneEnum;
-import com.linkedin.venice.stats.metrics.ModuleMetricEntityInterface;
 import com.linkedin.venice.stats.metrics.TehutiMetricNameEnum;
 import io.opentelemetry.api.common.Attributes;
 import io.tehuti.Metric;
@@ -41,9 +32,7 @@ import io.tehuti.metrics.stats.Avg;
 import io.tehuti.metrics.stats.Max;
 import io.tehuti.metrics.stats.OccurrenceRate;
 import io.tehuti.metrics.stats.Rate;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -52,24 +41,6 @@ import java.util.stream.IntStream;
 
 
 public class FastClientStats extends ClientStats {
-  /**
-   * Returns the enum classes that compose {@link #FAST_CLIENT_METRIC_ENTITIES}: the thin-client ones plus
-   * {@link FastClientMetricEntity}. This is the single source of truth used by both production aggregation and tests.
-   */
-  public static List<Class<? extends ModuleMetricEntityInterface>> getFastClientMetricEntityEnumClasses() {
-    List<Class<? extends ModuleMetricEntityInterface>> enumClasses =
-        new ArrayList<>(BasicClientStats.getMetricEntityEnumClasses());
-    enumClasses.add(FastClientMetricEntity.class);
-    return enumClasses;
-  }
-
-  /**
-   * Every metric entity a Fast Client emits. Pass it to {@code VeniceMetricsConfig.Builder#setMetricEntities} so Fast
-   * Client histograms such as {@link FastClientMetricEntity#RECORD_CACHE_HIT_CALL_TIME} use exponential buckets.
-   */
-  public static final Collection<MetricEntity> FAST_CLIENT_METRIC_ENTITIES =
-      getUniqueMetricEntities(getFastClientMetricEntityEnumClasses());
-
   private final String storeName;
   private final boolean storeLoadControllerEnabled;
 
@@ -82,6 +53,10 @@ public class FastClientStats extends ClientStats {
   private final Sensor dualReadThinClientFastClientLatencyDeltaSensor;
 
   private final Sensor leakedRequestCountSensor;
+  private final Sensor cacheHitKeyCountSensor;
+  private final Sensor cacheHitLatencySensor;
+  private CacheGauges cacheGauges;
+  private final Sensor cacheReadFailureSensor;
   private volatile MetricEntityStateOneEnum<RejectionReason> rejectionRatio;
 
   // OTel metrics
@@ -91,16 +66,6 @@ public class FastClientStats extends ClientStats {
   private volatile AsyncMetricEntityStateBase metadataStalenessHighWatermark;
   private volatile MetricEntityStateOneEnum<RequestFanoutType> retryFanoutSize;
   private volatile MetricEntityStateOneEnum<RequestFanoutType> originalFanoutSize;
-  private volatile MetricEntityStateBase recordCacheHitCount;
-  private volatile MetricEntityStateBase recordCacheHitCallTime;
-  private volatile MetricEntityStateBase recordCacheReadFailureCount;
-  /** Store and cluster dimensions, without the request method, for store-level async gauges. */
-  private volatile Map<VeniceMetricsDimensions, String> storeLevelDimensionsMap;
-  private volatile Attributes storeLevelAttributes;
-  /** The shared cache whose size the gauges report. Guarded by {@code this}, like the gauges below. */
-  private FastClientRecordCache gaugedRecordCache;
-  private AsyncMetricEntityStateBase recordCacheEntryCount;
-  private AsyncMetricEntityStateBase recordCacheSize;
   private long cacheTimeStampInMs = 0;
 
   /**
@@ -171,67 +136,51 @@ public class FastClientStats extends ClientStats {
       this.dualReadThinClientFastClientLatencyDeltaSensor = noopSensor;
     }
     this.leakedRequestCountSensor = registerSensor("leaked_request_count", new OccurrenceRate());
+    this.cacheHitKeyCountSensor = registerSensor("cache_hit_key_count", new Rate());
+    boolean cacheRequestType = requestType == RequestType.SINGLE_GET || requestType == RequestType.MULTI_GET_STREAMING;
+    this.cacheHitLatencySensor = cacheRequestType
+        ? registerSensorWithDetailedPercentiles("cache_hit_latency", new Avg(), new Max())
+        : metricsRepository.getNoopSensor("cache_hit_latency");
+    this.cacheReadFailureSensor = cacheRequestType
+        ? registerSensor("cache_read_failure", new OccurrenceRate())
+        : metricsRepository.getNoopSensor("cache_read_failure");
   }
 
   /**
-   * Register the size gauges once for the dispatcher's shared cache, on the SINGLE_GET stats. Batch reads use the same
-   * cache, so they must not register a second set. The gauges carry store and cluster only. As with other client
-   * metrics, independent clients sharing a repository need distinct stats prefixes.
-   * No-op when OpenTelemetry is disabled: these metrics have no Tehuti equivalent.
+   * Register once for the dispatcher's shared cache, using SINGLE_GET's unprefixed store/client namespace.
+   * Batch reads use this same cache; they must not register another set of capacity gauges.
+   * As with other client metrics, independent clients sharing a repository need distinct stats prefixes.
    */
   public synchronized void registerCacheGauges(FastClientRecordCache cache) {
     if (getRequestType() != RequestType.SINGLE_GET) {
       throw new IllegalStateException("Cache gauges belong to the shared store/client namespace");
     }
-    if (gaugedRecordCache == null) {
-      gaugedRecordCache = cache;
-      buildRecordCacheGauges();
+    if (cacheGauges == null) {
+      cacheGauges = new CacheGauges(getMetricsRepository(), storeName, cache);
     }
   }
 
-  /**
-   * Close the size gauges of {@code cache} so the OTel SDK drops their callbacks and no longer references the cache.
-   * Other client metrics keep reporting. A cache that is not the registered one (for example one that was replaced
-   * by a newer client using the same stats) is ignored.
-   */
+  /** Remove only this cache's gauges; other client metrics and the shared repository remain available. */
   public synchronized void unregisterCacheGauges(FastClientRecordCache cache) {
-    if (gaugedRecordCache == cache) {
-      closeRecordCacheGauges();
-      gaugedRecordCache = null;
+    if (cacheGauges != null && cacheGauges.cache == cache) {
+      cacheGauges.close();
+      cacheGauges = null;
     }
   }
 
-  /** (Re)creates the gauges for {@link #gaugedRecordCache} with the current dimensions. Caller holds {@code this}. */
-  private void buildRecordCacheGauges() {
-    closeRecordCacheGauges();
-    FastClientRecordCache cache = gaugedRecordCache;
-    if (cache == null || !emitOpenTelemetryMetrics()) {
-      return;
-    }
-    recordCacheEntryCount = AsyncMetricEntityStateBase.create(
-        RECORD_CACHE_ENTRY_COUNT.getMetricEntity(),
-        otelRepository,
-        storeLevelDimensionsMap,
-        storeLevelAttributes,
-        cache::getEntryCount);
-    recordCacheSize = AsyncMetricEntityStateBase.create(
-        RECORD_CACHE_SIZE.getMetricEntity(),
-        otelRepository,
-        storeLevelDimensionsMap,
-        storeLevelAttributes,
-        cache::getEstimatedWeightInBytes);
-  }
+  private static final class CacheGauges extends AbstractVeniceStats {
+    private final FastClientRecordCache cache;
 
-  /** Caller holds {@code this}. */
-  private void closeRecordCacheGauges() {
-    if (recordCacheEntryCount != null) {
-      otelRepository
-          .closeObservableInstrument(RECORD_CACHE_ENTRY_COUNT.getMetricEntity(), recordCacheEntryCount.getOtelMetric());
-      recordCacheEntryCount = null;
+    private CacheGauges(MetricsRepository repository, String storeName, FastClientRecordCache cache) {
+      super(repository, storeName);
+      this.cache = cache;
+      registerSensor(new AsyncGauge((ignored, ignored2) -> cache.getEntryCount(), "cache_estimated_entry_count"));
+      registerSensor(
+          new AsyncGauge((ignored, ignored2) -> cache.getEstimatedWeightInBytes(), "cache_estimated_weight_in_bytes"));
     }
-    if (recordCacheSize != null) {
-      otelRepository.closeObservableInstrument(RECORD_CACHE_SIZE.getMetricEntity(), recordCacheSize.getOtelMetric());
-      recordCacheSize = null;
+
+    private void close() {
+      unregisterAllSensors();
     }
   }
 
@@ -240,12 +189,12 @@ public class FastClientStats extends ClientStats {
    * Excludes key serialization, routing, callbacks and remote fetches. Misses and failures are not samples.
    */
   public void recordCacheHitLatency(double latencyInMs) {
-    recordCacheHitCallTime.record(latencyInMs);
+    cacheHitLatencySensor.record(latencyInMs);
   }
 
-  /** One count per failed cache read. Logs retain the failure phase. */
+  /** One occurrence per failed cache read, exposed as failures/second. Logs retain the failure phase. */
   public void recordCacheReadFailure() {
-    recordCacheReadFailureCount.record(1);
+    cacheReadFailureSensor.record();
   }
 
   /** Bounded execution phases, not exception classes or messages. Metadata includes compressor/deserializer resolution. */
@@ -254,7 +203,7 @@ public class FastClientStats extends ClientStats {
   }
 
   public void recordCacheHitKeyCount(int keyCount) {
-    recordCacheHitCount.record(keyCount);
+    cacheHitKeyCountSensor.record(keyCount);
   }
 
   /**
@@ -378,39 +327,6 @@ public class FastClientStats extends ClientStats {
         metadataStalenessDims,
         metadataStalenessAttrs,
         () -> this.cacheTimeStampInMs == 0 ? 0 : (System.currentTimeMillis() - this.cacheTimeStampInMs));
-
-    buildRecordCacheOtelStats(metadataStalenessDims, metadataStalenessAttrs);
-  }
-
-  /**
-   * Record cache metrics are OTel-only. Per-read metrics exist only for the request types that read the cache; the
-   * size gauges use store and cluster dimensions because the cache is shared by all request types.
-   */
-  private void buildRecordCacheOtelStats(
-      Map<VeniceMetricsDimensions, String> storeLevelDims,
-      Attributes storeLevelAttrs) {
-    RequestType requestType = getRequestType();
-    boolean cacheRequestType = requestType == RequestType.SINGLE_GET || requestType == RequestType.MULTI_GET_STREAMING;
-    VeniceOpenTelemetryMetricsRepository cacheOtelRepository = cacheRequestType ? otelRepository : null;
-    Map<VeniceMetricsDimensions, String> cacheDims = cacheRequestType ? baseDimensionsMap : null;
-    Attributes cacheAttrs = cacheRequestType ? getBaseAttributes() : null;
-    this.recordCacheHitCount = MetricEntityStateBase
-        .create(RECORD_CACHE_HIT_COUNT.getMetricEntity(), cacheOtelRepository, cacheDims, cacheAttrs);
-    this.recordCacheHitCallTime = MetricEntityStateBase
-        .create(RECORD_CACHE_HIT_CALL_TIME.getMetricEntity(), cacheOtelRepository, cacheDims, cacheAttrs);
-    this.recordCacheReadFailureCount = MetricEntityStateBase
-        .create(RECORD_CACHE_READ_FAILURE_COUNT.getMetricEntity(), cacheOtelRepository, cacheDims, cacheAttrs);
-
-    this.storeLevelDimensionsMap = storeLevelDims;
-    this.storeLevelAttributes = storeLevelAttrs;
-    rebuildRecordCacheGauges();
-  }
-
-  /** Recreates the registered cache's gauges with the current dimensions, if a cache is registered. */
-  private synchronized void rebuildRecordCacheGauges() {
-    if (gaugedRecordCache != null) {
-      buildRecordCacheGauges();
-    }
   }
 
   @Override

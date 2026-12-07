@@ -1,8 +1,6 @@
 package com.linkedin.venice.fastclient.cache;
 
 import static com.linkedin.venice.fastclient.cache.FastClientRecordCache.ENTRY_OVERHEAD_IN_BYTES;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_ENTRY_COUNT;
-import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.RECORD_CACHE_SIZE;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -11,16 +9,12 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
 import com.linkedin.venice.fastclient.stats.FastClientStats;
-import com.linkedin.venice.fastclient.utils.ClientTestUtils;
 import com.linkedin.venice.meta.CurrentVersionType;
 import com.linkedin.venice.read.RequestType;
-import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.InMemoryLogAppender;
-import io.opentelemetry.sdk.metrics.data.MetricData;
-import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
+import io.tehuti.metrics.MetricsRepository;
 import java.nio.ByteBuffer;
-import java.util.Collection;
-import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -294,8 +288,9 @@ public class FastClientRecordCacheTest {
 
   @Test
   public void testSharedCacheGaugesFollowFillReplacementAndClear() {
-    InMemoryMetricReader reader = InMemoryMetricReader.create();
-    try (VeniceMetricsRepository repository = ClientTestUtils.createFastClientOtelMetricsRepository(reader)) {
+    MetricsRepository repository =
+        new MetricsRepository(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig());
+    try {
       FastClientRecordCache cache = newHybridCache(1024);
       for (RequestType requestType: RequestType.values()) {
         FastClientStats stats =
@@ -307,32 +302,42 @@ public class FastClientRecordCacheTest {
           assertThrows(IllegalStateException.class, () -> stats.registerCacheGauges(cache));
         }
       }
-      // One series per gauge: neither the repeated registration nor the other request types add a second one.
-      assertCacheGauges(reader, 0, 0);
+      String prefix = ".client_cache_store--cache_";
+      assertEquals(
+          repository.metrics()
+              .keySet()
+              .stream()
+              .filter(
+                  name -> name.endsWith(".Gauge")
+                      && (name.contains("cache_estimated_") || name.contains("cache_configured_budget")))
+              .count(),
+          2L);
+      assertEquals(repository.getMetric(prefix + "estimated_entry_count.Gauge").value(), 0.0);
+      assertEquals(repository.getMetric(prefix + "estimated_weight_in_bytes.Gauge").value(), 0.0);
+      assertNull(repository.getMetric(prefix + "configured_budget_in_bytes.Gauge"));
 
       cache.put(key(1), new byte[10], 1, 1);
       cache.put(key(2), new byte[20], 1, 1);
       cache.cleanUp();
-      assertCacheGauges(reader, 2, 2 * (key(1).length + ENTRY_OVERHEAD_IN_BYTES) + 30);
+      assertEquals(repository.getMetric(prefix + "estimated_entry_count.Gauge").value(), 2.0);
+      assertEquals(
+          repository.getMetric(prefix + "estimated_weight_in_bytes.Gauge").value(),
+          (double) (2 * (key(1).length + ENTRY_OVERHEAD_IN_BYTES) + 30));
 
       cache.put(key(1), new byte[0], 1, 1);
       cache.cleanUp();
-      assertCacheGauges(reader, 2, 2 * (key(1).length + ENTRY_OVERHEAD_IN_BYTES) + 20);
+      assertEquals(repository.getMetric(prefix + "estimated_entry_count.Gauge").value(), 2.0);
+      assertEquals(
+          repository.getMetric(prefix + "estimated_weight_in_bytes.Gauge").value(),
+          (double) (2 * (key(1).length + ENTRY_OVERHEAD_IN_BYTES) + 20));
 
       cache.clear();
       cache.cleanUp();
-      assertCacheGauges(reader, 0, 0);
+      assertEquals(repository.getMetric(prefix + "estimated_entry_count.Gauge").value(), 0.0);
+      assertEquals(repository.getMetric(prefix + "estimated_weight_in_bytes.Gauge").value(), 0.0);
+    } finally {
+      repository.close();
     }
-  }
-
-  private static void assertCacheGauges(InMemoryMetricReader reader, long entryCount, long weightInBytes) {
-    Collection<MetricData> metricsData = reader.collectAllMetrics();
-    assertEquals(
-        ClientTestUtils.getFastClientLongValues(metricsData, RECORD_CACHE_ENTRY_COUNT.getMetricEntity()),
-        Collections.singletonList(entryCount));
-    assertEquals(
-        ClientTestUtils.getFastClientLongValues(metricsData, RECORD_CACHE_SIZE.getMetricEntity()),
-        Collections.singletonList(weightInBytes));
   }
 
   @Test

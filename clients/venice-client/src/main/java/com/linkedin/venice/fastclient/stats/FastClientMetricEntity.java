@@ -56,49 +56,6 @@ public enum FastClientMetricEntity implements ModuleMetricEntityInterface {
       "request.rejection_ratio", MetricType.MIN_MAX_COUNT_SUM_AGGREGATIONS, MetricUnit.NUMBER,
       "Ratio of requests rejected by the client to total requests",
       setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_REQUEST_METHOD, VENICE_REQUEST_REJECTION_REASON)
-  ),
-
-  /**
-   * Count of keys served from the record cache.
-   */
-  RECORD_CACHE_HIT_COUNT(
-      "record_cache.hit_count", MetricType.COUNTER, MetricUnit.NUMBER, "Count of keys served from the record cache",
-      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_REQUEST_METHOD)
-  ),
-
-  /**
-   * Time for a successful record cache lookup: cache read, metadata resolution, decompression and deserialization.
-   * Misses and failed reads are not recorded.
-   */
-  RECORD_CACHE_HIT_CALL_TIME(
-      "record_cache.hit.call_time", MetricType.HISTOGRAM, MetricUnit.MILLISECOND,
-      "Latency of successful record cache lookups, including decompression and deserialization",
-      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_REQUEST_METHOD)
-  ),
-
-  /**
-   * Count of record cache reads that failed and fell back to the server.
-   */
-  RECORD_CACHE_READ_FAILURE_COUNT(
-      "record_cache.read_failure_count", MetricType.COUNTER, MetricUnit.NUMBER,
-      "Count of record cache reads that failed and fell back to the server",
-      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_REQUEST_METHOD)
-  ),
-
-  /**
-   * Estimated number of entries in the record cache.
-   */
-  RECORD_CACHE_ENTRY_COUNT(
-      "record_cache.entry_count", MetricType.ASYNC_GAUGE, MetricUnit.NUMBER,
-      "Estimated number of entries in the record cache", setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME)
-  ),
-
-  /**
-   * Estimated eviction weight of the record cache in bytes (keys, values and a per-entry allowance; not heap usage).
-   */
-  RECORD_CACHE_SIZE(
-      "record_cache.size", MetricType.ASYNC_GAUGE, MetricUnit.BYTES, "Estimated weight of the record cache in bytes",
-      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME)
   );
 
   private final MetricEntity entity;
