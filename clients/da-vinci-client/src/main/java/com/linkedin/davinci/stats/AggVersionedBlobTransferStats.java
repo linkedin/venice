@@ -53,7 +53,9 @@ public class AggVersionedBlobTransferStats
         metadataRepository,
         BlobTransferStats::new,
         BlobTransferStatsReporter::new,
-        serverConfig.isUnregisterMetricForDeletedStoreEnabled());
+        serverConfig.isUnregisterMetricForDeletedStoreEnabled(),
+        false,
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled());
     this.clusterName = serverConfig.getClusterName();
   }
 
@@ -75,7 +77,9 @@ public class AggVersionedBlobTransferStats
         metadataRepository,
         () -> new BlobTransferStats(time),
         BlobTransferStatsReporter::new,
-        serverConfig.isUnregisterMetricForDeletedStoreEnabled());
+        serverConfig.isUnregisterMetricForDeletedStoreEnabled(),
+        false,
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled());
     this.clusterName = serverConfig.getClusterName();
   }
 

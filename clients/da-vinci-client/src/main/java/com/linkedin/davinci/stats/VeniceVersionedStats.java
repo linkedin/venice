@@ -39,9 +39,23 @@ public class VeniceVersionedStats<STATS, STATS_REPORTER extends AbstractVeniceSt
       Supplier<STATS> statsInitiator,
       StatsSupplier<STATS_REPORTER> reporterSupplier,
       boolean roleScopedStatsEnabled) {
+    this(metricsRepository, storeName, statsInitiator, reporterSupplier, roleScopedStatsEnabled, false);
+  }
+
+  public VeniceVersionedStats(
+      MetricsRepository metricsRepository,
+      String storeName,
+      Supplier<STATS> statsInitiator,
+      StatsSupplier<STATS_REPORTER> reporterSupplier,
+      boolean roleScopedStatsEnabled,
+      boolean unregisterMetricForAbsentFutureVersion) {
     this.storeName = storeName;
     this.versionedStats = new Int2ObjectOpenHashMap<>();
-    this.reporters = new VeniceVersionedStatsReporter<>(metricsRepository, storeName, reporterSupplier);
+    this.reporters = new VeniceVersionedStatsReporter<>(
+        metricsRepository,
+        storeName,
+        reporterSupplier,
+        unregisterMetricForAbsentFutureVersion);
     this.statsInitiator = statsInitiator;
 
     this.totalStats = statsInitiator.get();

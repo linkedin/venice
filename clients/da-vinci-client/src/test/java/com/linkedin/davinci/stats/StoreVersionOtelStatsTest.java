@@ -12,6 +12,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertNull;
 
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.meta.Store;
@@ -125,6 +126,43 @@ public class StoreVersionOtelStatsTest {
     Store reCreated = createMockStore(TEST_STORE_NAME, 8, createVersion(8, VersionStatus.ONLINE));
     stats.handleStoreChanged(reCreated);
     validateGauge(8, TEST_STORE_NAME, VersionRole.CURRENT);
+  }
+
+  @Test
+  public void testFutureVersionOmittedWhileAbsentWhenEnabled() {
+    StoreVersionOtelStats omittingStats = new StoreVersionOtelStats(metricsRepository, TEST_CLUSTER_NAME, true);
+    // Push: v6 is the future version.
+    omittingStats.handleStoreChanged(
+        createMockStore(
+            TEST_STORE_NAME,
+            5,
+            createVersion(5, VersionStatus.ONLINE),
+            createVersion(6, VersionStatus.STARTED)));
+    validateGauge(6, TEST_STORE_NAME, VersionRole.FUTURE);
+
+    // Swap: no future version, so only CURRENT is emitted.
+    omittingStats.handleStoreChanged(
+        createMockStore(
+            TEST_STORE_NAME,
+            6,
+            createVersion(5, VersionStatus.ONLINE),
+            createVersion(6, VersionStatus.ONLINE)));
+    validateGauge(6, TEST_STORE_NAME, VersionRole.CURRENT);
+    assertNull(
+        OpenTelemetryDataTestUtils.getLongPointDataFromGaugeIfPresent(
+            inMemoryMetricReader.collectAllMetrics(),
+            STORE_VERSION_METRIC_NAME,
+            TEST_METRIC_PREFIX,
+            buildAttributes(TEST_STORE_NAME, VersionRole.FUTURE)));
+
+    // Next push.
+    omittingStats.handleStoreChanged(
+        createMockStore(
+            TEST_STORE_NAME,
+            6,
+            createVersion(6, VersionStatus.ONLINE),
+            createVersion(7, VersionStatus.STARTED)));
+    validateGauge(7, TEST_STORE_NAME, VersionRole.FUTURE);
   }
 
   @Test
