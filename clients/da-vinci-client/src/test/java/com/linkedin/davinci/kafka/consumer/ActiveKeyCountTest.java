@@ -14,7 +14,6 @@ import static org.mockito.Mockito.description;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -59,7 +58,6 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.layout.PatternLayout;
-import org.mockito.InOrder;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
@@ -278,7 +276,7 @@ public class ActiveKeyCountTest {
     setField(sitMock, "storageMetadataService", mock(StorageMetadataService.class));
     StoragePartitionConfig mockSpc = mock(StoragePartitionConfig.class);
     doReturn(false).when(mockSpc).isDeferredWrite();
-    doReturn(mockSpc).when(sitMock).getStoragePartitionConfig(anyBoolean(), any(), anyBoolean());
+    doReturn(mockSpc).when(sitMock).getStoragePartitionConfig(anyBoolean(), any());
     return sitMock;
   }
 
@@ -943,39 +941,11 @@ public class ActiveKeyCountTest {
       kme.producerMetadata = new ProducerMetadata();
       kme.producerMetadata.messageTimestamp = System.currentTimeMillis();
       sitMock.processEndOfPush(kme, mock(PubSubPosition.class), mockPcs, new EndOfPush(), null);
-      InOrder order = inOrder(sitMock, sitMock.storageMetadataService, mockOffsetRecord);
-      order.verify(sitMock).verifyBatchPushRecordCount(mockPcs, null);
-      order.verify(sitMock.storageMetadataService).computeStoreVersionState(any(), any());
-      order.verify(mockOffsetRecord).endOfPushReceived();
       if (enabled) {
         verify(mockPcs).cleanupBatchKeyCountState();
       } else {
         verify(mockPcs, never()).cleanupBatchKeyCountState();
       }
-    }
-  }
-
-  @Test
-  public void testBatchVerificationOrTimestampFailureDoesNotPublishEndOfPush() throws Exception {
-    for (boolean failVerification: new boolean[] { true, false }) {
-      StoreIngestionTask sitMock = setupProcessEndOfPush(false);
-      PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
-      OffsetRecord offsetRecord = mock(OffsetRecord.class);
-      doReturn(offsetRecord).when(pcs).getOffsetRecord();
-      VeniceException failure = new VeniceException("EOP cannot be published");
-      if (failVerification) {
-        doThrow(failure).when(sitMock).verifyBatchPushRecordCount(any(), any());
-      } else {
-        doThrow(failure).when(sitMock.storageMetadataService).computeStoreVersionState(any(), any());
-      }
-      KafkaMessageEnvelope kme = new KafkaMessageEnvelope();
-      kme.producerMetadata = new ProducerMetadata();
-      Assert.assertSame(
-          Assert.expectThrows(
-              VeniceException.class,
-              () -> sitMock.processEndOfPush(kme, mock(PubSubPosition.class), pcs, new EndOfPush(), null)),
-          failure);
-      verify(offsetRecord, never()).endOfPushReceived();
     }
   }
 

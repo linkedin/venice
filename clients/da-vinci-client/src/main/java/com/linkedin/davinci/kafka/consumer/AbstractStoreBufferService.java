@@ -50,6 +50,5 @@ public abstract class AbstractStoreBufferService extends AbstractVeniceService {
       PubSubTopicPartition topicPartition,
       PartitionTracker vtDivSnapshot,
       CompletableFuture<Void> lastRecordPersistedFuture,
-      PartitionConsumptionState pcs,
       StoreIngestionTask ingestionTask) throws InterruptedException;
 }

@@ -6,7 +6,6 @@ import com.linkedin.venice.exceptions.VeniceUnsupportedOperationException;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 
@@ -17,7 +16,6 @@ import java.util.function.Supplier;
  */
 public abstract class AbstractStoragePartition {
   protected final Integer partitionId;
-  private final AtomicLong offsetResetGeneration = new AtomicLong();
 
   public AbstractStoragePartition(Integer partitionId) {
     this.partitionId = partitionId;
@@ -28,15 +26,6 @@ public abstract class AbstractStoragePartition {
    */
   public Integer getPartitionId() {
     return this.partitionId;
-  }
-
-  public long getOffsetResetGeneration() {
-    return offsetResetGeneration.get();
-  }
-
-  // Called under the storage engine lock, which also protects reads and writes of the persisted offset.
-  void advanceOffsetResetGeneration() {
-    offsetResetGeneration.incrementAndGet();
   }
 
   /**

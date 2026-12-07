@@ -185,6 +185,7 @@ import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.PubSubTopicPartition;
 import com.linkedin.venice.pubsub.api.PubSubTopicType;
 import com.linkedin.venice.pubsub.api.exceptions.PubSubTopicDoesNotExistException;
+import com.linkedin.venice.pubsub.api.exceptions.PubSubUnsubscribedTopicPartitionException;
 import com.linkedin.venice.pubsub.manager.TopicManager;
 import com.linkedin.venice.pubsub.manager.TopicManagerRepository;
 import com.linkedin.venice.pubsub.mock.InMemoryPubSubBroker;
@@ -1434,6 +1435,17 @@ public abstract class StoreIngestionTaskTest {
 
     doAnswer(invocation -> {
       PubSubTopicPartition pubSubTopicPartition = invocation.getArgument(1, PubSubTopicPartition.class);
+      if (inMemoryLocalKafkaConsumer.hasSubscription(pubSubTopicPartition)) {
+        inMemoryLocalKafkaConsumer.resetOffset(pubSubTopicPartition);
+      }
+      if (inMemoryRemoteKafkaConsumer.hasSubscription(pubSubTopicPartition)) {
+        inMemoryRemoteKafkaConsumer.resetOffset(pubSubTopicPartition);
+      }
+      return null;
+    }).when(aggKafkaConsumerService).resetOffsetFor(any(), any());
+
+    doAnswer(invocation -> {
+      PubSubTopicPartition pubSubTopicPartition = invocation.getArgument(1, PubSubTopicPartition.class);
       boolean applied = false;
       if (inMemoryLocalKafkaConsumer.hasSubscription(pubSubTopicPartition)) {
         inMemoryLocalKafkaConsumer.pause(pubSubTopicPartition);
@@ -1989,50 +2001,15 @@ public abstract class StoreIngestionTaskTest {
         verify(mockAbstractStorageEngine, atLeast(1)).put(PARTITION_FOO, putKeyFoo, expectedValue);
       });
 
-      PartitionConsumptionState beforeReset = storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO);
-      CountDownLatch endOfPushStarted = new CountDownLatch(1);
-      CountDownLatch releaseEndOfPush = new CountDownLatch(1);
-      doAnswer(invocation -> {
-        endOfPushStarted.countDown();
-        assertTrue(releaseEndOfPush.await(stepTimeoutMs, TimeUnit.MILLISECONDS), "Timed out waiting to finalize EOP");
-        return null;
-      }).when(mockAbstractStorageEngine).endBatchWrite(any(StoragePartitionConfig.class));
-      doAnswer(invocation -> {
-        Assert.assertSame(storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO), beforeReset);
-        assertTrue(beforeReset.isEndOfPushReceived(), "The old EOP must finish before the checkpoint is cleared");
-        return null;
-      }).when(mockStorageMetadataService).clearOffset(topic, PARTITION_FOO);
-      try {
-        localVeniceWriter.broadcastEndOfPush(new HashMap<>());
-        waitForNonDeterministicAssertion(
-            stepTimeoutMs,
-            TimeUnit.MILLISECONDS,
-            () -> assertEquals(endOfPushStarted.getCount(), 0L, "Old EOP did not reach storage"));
-        storeIngestionTaskUnderTest.resetPartitionConsumptionOffset(fooTopicPartition);
-        verify(mockLocalKafkaConsumer, timeout(stepTimeoutMs)).unSubscribe(fooTopicPartition);
-        Assert.assertSame(storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO), beforeReset);
-        verify(mockStorageMetadataService, never()).clearOffset(topic, PARTITION_FOO);
-      } finally {
-        releaseEndOfPush.countDown();
-      }
+      storeIngestionTaskUnderTest.resetPartitionConsumptionOffset(fooTopicPartition);
 
       waitForNonDeterministicAssertion(stepTimeoutMs, TimeUnit.MILLISECONDS, () -> {
         verify(mockStorageMetadataService, atLeast(1)).clearOffset(topic, PARTITION_FOO);
       });
+      // After reset the SIT must re-subscribe, poll, and process the record again.
       waitForNonDeterministicAssertion(stepTimeoutMs, TimeUnit.MILLISECONDS, () -> {
         verify(mockAbstractStorageEngine, atLeast(2)).put(PARTITION_FOO, putKeyFoo, expectedValue);
-        PartitionConsumptionState afterReset = storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO);
-        Assert.assertNotSame(afterReset, beforeReset);
-        assertTrue(afterReset.isEndOfPushReceived());
       });
-      InOrder resetOrder = inOrder(mockStorageMetadataService, mockLocalKafkaConsumer);
-      resetOrder.verify(mockLocalKafkaConsumer).unSubscribe(fooTopicPartition);
-      resetOrder.verify(mockStorageMetadataService).clearOffset(topic, PARTITION_FOO);
-      resetOrder.verify(mockLocalKafkaConsumer).subscribe(eq(fooTopicPartition), any(PubSubPosition.class));
-      clearInvocations(mockStorageMetadataService);
-      storeIngestionTaskUnderTest.updateOffsetMetadataAndSyncOffset(beforeReset);
-      verify(mockStorageMetadataService, never())
-          .put(eq(topic), eq(PARTITION_FOO), same(beforeReset.getOffsetRecord()));
     }, aaConfig);
   }
 
@@ -2041,6 +2018,9 @@ public abstract class StoreIngestionTaskTest {
     localVeniceWriter.broadcastStartOfPush(new HashMap<>());
     localVeniceWriter.put(putKeyFoo, putValue, SCHEMA_ID).get();
 
+    doThrow(new PubSubUnsubscribedTopicPartitionException(fooTopicPartition)).when(mockLocalKafkaConsumer)
+        .resetOffset(fooTopicPartition);
+
     runTest(Utils.setOf(PARTITION_FOO), () -> {
       verify(mockAbstractStorageEngine, timeout(TEST_TIMEOUT_MS))
           .put(PARTITION_FOO, putKeyFoo, ByteBuffer.wrap(ValueRecord.create(SCHEMA_ID, putValue).serialize()));
@@ -2048,8 +2028,9 @@ public abstract class StoreIngestionTaskTest {
       // Reset should be able to handle the scenario, when the topic partition has been unsubscribed.
       storeIngestionTaskUnderTest.resetPartitionConsumptionOffset(fooTopicPartition);
       verify(mockLocalKafkaConsumer, timeout(TEST_TIMEOUT_MS)).unSubscribe(fooTopicPartition);
+      // StoreIngestionTask won't invoke consumer.resetOffset() if it already unsubscribe from that topic/partition
+      verify(mockLocalKafkaConsumer, timeout(TEST_TIMEOUT_MS).times(0)).resetOffset(fooTopicPartition);
       verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS)).clearOffset(topic, PARTITION_FOO);
-      verify(mockLocalKafkaConsumer, times(1)).subscribe(eq(fooTopicPartition), any(PubSubPosition.class));
     }, aaConfig);
   }
 
@@ -2802,12 +2783,6 @@ public abstract class StoreIngestionTaskTest {
   @Test(dataProvider = "aaConfigProvider")
   public void testVeniceMessagesProcessingWithSortedInput(AAConfig aaConfig) throws Exception {
     setStoreVersionStateSupplier(true);
-    AtomicReference<Boolean> eopDuringBatchFinalization = new AtomicReference<>();
-    doAnswer(invocation -> {
-      eopDuringBatchFinalization
-          .set(storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO).isEndOfPushReceived());
-      return null;
-    }).when(mockAbstractStorageEngine).endBatchWrite(any(StoragePartitionConfig.class));
     localVeniceWriter.broadcastStartOfPush(true, new HashMap<>());
     PubSubProduceResult putMetadata =
         (PubSubProduceResult) localVeniceWriter.put(putKeyFoo, putValue, EXISTING_SCHEMA_ID).get();
@@ -2841,10 +2816,6 @@ public abstract class StoreIngestionTaskTest {
           .beginBatchWrite(eq(deferredWritePartitionConfig), any(), eq(Optional.empty()));
       StoragePartitionConfig transactionalPartitionConfig = new StoragePartitionConfig(topic, PARTITION_FOO);
       verify(mockAbstractStorageEngine, times(1)).endBatchWrite(transactionalPartitionConfig);
-      assertEquals(
-          eopDuringBatchFinalization.get(),
-          Boolean.FALSE,
-          "A concurrent metadata write must not see EOP before batch finalization");
       assertTrue(storeIngestionTaskUnderTest.hasAllPartitionReportedCompleted());
     }, aaConfig);
   }
@@ -3609,8 +3580,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-        .setAggKafkaConsumerService(aggKafkaConsumerService)
-        .build();
+            .setAggKafkaConsumerService(aggKafkaConsumerService)
+            .build();
 
     doReturn(true).when(mockTopicManager).containsTopicCached(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopicCached(any());
@@ -3851,8 +3822,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-        .setAggKafkaConsumerService(aggKafkaConsumerService)
-        .build();
+            .setAggKafkaConsumerService(aggKafkaConsumerService)
+            .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -4002,8 +3973,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-        .setAggKafkaConsumerService(aggKafkaConsumerService)
-        .build();
+            .setAggKafkaConsumerService(aggKafkaConsumerService)
+            .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -4216,8 +4187,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-        .setAggKafkaConsumerService(aggKafkaConsumerService)
-        .build();
+            .setAggKafkaConsumerService(aggKafkaConsumerService)
+            .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());
@@ -6533,8 +6504,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(isDaVinci)
-        .setAggKafkaConsumerService(aggKafkaConsumerService)
-        .build();
+            .setAggKafkaConsumerService(aggKafkaConsumerService)
+            .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());
@@ -8094,25 +8065,25 @@ public abstract class StoreIngestionTaskTest {
   }
 
   /**
-   * A queued VT DIV snapshot can outlive the PCS it captured; it must not update a replacement offset record.
+   * The waitable VT DIV sync node ({@code StoreBufferService.SyncVtDivNode}) routes through
+   * {@link StoreIngestionTask#updateAndSyncOffsetFromSnapshot}. The PCS can be removed between the node being enqueued
+   * and executed (e.g. during shutdown/unsubscribe). The null guard must skip cleanly rather than NPE so the drainer
+   * node completes normally and the graceful-shutdown await stays deterministic.
    */
   @Test
-  public void testUpdateAndSyncOffsetFromSnapshotSkipsStalePcs() {
+  public void testUpdateAndSyncOffsetFromSnapshotSkipsWhenPcsIsNull() {
     StoreIngestionTask storeIngestionTask = mock(StoreIngestionTask.class);
     PartitionTracker vtDivSnapshot = mock(PartitionTracker.class);
-    PartitionConsumptionState originatingPcs = mock(PartitionConsumptionState.class);
-    PartitionConsumptionState replacementPcs = mock(PartitionConsumptionState.class);
-    when(originatingPcs.getPartition()).thenReturn(PARTITION_FOO);
-    doCallRealMethod().when(storeIngestionTask).updateAndSyncOffsetFromSnapshot(vtDivSnapshot, originatingPcs);
+    int partition = 0;
+    PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(new PubSubTopicImpl("test_topic_v1"), partition);
 
-    when(storeIngestionTask.getPartitionConsumptionState(PARTITION_FOO)).thenReturn(null);
-    storeIngestionTask.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, originatingPcs);
-    when(storeIngestionTask.getPartitionConsumptionState(PARTITION_FOO)).thenReturn(replacementPcs);
-    storeIngestionTask.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, originatingPcs);
-    when(storeIngestionTask.getPartitionConsumptionState(PARTITION_FOO)).thenReturn(originatingPcs);
-    when(originatingPcs.isOffsetCheckpointInvalidated()).thenReturn(true);
-    storeIngestionTask.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, originatingPcs);
+    when(storeIngestionTask.getPartitionConsumptionState(partition)).thenReturn(null);
+    doCallRealMethod().when(storeIngestionTask).updateAndSyncOffsetFromSnapshot(vtDivSnapshot, topicPartition);
 
+    // Must not throw even though the PCS is gone.
+    storeIngestionTask.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, topicPartition);
+
+    // The early return skips the OffsetRecord write entirely; nothing is dereferenced off the null PCS.
     verify(vtDivSnapshot, never()).updateOffsetRecord(any(), any());
     verify(storeIngestionTask, never()).updateOffsetMetadataInOffsetRecord(any());
   }
@@ -8156,7 +8127,7 @@ public abstract class StoreIngestionTaskTest {
         null,
         null);
 
-    // Keep the originating PCS installed so this exercises the error gate rather than the stale-state gate.
+    // A PCS must be present so the method gets past its null-PCS guard and actually evaluates the error gate.
     PartitionConsumptionState erroredPcs = mock(PartitionConsumptionState.class);
     doReturn(PARTITION_FOO).when(erroredPcs).getPartition();
     storeIngestionTaskUnderTest.setPartitionConsumptionState(PARTITION_FOO, erroredPcs);
@@ -8165,7 +8136,7 @@ public abstract class StoreIngestionTaskTest {
 
     PartitionTracker vtDivSnapshot = mock(PartitionTracker.class);
 
-    storeIngestionTaskUnderTest.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, erroredPcs);
+    storeIngestionTaskUnderTest.updateAndSyncOffsetFromSnapshot(vtDivSnapshot, fooTopicPartition);
 
     // The gate returns before any checkpoint work, so the errored partition's OffsetRecord write and put() never run.
     verify(vtDivSnapshot, never()).updateOffsetRecord(any(), any());

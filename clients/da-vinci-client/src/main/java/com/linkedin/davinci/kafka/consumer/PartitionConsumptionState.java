@@ -79,7 +79,6 @@ public class PartitionConsumptionState {
   private final PubSubTopicPartition partitionReplica;
   private final boolean hybrid;
   private final OffsetRecord offsetRecord;
-  private boolean offsetCheckpointInvalidated;
   private final PubSubContext pubSubContext;
 
   private GUID leaderGUID;
@@ -719,14 +718,6 @@ public class PartitionConsumptionState {
 
   public OffsetRecord getOffsetRecord() {
     return this.offsetRecord;
-  }
-
-  synchronized void invalidateOffsetCheckpoint() {
-    offsetCheckpointInvalidated = true;
-  }
-
-  synchronized boolean isOffsetCheckpointInvalidated() {
-    return offsetCheckpointInvalidated;
   }
 
   public long getLatestMessageTimeInMs() {

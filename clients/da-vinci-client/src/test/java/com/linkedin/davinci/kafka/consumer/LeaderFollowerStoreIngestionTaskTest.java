@@ -324,7 +324,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     // execSyncOffsetFromSnapshotAsync now returns the waitable node's future; default it to a completed future so the
     // produce-completion callback's .whenComplete(...) has a non-null future to chain (tests may override).
     doReturn(CompletableFuture.completedFuture(null)).when(mockStoreBufferService)
-        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), any(), any());
+        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), any());
     Version version = mockStore.getVersion(versionNumber);
     assert version != null; // helps the IDE understand that version is not null, so it won't complain
     version.setCompressionStrategy(CompressionStrategy.GZIP);
@@ -1416,12 +1416,8 @@ public class LeaderFollowerStoreIngestionTaskTest {
     fireProduceCallbackAndAssertLcvpSynced(callback, InMemoryPubSubPosition.of(42L));
     // Confirm the sync was routed to the leader's replica topic-partition with the correct
     // persisted-to-DB future from the leaderProducedRecordContext.
-    verify(mockStoreBufferService, times(1)).execSyncOffsetFromSnapshotAsync(
-        eq(mockTp),
-        any(),
-        eq(persistedFuture),
-        eq(mockPartitionConsumptionState),
-        any());
+    verify(mockStoreBufferService, times(1))
+        .execSyncOffsetFromSnapshotAsync(eq(mockTp), any(), eq(persistedFuture), any());
   }
 
   /**
@@ -1457,7 +1453,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     setUp();
     // Simulate drainer rejecting the snapshot with InterruptedException (e.g., shutdown).
     doThrow(new InterruptedException("simulated shutdown")).when(mockStoreBufferService)
-        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), any(), any());
+        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), any());
 
     LeaderProducerCallback callback = addVtDivToProducerCallbackIfNeededWithMocks(
         mock(PubSubTopicPartition.class),
@@ -1488,13 +1484,13 @@ public class LeaderFollowerStoreIngestionTaskTest {
   private PartitionTracker fireProduceCallbackAndAssertLcvpSynced(
       LeaderProducerCallback callback,
       PubSubPosition producedPosition) throws InterruptedException {
-    verify(mockStoreBufferService, never()).execSyncOffsetFromSnapshotAsync(any(), any(), any(), any(), any());
+    verify(mockStoreBufferService, never()).execSyncOffsetFromSnapshotAsync(any(), any(), any(), any());
     PubSubProduceResult produceResult = mock(PubSubProduceResult.class);
     doReturn(producedPosition).when(produceResult).getPubSubPosition();
     callback.onCompletion(produceResult, null);
     ArgumentCaptor<PartitionTracker> vtDivCaptor = ArgumentCaptor.forClass(PartitionTracker.class);
     verify(mockStoreBufferService, times(1))
-        .execSyncOffsetFromSnapshotAsync(any(), vtDivCaptor.capture(), any(), eq(mockPartitionConsumptionState), any());
+        .execSyncOffsetFromSnapshotAsync(any(), vtDivCaptor.capture(), any(), any());
     PartitionTracker captured = vtDivCaptor.getValue();
     assertEquals(captured.getLatestConsumedVtPosition(), producedPosition);
     return captured;
@@ -1727,11 +1723,10 @@ public class LeaderFollowerStoreIngestionTaskTest {
   public void testSendVtDivSnapshotIfNeededSkipsWhenLcvpIsEarliest() throws InterruptedException {
     setUp();
     invokeSendVtDivSnapshotIfNeeded(mockVtSnapshot(PubSubSymbolicPosition.EARLIEST));
-    verify(mockStoreBufferService, never()).execSyncOffsetFromSnapshotAsync(any(), any(), any(), any(), any());
+    verify(mockStoreBufferService, never()).execSyncOffsetFromSnapshotAsync(any(), any(), any(), any());
 
     invokeSendVtDivSnapshotIfNeeded(mockVtSnapshot(ApacheKafkaOffsetPosition.of(10L)));
-    verify(mockStoreBufferService, times(1))
-        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), eq(mockPartitionConsumptionState), any());
+    verify(mockStoreBufferService, times(1)).execSyncOffsetFromSnapshotAsync(any(), any(), any(), any());
   }
 
   /**
@@ -1742,7 +1737,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
   public void testSendVtDivSnapshotIfNeededRestoresInterruptOnInterruptedException() throws InterruptedException {
     setUp();
     doThrow(new InterruptedException()).when(mockStoreBufferService)
-        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), any(), any());
+        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), any());
 
     Thread.interrupted(); // clear any pre-existing flag
     invokeSendVtDivSnapshotIfNeeded(mockVtSnapshot(ApacheKafkaOffsetPosition.of(10L)));
@@ -1779,8 +1774,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     doReturn(mockVtSnapshot(ApacheKafkaOffsetPosition.of(10L))).when(mockConsumerDiv)
         .cloneVtProducerStates(anyInt(), anyBoolean(), anyLong());
     leaderFollowerStoreIngestionTask.syncGlobalRtDivFromSnapshot(tp);
-    verify(leaderFollowerStoreIngestionTask, times(1))
-        .updateAndSyncOffsetFromSnapshot(any(), eq(mockPartitionConsumptionState));
+    verify(leaderFollowerStoreIngestionTask, times(1)).updateAndSyncOffsetFromSnapshot(any(), eq(tp));
 
     // Null PCS: must skip entirely (no clone, no sync) and still return normally so shutdown does not hang.
     clearInvocations(leaderFollowerStoreIngestionTask, mockConsumerDiv);
@@ -1799,8 +1793,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     doReturn(mockConsumerDiv).when(leaderFollowerStoreIngestionTask).getConsumerDiv();
     doReturn(snapshot).when(mockConsumerDiv).cloneVtProducerStates(anyInt(), anyBoolean(), anyLong());
     PubSubTopicPartition tp = new PubSubTopicPartitionImpl(TOPIC_REPOSITORY.getTopic("test-topic_v1"), 0);
-    leaderFollowerStoreIngestionTask
-        .sendVtDivSnapshotIfNeeded(getMockMessage(1).getMessage(), tp, mockPartitionConsumptionState);
+    leaderFollowerStoreIngestionTask.sendVtDivSnapshotIfNeeded(getMockMessage(1).getMessage(), tp);
   }
 
   private static PartitionTracker mockVtSnapshot(PubSubPosition lcvp) {
@@ -3905,7 +3898,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     // execSyncOffsetFromSnapshotAsync now returns the waitable node's future; default it to a completed future so the
     // produce-completion callback's .whenComplete(...) has a non-null future to chain (tests may override).
     doReturn(CompletableFuture.completedFuture(null)).when(mockStoreBufferService)
-        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), any(), any());
+        .execSyncOffsetFromSnapshotAsync(any(), any(), any(), any());
     Version version = mockStore.getVersion(versionNumber);
     assert version != null;
     version.setCompressionStrategy(CompressionStrategy.GZIP);

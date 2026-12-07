@@ -6,7 +6,6 @@ import com.linkedin.venice.pubsub.api.PubSubPosition;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.PubSubTopicPartition;
 import io.tehuti.utils.Utils;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 
@@ -21,7 +20,6 @@ public class ConsumerAction implements Comparable<ConsumerAction> {
   private final PubSubTopicPartition topicPartition;
   private final int sequenceNumber;
   private PubSubPosition pubSubPosition;
-  private Set<String> resetKafkaUrls;
   private final LeaderFollowerPartitionStateModel.LeaderSessionIdChecker checker;
 
   private int attempts = 0;
@@ -58,14 +56,6 @@ public class ConsumerAction implements Comparable<ConsumerAction> {
 
   public PubSubPosition getPubSubPosition() {
     return this.pubSubPosition;
-  }
-
-  Set<String> getResetKafkaUrls() {
-    return resetKafkaUrls;
-  }
-
-  void setResetKafkaUrls(Set<String> resetKafkaUrls) {
-    this.resetKafkaUrls = resetKafkaUrls;
   }
 
   public ConsumerActionType getType() {

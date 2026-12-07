@@ -448,11 +448,9 @@ public class StoreBufferService extends AbstractStoreBufferService {
       PubSubTopicPartition topicPartition,
       PartitionTracker vtDivSnapshot,
       CompletableFuture<Void> lastRecordPersistedFuture,
-      PartitionConsumptionState pcs,
       StoreIngestionTask ingestionTask) throws InterruptedException {
     DefaultPubSubMessage fakeRecord = new FakePubSubMessage(topicPartition);
-    SyncVtDivNode syncDivNode =
-        new SyncVtDivNode(fakeRecord, vtDivSnapshot, lastRecordPersistedFuture, pcs, ingestionTask);
+    SyncVtDivNode syncDivNode = new SyncVtDivNode(fakeRecord, vtDivSnapshot, lastRecordPersistedFuture, ingestionTask);
     getDrainerForConsumerRecord(fakeRecord, topicPartition.getPartitionNumber()).put(syncDivNode);
     return syncDivNode.getExecutedFuture();
   }
@@ -938,18 +936,15 @@ public class StoreBufferService extends AbstractStoreBufferService {
 
     private final PartitionTracker vtDivSnapshot;
     private final CompletableFuture<Void> lastRecordPersistedFuture;
-    private final PartitionConsumptionState pcs;
 
     public SyncVtDivNode(
         DefaultPubSubMessage consumerRecord,
         PartitionTracker vtDivSnapshot,
         CompletableFuture<Void> lastRecordPersistedFuture,
-        PartitionConsumptionState pcs,
         StoreIngestionTask ingestionTask) {
       super(consumerRecord, ingestionTask);
       this.vtDivSnapshot = vtDivSnapshot;
       this.lastRecordPersistedFuture = lastRecordPersistedFuture;
-      this.pcs = pcs;
     }
 
     public void execute() {
@@ -962,7 +957,7 @@ public class StoreBufferService extends AbstractStoreBufferService {
               lastRecordPersistedFuture.isCompletedExceptionally());
           return;
         }
-        getIngestionTask().updateAndSyncOffsetFromSnapshot(vtDivSnapshot, pcs);
+        getIngestionTask().updateAndSyncOffsetFromSnapshot(vtDivSnapshot, getConsumerRecord().getTopicPartition());
       });
     }
 

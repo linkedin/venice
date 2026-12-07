@@ -118,10 +118,9 @@ public class SeparatedStoreBufferService extends AbstractStoreBufferService {
       PubSubTopicPartition topicPartition,
       PartitionTracker vtDivSnapshot,
       CompletableFuture<Void> lastRecordPersistedFuture,
-      PartitionConsumptionState pcs,
       StoreIngestionTask ingestionTask) throws InterruptedException {
     return getDelegate(ingestionTask)
-        .execSyncOffsetFromSnapshotAsync(topicPartition, vtDivSnapshot, lastRecordPersistedFuture, pcs, ingestionTask);
+        .execSyncOffsetFromSnapshotAsync(topicPartition, vtDivSnapshot, lastRecordPersistedFuture, ingestionTask);
   }
 
   @Override
