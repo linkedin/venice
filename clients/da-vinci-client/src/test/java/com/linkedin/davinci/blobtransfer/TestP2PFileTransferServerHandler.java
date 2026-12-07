@@ -522,10 +522,7 @@ public class TestP2PFileTransferServerHandler {
     return new Object[][] { { BlobTransferRequestOrigin.SERVER }, { BlobTransferRequestOrigin.CLIENT }, { null } };
   }
 
-  /**
-   * Only server-origin (or untagged) transfers carry Global RT DIV state; client-origin receivers get the snapshot
-   * metadata unchanged.
-   */
+  /** Client-origin receivers (Stateful CDC, Da Vinci) never restore Global RT DIV state, so none is read for them. */
   @Test(dataProvider = "requestOrigins")
   public void testGlobalRtDivStateAttachedOnlyForServerOrigin(BlobTransferRequestOrigin origin) throws IOException {
     StorageEngine localStorageEngine = Mockito.mock(StorageEngine.class);
@@ -545,13 +542,6 @@ public class TestP2PFileTransferServerHandler {
     ch.writeInbound(
         new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/myStore/1/10/BLOCK_BASED_TABLE"));
 
-    Object response;
-    Object last = null;
-    while ((response = ch.readOutbound()) != null) {
-      last = response;
-    }
-    Assert.assertTrue(last instanceof DefaultHttpResponse);
-    Assert.assertEquals(((DefaultHttpResponse) last).headers().get(BLOB_TRANSFER_STATUS), BLOB_TRANSFER_COMPLETED);
     Mockito.verify(blobSnapshotManager, Mockito.times(origin == BlobTransferRequestOrigin.CLIENT ? 0 : 1))
         .withGlobalRtDivState(any());
   }

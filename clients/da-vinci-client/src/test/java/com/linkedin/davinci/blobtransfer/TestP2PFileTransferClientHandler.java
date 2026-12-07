@@ -396,21 +396,7 @@ public class TestP2PFileTransferClientHandler {
         .when(clientMetadataHandler)
         .updateStorePartitionMetadata(Mockito.any(), Mockito.any());
 
-    BlobTransferPartitionMetadata metadata = new BlobTransferPartitionMetadata();
-    metadata.setTopicName(TEST_STORE + "_v" + TEST_VERSION);
-    metadata.setPartitionId(TEST_PARTITION);
-    metadata.setOffsetRecord(
-        ByteBuffer.wrap(
-            new OffsetRecord(
-                AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
-                DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).toBytes()));
-    byte[] metadataBytes = new ObjectMapper().writeValueAsBytes(metadata);
-    FullHttpResponse metadataResponse =
-        new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(metadataBytes));
-    metadataResponse.headers().set(HttpHeaderNames.CONTENT_LENGTH, metadataBytes.length);
-    metadataResponse.headers().set(BLOB_TRANSFER_TYPE, BlobTransferType.METADATA);
-
-    ch.writeInbound(metadataResponse);
+    ch.writeInbound(metadataResponse(TEST_PARTITION));
 
     CompletableFuture<InputStream> future = inputStreamFuture.toCompletableFuture();
     Assert.assertTrue(future.isCompletedExceptionally(), "a metadata failure must fail the transfer");
@@ -421,24 +407,27 @@ public class TestP2PFileTransferClientHandler {
 
   @Test
   public void testMetadataForAnotherReplicaIsRejectedBeforeAnyUpdate() throws JsonProcessingException {
+    ch.writeInbound(metadataResponse(TEST_PARTITION + 1));
+
+    Assert.assertTrue(inputStreamFuture.toCompletableFuture().isCompletedExceptionally());
+    Mockito.verify(clientMetadataHandler, Mockito.never()).updateStorePartitionMetadata(Mockito.any(), Mockito.any());
+  }
+
+  private FullHttpResponse metadataResponse(int partitionId) throws JsonProcessingException {
     BlobTransferPartitionMetadata metadata = new BlobTransferPartitionMetadata();
     metadata.setTopicName(TEST_STORE + "_v" + TEST_VERSION);
-    metadata.setPartitionId(TEST_PARTITION + 1);
+    metadata.setPartitionId(partitionId);
     metadata.setOffsetRecord(
         ByteBuffer.wrap(
             new OffsetRecord(
                 AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
                 DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).toBytes()));
     byte[] metadataBytes = new ObjectMapper().writeValueAsBytes(metadata);
-    FullHttpResponse metadataResponse =
+    FullHttpResponse response =
         new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(metadataBytes));
-    metadataResponse.headers().set(HttpHeaderNames.CONTENT_LENGTH, metadataBytes.length);
-    metadataResponse.headers().set(BLOB_TRANSFER_TYPE, BlobTransferType.METADATA);
-
-    ch.writeInbound(metadataResponse);
-
-    Assert.assertTrue(inputStreamFuture.toCompletableFuture().isCompletedExceptionally());
-    Mockito.verify(clientMetadataHandler, Mockito.never()).updateStorePartitionMetadata(Mockito.any(), Mockito.any());
+    response.headers().set(HttpHeaderNames.CONTENT_LENGTH, metadataBytes.length);
+    response.headers().set(BLOB_TRANSFER_TYPE, BlobTransferType.METADATA);
+    return response;
   }
 
   @Test
