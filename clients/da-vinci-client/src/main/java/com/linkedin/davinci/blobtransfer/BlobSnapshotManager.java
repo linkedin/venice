@@ -1,5 +1,7 @@
 package com.linkedin.davinci.blobtransfer;
 
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.google.common.annotations.VisibleForTesting;
 import com.linkedin.alpini.base.concurrency.Executors;
 import com.linkedin.davinci.config.VeniceServerConfig;
@@ -16,7 +18,6 @@ import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
 import com.linkedin.venice.utils.DaemonThreadFactory;
 import com.linkedin.venice.utils.LogContext;
-import com.linkedin.venice.utils.SparseConcurrentList;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import com.linkedin.venice.utils.locks.AutoCloseableLock;
@@ -57,9 +58,9 @@ public class BlobSnapshotManager {
   // Bind cached metadata to the partition instance that created the snapshot.
   private VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, Snapshot>> snapshotMetadataRecords;
 
-  // Locks for coordinating access to each snapshot
-  // Example: <topicName, <partitionId, lock>>
-  private VeniceConcurrentHashMap<String, SparseConcurrentList<ReentrantLock>> snapshotAccessLocks;
+  // Keep the same lock while any thread holds or waits on it, without retaining inactive replica locks.
+  private final LoadingCache<String, ReentrantLock> snapshotAccessLocks =
+      Caffeine.newBuilder().weakValues().build(replicaId -> new ReentrantLock());
 
   private final StorageEngineRepository storageEngineRepository;
   private final StorageMetadataService storageMetadataService;
@@ -105,8 +106,6 @@ public class BlobSnapshotManager {
     this.concurrentSnapshotUsers = new VeniceConcurrentHashMap<>();
     this.snapshotTimestamps = new VeniceConcurrentHashMap<>();
     this.snapshotMetadataRecords = new VeniceConcurrentHashMap<>();
-
-    this.snapshotAccessLocks = new VeniceConcurrentHashMap<>();
 
     this.snapshotCleanupScheduler = Executors.newSingleThreadScheduledExecutor(
         new DaemonThreadFactory("Venice-BlobTransfer-Snapshot-Cleanup-Scheduler", writePathThreadPriority, logContext));
@@ -393,8 +392,7 @@ public class BlobSnapshotManager {
    * Get the lock for a particular topic and partition
    */
   private ReentrantLock getSnapshotLock(String topicName, int partitionId) {
-    return snapshotAccessLocks.computeIfAbsent(topicName, k -> new SparseConcurrentList<>())
-        .computeIfAbsent(partitionId, p -> new ReentrantLock());
+    return snapshotAccessLocks.get(Utils.getReplicaId(topicName, partitionId));
   }
 
   /**
@@ -414,10 +412,6 @@ public class BlobSnapshotManager {
     removePartitionEntry(snapshotTimestamps, topicName, partitionId);
     removePartitionEntry(snapshotMetadataRecords, topicName, partitionId);
     removePartitionEntry(concurrentSnapshotUsers, topicName, partitionId);
-    snapshotAccessLocks.computeIfPresent(topicName, (key, lockList) -> {
-      lockList.remove(partitionId);
-      return lockList.isEmpty() ? null : lockList;
-    });
   }
 
   /**
@@ -512,7 +506,7 @@ public class BlobSnapshotManager {
     concurrentSnapshotUsers.clear();
     snapshotTimestamps.clear();
     snapshotMetadataRecords.clear();
-    snapshotAccessLocks.clear();
+    snapshotAccessLocks.invalidateAll();
 
     if (snapshotCleanupScheduler != null) {
       snapshotCleanupScheduler.shutdown();

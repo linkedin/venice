@@ -2,6 +2,7 @@ package com.linkedin.davinci.blobtransfer;
 
 import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTableFormat;
 import static com.linkedin.venice.utils.TestUtils.DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING;
+import static com.linkedin.venice.utils.TestUtils.waitForNonDeterministicAssertion;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -44,6 +45,8 @@ import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.mockito.Mockito;
@@ -457,16 +460,8 @@ public class BlobSnapshotManagerTest {
   /**
    * test while deleting snapshot, a new request arrived, it should recreate the snapshot after the cleanup.
    */
-  @Test
-  public void testServeBlobTransferRequestWhileDeletingSnapshot() {
-    // Prepare
-    Store mockStore = mock(Store.class);
-    Version mockVersion = mock(Version.class);
-    HybridStoreConfig hybridStoreConfig = mock(HybridStoreConfig.class);
-    when(mockStore.getVersion(VERSION_ID)).thenReturn(mockVersion);
-    when(readOnlyStoreRepository.getStore(STORE_NAME)).thenReturn(mockStore);
-    when(mockStore.getHybridStoreConfig()).thenReturn(hybridStoreConfig);
-
+  @Test(timeOut = TIMEOUT)
+  public void testServeBlobTransferRequestWhileDeletingSnapshot() throws Exception {
     BlobSnapshotManager blobSnapshotManager =
         spy(new BlobSnapshotManager(storageEngineRepository, storageMetadataService));
     doReturn(blobTransferPartitionMetadata).when(blobSnapshotManager).prepareMetadata(blobTransferPayload);
@@ -479,38 +474,41 @@ public class BlobSnapshotManagerTest {
     Mockito.doReturn(storagePartition).when(storageEngine).getPartitionOrThrow(PARTITION_ID);
     Mockito.doNothing().when(storagePartition).createSnapshot();
 
-    // Thread 1: cleanup snapshot
-    Thread cleanupThread = new Thread(() -> {
-      try {
-        blobSnapshotManager.cleanupOutOfRetentionSnapshot(TOPIC_NAME, PARTITION_ID);
-      } catch (Exception e) {
-        Assert.fail("Exception in cleanup thread: " + e.getMessage());
-      }
-    });
+    CountDownLatch trackingRemoved = new CountDownLatch(1);
+    CountDownLatch finishCleanup = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      invocation.callRealMethod();
+      trackingRemoved.countDown();
+      assertTrue(finishCleanup.await(10, TimeUnit.SECONDS), "Cleanup was not released");
+      return null;
+    }).when(blobSnapshotManager).removeTrackingValues(TOPIC_NAME, PARTITION_ID);
 
-    // Thread 2: Get transfer metadata and try to generate snapshot.
-    Thread transferThread = new Thread(() -> {
-      try {
-        Thread.sleep(100); // Small delay to ensure cleanup thread has started first
-        blobSnapshotManager.getTransferMetadata(blobTransferPayload, new AtomicBoolean(false));
-      } catch (Exception e) {
-        Assert.fail("Exception in transfer thread: " + e.getMessage());
-      }
-    });
-
-    // Start
-    cleanupThread.start();
-    transferThread.start();
-
+    ExecutorService cleanupExecutor = Executors.newSingleThreadExecutor();
+    FutureTask<BlobTransferPartitionMetadata> transfer =
+        new FutureTask<>(() -> blobSnapshotManager.getTransferMetadata(blobTransferPayload, new AtomicBoolean()));
+    Thread transferThread = new Thread(transfer);
     try {
-      cleanupThread.join(3000);
-      transferThread.join(3000);
-    } catch (InterruptedException e) {
-      Assert.fail("Test testServeBlobTransferRequestWhileDeletingSnapshot interrupted");
-    }
+      Future<?> cleanup =
+          cleanupExecutor.submit(() -> blobSnapshotManager.cleanupOutOfRetentionSnapshot(TOPIC_NAME, PARTITION_ID));
+      assertTrue(trackingRemoved.await(5, TimeUnit.SECONDS), "Cleanup did not remove snapshot tracking");
+      transferThread.start();
+      waitForNonDeterministicAssertion(5, TimeUnit.SECONDS, () -> {
+        Assert.assertFalse(transfer.isDone(), "Transfer bypassed the cleanup lock");
+        Assert.assertEquals(transferThread.getState(), Thread.State.WAITING);
+      });
+      verify(storagePartition, never()).createSnapshot();
 
-    // Verify cleanup was executed and snapshot was created
-    verify(blobSnapshotManager, times(1)).cleanupSnapshot(TOPIC_NAME, PARTITION_ID);
-    verify(storagePartition, times(1)).createSnapshot();
+      finishCleanup.countDown();
+      cleanup.get(5, TimeUnit.SECONDS);
+      Assert.assertSame(transfer.get(5, TimeUnit.SECONDS), blobTransferPartitionMetadata);
+      verify(blobSnapshotManager).cleanupSnapshot(TOPIC_NAME, PARTITION_ID);
+      verify(storagePartition).createSnapshot();
+      blobSnapshotManager.decreaseConcurrentUserCount(blobTransferPayload);
+    } finally {
+      finishCleanup.countDown();
+      cleanupExecutor.shutdownNow();
+      transferThread.join(5000);
+      blobSnapshotManager.shutdown();
+    }
   }
 }
