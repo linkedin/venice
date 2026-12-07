@@ -134,7 +134,8 @@ public class HeartbeatVersionedStatsTest {
         reporterSupplier,
         leaderMonitors,
         followerMonitors,
-        CLUSTER_NAME);
+        CLUSTER_NAME,
+        false);
   }
 
   @AfterMethod

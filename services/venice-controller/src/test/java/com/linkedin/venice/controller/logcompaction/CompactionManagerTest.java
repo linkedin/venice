@@ -37,6 +37,7 @@ import org.testng.annotations.Test;
 
 public class CompactionManagerTest {
   private static final long COMPACTION_THRESHOLD = 24; // 24 hours ago
+  private static final long BATCH_COMPACTION_THRESHOLD_DAYS = 30;
   private static final String TEST_STORE_NAME_PREFIX = "test-store";
   private static final String TEST_CLUSTER_NAME_1 = "test-cluster-1";
   private static final String TEST_CLUSTER_NAME_2 = "test-cluster-2";
@@ -57,14 +58,18 @@ public class CompactionManagerTest {
     VeniceControllerClusterConfig cluster1Config = mock(VeniceControllerClusterConfig.class);
     when(cluster1Config.isLogCompactionEnabled()).thenReturn(true);
     when(cluster1Config.getLogCompactionVersionStalenessThresholdMS()).thenReturn(TimeUnit.HOURS.toMillis(24));
+    when(cluster1Config.getLogCompactionBatchVersionStalenessThresholdMS()).thenReturn(-1L);
 
     VeniceControllerClusterConfig cluster2Config = mock(VeniceControllerClusterConfig.class);
     when(cluster2Config.isLogCompactionEnabled()).thenReturn(true);
     when(cluster2Config.getLogCompactionVersionStalenessThresholdMS()).thenReturn(TimeUnit.HOURS.toMillis(48));
+    when(cluster2Config.getLogCompactionBatchVersionStalenessThresholdMS())
+        .thenReturn(TimeUnit.DAYS.toMillis(BATCH_COMPACTION_THRESHOLD_DAYS));
 
     VeniceControllerClusterConfig cluster3Config = mock(VeniceControllerClusterConfig.class);
     when(cluster3Config.isLogCompactionEnabled()).thenReturn(false);
     when(cluster3Config.getLogCompactionVersionStalenessThresholdMS()).thenReturn(TimeUnit.HOURS.toMillis(48));
+    when(cluster3Config.getLogCompactionBatchVersionStalenessThresholdMS()).thenReturn(-1L);
 
     VeniceControllerMultiClusterConfig multiClusterConfig = mock(VeniceControllerMultiClusterConfig.class);
     when(multiClusterConfig.getClusters())
@@ -394,6 +399,49 @@ public class CompactionManagerTest {
     assertFalse(storeInfoListContains(storeInfo2.getName(), cluster2StoresForCompaction));
     assertTrue(storeInfoListContains(storeInfo3.getName(), cluster2StoresForCompaction));
     assertTrue(storeInfoListContains(storeInfo4.getName(), cluster2StoresForCompaction));
+  }
+
+  @Test
+  public void testBatchStoreCompactionEligibility() {
+    // Batch-only store, no active-active, last pushed 31 days ago
+    StoreInfo staleBatchStore = createStoreInfo("batch_stale", false, false, TimeUnit.DAYS.toMillis(31), -1);
+    assertFalse(testCompactionManager.filterStore(staleBatchStore, TEST_CLUSTER_NAME_1)); // batch threshold -1: off
+    assertTrue(testCompactionManager.filterStore(staleBatchStore, TEST_CLUSTER_NAME_2)); // > 30 days
+    assertFalse(testCompactionManager.filterStore(staleBatchStore, TEST_CLUSTER_NAME_3)); // cluster compaction off
+
+    // Batch threshold (30 days) applies to batch stores, not the hybrid threshold (48 hours)
+    StoreInfo recentBatchStore = createStoreInfo("batch_recent", false, false, TimeUnit.DAYS.toMillis(29), -1);
+    assertFalse(testCompactionManager.filterStore(recentBatchStore, TEST_CLUSTER_NAME_2));
+    StoreInfo hybridStore = createStoreInfo("hybrid", true, true, TimeUnit.DAYS.toMillis(3), -1);
+    assertTrue(testCompactionManager.filterStore(hybridStore, TEST_CLUSTER_NAME_2));
+
+    // Store-level threshold overrides the batch cluster threshold, but cannot enable batch when it is off
+    StoreInfo batchStoreWithOverride =
+        createStoreInfo("batch_override", false, false, TimeUnit.DAYS.toMillis(2), TimeUnit.DAYS.toMillis(1));
+    assertTrue(testCompactionManager.filterStore(batchStoreWithOverride, TEST_CLUSTER_NAME_2));
+    assertFalse(testCompactionManager.filterStore(batchStoreWithOverride, TEST_CLUSTER_NAME_1));
+  }
+
+  private StoreInfo createStoreInfo(
+      String storeName,
+      boolean hybrid,
+      boolean activeActive,
+      long versionAgeMs,
+      long storeCompactionThresholdMs) {
+    Version version = mock(Version.class);
+    when(version.getNumber()).thenReturn(1);
+    when(version.getCreatedTime()).thenReturn(System.currentTimeMillis() - versionAgeMs);
+    StoreInfo storeInfo = new StoreInfo();
+    storeInfo.setName(storeName);
+    storeInfo.setVersions(Collections.singletonList(version));
+    if (hybrid) {
+      storeInfo.setHybridStoreConfig(mock(HybridStoreConfig.class));
+    }
+    storeInfo.setActiveActiveReplicationEnabled(activeActive);
+    storeInfo.setCompactionEnabled(true);
+    storeInfo.setCompactionThreshold(storeCompactionThresholdMs);
+    storeInfo.setEnableStoreWrites(true);
+    return storeInfo;
   }
 
   private StoreInfo createMockStoreInfo(String storeName, Version version) {

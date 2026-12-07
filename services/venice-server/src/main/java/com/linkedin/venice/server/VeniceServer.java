@@ -328,12 +328,16 @@ public class VeniceServer {
         metricsRepository,
         metadataRepo,
         serverConfig.isUnregisterMetricForDeletedStoreEnabled(),
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled(),
         serverConfig.getVersionSwapDiskSizeDropAlertThreshold(),
         clusterConfig.getClusterName());
 
     // OTel per-store version gauge
-    storeVersionOtelStats =
-        StoreVersionOtelStats.create(metricsRepository, clusterConfig.getClusterName(), metadataRepo);
+    storeVersionOtelStats = StoreVersionOtelStats.create(
+        metricsRepository,
+        clusterConfig.getClusterName(),
+        metadataRepo,
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled());
 
     boolean plainTableEnabled =
         veniceConfigLoader.getVeniceServerConfig().getRocksDBServerConfig().isRocksDBPlainTableFormatEnabled();

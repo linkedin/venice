@@ -120,7 +120,8 @@ public class HeartbeatMonitoringService extends AbstractVeniceService {
             regionNames),
         leaderHeartbeatTimeStamps,
         followerHeartbeatTimeStamps,
-        serverConfig.getClusterName());
+        serverConfig.getClusterName(),
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled());
     this.heartbeatMonitoringServiceStats =
         Objects.requireNonNull(heartbeatMonitoringServiceStats, "heartbeatMonitoringServiceStats cannot be null");
     this.customizedViewRepositoryFuture = customizedViewRepositoryFuture;

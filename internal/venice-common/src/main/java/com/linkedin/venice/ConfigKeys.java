@@ -522,6 +522,13 @@ public class ConfigKeys {
       "log.compaction.version.staleness.threshold.ms";
 
   /**
+   * Version staleness threshold to decide when a batch-only (non-hybrid) store should be nominated for compaction.
+   * A negative value (default {@code -1}) disables log compaction for batch-only stores.
+   */
+  public static final String LOG_COMPACTION_BATCH_VERSION_STALENESS_THRESHOLD_MS =
+      "log.compaction.batch.version.staleness.threshold.ms";
+
+  /**
    * Duplicate key threshold to decide when a store should be nominated for compaction
    */
   public static final String LOG_COMPACTION_DUPLICATE_KEY_THRESHOLD = "log.compaction.duplicate.key.threshold";
@@ -2838,6 +2845,15 @@ public class ConfigKeys {
    */
   public static final String UNREGISTER_METRIC_FOR_DELETED_STORE_ENABLED =
       "unregister.metric.for.deleted.store.enabled";
+
+  /**
+   * Whether the server unregisters a store's {@code <store>_future} Tehuti metrics while the store has no future
+   * version, and registers them again when it gets one. The OTel {@code store.version} gauge also skips its future
+   * role while there is no future version. When false, both keep reporting placeholder values between pushes.
+   * Default is false.
+   */
+  public static final String SERVER_UNREGISTER_METRIC_FOR_ABSENT_FUTURE_VERSION_ENABLED =
+      "server.unregister.metric.for.absent.future.version.enabled";
 
   /**
    * Config to enable single leader replica disabling.
