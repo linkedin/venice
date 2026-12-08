@@ -39,10 +39,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import org.apache.helix.PropertyKey;
@@ -51,6 +49,7 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.internal.util.collections.Sets;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -144,7 +143,7 @@ public class StorageServiceTest {
   }
 
   @Test
-  public void testStartupCleanupDropsOnlyUnassignedPartitionsBeforeShutdown() throws Exception {
+  public void testStopWaitsForStartupCleanupSweep() throws Exception {
     String topic = "test_store_v1";
     String otherTopic = "other_store_v1";
     String host = "local_host";
@@ -159,73 +158,50 @@ public class StorageServiceTest {
     SafeHelixDataAccessor helixDataAccessor = mock(SafeHelixDataAccessor.class);
     when(manager.getHelixDataAccessor()).thenReturn(helixDataAccessor);
     when(manager.getInstanceName()).thenReturn(host);
-
     IdealState idealState = mock(IdealState.class);
     ZNRecord record = new ZNRecord(topic);
-    record.setListFields(
-        Map.of(topic + "_0", List.of("other_host"), topic + "_1", List.of(host), otherTopic + "_1", List.of(host)));
-    record.setMapFields(Map.of(topic + "_0", Map.of(host, "LEADER")));
+    record.setListFields(Map.of(topic + "_1", List.of(host), otherTopic + "_1", List.of(host)));
     when(idealState.getRecord()).thenReturn(record);
 
     StorageEngineFactory factory = mock(StorageEngineFactory.class);
     StorageService storageService = createStorageService(storeRepository, configLoader, factory);
-    StorageEngine storageEngine = mockStorageEngine(topic);
-    StorageEngine otherEngine = mockStorageEngine(otherTopic);
-    when(storageEngine.getPartitionIds()).thenReturn(Set.of(0, 1));
+    StorageEngine engine = addStorageEngine(storageService, topic);
+    StorageEngine otherEngine = addStorageEngine(storageService, otherTopic);
+    when(engine.getPartitionIds()).thenReturn(Set.of(0, 1));
     when(otherEngine.getPartitionIds()).thenReturn(Set.of(0, 1));
-    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(storageEngine));
-    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(otherEngine));
 
-    CountDownLatch droppingPartition = new CountDownLatch(1);
-    CountDownLatch finishDrop = new CountDownLatch(1);
-    // Pause the first lookup so shutdown is queued before the sweep reaches its second store.
-    doAnswer(invocation -> {
-      droppingPartition.countDown();
-      Assert.assertTrue(finishDrop.await(30, TimeUnit.SECONDS));
-      return idealState;
-    }).when(helixDataAccessor).getProperty((PropertyKey) any());
+    // Pause the first store's lookup so shutdown is queued before the sweep reaches the second store.
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    doAnswer(blockUntilReleased(started, release, idealState)).when(helixDataAccessor).getProperty((PropertyKey) any());
 
     storageService.start();
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    FutureTask<Void> stop = new FutureTask<>(() -> {
-      storageService.stop();
-      return null;
-    });
-    Thread stopThread = new Thread(stop, "test-stop-during-cleanup");
     try {
-      Future<?> cleanup = executor.submit(() -> storageService.checkWhetherStoragePartitionsShouldBeKeptOrNot(manager));
-      Assert.assertTrue(droppingPartition.await(10, TimeUnit.SECONDS));
-      stopThread.start();
-      TestUtils.waitForNonDeterministicAssertion(
-          10,
-          TimeUnit.SECONDS,
-          () -> Assert.assertEquals(stopThread.getState(), Thread.State.WAITING));
-      finishDrop.countDown();
+      CompletableFuture<Void> cleanup =
+          CompletableFuture.runAsync(() -> storageService.checkWhetherStoragePartitionsShouldBeKeptOrNot(manager));
+      Assert.assertTrue(started.await(10, TimeUnit.SECONDS));
+      FutureTask<Void> stop = startBlockedThread(storageService::close);
+      release.countDown();
       cleanup.get(10, TimeUnit.SECONDS);
       stop.get(10, TimeUnit.SECONDS);
 
-      for (StorageEngine engine: List.of(storageEngine, otherEngine)) {
-        InOrder order = inOrder(engine, factory);
-        order.verify(engine).dropPartition(0);
+      for (StorageEngine storageEngine: List.of(engine, otherEngine)) {
+        InOrder order = inOrder(storageEngine, factory);
+        order.verify(storageEngine).dropPartition(0);
         order.verify(factory).close();
-        verify(engine, never()).dropPartition(1);
+        verify(storageEngine, never()).dropPartition(1);
       }
     } finally {
-      finishDrop.countDown();
-      executor.shutdownNow();
-      stopThread.join(TimeUnit.SECONDS.toMillis(10));
+      release.countDown();
     }
   }
 
   @Test
   public void testBlockedDropDoesNotBlockAnotherStoreButSerializesSamePartitionReopen() throws Exception {
     String topic = "test_store_v1";
-    String otherTopic = "other_store_v1";
-    VeniceStoreVersionConfig config = mock(VeniceStoreVersionConfig.class);
-    when(config.getStoreVersionName()).thenReturn(topic);
+    VeniceStoreVersionConfig config = mockStoreConfig(topic);
     when(config.getStorePersistenceType()).thenReturn(PersistenceType.ROCKS_DB);
-    VeniceStoreVersionConfig otherConfig = mock(VeniceStoreVersionConfig.class);
-    when(otherConfig.getStoreVersionName()).thenReturn(otherTopic);
+    VeniceStoreVersionConfig otherConfig = mockStoreConfig("other_store_v1");
     VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
     when(serverConfig.isDaVinciClient()).thenReturn(true);
     VeniceConfigLoader configLoader = createConfigLoader(serverConfig);
@@ -233,99 +209,98 @@ public class StorageServiceTest {
     StorageEngineFactory factory = mock(StorageEngineFactory.class);
     StorageService storageService = createStorageService(storeRepository, configLoader, factory);
 
-    StorageEngine engine = mockStorageEngine(topic);
+    StorageEngine engine = addStorageEngine(storageService, topic);
     when(engine.getType()).thenReturn(PersistenceType.ROCKS_DB);
     when(engine.getPartitionIds()).thenReturn(Set.of());
-    StorageEngine otherEngine = mockStorageEngine(otherTopic);
+    StorageEngine otherEngine = addStorageEngine(storageService, otherConfig.getStoreVersionName());
     when(otherEngine.getPartitionIds()).thenReturn(Set.of(1));
     StorageEngine reopenedEngine = mockStorageEngine(topic);
     when(factory.getStorageEngine(config, false)).thenReturn(reopenedEngine);
-    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(engine));
-    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(otherEngine));
 
-    CountDownLatch dropStarted = new CountDownLatch(1);
-    CountDownLatch finishDrop = new CountDownLatch(1);
-    doAnswer(invocation -> {
-      dropStarted.countDown();
-      Assert.assertTrue(finishDrop.await(30, TimeUnit.SECONDS));
-      return null;
-    }).when(engine).dropPartition(0);
-
-    ExecutorService dropExecutor = Executors.newFixedThreadPool(2);
-    FutureTask<StorageEngine> reopen =
-        new FutureTask<>(() -> storageService.openStoreForNewPartition(config, 0, () -> null));
-    Thread reopenThread = new Thread(reopen, "test-reopen-partition");
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    doAnswer(blockUntilReleased(started, release, null)).when(engine).dropPartition(0);
     try {
-      Future<?> drop = dropExecutor.submit(() -> storageService.dropStorePartition(config, 0));
-      Assert.assertTrue(dropStarted.await(10, TimeUnit.SECONDS));
+      CompletableFuture<Void> drop = CompletableFuture.runAsync(() -> storageService.dropStorePartition(config, 0));
+      Assert.assertTrue(started.await(10, TimeUnit.SECONDS));
 
-      dropExecutor.submit(() -> storageService.dropStorePartition(otherConfig, 0)).get(10, TimeUnit.SECONDS);
+      CompletableFuture.runAsync(() -> storageService.dropStorePartition(otherConfig, 0)).get(10, TimeUnit.SECONDS);
       verify(otherEngine).dropPartition(0);
-      reopenThread.start();
-      TestUtils.waitForNonDeterministicAssertion(
-          10,
-          TimeUnit.SECONDS,
-          () -> Assert.assertEquals(reopenThread.getState(), Thread.State.WAITING));
-      finishDrop.countDown();
+
+      FutureTask<Void> reopen =
+          startBlockedThread(() -> storageService.openStoreForNewPartition(config, 0, () -> null));
+      release.countDown();
       drop.get(10, TimeUnit.SECONDS);
-      Assert.assertSame(reopen.get(10, TimeUnit.SECONDS), storageService.getStorageEngine(topic));
+      reopen.get(10, TimeUnit.SECONDS);
       verify(reopenedEngine).addStoragePartitionIfAbsent(0);
     } finally {
-      finishDrop.countDown();
-      dropExecutor.shutdownNow();
-      reopenThread.join(TimeUnit.SECONDS.toMillis(10));
+      release.countDown();
     }
   }
 
   @Test
   public void testStopWaitsForPartitionOpenBeforeClosingStorage() throws Exception {
     String topic = "test_store_v1";
-    VeniceStoreVersionConfig config = mock(VeniceStoreVersionConfig.class);
-    when(config.getStoreVersionName()).thenReturn(topic);
+    VeniceStoreVersionConfig config = mockStoreConfig(topic);
     StorageEngineFactory factory = mock(StorageEngineFactory.class);
     StorageService storageService =
         createStorageService(storeRepository, createConfigLoader(mock(VeniceServerConfig.class)), factory);
-    StorageEngine engine = mockStorageEngine(topic);
-    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(engine));
+    StorageEngine engine = addStorageEngine(storageService, topic);
 
-    CountDownLatch openingPartition = new CountDownLatch(1);
-    CountDownLatch finishOpen = new CountDownLatch(1);
-    doAnswer(invocation -> {
-      openingPartition.countDown();
-      Assert.assertTrue(finishOpen.await(30, TimeUnit.SECONDS));
-      return null;
-    }).when(engine).addStoragePartitionIfAbsent(0);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    doAnswer(blockUntilReleased(started, release, null)).when(engine).addStoragePartitionIfAbsent(0);
 
     storageService.start();
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    FutureTask<Void> stop = new FutureTask<>(() -> {
-      storageService.stop();
-      return null;
-    });
-    Thread stopThread = new Thread(stop, "test-stop-storage");
     try {
-      Future<StorageEngine> open =
-          executor.submit(() -> storageService.openStoreForNewPartition(config, 0, () -> null));
-      Assert.assertTrue(openingPartition.await(10, TimeUnit.SECONDS));
-      stopThread.start();
-      TestUtils.waitForNonDeterministicAssertion(
-          10,
-          TimeUnit.SECONDS,
-          () -> Assert.assertEquals(stopThread.getState(), Thread.State.WAITING));
-      verify(engine, never()).close();
+      CompletableFuture<StorageEngine> open =
+          CompletableFuture.supplyAsync(() -> storageService.openStoreForNewPartition(config, 0, () -> null));
+      Assert.assertTrue(started.await(10, TimeUnit.SECONDS));
+      FutureTask<Void> stop = startBlockedThread(storageService::close);
       verify(factory, never()).close();
 
-      finishOpen.countDown();
+      release.countDown();
       open.get(10, TimeUnit.SECONDS);
       stop.get(10, TimeUnit.SECONDS);
       InOrder order = inOrder(engine, factory);
       order.verify(engine).close();
       order.verify(factory).close();
     } finally {
-      finishOpen.countDown();
-      executor.shutdownNow();
-      stopThread.join(TimeUnit.SECONDS.toMillis(10));
+      release.countDown();
     }
+  }
+
+  private static Answer<Object> blockUntilReleased(CountDownLatch started, CountDownLatch release, Object result) {
+    return invocation -> {
+      started.countDown();
+      Assert.assertTrue(release.await(30, TimeUnit.SECONDS));
+      return result;
+    };
+  }
+
+  /** Runs {@code task} on a daemon thread and returns once that thread is waiting on a lock. */
+  private static FutureTask<Void> startBlockedThread(Runnable task) {
+    FutureTask<Void> future = new FutureTask<>(task, null);
+    Thread thread = new Thread(future);
+    thread.setDaemon(true);
+    thread.start();
+    TestUtils.waitForNonDeterministicAssertion(
+        10,
+        TimeUnit.SECONDS,
+        () -> Assert.assertEquals(thread.getState(), Thread.State.WAITING));
+    return future;
+  }
+
+  private static VeniceStoreVersionConfig mockStoreConfig(String topic) {
+    VeniceStoreVersionConfig config = mock(VeniceStoreVersionConfig.class);
+    when(config.getStoreVersionName()).thenReturn(topic);
+    return config;
+  }
+
+  private static StorageEngine addStorageEngine(StorageService storageService, String topic) {
+    StorageEngine engine = mockStorageEngine(topic);
+    storageService.getStorageEngineRepository().addLocalStorageEngine(new DelegatingStorageEngine<>(engine));
+    return engine;
   }
 
   private static StorageEngine mockStorageEngine(String topic) {

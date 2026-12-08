@@ -19,10 +19,8 @@ import io.tehuti.metrics.stats.AsyncGauge;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.testng.annotations.BeforeMethod;
@@ -121,35 +119,28 @@ public class VeniceVersionedStatsRoleScopedTest {
 
   @Test
   public void testExistingVersionStatsCanBeReadWhileAnotherVersionIsCreated() throws Exception {
-    AtomicBoolean blockCreation = new AtomicBoolean();
     CountDownLatch creatingVersion = new CountDownLatch(1);
-    CountDownLatch finishCreation = new CountDownLatch(1);
+    CompletableFuture<Void> finishCreation = new CompletableFuture<>();
+    AtomicBoolean blockCreation = new AtomicBoolean();
     VeniceVersionedStats<CounterStats, CounterStatsReporter> stats =
         new VeniceVersionedStats<>(metricsRepository, STORE_NAME, () -> {
           if (blockCreation.get()) {
             creatingVersion.countDown();
-            try {
-              assertTrue(finishCreation.await(30, TimeUnit.SECONDS));
-            } catch (InterruptedException e) {
-              Thread.currentThread().interrupt();
-              throw new AssertionError(e);
-            }
+            finishCreation.orTimeout(30, TimeUnit.SECONDS).join();
           }
           return new CounterStats();
         }, CounterStatsReporter::new);
     CounterStats existingVersion = stats.getStats(1);
     blockCreation.set(true);
 
-    ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
-      Future<CounterStats> creation = executor.submit(() -> stats.getStats(2));
+      CompletableFuture<CounterStats> creation = CompletableFuture.supplyAsync(() -> stats.getStats(2));
       assertTrue(creatingVersion.await(10, TimeUnit.SECONDS));
-      assertSame(executor.submit(() -> stats.getStats(1)).get(10, TimeUnit.SECONDS), existingVersion);
-      finishCreation.countDown();
+      assertSame(CompletableFuture.supplyAsync(() -> stats.getStats(1)).get(10, TimeUnit.SECONDS), existingVersion);
+      finishCreation.complete(null);
       assertSame(creation.get(10, TimeUnit.SECONDS), stats.getStats(2));
     } finally {
-      finishCreation.countDown();
-      executor.shutdownNow();
+      finishCreation.complete(null);
     }
   }
 
