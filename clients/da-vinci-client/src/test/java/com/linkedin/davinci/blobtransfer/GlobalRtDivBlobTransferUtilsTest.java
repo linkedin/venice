@@ -125,7 +125,11 @@ public class GlobalRtDivBlobTransferUtilsTest {
             ByteBuffer.wrap(manifestValue(manifestReferencing(topLevelKey(PARTITION, BROKER_A))))),
         new BlobTransferMetadataEntry(
             ByteBuffer.wrap(topLevelKey(PARTITION, BROKER_B)),
-            ByteBuffer.wrap(manifestValue(manifestReferencing(chunkKey(PARTITION, BROKER_A, "donor", 0))))));
+            ByteBuffer.wrap(manifestValue(manifestReferencing(chunkKey(PARTITION, BROKER_A, "donor", 0))))),
+        // A second record under a shipped chunk's key would replace that chunk once written
+        new BlobTransferMetadataEntry(
+            ByteBuffer.wrap(chunkKey(PARTITION, BROKER_A, "donor", 0)),
+            ByteBuffer.wrap(withSchemaHeader(1, new byte[8]))));
     for (BlobTransferMetadataEntry foreignEntry: foreignEntries) {
       BlobTransferPartitionMetadata metadata = donorMetadata(donor);
       List<BlobTransferMetadataEntry> entries = new ArrayList<>(metadata.getGlobalRtDivState());

@@ -105,20 +105,24 @@ public final class GlobalRtDivBlobTransferUtils {
 
   /**
    * Validates donor-supplied records before any of them is written to the shared metadata partition. Every record must
-   * be keyed under the partition's Global RT DIV key prefix, and every key a manifest references must be a chunk record
-   * among them that no other manifest references. A later leader deletes its previous manifest's chunks when it
-   * checkpoints, so this keeps that cleanup from deleting another broker's checkpoint or any other metadata such as
-   * another partition's offset record or the store version state.
+   * have a distinct key under the partition's Global RT DIV key prefix, and every key a manifest references must be a
+   * chunk record among them that no other manifest references. A later leader deletes its previous manifest's chunks
+   * when it checkpoints, so this keeps that cleanup from deleting another broker's checkpoint or any other metadata such
+   * as another partition's offset record or the store version state.
    *
    * @throws VeniceException if any record breaks these rules
    */
   public static void validateEntries(List<BlobTransferMetadataEntry> entries, int partition) {
     byte[] keyPrefix = getKeyPrefix(partition);
+    Set<ByteBuffer> keys = new HashSet<>();
     Set<ByteBuffer> chunkKeys = new HashSet<>();
     for (BlobTransferMetadataEntry entry: entries) {
       byte[] key = ByteUtils.extractByteArray(entry.getKey());
       if (!new ByteArray(key).startsWith(keyPrefix)) {
         throw new VeniceException("Rejecting Global RT DIV record keyed outside partition " + partition);
+      }
+      if (!keys.add(ByteBuffer.wrap(key))) {
+        throw new VeniceException("Rejecting duplicate Global RT DIV record key for partition " + partition);
       }
       if (isChunk(ByteUtils.extractByteArray(entry.getValue()))) {
         chunkKeys.add(ByteBuffer.wrap(key));
