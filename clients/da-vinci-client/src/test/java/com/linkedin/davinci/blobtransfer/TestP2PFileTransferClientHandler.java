@@ -42,7 +42,6 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
@@ -104,7 +103,7 @@ public class TestP2PFileTransferClientHandler {
             TEST_PARTITION,
             BlobTransferUtils.BlobTransferTableFormat.BLOCK_BASED_TABLE,
             () -> veniceNotifier,
-            Collections.emptyList()));
+            false));
     Mockito.doNothing()
         .when(veniceNotifier)
         .startOfIncrementalPushReceived(Mockito.anyString(), Mockito.anyInt(), Mockito.any(), Mockito.anyString());

@@ -11,15 +11,16 @@ import static org.testng.Assert.assertFalse;
 import com.linkedin.davinci.blobtransfer.BlobTransferManager;
 import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.config.VeniceStoreVersionConfig;
-import com.linkedin.davinci.storage.StorageMetadataService;
+import com.linkedin.davinci.storage.StorageEngineMetadataService;
+import com.linkedin.davinci.storage.StorageEngineRepository;
 import com.linkedin.davinci.storage.StorageService;
 import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.store.StoragePartitionConfig;
 import com.linkedin.davinci.store.memory.InMemoryStorageEngine;
 import com.linkedin.davinci.store.rocksdb.RocksDBServerConfig;
+import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.Utils;
-import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import org.testng.annotations.Test;
@@ -49,13 +50,12 @@ public class BlobTransferIngestionHelperTest {
     VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
     doReturn(Utils.getUniqueTempPath("blobTransferHelper")).when(serverConfig).getRocksDBPath();
     doReturn(mock(RocksDBServerConfig.class)).when(serverConfig).getRocksDBServerConfig();
-    Int2ObjectOpenHashMap<String> brokers = new Int2ObjectOpenHashMap<>();
-    brokers.put(0, BROKER);
-    doReturn(brokers).when(serverConfig).getKafkaClusterIdToUrlMap();
     BlobTransferManager blobTransferManager = mock(BlobTransferManager.class);
     doReturn(new CompletableFuture<>()).when(blobTransferManager).get(anyString(), anyInt(), anyInt(), any());
     VeniceStoreVersionConfig storeVersionConfig = mock(VeniceStoreVersionConfig.class);
     doReturn(TOPIC).when(storeVersionConfig).getStoreVersionName();
+    StorageEngineRepository storageEngineRepository = mock(StorageEngineRepository.class);
+    doReturn(storageEngine).when(storageEngineRepository).getLocalStorageEngine(TOPIC);
     StorageService storageService = mock(StorageService.class);
     doReturn(storageEngine).when(storageService)
         .openStoreForNewPartition(any(), anyInt(), any(), any(StoragePartitionConfig.class));
@@ -63,7 +63,9 @@ public class BlobTransferIngestionHelperTest {
     new BlobTransferIngestionHelper(
         blobTransferManager,
         storageService,
-        mock(StorageMetadataService.class),
+        new StorageEngineMetadataService(
+            storageEngineRepository,
+            AvroProtocolDefinition.PARTITION_STATE.getSerializer()),
         serverConfig,
         null).startBlobTransferAsyncForPartition(
             PARTITION,

@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import javax.annotation.Nonnull;
 
@@ -235,6 +236,11 @@ public class DelegatingStorageEngine<P extends AbstractStoragePartition> impleme
   @Override
   public void deleteGlobalRtDivMetadata(byte[] keyBytes) {
     this.delegate.deleteGlobalRtDivMetadata(keyBytes);
+  }
+
+  @Override
+  public void forEachGlobalRtDivMetadata(byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer) {
+    this.delegate.forEachGlobalRtDivMetadata(keyPrefix, consumer);
   }
 
   @Override

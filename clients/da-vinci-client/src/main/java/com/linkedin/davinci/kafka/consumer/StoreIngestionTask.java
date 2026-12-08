@@ -614,8 +614,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
     this.storeBufferService = builder.getStoreBufferService();
     this.isCurrentVersion = isCurrentVersion;
-    this.hybridStoreConfig = Optional.ofNullable(
-        version.isUseVersionLevelHybridConfig() ? version.getHybridStoreConfig() : store.getHybridStoreConfig());
+    this.hybridStoreConfig = Optional.ofNullable(resolveHybridStoreConfig(store, version));
 
     this.divErrorMetricCallback = e -> versionedDIVStats.recordException(storeName, versionNumber, e);
 
@@ -789,7 +788,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     this.recordLevelTimestampEnabled = serverConfig.isRecordLevelTimestampEnabled();
     this.perRecordBatchOtelMetricsEnabled = serverConfig.isPerRecordBatchOtelMetricsEnabled();
     this.uniqueIngestedKeyCountHllEnabled = serverConfig.isUniqueIngestedKeyCountHllEnabled();
-    this.isGlobalRtDivEnabled = version.isGlobalRtDivEnabled() && hybridStoreConfig.isPresent() && !isDaVinciClient;
+    this.isGlobalRtDivEnabled = isGlobalRtDivEnabledForVersion(store, version) && !isDaVinciClient;
     this.nearlineLatencyTimestampSource = serverConfig.getNearlineLatencyTimestampSource();
     if (!this.recordLevelMetricEnabled.get()) {
       LOGGER.info("Disabled record-level metric when ingesting current version: {}", kafkaVersionTopic);
@@ -6487,6 +6486,17 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
   boolean isGlobalRtDivEnabled() {
     return isGlobalRtDivEnabled;
+  }
+
+  /**
+   * Global RT DIV applies only to hybrid versions that enable it, so batch-only versions never carry its state.
+   */
+  public static boolean isGlobalRtDivEnabledForVersion(Store store, Version version) {
+    return version.isGlobalRtDivEnabled() && resolveHybridStoreConfig(store, version) != null;
+  }
+
+  private static HybridStoreConfig resolveHybridStoreConfig(Store store, Version version) {
+    return version.isUseVersionLevelHybridConfig() ? version.getHybridStoreConfig() : store.getHybridStoreConfig();
   }
 
   /** When Global RT DIV is enabled the ConsumptionTask's DIV is exclusively used to validate data integrity. */

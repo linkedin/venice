@@ -240,8 +240,7 @@ public class BlobTransferIngestionHelper {
     // replaced data, so it must not be paired with the restored data and offset record. It is deleted first so an
     // interruption never leaves it behind without the data it describes.
     if (globalRtDivEnabled) {
-      GlobalRtDivBlobTransferUtils
-          .deleteState(storageEngine, partition, serverConfig.getKafkaClusterIdToUrlMap().values());
+      GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, kafkaVersionTopic, partition);
     }
     // Prepare storage for blob transfer: drop existing partition data and clean up directories
     if (storageEngine.containsPartition(partition)) {

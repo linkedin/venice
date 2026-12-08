@@ -71,6 +71,21 @@ public class ChunkingUtils {
   }
 
   /**
+   * @return the {@link ChunkedValueManifest} if {@code storedValue} is a manifest record, or null if it is absent or a
+   *         full value
+   */
+  public static ChunkedValueManifest getManifestIfChunked(byte[] storedValue) {
+    if (storedValue == null || storedValue.length < ValueRecord.SCHEMA_HEADER_LENGTH) {
+      return null;
+    }
+    int schemaId = ValueRecord.parseSchemaId(storedValue);
+    if (schemaId != AvroProtocolDefinition.CHUNKED_VALUE_MANIFEST.getCurrentProtocolVersion()) {
+      return null;
+    }
+    return CHUNKED_VALUE_MANIFEST_SERIALIZER.deserialize(storedValue, schemaId);
+  }
+
+  /**
    * Fills in default values for the unused parameters of the single get and batch get paths.
    */
   static <VALUE, ASSEMBLED_VALUE_CONTAINER> VALUE getFromStorage(

@@ -21,8 +21,6 @@ import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import com.linkedin.venice.utils.locks.AutoCloseableLock;
 import java.nio.ByteBuffer;
-import java.util.Collection;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
@@ -32,7 +30,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Function;
+import java.util.function.Predicate;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -68,14 +66,11 @@ public class BlobSnapshotManager {
   private final StorageEngineRepository storageEngineRepository;
   private final StorageMetadataService storageMetadataService;
   /**
-   * Resolves, per version topic, the upstream broker URLs used to locate the partition's Global RT DIV state, which is
-   * shipped with each transfer. That state lives in the metadata partition, outside the snapshotted data partition,
-   * under keys that embed the broker URL ({@code GLOBAL_RT_DIV_KEY.{partition}.{brokerUrl}}). The keys cannot be
-   * discovered by prefix scan because RocksDB PlainTable format does not support it, so they are derived from the same
-   * broker URLs a leader uses to load the state on promotion. Returns empty for versions where Global RT DIV is not
-   * active (batch-only, not enabled, or Da Vinci), in which case no state is shipped.
+   * Whether a version topic's Global RT DIV state, which lives in the metadata partition outside the snapshotted data
+   * partition, is shipped with each transfer. False for versions where Global RT DIV is not active (batch-only, not
+   * enabled, or Da Vinci).
    */
-  private final Function<String, Collection<String>> globalRtDivBrokerUrlsByTopic;
+  private final Predicate<String> isGlobalRtDivEnabledForTopic;
   private final long snapshotRetentionTimeInMillis;
   private final int snapshotCleanupIntervalInMins;
   private final BlobTransferUtils.BlobTransferTableFormat blobTransferTableFormat;
@@ -99,7 +94,7 @@ public class BlobSnapshotManager {
         snapshotCleanupIntervalInMins,
         logContext,
         VeniceServerConfig.DEFAULT_WRITE_PATH_THREAD_PRIORITY,
-        topic -> Collections.emptyList());
+        topic -> false);
   }
 
   public BlobSnapshotManager(
@@ -110,10 +105,10 @@ public class BlobSnapshotManager {
       int snapshotCleanupIntervalInMins,
       LogContext logContext,
       int writePathThreadPriority,
-      Function<String, Collection<String>> globalRtDivBrokerUrlsByTopic) {
+      Predicate<String> isGlobalRtDivEnabledForTopic) {
     this.storageEngineRepository = storageEngineRepository;
     this.storageMetadataService = storageMetadataService;
-    this.globalRtDivBrokerUrlsByTopic = Objects.requireNonNull(globalRtDivBrokerUrlsByTopic);
+    this.isGlobalRtDivEnabledForTopic = Objects.requireNonNull(isGlobalRtDivEnabledForTopic);
     this.snapshotRetentionTimeInMillis = TimeUnit.MINUTES.toMillis(snapshotRetentionTimeInMin);
     this.blobTransferTableFormat = transferTableFormat;
     this.snapshotCleanupIntervalInMins = snapshotCleanupIntervalInMins;
@@ -146,7 +141,7 @@ public class BlobSnapshotManager {
         DEFAULT_SNAPSHOT_CLEANUP_INTERVAL_IN_MINS,
         LogContext.forTests("BlobSnapshotManager"),
         VeniceServerConfig.DEFAULT_WRITE_PATH_THREAD_PRIORITY,
-        topic -> Collections.emptyList());
+        topic -> false);
   }
 
   /**
@@ -410,8 +405,7 @@ public class BlobSnapshotManager {
    */
   public BlobTransferPartitionMetadata withGlobalRtDivState(BlobTransferPartitionMetadata snapshotMetadata) {
     String topicName = snapshotMetadata.getTopicName();
-    Collection<String> brokerUrls = globalRtDivBrokerUrlsByTopic.apply(topicName);
-    if (brokerUrls.isEmpty()) {
+    if (!isGlobalRtDivEnabledForTopic.test(topicName)) {
       return snapshotMetadata;
     }
     BlobTransferPartitionMetadata metadata = new BlobTransferPartitionMetadata(
@@ -420,10 +414,7 @@ public class BlobSnapshotManager {
         snapshotMetadata.getOffsetRecord(),
         snapshotMetadata.getStoreVersionState());
     metadata.setGlobalRtDivState(
-        GlobalRtDivBlobTransferUtils.readEntries(
-            storageEngineRepository.getLocalStorageEngine(topicName),
-            snapshotMetadata.getPartitionId(),
-            brokerUrls));
+        GlobalRtDivBlobTransferUtils.readEntries(storageMetadataService, topicName, snapshotMetadata.getPartitionId()));
     return metadata;
   }
 

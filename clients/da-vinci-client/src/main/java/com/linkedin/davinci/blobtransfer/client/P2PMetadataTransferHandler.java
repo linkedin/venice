@@ -28,7 +28,6 @@ import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -50,7 +49,7 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
   private BlobTransferPartitionMetadata metadata;
   private StorageMetadataService storageMetadataService;
   private Supplier<VeniceNotifier> veniceNotifierSupplier;
-  private final Collection<String> globalRtDivBrokerUrls;
+  private final boolean globalRtDivEnabled;
 
   public P2PMetadataTransferHandler(
       StorageMetadataService storageMetadataService,
@@ -60,10 +59,10 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
       int partition,
       BlobTransferTableFormat tableFormat,
       Supplier<VeniceNotifier> veniceNotifierSupplier,
-      Collection<String> globalRtDivBrokerUrls) {
+      boolean globalRtDivEnabled) {
     this.storageMetadataService = storageMetadataService;
     this.veniceNotifierSupplier = veniceNotifierSupplier;
-    this.globalRtDivBrokerUrls = globalRtDivBrokerUrls;
+    this.globalRtDivEnabled = globalRtDivEnabled;
     this.payload = new BlobTransferPayload(baseDir, storeName, version, partition, tableFormat);
   }
 
@@ -133,19 +132,16 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
     // 0. reject donor-supplied Global RT DIV records outside this partition's key space before writing anything, then
     // drop state installed by an earlier donor attempt so it is never paired with this donor's offset record, even if
     // a later step fails or this donor sends none
-    boolean globalRtDivRestoreEnabled = globalRtDivBrokerUrls != null && !globalRtDivBrokerUrls.isEmpty();
-    if (globalRtDivRestoreEnabled) {
+    if (globalRtDivEnabled) {
       if (transferredPartitionMetadata.getGlobalRtDivState() != null) {
         GlobalRtDivBlobTransferUtils.validateEntries(
             transferredPartitionMetadata.getGlobalRtDivState(),
-            transferredPartitionMetadata.partitionId,
-            globalRtDivBrokerUrls);
+            transferredPartitionMetadata.partitionId);
       }
       GlobalRtDivBlobTransferUtils.deleteState(
           storageMetadataService,
           transferredPartitionMetadata.topicName,
-          transferredPartitionMetadata.partitionId,
-          globalRtDivBrokerUrls);
+          transferredPartitionMetadata.partitionId);
     }
     // 1. update the offset incremental push job information
     updateIncrementalPushInfoToStore(transferredOffsetRecord, transferredPartitionMetadata);
@@ -155,8 +151,8 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
     // 3. update the metadata SVS
     updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
     // 4. install the donor's Global RT DIV state so a later promotion pairs the restored data with matching producer
-    // state. Versions without Global RT DIV resolve no broker URLs and never use it.
-    if (globalRtDivRestoreEnabled) {
+    // state. Versions without Global RT DIV never use it.
+    if (globalRtDivEnabled) {
       updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
     }
   }

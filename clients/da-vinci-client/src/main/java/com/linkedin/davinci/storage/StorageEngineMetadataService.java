@@ -10,6 +10,7 @@ import com.linkedin.venice.pubsub.PubSubContext;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
 import com.linkedin.venice.service.AbstractVeniceService;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -97,8 +98,8 @@ public class StorageEngineMetadataService extends AbstractVeniceService implemen
   }
 
   @Override
-  public byte[] getGlobalRtDivMetadata(String topicName, byte[] keyBytes) {
-    return getStorageEngineOrThrow(topicName).getGlobalRtDivMetadata(keyBytes);
+  public void forEachGlobalRtDivMetadata(String topicName, byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer) {
+    getStorageEngineOrThrow(topicName).forEachGlobalRtDivMetadata(keyPrefix, consumer);
   }
 
   @Override

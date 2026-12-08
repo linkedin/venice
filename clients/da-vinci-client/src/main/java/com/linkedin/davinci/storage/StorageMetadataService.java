@@ -4,6 +4,7 @@ import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
 import com.linkedin.venice.offsets.OffsetManager;
 import java.nio.ByteBuffer;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 
@@ -38,10 +39,10 @@ public interface StorageMetadataService extends OffsetManager {
   }
 
   /**
-   * @return the raw Global RT DIV record stored under {@param keyBytes} in the metadata partition of {@param topicName},
-   *         or null if there is none
+   * Passes every raw Global RT DIV record whose key starts with {@param keyPrefix} in the metadata partition of
+   * {@param topicName} to {@param consumer}.
    */
-  default byte[] getGlobalRtDivMetadata(String topicName, byte[] keyBytes) {
+  default void forEachGlobalRtDivMetadata(String topicName, byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer) {
     throw new UnsupportedOperationException("Global RT DIV metadata is not supported by " + getClass().getName());
   }
 

@@ -13,6 +13,7 @@ import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
 import com.linkedin.venice.offsets.OffsetRecord;
 import com.linkedin.venice.pubsub.PubSubContext;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
+import com.linkedin.venice.utils.ByteArray;
 import com.linkedin.venice.utils.LatencyUtils;
 import com.linkedin.venice.utils.SparseConcurrentList;
 import com.linkedin.venice.utils.Utils;
@@ -28,6 +29,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
@@ -768,6 +770,28 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
       return;
     }
     metadataPartition.delete(keyBytes);
+  }
+
+  /**
+   * Scans the whole metadata partition and filters by key, because RocksDB PlainTable partitions reject prefix scans.
+   */
+  @Override
+  public synchronized void forEachGlobalRtDivMetadata(byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer) {
+    if (!metadataPartitionCreated()) {
+      return;
+    }
+    metadataPartition.getByKeyPrefix(null, new BytesStreamingCallback() {
+      @Override
+      public void onRecordReceived(byte[] key, byte[] value) {
+        if (new ByteArray(key).startsWith(keyPrefix)) {
+          consumer.accept(key, value);
+        }
+      }
+
+      @Override
+      public void onCompletion() {
+      }
+    });
   }
 
   /**

@@ -11,6 +11,7 @@ import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -184,6 +185,12 @@ public interface StorageEngine<Partition extends AbstractStoragePartition> exten
    * Delete a raw GlobalRtDiv entry from the metadata partition at the given raw key bytes.
    */
   void deleteGlobalRtDivMetadata(byte[] keyBytes);
+
+  /**
+   * Passes every raw GlobalRtDiv entry whose key starts with {@code keyPrefix} to {@code consumer}. With RocksDB, the
+   * entries come from one consistent snapshot of the metadata partition.
+   */
+  void forEachGlobalRtDivMetadata(byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer);
 
   /**
    * Return true or false based on whether a given partition exists within this storage engine
