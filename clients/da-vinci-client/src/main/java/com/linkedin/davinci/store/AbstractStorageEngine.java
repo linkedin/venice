@@ -254,7 +254,11 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
     readWriteLock.writeLock().lock();
     try {
       closePartition(partitionId);
-      addStoragePartition(partitionConfig);
+      // A compaction-tuning reopen preserves the database and its checkpoint files.
+      boolean preserveSnapshot =
+          !partitionConfig.isBlobTransferInProgress() && (mode == StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER
+              || mode == StoragePartitionAdjustmentTrigger.DEMOTE_TO_FOLLOWER);
+      addStoragePartition(partitionConfig, preserveSnapshot ? partition.getSnapshotIdentity() : null);
     } finally {
       readWriteLock.writeLock().unlock();
     }
@@ -270,6 +274,10 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
 
   @Override
   public synchronized void addStoragePartition(StoragePartitionConfig storagePartitionConfig) {
+    addStoragePartition(storagePartitionConfig, null);
+  }
+
+  private void addStoragePartition(StoragePartitionConfig storagePartitionConfig, Object snapshotIdentity) {
     validateStoreName(storagePartitionConfig);
     int partitionId = storagePartitionConfig.getPartitionId();
 
@@ -287,6 +295,9 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
     }
 
     Partition partition = createStoragePartition(storagePartitionConfig);
+    if (snapshotIdentity != null) {
+      partition.inheritSnapshotIdentity(snapshotIdentity);
+    }
     this.partitionList.set(partitionId, partition);
     if (this.rwLockForStoragePartitionAdjustmentList.get(partitionId) == null) {
       /**

@@ -3,6 +3,7 @@ package com.linkedin.davinci.blobtransfer;
 import static com.linkedin.davinci.blobtransfer.BlobTransferGlobalTrafficShapingHandlerHolder.getGlobalChannelTrafficShapingHandlerInstance;
 import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTableFormat;
 import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.createAclHandler;
+import static com.linkedin.davinci.store.rocksdb.RocksDBServerConfig.ROCKSDB_LEVEL0_COMPACTION_TUNING_FOR_READ_WRITE_LEADER_ENABLED;
 import static com.linkedin.venice.stats.dimensions.VeniceBlobTransferFallbackReason.ALL_HOSTS_FAILED;
 import static com.linkedin.venice.stats.dimensions.VeniceBlobTransferFallbackReason.NO_CANDIDATES;
 import static com.linkedin.venice.stats.dimensions.VeniceBlobTransferSource.DAVINCI_PEER;
@@ -20,27 +21,37 @@ import static org.mockito.Mockito.mock;
 import com.linkedin.davinci.blobtransfer.client.NettyFileTransferClient;
 import com.linkedin.davinci.blobtransfer.server.P2PBlobTransferService;
 import com.linkedin.davinci.config.VeniceConfigLoader;
+import com.linkedin.davinci.config.VeniceServerConfig;
+import com.linkedin.davinci.config.VeniceStoreVersionConfig;
 import com.linkedin.davinci.notifier.VeniceNotifier;
 import com.linkedin.davinci.stats.AggBlobTransferStats;
 import com.linkedin.davinci.stats.AggVersionedBlobTransferStats;
+import com.linkedin.davinci.storage.StorageEngineMetadataService;
 import com.linkedin.davinci.storage.StorageEngineRepository;
 import com.linkedin.davinci.storage.StorageMetadataService;
+import com.linkedin.davinci.store.AbstractStorageEngineTest;
 import com.linkedin.davinci.store.AbstractStoragePartition;
 import com.linkedin.davinci.store.StorageEngine;
+import com.linkedin.davinci.store.StoragePartitionAdjustmentTrigger;
+import com.linkedin.davinci.store.StoragePartitionConfig;
+import com.linkedin.davinci.store.rocksdb.RocksDBStorageEngineFactory;
 import com.linkedin.venice.ConfigKeys;
 import com.linkedin.venice.acl.VeniceComponent;
 import com.linkedin.venice.blobtransfer.BlobFinder;
 import com.linkedin.venice.blobtransfer.BlobPeersDiscoveryResponse;
 import com.linkedin.venice.exceptions.VeniceBlobTransferFileNotFoundException;
 import com.linkedin.venice.exceptions.VeniceBlobTransferIncompatibleSchemaException;
+import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VenicePeersAllFailedException;
 import com.linkedin.venice.exceptions.VenicePeersConnectionException;
 import com.linkedin.venice.exceptions.VenicePeersNotFoundException;
 import com.linkedin.venice.kafka.protocol.state.IncrementalPushReplicaStatus;
 import com.linkedin.venice.kafka.protocol.state.PartitionState;
 import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
+import com.linkedin.venice.meta.PersistenceType;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.offsets.OffsetRecord;
+import com.linkedin.venice.pubsub.adapter.kafka.common.ApacheKafkaOffsetPosition;
 import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.security.SSLFactory;
 import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
@@ -70,11 +81,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -582,6 +595,203 @@ public class TestNettyP2PBlobTransferManager {
     Mockito.verify(versionedBlobTransferStats).recordBlobTransferRequest(TEST_STORE, TEST_VERSION, DAVINCI_PEER, FAIL);
     Mockito.verify(versionedBlobTransferStats)
         .recordBlobTransferRequest(TEST_STORE, TEST_VERSION, VENICE_SERVER, SUCCESS);
+  }
+
+  @Test
+  public void testRetriesRebuildingDonorAndInstallsHealthySnapshot() throws Exception {
+    String badHost = "localhost";
+    String goodHost = "127.0.0.1";
+    int badPort = TestUtils.getFreePort();
+    LogContext logContext = LogContext.forTests("real-blob-donors");
+    GlobalChannelTrafficShapingHandler traffic = getGlobalChannelTrafficShapingHandlerInstance(2000000, 2000000);
+    try (RocksNode rebuilding = new RocksNode(Files.createDirectory(tmpSnapshotDir.resolve("rebuilding")));
+        RocksNode healthy = new RocksNode(Files.createDirectory(tmpSnapshotDir.resolve("healthy")));
+        RocksNode receiver = new RocksNode(tmpPartitionDir);
+        P2PBlobTransferService badServer = rebuilding.server(badPort, traffic)) {
+      String topic = Version.composeKafkaTopic(TEST_STORE, TEST_VERSION);
+      byte[] key = { 1 };
+      byte[] healthyValue = { 9 };
+      rebuilding.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
+      rebuilding.checkpoint(20, true);
+      rebuilding.engine.dropPartition(TEST_PARTITION, false);
+      rebuilding.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
+      rebuilding.engine.put(TEST_PARTITION, key, new byte[] { 2 });
+      rebuilding.checkpoint(2, false);
+      healthy.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
+      healthy.engine.put(TEST_PARTITION, key, healthyValue);
+      OffsetRecord healthyCheckpoint = healthy.checkpoint(100, true);
+
+      badServer.start();
+      int goodPort = TestUtils.getFreePort();
+      doReturn(true).when(finder).shouldPreservePeerOrder();
+      BlobPeersDiscoveryResponse response = new BlobPeersDiscoveryResponse();
+      response.setDiscoveryResult(Arrays.asList(badHost, goodHost));
+      response.setServerHostNames(Set.of(badHost, goodHost));
+      response.setSourceAware(true);
+      doReturn(response).when(finder).discoverBlobPeers(TEST_STORE, TEST_VERSION, TEST_PARTITION);
+      NettyFileTransferClient badConnection = receiver.client(badPort, traffic, logContext);
+      try {
+        NettyFileTransferClient goodConnection = Mockito.spy(receiver.client(goodPort, traffic, logContext));
+        // Production uses one port on distinct hosts. Dispatch to distinct ports for the loopback fixture.
+        try (NettyP2PBlobTransferManager transfer = new NettyP2PBlobTransferManager(
+            healthy.server(goodPort, traffic),
+            goodConnection,
+            finder,
+            receiver.rocksPath,
+            versionedBlobTransferStats,
+            1,
+            logContext)) {
+          transfer.start();
+          doReturn(Set.of(badHost, goodHost)).when(goodConnection)
+              .getConnectableHosts(any(), eq(TEST_STORE), eq(TEST_VERSION), eq(TEST_PARTITION));
+          CompletableFuture<Throwable> rejected = new CompletableFuture<>();
+          Mockito
+              .doAnswer(
+                  invocation -> badConnection
+                      .get(badHost, TEST_STORE, TEST_VERSION, TEST_PARTITION, BlobTransferTableFormat.BLOCK_BASED_TABLE)
+                      .whenComplete((result, error) -> rejected.complete(error)))
+              .when(goodConnection)
+              .get(badHost, TEST_STORE, TEST_VERSION, TEST_PARTITION, BlobTransferTableFormat.BLOCK_BASED_TABLE);
+          transfer.get(TEST_STORE, TEST_VERSION, TEST_PARTITION, BlobTransferTableFormat.BLOCK_BASED_TABLE)
+              .toCompletableFuture()
+              .get(30, TimeUnit.SECONDS);
+
+          Throwable rejection = rejected.get(5, TimeUnit.SECONDS);
+          Assert.assertTrue(rejection instanceof VeniceBlobTransferFileNotFoundException, String.valueOf(rejection));
+          Assert.assertTrue(rejection.getMessage().contains("404"));
+          receiver.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
+          Assert.assertEquals(receiver.engine.get(TEST_PARTITION, key), healthyValue);
+          OffsetRecord offset =
+              receiver.metadata.getLastOffset(topic, TEST_PARTITION, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+          Assert.assertTrue(offset.isEndOfPushReceived());
+          Assert.assertEquals(
+              offset.getCheckpointedLocalVtPosition(),
+              healthyCheckpoint.getCheckpointedLocalVtPosition());
+          Mockito.verify(versionedBlobTransferStats, Mockito.never())
+              .recordBlobTransferVersionTopicFallback(anyString(), anyInt(), any());
+        }
+      } finally {
+        badConnection.close();
+      }
+    }
+  }
+
+  @Test
+  public void testReusesSnapshotAcrossCompactionTuningReopen() throws Exception {
+    try (RocksNode donor = new RocksNode(tmpSnapshotDir)) {
+      String topic = Version.composeKafkaTopic(TEST_STORE, TEST_VERSION);
+      donor.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
+      donor.checkpoint(100, true);
+      BlobSnapshotManager snapshots = new BlobSnapshotManager(donor.repository, donor.metadata);
+      BlobTransferPayload payload = new BlobTransferPayload(
+          donor.rocksPath,
+          TEST_STORE,
+          TEST_VERSION,
+          TEST_PARTITION,
+          BlobTransferTableFormat.BLOCK_BASED_TABLE);
+      try {
+        BlobTransferPartitionMetadata initial = snapshots.getTransferMetadata(payload, new AtomicBoolean());
+        AbstractStoragePartition before = donor.engine.getPartitionOrThrow(TEST_PARTITION);
+        StoragePartitionConfig leaderConfig = new StoragePartitionConfig(topic, TEST_PARTITION);
+        leaderConfig.setReadWriteLeaderForDefaultCF(true);
+        donor.engine
+            .adjustStoragePartition(TEST_PARTITION, StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER, leaderConfig);
+        AbstractStoragePartition leader = donor.engine.getPartitionOrThrow(TEST_PARTITION);
+        Assert.assertNotSame(leader, before);
+        Assert.assertSame(snapshots.getTransferMetadata(payload, new AtomicBoolean()), initial);
+        snapshots.validateSnapshotSelection(payload, initial);
+
+        donor.engine.adjustStoragePartition(
+            TEST_PARTITION,
+            StoragePartitionAdjustmentTrigger.DEMOTE_TO_FOLLOWER,
+            new StoragePartitionConfig(topic, TEST_PARTITION));
+        Assert.assertNotSame(donor.engine.getPartitionOrThrow(TEST_PARTITION), leader);
+        Assert.assertSame(snapshots.getTransferMetadata(payload, new AtomicBoolean()), initial);
+
+        donor.engine.dropPartition(TEST_PARTITION, false);
+        donor.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
+        Assert.expectThrows(VeniceException.class, () -> snapshots.validateSnapshotSelection(payload, initial));
+      } finally {
+        snapshots.shutdown();
+      }
+    }
+  }
+
+  private final class RocksNode implements AutoCloseable {
+    private final InternalAvroSpecificSerializer<PartitionState> serializer =
+        AvroProtocolDefinition.PARTITION_STATE.getSerializer();
+    private final StorageEngineRepository repository = mock(StorageEngineRepository.class);
+    private final RocksDBStorageEngineFactory factory;
+    private final StorageEngine<?> engine;
+    private final StorageEngineMetadataService metadata;
+    private final String rocksPath;
+
+    private RocksNode(Path root) {
+      Properties properties = new Properties();
+      properties.setProperty(ConfigKeys.DATA_BASE_PATH, root.toString());
+      properties.setProperty(ROCKSDB_LEVEL0_COMPACTION_TUNING_FOR_READ_WRITE_LEADER_ENABLED, "true");
+      VeniceProperties config = AbstractStorageEngineTest.getServerProperties(PersistenceType.ROCKS_DB, properties);
+      VeniceServerConfig serverConfig = new VeniceServerConfig(config);
+      rocksPath = serverConfig.getRocksDBPath();
+      factory = new RocksDBStorageEngineFactory(serverConfig);
+      String topic = Version.composeKafkaTopic(TEST_STORE, TEST_VERSION);
+      engine = factory.getStorageEngine(new VeniceStoreVersionConfig(topic, config, PersistenceType.ROCKS_DB));
+      doReturn(engine).when(repository).getLocalStorageEngine(topic);
+      metadata = new StorageEngineMetadataService(repository, serializer);
+      metadata.computeStoreVersionState(topic, old -> new StoreVersionState());
+    }
+
+    private OffsetRecord checkpoint(long offset, boolean endOfPush) {
+      OffsetRecord record = new OffsetRecord(serializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+      record.checkpointLocalVtPosition(ApacheKafkaOffsetPosition.of(offset));
+      if (endOfPush) {
+        record.endOfPushReceived();
+      }
+      metadata.put(engine.getStoreVersionName(), TEST_PARTITION, record);
+      return record;
+    }
+
+    private P2PBlobTransferService server(int port, GlobalChannelTrafficShapingHandler traffic) {
+      return new P2PBlobTransferService(
+          port,
+          rocksPath,
+          30,
+          new BlobSnapshotManager(repository, metadata),
+          traffic,
+          blobTransferStats,
+          sslFactory,
+          aclHandler,
+          20,
+          2 * 1024 * 1024,
+          25,
+          true,
+          false);
+    }
+
+    private NettyFileTransferClient client(
+        int port,
+        GlobalChannelTrafficShapingHandler traffic,
+        LogContext logContext) {
+      return new NettyFileTransferClient(
+          port,
+          rocksPath,
+          metadata,
+          30,
+          1,
+          30,
+          4,
+          traffic,
+          blobTransferStats,
+          sslFactory,
+          () -> notifier,
+          logContext,
+          false);
+    }
+
+    @Override
+    public void close() {
+      factory.close();
+    }
   }
 
   /**

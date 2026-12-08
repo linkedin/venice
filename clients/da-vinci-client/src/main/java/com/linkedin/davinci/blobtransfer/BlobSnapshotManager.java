@@ -21,7 +21,6 @@ import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import com.linkedin.venice.utils.locks.AutoCloseableLock;
-import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -55,7 +54,7 @@ public class BlobSnapshotManager {
   // staleness
   // Example: <topicName, <partitionId, timestamp>>
   private VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, Long>> snapshotTimestamps;
-  // Bind cached metadata to the partition instance that created the snapshot.
+  // Bind cached metadata to the data generation that created the snapshot.
   private VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, Snapshot>> snapshotMetadataRecords;
 
   // Keep the same lock while any thread holds or waits on it, without retaining inactive replica locks.
@@ -153,7 +152,8 @@ public class BlobSnapshotManager {
       initializeTrackingValues(topicName, partitionId);
 
       Snapshot snapshot = snapshotMetadataRecords.get(topicName).get(partitionId);
-      if (isSnapshotStale(topicName, partitionId) || snapshot == null || snapshot.partition.get() != partition) {
+      if (isSnapshotStale(topicName, partitionId) || snapshot == null
+          || snapshot.partitionIdentity != partition.getSnapshotIdentity()) {
         if (getConcurrentSnapshotUsers(topicName, partitionId) > 0) {
           String errorMessage = String.format(
               "Snapshot for topic %s partition %d is still in use by others, can not recreate snapshot for new transfer request.",
@@ -164,7 +164,7 @@ public class BlobSnapshotManager {
         }
         snapshot = recreateSnapshotAndMetadata(payload, partition);
       } else {
-        ensureCurrentPartition(topicName, partitionId, partition);
+        ensureCurrentSnapshotPartition(topicName, partitionId, snapshot.partitionIdentity);
         LOGGER.info(
             "Snapshot for topic {} partition {} is not stale, skip creating new snapshot. ",
             topicName,
@@ -197,6 +197,12 @@ public class BlobSnapshotManager {
     }
   }
 
+  private void ensureCurrentSnapshotPartition(String topicName, int partitionId, Object partitionIdentity) {
+    if (getStoragePartition(topicName, partitionId).getSnapshotIdentity() != partitionIdentity) {
+      throw new VeniceException("Storage partition changed for replica " + Utils.getReplicaId(topicName, partitionId));
+    }
+  }
+
   public void validateSnapshotSelection(BlobTransferPayload payload, BlobTransferPartitionMetadata metadata) {
     String topicName = payload.getTopicName();
     int partitionId = payload.getPartition();
@@ -205,7 +211,7 @@ public class BlobSnapshotManager {
     if (snapshot == null || snapshot.metadata != metadata) {
       throw new VeniceException("Snapshot selection changed for replica " + Utils.getReplicaId(topicName, partitionId));
     }
-    ensureCurrentPartition(topicName, partitionId, snapshot.partition.get());
+    ensureCurrentSnapshotPartition(topicName, partitionId, snapshot.partitionIdentity);
   }
 
   /**
@@ -514,11 +520,11 @@ public class BlobSnapshotManager {
   }
 
   private static final class Snapshot {
-    private final WeakReference<AbstractStoragePartition> partition;
+    private final Object partitionIdentity;
     private final BlobTransferPartitionMetadata metadata;
 
     private Snapshot(AbstractStoragePartition partition, BlobTransferPartitionMetadata metadata) {
-      this.partition = new WeakReference<>(partition);
+      this.partitionIdentity = partition.getSnapshotIdentity();
       this.metadata = metadata;
     }
   }

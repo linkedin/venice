@@ -216,6 +216,8 @@ public class BlobSnapshotManagerTest {
     StorageEngine engine = mock(StorageEngine.class);
     AbstractStoragePartition completePartition = mock(AbstractStoragePartition.class);
     AbstractStoragePartition rebuildingPartition = mock(AbstractStoragePartition.class);
+    when(completePartition.getSnapshotIdentity()).thenReturn(new Object());
+    when(rebuildingPartition.getSnapshotIdentity()).thenReturn(new Object());
     when(engineRepository.getLocalStorageEngine(TOPIC_NAME)).thenReturn(engine);
     when(engine.containsPartition(PARTITION_ID)).thenReturn(true);
     doReturn(completePartition).when(engine).getPartitionOrThrow(PARTITION_ID);
