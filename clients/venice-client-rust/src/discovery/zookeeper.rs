@@ -660,15 +660,18 @@ mod tests {
         let old_session = factory.client().await.unwrap();
 
         // Expire the factory's session: resume it from another client, then close that client.
-        let twin = zk::Client::connector()
-            .with_session(old_session.session().clone())
-            .connect(&address)
-            .await
-            .unwrap();
-        drop(twin);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The factory's client reconnects to its session right away and can take it back before
+        // the other client's connect completes, so try again until the session has ended.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !old_session.state().is_terminated() {
             assert!(Instant::now() < deadline, "session did not end");
+            if let Ok(twin) = zk::Client::connector()
+                .with_session(old_session.session().clone())
+                .connect(&address)
+                .await
+            {
+                drop(twin);
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
