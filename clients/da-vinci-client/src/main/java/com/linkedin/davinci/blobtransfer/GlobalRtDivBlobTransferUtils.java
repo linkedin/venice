@@ -5,7 +5,11 @@ import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.davinci.storage.chunking.ChunkingUtils;
 import com.linkedin.davinci.store.record.ValueRecord;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.serialization.KeyWithChunkingSuffixSerializer;
 import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
+import com.linkedin.venice.serialization.avro.ChunkedKeySuffixSerializer;
+import com.linkedin.venice.serializer.AvroSpecificDeserializer;
+import com.linkedin.venice.storage.protocol.ChunkedKeySuffix;
 import com.linkedin.venice.storage.protocol.ChunkedValueManifest;
 import com.linkedin.venice.utils.ByteArray;
 import com.linkedin.venice.utils.ByteUtils;
@@ -13,9 +17,11 @@ import com.linkedin.venice.utils.Utils;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.apache.avro.specific.SpecificDatumReader;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -41,6 +47,12 @@ public final class GlobalRtDivBlobTransferUtils {
    * bytes encodes to under 43 MiB, leaving ample headroom for the offset record, store version state and JSON framing.
    */
   public static final long MAX_TRANSFER_BYTES = 32L * 1024 * 1024;
+
+  private static final ChunkedKeySuffixSerializer CHUNKED_KEY_SUFFIX_SERIALIZER = new ChunkedKeySuffixSerializer();
+  private static final AvroSpecificDeserializer<ChunkedKeySuffix> CHUNKED_KEY_SUFFIX_DESERIALIZER =
+      new AvroSpecificDeserializer<>(new SpecificDatumReader<>(ChunkedKeySuffix.class));
+  private static final byte[] NON_CHUNKED_KEY_SUFFIX =
+      CHUNKED_KEY_SUFFIX_SERIALIZER.serialize(null, KeyWithChunkingSuffixSerializer.NON_CHUNK_KEY_SUFFIX);
 
   private GlobalRtDivBlobTransferUtils() {
   }
@@ -106,9 +118,10 @@ public final class GlobalRtDivBlobTransferUtils {
   /**
    * Validates donor-supplied records before any of them is written to the shared metadata partition. Every record must
    * have a distinct key under the partition's Global RT DIV key prefix, and every key a manifest references must be a
-   * chunk record among them that no other manifest references. A later leader deletes its previous manifest's chunks
-   * when it checkpoints, so this keeps that cleanup from deleting another broker's checkpoint or any other metadata such
-   * as another partition's offset record or the store version state.
+   * chunk record among them, keyed as one of that manifest's own broker's chunks. A later leader deletes its previous
+   * manifest's chunks when it checkpoints, so this keeps that cleanup from deleting another broker's checkpoint, even one
+   * that version-topic replay restores later, or any other metadata such as another partition's offset record or the
+   * store version state.
    *
    * @throws VeniceException if any record breaks these rules
    */
@@ -128,19 +141,41 @@ public final class GlobalRtDivBlobTransferUtils {
         chunkKeys.add(ByteBuffer.wrap(key));
       }
     }
-    Set<ByteBuffer> referencedKeys = new HashSet<>();
     for (BlobTransferMetadataEntry entry: entries) {
       ChunkedValueManifest manifest = ChunkingUtils.getManifestIfChunked(ByteUtils.extractByteArray(entry.getValue()));
       if (manifest == null) {
         continue;
       }
+      byte[] ownerKey = ByteUtils.extractByteArray(entry.getKey());
       for (ByteBuffer chunkKey: manifest.getKeysWithChunkIdSuffix()) {
-        if (!chunkKeys.contains(chunkKey) || !referencedKeys.add(chunkKey)) {
+        if (!chunkKeys.contains(chunkKey) || !isChunkKeyOf(ByteUtils.extractByteArray(chunkKey), ownerKey)) {
           throw new VeniceException(
               "Rejecting Global RT DIV manifest referencing a record other than its own chunk for partition "
                   + partition);
         }
       }
+    }
+  }
+
+  /**
+   * @return true if {@code ownerKey} is a top-level key and {@code chunkKey} is its raw key followed by exactly one
+   *         canonical chunk suffix, as VeniceWriter writes chunk keys. This excludes every other broker's keys, including
+   *         those of a broker whose URL extends the owner's.
+   */
+  private static boolean isChunkKeyOf(byte[] chunkKey, byte[] ownerKey) {
+    int rawKeyLength = ownerKey.length - NON_CHUNKED_KEY_SUFFIX.length;
+    if (rawKeyLength < 0 || chunkKey.length <= rawKeyLength
+        || !Arrays.equals(Arrays.copyOfRange(ownerKey, rawKeyLength, ownerKey.length), NON_CHUNKED_KEY_SUFFIX)
+        || !Arrays.equals(Arrays.copyOf(chunkKey, rawKeyLength), Arrays.copyOf(ownerKey, rawKeyLength))) {
+      return false;
+    }
+    byte[] suffix = Arrays.copyOfRange(chunkKey, rawKeyLength, chunkKey.length);
+    try {
+      ChunkedKeySuffix decoded = CHUNKED_KEY_SUFFIX_DESERIALIZER.deserialize(suffix);
+      return decoded.isChunk && decoded.chunkId != null
+          && Arrays.equals(CHUNKED_KEY_SUFFIX_SERIALIZER.serialize(null, decoded), suffix);
+    } catch (Exception e) {
+      return false;
     }
   }
 

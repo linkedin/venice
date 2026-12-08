@@ -143,6 +143,20 @@ public class GlobalRtDivBlobTransferUtilsTest {
       assertEquals(getState(receiver, PARTITION, BROKER_B), staleState);
       assertEquals(getState(receiver, OTHER_PARTITION, BROKER_A), otherPartitionState);
     }
+
+    // Broker A's manifest may not reference another broker's keys, even ones holding chunks while that broker's own
+    // manifest is absent: version-topic replay can restore that broker's checkpoint under the same key
+    for (byte[] otherBrokerKey: Arrays
+        .asList(topLevelKey(PARTITION, BROKER_B), chunkKey(PARTITION, BROKER_A + "5", "other", 0))) {
+      List<BlobTransferMetadataEntry> entries = Arrays.asList(
+          new BlobTransferMetadataEntry(
+              ByteBuffer.wrap(otherBrokerKey),
+              ByteBuffer.wrap(withSchemaHeader(-10, new byte[8]))),
+          new BlobTransferMetadataEntry(
+              ByteBuffer.wrap(topLevelKey(PARTITION, BROKER_A)),
+              ByteBuffer.wrap(manifestValue(manifestReferencing(otherBrokerKey)))));
+      assertThrows(VeniceException.class, () -> GlobalRtDivBlobTransferUtils.validateEntries(entries, PARTITION));
+    }
   }
 
   /**
