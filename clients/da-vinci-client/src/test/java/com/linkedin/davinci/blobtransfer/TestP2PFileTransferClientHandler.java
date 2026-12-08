@@ -389,19 +389,44 @@ public class TestP2PFileTransferClientHandler {
   }
 
   @Test
-  public void testMetadataUpdateFailureFailsTransfer() throws JsonProcessingException {
+  public void testMetadataUpdateDeferredUntilSnapshotInstalledAndFailureFailsTransfer() throws JsonProcessingException {
     VeniceException metadataFailure = new VeniceException("metadata update failed");
     Mockito.doThrow(metadataFailure)
         .when(clientMetadataHandler)
         .updateStorePartitionMetadata(Mockito.any(), Mockito.any());
 
     ch.writeInbound(metadataResponse(TEST_PARTITION));
+    // Metadata must not be published before END_OF_TRANSFER validates checksums and installs the snapshot directory.
+    Mockito.verify(clientMetadataHandler, Mockito.never()).updateStorePartitionMetadata(Mockito.any(), Mockito.any());
+
+    DefaultHttpResponse endOfTransfer = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+    endOfTransfer.headers().add(BLOB_TRANSFER_STATUS, BLOB_TRANSFER_COMPLETED);
+    ch.writeInbound(endOfTransfer);
 
     CompletableFuture<InputStream> future = inputStreamFuture.toCompletableFuture();
     Assert.assertTrue(future.isCompletedExceptionally(), "a metadata failure must fail the transfer");
     ExecutionException e = Assert.expectThrows(ExecutionException.class, future::get);
     Assert.assertSame(e.getCause(), metadataFailure);
-    Assert.assertFalse(ch.isOpen(), "no further responses, such as END_OF_TRANSFER, may be processed");
+    Assert.assertFalse(ch.isOpen(), "channel must close after finalizing fails");
+  }
+
+  @Test
+  public void testMetadataNotAppliedWhenChecksumValidationFails() throws JsonProcessingException {
+    DefaultHttpResponse fileResponse = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+    fileResponse.headers().add("Content-Disposition", "filename=\"bad_file.txt\"");
+    fileResponse.headers().add("Content-Length", "5");
+    fileResponse.headers().add(BLOB_TRANSFER_TYPE, BlobTransferType.FILE);
+    fileResponse.headers().add("Content-MD5", "wrong_checksum");
+    ch.writeInbound(fileResponse);
+    ch.writeInbound(new DefaultLastHttpContent(Unpooled.copiedBuffer("12345", CharsetUtil.UTF_8)));
+    ch.writeInbound(metadataResponse(TEST_PARTITION));
+
+    DefaultHttpResponse endOfTransfer = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+    endOfTransfer.headers().add(BLOB_TRANSFER_STATUS, BLOB_TRANSFER_COMPLETED);
+    ch.writeInbound(endOfTransfer);
+
+    Assert.assertTrue(inputStreamFuture.toCompletableFuture().isCompletedExceptionally());
+    Mockito.verify(clientMetadataHandler, Mockito.never()).updateStorePartitionMetadata(Mockito.any(), Mockito.any());
   }
 
   @Test

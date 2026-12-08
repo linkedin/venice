@@ -112,7 +112,21 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
               + " but requested " + Utils.getReplicaId(payload.getTopicName(), payload.getPartition()));
     }
 
+    if (globalRtDivEnabled && transferredMetadata.getGlobalRtDivState() != null) {
+      GlobalRtDivBlobTransferUtils
+          .validateEntries(transferredMetadata.getGlobalRtDivState(), transferredMetadata.partitionId);
+    }
     metadata = transferredMetadata;
+  }
+
+  /**
+   * Publishes the validated metadata received for this transfer. Called by {@link P2PFileTransferClientHandler} only
+   * after file checksums succeed and the transferred snapshot directory is installed.
+   */
+  void applyPendingMetadata() {
+    if (metadata == null) {
+      return;
+    }
     updateStorePartitionMetadata(storageMetadataService, metadata);
   }
 
@@ -143,17 +157,41 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
           transferredPartitionMetadata.topicName,
           transferredPartitionMetadata.partitionId);
     }
-    // 1. update the offset incremental push job information
-    updateIncrementalPushInfoToStore(transferredOffsetRecord, transferredPartitionMetadata);
-    // 2. update the offset record in storage service
-    storageMetadataService
-        .put(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId, transferredOffsetRecord);
-    // 3. update the metadata SVS
-    updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
-    // 4. install the donor's Global RT DIV state so a later promotion pairs the restored data with matching producer
-    // state. Versions without Global RT DIV never use it.
-    if (globalRtDivEnabled) {
-      updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
+    boolean offsetWritten = false;
+    try {
+      // 1. update the offset incremental push job information
+      updateIncrementalPushInfoToStore(transferredOffsetRecord, transferredPartitionMetadata);
+      // 2. update the offset record in storage service
+      storageMetadataService.put(
+          transferredPartitionMetadata.topicName,
+          transferredPartitionMetadata.partitionId,
+          transferredOffsetRecord);
+      offsetWritten = true;
+      // 3. update the metadata SVS
+      updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
+      // 4. install the donor's Global RT DIV state so a later promotion pairs the restored data with matching producer
+      // state. Versions without Global RT DIV never use it.
+      if (globalRtDivEnabled) {
+        updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
+      }
+    } catch (Exception e) {
+      // Roll back the offset and any partially written Global RT DIV state if a write fails after step 2, so an abort
+      // or unsubscribe cannot leave them behind.
+      if (offsetWritten) {
+        try {
+          if (globalRtDivEnabled) {
+            GlobalRtDivBlobTransferUtils.deleteState(
+                storageMetadataService,
+                transferredPartitionMetadata.topicName,
+                transferredPartitionMetadata.partitionId);
+          }
+          storageMetadataService
+              .clearOffset(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId);
+        } catch (Exception cleanupException) {
+          e.addSuppressed(cleanupException);
+        }
+      }
+      throw e;
     }
   }
 

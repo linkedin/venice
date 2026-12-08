@@ -74,6 +74,17 @@ public class BlobTransferPartitionMetadata {
     this.globalRtDivState = globalRtDivState;
   }
 
+  /**
+   * Returns a view of this metadata without Global RT DIV records, for receivers (such as Da Vinci or Stateful CDC)
+   * that never restore them, without mutating the cached snapshot metadata.
+   */
+  public BlobTransferPartitionMetadata withoutGlobalRtDivState() {
+    if (globalRtDivState == null) {
+      return this;
+    }
+    return new BlobTransferPartitionMetadata(topicName, partitionId, offsetRecord, storeVersionState);
+  }
+
   @Override
   public String toString() {
     return "BlobTransferPartitionMetadata {" + " topicName='" + topicName + ", partitionId=" + partitionId

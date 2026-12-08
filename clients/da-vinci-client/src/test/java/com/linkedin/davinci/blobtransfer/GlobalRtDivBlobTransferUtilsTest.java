@@ -98,6 +98,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
         () -> newMetadataHandler().updateStorePartitionMetadata(failingMetadataService, metadata));
 
     assertTrue(readEntries(receiver).isEmpty());
+    assertFalse(receiver.getPartitionOffset(PARTITION, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).isPresent());
     assertEquals(getState(receiver, OTHER_PARTITION, BROKER_A), otherPartitionState);
   }
 
@@ -164,7 +165,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
 
   /**
    * A transfer of a Global RT DIV version ships the state captured with its snapshot, never newer state that the
-   * snapshot's data may not cover. The cached snapshot metadata never holds the records.
+   * snapshot's data may not cover. Client-origin transfers strip it without mutating the cached snapshot metadata.
    */
   @Test
   public void testDonorAttachesSnapshotTimeStateOnlyForActiveVersions() {
@@ -178,14 +179,15 @@ public class GlobalRtDivBlobTransferUtilsTest {
       putState(donor, PARTITION, BROKER_A, "newer", 0, 16);
       putState(donor, PARTITION, BROKER_B, "newer", 0, 8);
 
-      List<BlobTransferMetadataEntry> shipped =
-          activeManager.withGlobalRtDivState(transferMetadata(activeManager)).getGlobalRtDivState();
+      List<BlobTransferMetadataEntry> shipped = transferMetadata(activeManager).getGlobalRtDivState();
       assertEquals(shipped.size(), 1);
       assertEquals(bytes(shipped.get(0).getValue()), snapshotTimeState);
-      assertNull(snapshotMetadata.getGlobalRtDivState());
+      assertNull(snapshotMetadata.withoutGlobalRtDivState().getGlobalRtDivState());
+      assertEquals(snapshotMetadata.getGlobalRtDivState().size(), 1);
 
       BlobTransferPartitionMetadata inactiveMetadata = transferMetadata(inactiveManager);
-      assertSame(inactiveManager.withGlobalRtDivState(inactiveMetadata), inactiveMetadata);
+      assertNull(inactiveMetadata.getGlobalRtDivState());
+      assertSame(inactiveMetadata.withoutGlobalRtDivState(), inactiveMetadata);
     } finally {
       activeManager.shutdown();
       inactiveManager.shutdown();
@@ -211,7 +213,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
       BlobTransferPartitionMetadata metadata = snapshotManager.getTransferMetadata(newPayload(), successCounted);
       assertTrue(successCounted.get());
       assertEquals(snapshotManager.getConcurrentSnapshotUsers(TOPIC, PARTITION), 1);
-      List<BlobTransferMetadataEntry> shipped = snapshotManager.withGlobalRtDivState(metadata).getGlobalRtDivState();
+      List<BlobTransferMetadataEntry> shipped = metadata.getGlobalRtDivState();
       assertEquals(shipped.size(), 1);
       assertEquals(bytes(shipped.get(0).getValue()), snapshotTimeState);
     } finally {
@@ -284,7 +286,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
   private static BlobTransferPartitionMetadata donorMetadata(InMemoryStorageEngine donor) throws Exception {
     BlobSnapshotManager snapshotManager = newSnapshotManager(donor, true);
     try {
-      BlobTransferPartitionMetadata metadata = snapshotManager.withGlobalRtDivState(transferMetadata(snapshotManager));
+      BlobTransferPartitionMetadata metadata = transferMetadata(snapshotManager);
       return OBJECT_MAPPER.readValue(OBJECT_MAPPER.writeValueAsBytes(metadata), BlobTransferPartitionMetadata.class);
     } finally {
       snapshotManager.shutdown();
