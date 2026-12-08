@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
@@ -37,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import org.mockito.InOrder;
 import org.testng.annotations.Test;
 
 
@@ -64,7 +66,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
     byte[] orphanChunkKey = chunkKey(PARTITION, BROKER_B, "orphan", 0);
     receiver.putGlobalRtDivMetadata(orphanChunkKey, withSchemaHeader(-10, new byte[8]));
     byte[] otherPartitionState = putState(receiver, OTHER_PARTITION, BROKER_A, "other", 0, 8);
-    StorageEngineMetadataService receiverMetadataService = newMetadataService(receiver);
+    StorageEngineMetadataService receiverMetadataService = spy(newMetadataService(receiver));
 
     InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
     putState(donor, PARTITION, BROKER_A, "donor", 3, 8);
@@ -77,6 +79,11 @@ public class GlobalRtDivBlobTransferUtilsTest {
     }
     assertNull(receiver.getGlobalRtDivMetadata(chunkKey(PARTITION, BROKER_A, "stale", 0)));
     assertNull(receiver.getGlobalRtDivMetadata(orphanChunkKey));
+    // A manifest is deleted before its chunks, so an interrupted cleanup never leaves it with missing chunks
+    InOrder deletionOrder = inOrder(receiverMetadataService);
+    deletionOrder.verify(receiverMetadataService).deleteGlobalRtDivMetadata(TOPIC, topLevelKey(PARTITION, BROKER_A));
+    deletionOrder.verify(receiverMetadataService)
+        .deleteGlobalRtDivMetadata(TOPIC, chunkKey(PARTITION, BROKER_A, "stale", 0));
 
     // The previous donor's state is dropped before this donor's offset record is written, even if a later step fails
     StorageEngineMetadataService failingMetadataService = spy(receiverMetadataService);
@@ -92,8 +99,8 @@ public class GlobalRtDivBlobTransferUtilsTest {
   }
 
   /**
-   * Records keyed outside the partition's Global RT DIV key range, and manifests referencing chunks that are not part of
-   * the transfer, are rejected before the receiver's metadata changes.
+   * Records keyed outside the partition's Global RT DIV key range, and manifests referencing anything other than their
+   * own shipped chunks, are rejected before the receiver's metadata changes.
    */
   @Test
   public void testRecordsOutsidePartitionKeySpaceAreRejectedBeforeAnyWrite() throws Exception {
@@ -104,8 +111,6 @@ public class GlobalRtDivBlobTransferUtilsTest {
     putState(donor, PARTITION, BROKER_A, "donor", 2, 8);
 
     byte[] versionMetadataKey = "VERSION_METADATA".getBytes(StandardCharsets.UTF_8);
-    ChunkedValueManifest foreignManifest =
-        new ChunkedValueManifest(Collections.singletonList(ByteBuffer.wrap(versionMetadataKey)), 1, 8);
     List<BlobTransferMetadataEntry> foreignEntries = Arrays.asList(
         new BlobTransferMetadataEntry(ByteBuffer.wrap(versionMetadataKey), ByteBuffer.wrap(new byte[8])),
         new BlobTransferMetadataEntry(
@@ -113,7 +118,14 @@ public class GlobalRtDivBlobTransferUtilsTest {
             ByteBuffer.wrap(new byte[8])),
         new BlobTransferMetadataEntry(
             ByteBuffer.wrap(topLevelKey(PARTITION, BROKER_B)),
-            ByteBuffer.wrap(manifestValue(foreignManifest))));
+            ByteBuffer.wrap(manifestValue(manifestReferencing(versionMetadataKey)))),
+        // Broker B's manifest may reference neither broker A's checkpoint nor a chunk of broker A's manifest
+        new BlobTransferMetadataEntry(
+            ByteBuffer.wrap(topLevelKey(PARTITION, BROKER_B)),
+            ByteBuffer.wrap(manifestValue(manifestReferencing(topLevelKey(PARTITION, BROKER_A))))),
+        new BlobTransferMetadataEntry(
+            ByteBuffer.wrap(topLevelKey(PARTITION, BROKER_B)),
+            ByteBuffer.wrap(manifestValue(manifestReferencing(chunkKey(PARTITION, BROKER_A, "donor", 0))))));
     for (BlobTransferMetadataEntry foreignEntry: foreignEntries) {
       BlobTransferPartitionMetadata metadata = donorMetadata(donor);
       List<BlobTransferMetadataEntry> entries = new ArrayList<>(metadata.getGlobalRtDivState());
@@ -273,6 +285,10 @@ public class GlobalRtDivBlobTransferUtilsTest {
     suffix.chunkId = new ChunkId(producerGuid, tag.hashCode(), 0, chunkIndex);
     return ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeChunkedKey(rawKey(partition, brokerUrl), suffix)
         .array();
+  }
+
+  private static ChunkedValueManifest manifestReferencing(byte[] key) {
+    return new ChunkedValueManifest(Collections.singletonList(ByteBuffer.wrap(key)), 1, 8);
   }
 
   private static byte[] manifestValue(ChunkedValueManifest manifest) {

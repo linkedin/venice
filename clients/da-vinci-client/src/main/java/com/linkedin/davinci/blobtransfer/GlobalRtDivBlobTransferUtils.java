@@ -3,7 +3,9 @@ package com.linkedin.davinci.blobtransfer;
 import com.linkedin.davinci.kafka.consumer.LeaderFollowerStoreIngestionTask;
 import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.davinci.storage.chunking.ChunkingUtils;
+import com.linkedin.davinci.store.record.ValueRecord;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.storage.protocol.ChunkedValueManifest;
 import com.linkedin.venice.utils.ByteArray;
 import com.linkedin.venice.utils.ByteUtils;
@@ -82,11 +84,16 @@ public final class GlobalRtDivBlobTransferUtils {
 
   /**
    * Deletes every Global RT DIV record of the partition, including chunks that no manifest references any more.
+   * Top-level records are deleted before chunks, so an interrupted cleanup never leaves a manifest whose chunks are gone.
    */
   public static void deleteState(StorageMetadataService storageMetadataService, String topicName, int partition) {
     List<byte[]> keys = new ArrayList<>();
-    storageMetadataService
-        .forEachGlobalRtDivMetadata(topicName, getKeyPrefix(partition), (key, value) -> keys.add(key));
+    List<byte[]> chunkKeys = new ArrayList<>();
+    storageMetadataService.forEachGlobalRtDivMetadata(
+        topicName,
+        getKeyPrefix(partition),
+        (key, value) -> (isChunk(value) ? chunkKeys : keys).add(key));
+    keys.addAll(chunkKeys);
     for (byte[] key: keys) {
       storageMetadataService.deleteGlobalRtDivMetadata(topicName, key);
     }
@@ -98,28 +105,44 @@ public final class GlobalRtDivBlobTransferUtils {
 
   /**
    * Validates donor-supplied records before any of them is written to the shared metadata partition. Every record must
-   * be keyed under the partition's Global RT DIV key prefix, and every chunk a manifest references must be one of the
-   * records. This keeps the records from overwriting, or through a later leader's chunk cleanup deleting, any other
-   * metadata such as another partition's offset record or the store version state.
+   * be keyed under the partition's Global RT DIV key prefix, and every key a manifest references must be a chunk record
+   * among them that no other manifest references. A later leader deletes its previous manifest's chunks when it
+   * checkpoints, so this keeps that cleanup from deleting another broker's checkpoint or any other metadata such as
+   * another partition's offset record or the store version state.
    *
-   * @throws VeniceException if any record breaks either rule
+   * @throws VeniceException if any record breaks these rules
    */
   public static void validateEntries(List<BlobTransferMetadataEntry> entries, int partition) {
     byte[] keyPrefix = getKeyPrefix(partition);
-    Set<ByteBuffer> keys = new HashSet<>();
+    Set<ByteBuffer> chunkKeys = new HashSet<>();
     for (BlobTransferMetadataEntry entry: entries) {
       byte[] key = ByteUtils.extractByteArray(entry.getKey());
       if (!new ByteArray(key).startsWith(keyPrefix)) {
         throw new VeniceException("Rejecting Global RT DIV record keyed outside partition " + partition);
       }
-      keys.add(ByteBuffer.wrap(key));
-    }
-    for (BlobTransferMetadataEntry entry: entries) {
-      ChunkedValueManifest manifest = ChunkingUtils.getManifestIfChunked(ByteUtils.extractByteArray(entry.getValue()));
-      if (manifest != null && !keys.containsAll(manifest.getKeysWithChunkIdSuffix())) {
-        throw new VeniceException("Rejecting Global RT DIV manifest with chunks missing for partition " + partition);
+      if (isChunk(ByteUtils.extractByteArray(entry.getValue()))) {
+        chunkKeys.add(ByteBuffer.wrap(key));
       }
     }
+    Set<ByteBuffer> referencedKeys = new HashSet<>();
+    for (BlobTransferMetadataEntry entry: entries) {
+      ChunkedValueManifest manifest = ChunkingUtils.getManifestIfChunked(ByteUtils.extractByteArray(entry.getValue()));
+      if (manifest == null) {
+        continue;
+      }
+      for (ByteBuffer chunkKey: manifest.getKeysWithChunkIdSuffix()) {
+        if (!chunkKeys.contains(chunkKey) || !referencedKeys.add(chunkKey)) {
+          throw new VeniceException(
+              "Rejecting Global RT DIV manifest referencing a record other than its own chunk for partition "
+                  + partition);
+        }
+      }
+    }
+  }
+
+  private static boolean isChunk(byte[] value) {
+    return value.length >= ValueRecord.SCHEMA_HEADER_LENGTH
+        && ValueRecord.parseSchemaId(value) == AvroProtocolDefinition.CHUNK.getCurrentProtocolVersion();
   }
 
   /**

@@ -774,13 +774,19 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
 
   /**
    * Scans the whole metadata partition and filters by key, because RocksDB PlainTable partitions reject prefix scans.
+   * The partition guards the scan against a concurrent close, so the engine monitor, which offset and Global RT DIV
+   * writes for every partition need, is not held for its duration.
    */
   @Override
-  public synchronized void forEachGlobalRtDivMetadata(byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer) {
-    if (!metadataPartitionCreated()) {
+  public void forEachGlobalRtDivMetadata(byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer) {
+    Partition partition;
+    synchronized (this) {
+      partition = metadataPartition;
+    }
+    if (partition == null) {
       return;
     }
-    metadataPartition.getByKeyPrefix(null, new BytesStreamingCallback() {
+    partition.getByKeyPrefix(null, new BytesStreamingCallback() {
       @Override
       public void onRecordReceived(byte[] key, byte[] value) {
         if (new ByteArray(key).startsWith(keyPrefix)) {
