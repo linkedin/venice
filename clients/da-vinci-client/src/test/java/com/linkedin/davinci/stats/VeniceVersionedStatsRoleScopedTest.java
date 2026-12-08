@@ -5,6 +5,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertTrue;
 
 import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
@@ -17,6 +19,10 @@ import io.tehuti.metrics.stats.AsyncGauge;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -108,6 +114,33 @@ public class VeniceVersionedStatsRoleScopedTest {
   private void record(CounterAggStats aggStats, String storeName, int version, int times) {
     for (int i = 0; i < times; i++) {
       aggStats.record(storeName, version);
+    }
+  }
+
+  @Test
+  public void testExistingVersionStatsCanBeReadWhileAnotherVersionIsCreated() throws Exception {
+    CountDownLatch creatingVersion = new CountDownLatch(1);
+    CompletableFuture<Void> finishCreation = new CompletableFuture<>();
+    AtomicBoolean blockCreation = new AtomicBoolean();
+    VeniceVersionedStats<CounterStats, CounterStatsReporter> stats =
+        new VeniceVersionedStats<>(metricsRepository, STORE_NAME, () -> {
+          if (blockCreation.get()) {
+            creatingVersion.countDown();
+            finishCreation.orTimeout(30, TimeUnit.SECONDS).join();
+          }
+          return new CounterStats();
+        }, CounterStatsReporter::new);
+    CounterStats existingVersion = stats.getStats(1);
+    blockCreation.set(true);
+
+    try {
+      CompletableFuture<CounterStats> creation = CompletableFuture.supplyAsync(() -> stats.getStats(2));
+      assertTrue(creatingVersion.await(10, TimeUnit.SECONDS));
+      assertSame(CompletableFuture.supplyAsync(() -> stats.getStats(1)).get(10, TimeUnit.SECONDS), existingVersion);
+      finishCreation.complete(null);
+      assertSame(creation.get(10, TimeUnit.SECONDS), stats.getStats(2));
+    } finally {
+      finishCreation.complete(null);
     }
   }
 
