@@ -4334,6 +4334,51 @@ public class LeaderFollowerStoreIngestionTaskTest {
   }
 
   @Test
+  public void testCompleteBlobTransferFailureClearsMetadataAndStopsOnCleanupFailure() throws Exception {
+    setUpWithBlobTransfer(true);
+    setUpCompleteBlobTransferMocks();
+    doReturn(true).when(leaderFollowerStoreIngestionTask).isGlobalRtDivEnabled();
+
+    PubSubTopic versionTopic = leaderFollowerStoreIngestionTask.getVersionTopic();
+    String topicName = versionTopic.getName();
+    PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(versionTopic, 0);
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    when(pcs.getPartition()).thenReturn(0);
+    when(pcs.getReplicaId()).thenReturn(topicName + "-0");
+    when(pcs.getReplicaTopicPartition()).thenReturn(topicPartition);
+    CompletableFuture<Void> failedFuture = new CompletableFuture<>();
+    failedFuture.completeExceptionally(new RuntimeException("transfer failed"));
+    when(pcs.getPendingBlobTransfer()).thenReturn(failedFuture);
+    when(pcs.getLeaderFollowerState()).thenReturn(LeaderFollowerStateType.STANDBY);
+    when(mockBooleanSupplier.getAsBoolean()).thenReturn(false);
+
+    byte[] staleDivKey = "GLOBAL_RT_DIV_KEY.0.broker:1234".getBytes();
+    doAnswer(invocation -> {
+      java.util.function.BiConsumer<byte[], byte[]> consumer = invocation.getArgument(2);
+      consumer.accept(staleDivKey, new byte[] { 0, 0, 0, 1 });
+      return null;
+    }).when(mockStorageMetadataService).forEachGlobalRtDivMetadata(eq(topicName), any(), any());
+
+    leaderFollowerStoreIngestionTask.completeBlobTransferAndSubscribe(pcs);
+
+    InOrder cleanupOrder = inOrder(mockStorageMetadataService, leaderFollowerStoreIngestionTask);
+    cleanupOrder.verify(mockStorageMetadataService).deleteGlobalRtDivMetadata(topicName, staleDivKey);
+    cleanupOrder.verify(mockStorageMetadataService).clearOffset(topicName, 0);
+    cleanupOrder.verify(leaderFollowerStoreIngestionTask).completePostTransferPSCUpdated(pcs);
+
+    // If metadata cleanup fails, bootstrap must stop instead of subscribing with stale offset/DIV state.
+    clearInvocations(leaderFollowerStoreIngestionTask);
+    doThrow(new VeniceException("cleanup failed")).when(mockStorageMetadataService).clearOffset(topicName, 0);
+
+    leaderFollowerStoreIngestionTask.completeBlobTransferAndSubscribe(pcs);
+
+    verify(leaderFollowerStoreIngestionTask, never()).completePostTransferPSCUpdated(pcs);
+    verify(leaderFollowerStoreIngestionTask, never())
+        .consumerSubscribe(any(PubSubTopic.class), any(PartitionConsumptionState.class), any(), anyString());
+    verify(leaderFollowerStoreIngestionTask).reportError(anyString(), eq(0), any(VeniceException.class));
+  }
+
+  @Test
   public void testTrackRecordReceivedSkipsBeforeEOP() throws Exception {
     HeartbeatMonitoringService heartbeatMonitoringService = mock(HeartbeatMonitoringService.class);
 

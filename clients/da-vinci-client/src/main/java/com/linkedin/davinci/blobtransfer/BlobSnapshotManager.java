@@ -198,8 +198,6 @@ public class BlobSnapshotManager {
 
       boolean havingActiveUsers = getConcurrentSnapshotUsers(topicName, partitionId) > 0;
       boolean isSnapshotStale = isSnapshotStale(topicName, partitionId);
-      increaseConcurrentUserCount(topicName, partitionId);
-      successCountedAsActiveCurrentUser.set(true);
 
       // 1. Check if the snapshot is stale and needs to be recreated.
       // If the snapshot is stale and there are active users, throw an exception to exit early, allowing the client to
@@ -224,6 +222,8 @@ public class BlobSnapshotManager {
             topicName,
             partitionId);
       }
+      increaseConcurrentUserCount(topicName, partitionId);
+      successCountedAsActiveCurrentUser.set(true);
       return snapshotMetadataRecords.get(topicName).get(partitionId);
     }
   }
@@ -247,12 +247,19 @@ public class BlobSnapshotManager {
       // 2. recreate the snapshot
       createSnapshot(topicName, partitionId);
 
-      if (globalRtDivState == null) {
-        removePartitionEntry(snapshotGlobalRtDivStates, topicName, partitionId);
-      } else {
-        snapshotGlobalRtDivStates.computeIfAbsent(topicName, k -> new VeniceConcurrentHashMap<>())
-            .put(partitionId, globalRtDivState);
-      }
+      // Update the outer topic map atomically so concurrent cleanup of another partition cannot detach it.
+      snapshotGlobalRtDivStates.compute(topicName, (key, partitionMap) -> {
+        if (globalRtDivState == null) {
+          if (partitionMap != null) {
+            partitionMap.remove(partitionId);
+          }
+          return partitionMap == null || partitionMap.isEmpty() ? null : partitionMap;
+        }
+        VeniceConcurrentHashMap<Integer, List<BlobTransferMetadataEntry>> target =
+            partitionMap != null ? partitionMap : new VeniceConcurrentHashMap<>();
+        target.put(partitionId, globalRtDivState);
+        return target;
+      });
 
       // update the snapshot timestamp to reflect the latest snapshot creation time
       snapshotTimestamps.get(topicName).put(partitionId, System.currentTimeMillis());

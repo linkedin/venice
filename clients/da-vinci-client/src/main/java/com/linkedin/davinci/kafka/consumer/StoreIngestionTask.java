@@ -23,6 +23,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.linkedin.davinci.blobtransfer.GlobalRtDivBlobTransferUtils;
 import com.linkedin.davinci.client.DaVinciRecordTransformer;
 import com.linkedin.davinci.client.DaVinciRecordTransformerConfig;
 import com.linkedin.davinci.client.DaVinciRecordTransformerRecordMetadata;
@@ -3139,6 +3140,15 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       // Post-transfer directory validation
       blobTransferHelper
           .validateDirectoriesAfterBlobTransfer(storeName, versionNumber, partition, transferSucceeded, replicaId);
+
+      if (!transferSucceeded) {
+        // Clear any offset record and Global RT DIV state written by a failed donor attempt before Kafka fallback
+        // reinitializes the PCS against the empty partition. Any failure stops bootstrap via reportError below.
+        if (isGlobalRtDivEnabled()) {
+          GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, kafkaVersionTopic, partition);
+        }
+        storageMetadataService.clearOffset(kafkaVersionTopic, partition);
+      }
 
       // Adjust storage partition: drop the blob-transfer-in-progress partition and create a new one
       // with default options (RocksDB open, read/write enabled).

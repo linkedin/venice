@@ -11,6 +11,7 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
@@ -192,6 +193,33 @@ public class GlobalRtDivBlobTransferUtilsTest {
   }
 
   @Test
+  public void testSnapshotCreationFailureDoesNotLeakActiveUserCount() {
+    InMemoryStorageEngine donor = newDonor();
+    byte[] snapshotTimeState = putState(donor, PARTITION, BROKER_A, "donor", 0, 8);
+    StorageEngineMetadataService metadataService = spy(newMetadataService(donor));
+    doThrow(new VeniceException("metadata scan failed")).doCallRealMethod()
+        .when(metadataService)
+        .forEachGlobalRtDivMetadata(any(), any(), any());
+
+    BlobSnapshotManager snapshotManager = newSnapshotManager(donor, metadataService, true);
+    try {
+      AtomicBoolean successCounted = new AtomicBoolean(false);
+      assertThrows(VeniceException.class, () -> snapshotManager.getTransferMetadata(newPayload(), successCounted));
+      assertFalse(successCounted.get());
+      assertEquals(snapshotManager.getConcurrentSnapshotUsers(TOPIC, PARTITION), 0);
+
+      BlobTransferPartitionMetadata metadata = snapshotManager.getTransferMetadata(newPayload(), successCounted);
+      assertTrue(successCounted.get());
+      assertEquals(snapshotManager.getConcurrentSnapshotUsers(TOPIC, PARTITION), 1);
+      List<BlobTransferMetadataEntry> shipped = snapshotManager.withGlobalRtDivState(metadata).getGlobalRtDivState();
+      assertEquals(shipped.size(), 1);
+      assertEquals(bytes(shipped.get(0).getValue()), snapshotTimeState);
+    } finally {
+      snapshotManager.shutdown();
+    }
+  }
+
+  @Test
   public void testReadEntriesOmitsAllStateOverBudget() {
     InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
     putState(donor, PARTITION, BROKER_A, "donor", 3, 600);
@@ -218,9 +246,15 @@ public class GlobalRtDivBlobTransferUtilsTest {
   }
 
   private static BlobSnapshotManager newSnapshotManager(InMemoryStorageEngine donor, boolean globalRtDivEnabled) {
+    return newSnapshotManager(donor, spy(newMetadataService(donor)), globalRtDivEnabled);
+  }
+
+  private static BlobSnapshotManager newSnapshotManager(
+      InMemoryStorageEngine donor,
+      StorageEngineMetadataService metadataService,
+      boolean globalRtDivEnabled) {
     StorageEngineRepository repository = mock(StorageEngineRepository.class);
     doReturn(donor).when(repository).getLocalStorageEngine(TOPIC);
-    StorageEngineMetadataService metadataService = spy(newMetadataService(donor));
     doReturn(new StoreVersionState()).when(metadataService).getStoreVersionState(any());
     doReturn(
         new OffsetRecord(
