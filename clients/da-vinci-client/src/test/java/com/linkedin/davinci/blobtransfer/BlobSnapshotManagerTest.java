@@ -262,7 +262,9 @@ public class BlobSnapshotManagerTest {
   }
 
   @Test(dataProvider = "partitionReplacementTiming")
-  public void testPartitionReplacementDuringSnapshotPreparation(boolean duringSnapshotCreation, boolean compactionReopen) {
+  public void testPartitionReplacementDuringSnapshotPreparation(
+      boolean duringSnapshotCreation,
+      boolean compactionReopen) {
     StorageEngineRepository engineRepository = mock(StorageEngineRepository.class);
     StorageMetadataService metadataService = mock(StorageMetadataService.class);
     StorageEngine engine = mock(StorageEngine.class);
