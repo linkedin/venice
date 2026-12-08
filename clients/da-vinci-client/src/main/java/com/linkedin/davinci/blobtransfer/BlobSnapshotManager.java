@@ -234,8 +234,9 @@ public class BlobSnapshotManager {
       LOGGER.error(errorMessage, e);
       throw new VeniceException(errorMessage, e);
     }
-    ensureCurrentPartition(topicName, partitionId, partition);
+    // A compaction-only reopen after creation preserves the checkpoint files.
     Snapshot snapshot = new Snapshot(partition, metadata);
+    ensureCurrentSnapshotPartition(topicName, partitionId, snapshot.partitionIdentity);
     snapshotTimestamps.get(topicName).put(partitionId, System.currentTimeMillis());
     snapshotMetadataRecords.get(topicName).put(partitionId, snapshot);
     LOGGER.info("Successfully recreated snapshot for topic-partition: {}.", Utils.getReplicaId(topicName, partitionId));

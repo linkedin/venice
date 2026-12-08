@@ -258,16 +258,19 @@ public class BlobSnapshotManagerTest {
 
   @DataProvider
   public Object[][] partitionReplacementTiming() {
-    return new Object[][] { { false }, { true } };
+    return new Object[][] { { false, false }, { true, false }, { true, true } };
   }
 
   @Test(dataProvider = "partitionReplacementTiming")
-  public void testRejectsPartitionReplacedDuringSnapshotPreparation(boolean duringSnapshotCreation) {
+  public void testPartitionReplacementDuringSnapshotPreparation(boolean duringSnapshotCreation, boolean compactionReopen) {
     StorageEngineRepository engineRepository = mock(StorageEngineRepository.class);
     StorageMetadataService metadataService = mock(StorageMetadataService.class);
     StorageEngine engine = mock(StorageEngine.class);
     AbstractStoragePartition completePartition = mock(AbstractStoragePartition.class);
-    AbstractStoragePartition rebuildingPartition = mock(AbstractStoragePartition.class);
+    AbstractStoragePartition replacementPartition = mock(AbstractStoragePartition.class);
+    Object snapshotIdentity = new Object();
+    when(completePartition.getSnapshotIdentity()).thenReturn(snapshotIdentity);
+    when(replacementPartition.getSnapshotIdentity()).thenReturn(compactionReopen ? snapshotIdentity : new Object());
     when(engineRepository.getLocalStorageEngine(TOPIC_NAME)).thenReturn(engine);
     when(engine.containsPartition(PARTITION_ID)).thenReturn(true);
     doReturn(completePartition).when(engine).getPartitionOrThrow(PARTITION_ID);
@@ -277,12 +280,12 @@ public class BlobSnapshotManagerTest {
     if (duringSnapshotCreation) {
       when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(completeCheckpoint);
       doAnswer(invocation -> {
-        doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+        doReturn(replacementPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
         return null;
       }).when(completePartition).createSnapshot();
     } else {
       doAnswer(invocation -> {
-        doReturn(rebuildingPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
+        doReturn(replacementPartition).when(engine).getPartitionOrThrow(PARTITION_ID);
         return completeCheckpoint;
       }).when(metadataService).getLastOffset(TOPIC_NAME, PARTITION_ID, null);
     }
@@ -290,13 +293,21 @@ public class BlobSnapshotManagerTest {
     BlobSnapshotManager manager = new BlobSnapshotManager(engineRepository, metadataService);
     try {
       AtomicBoolean counted = new AtomicBoolean();
-      VeniceException rejection =
-          Assert.expectThrows(VeniceException.class, () -> manager.getTransferMetadata(blobTransferPayload, counted));
-      Assert.assertTrue(rejection.getMessage().contains("Storage partition changed for replica"));
-      Assert.assertFalse(counted.get());
-      Assert.assertNull(manager.getTransferredSnapshotMetadata(TOPIC_NAME, PARTITION_ID));
+      if (compactionReopen) {
+        BlobTransferPartitionMetadata metadata = manager.getTransferMetadata(blobTransferPayload, counted);
+        Assert.assertTrue(counted.get());
+        Assert.assertEquals(metadata.getOffsetRecord(), ByteBuffer.wrap(completeCheckpoint.toBytes()));
+        manager.validateSnapshotSelection(blobTransferPayload, metadata);
+        Assert.assertSame(manager.getTransferMetadata(blobTransferPayload, new AtomicBoolean()), metadata);
+      } else {
+        VeniceException rejection =
+            Assert.expectThrows(VeniceException.class, () -> manager.getTransferMetadata(blobTransferPayload, counted));
+        Assert.assertTrue(rejection.getMessage().contains("Storage partition changed for replica"));
+        Assert.assertFalse(counted.get());
+        Assert.assertNull(manager.getTransferredSnapshotMetadata(TOPIC_NAME, PARTITION_ID));
+      }
       verify(completePartition, times(duringSnapshotCreation ? 1 : 0)).createSnapshot();
-      verify(rebuildingPartition, never()).createSnapshot();
+      verify(replacementPartition, never()).createSnapshot();
     } finally {
       manager.shutdown();
     }
