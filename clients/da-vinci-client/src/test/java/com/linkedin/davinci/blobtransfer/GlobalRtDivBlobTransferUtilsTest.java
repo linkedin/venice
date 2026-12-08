@@ -4,6 +4,7 @@ import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTa
 import static com.linkedin.venice.utils.TestUtils.DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -38,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.mockito.InOrder;
 import org.testng.annotations.Test;
 
@@ -68,7 +70,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
     byte[] otherPartitionState = putState(receiver, OTHER_PARTITION, BROKER_A, "other", 0, 8);
     StorageEngineMetadataService receiverMetadataService = spy(newMetadataService(receiver));
 
-    InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
+    InMemoryStorageEngine donor = newDonor();
     putState(donor, PARTITION, BROKER_A, "donor", 3, 8);
     BlobTransferPartitionMetadata metadata = donorMetadata(donor);
     newMetadataHandler().updateStorePartitionMetadata(receiverMetadataService, metadata);
@@ -107,7 +109,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
     InMemoryStorageEngine receiver = new InMemoryStorageEngine(TOPIC);
     byte[] otherPartitionState = putState(receiver, OTHER_PARTITION, BROKER_A, "other", 0, 8);
     byte[] staleState = putState(receiver, PARTITION, BROKER_B, "stale", 0, 8);
-    InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
+    InMemoryStorageEngine donor = newDonor();
     putState(donor, PARTITION, BROKER_A, "donor", 2, 8);
 
     byte[] versionMetadataKey = "VERSION_METADATA".getBytes(StandardCharsets.UTF_8);
@@ -160,21 +162,29 @@ public class GlobalRtDivBlobTransferUtilsTest {
   }
 
   /**
-   * The cached snapshot metadata never holds the records; each transfer of a Global RT DIV version gets its own copy.
+   * A transfer of a Global RT DIV version ships the state captured with its snapshot, never newer state that the
+   * snapshot's data may not cover. The cached snapshot metadata never holds the records.
    */
   @Test
-  public void testDonorAttachesStatePerTransferOnlyForActiveVersions() {
-    InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
-    putState(donor, PARTITION, BROKER_A, "donor", 0, 8);
+  public void testDonorAttachesSnapshotTimeStateOnlyForActiveVersions() {
+    InMemoryStorageEngine donor = newDonor();
+    byte[] snapshotTimeState = putState(donor, PARTITION, BROKER_A, "donor", 0, 8);
 
     BlobSnapshotManager activeManager = newSnapshotManager(donor, true);
     BlobSnapshotManager inactiveManager = newSnapshotManager(donor, false);
     try {
-      BlobTransferPartitionMetadata snapshotMetadata = activeManager.prepareMetadata(newPayload());
-      assertEquals(activeManager.withGlobalRtDivState(snapshotMetadata).getGlobalRtDivState().size(), 1);
+      BlobTransferPartitionMetadata snapshotMetadata = transferMetadata(activeManager);
+      putState(donor, PARTITION, BROKER_A, "newer", 0, 16);
+      putState(donor, PARTITION, BROKER_B, "newer", 0, 8);
+
+      List<BlobTransferMetadataEntry> shipped =
+          activeManager.withGlobalRtDivState(transferMetadata(activeManager)).getGlobalRtDivState();
+      assertEquals(shipped.size(), 1);
+      assertEquals(bytes(shipped.get(0).getValue()), snapshotTimeState);
       assertNull(snapshotMetadata.getGlobalRtDivState());
 
-      assertSame(inactiveManager.withGlobalRtDivState(snapshotMetadata), snapshotMetadata);
+      BlobTransferPartitionMetadata inactiveMetadata = transferMetadata(inactiveManager);
+      assertSame(inactiveManager.withGlobalRtDivState(inactiveMetadata), inactiveMetadata);
     } finally {
       activeManager.shutdown();
       inactiveManager.shutdown();
@@ -197,6 +207,16 @@ public class GlobalRtDivBlobTransferUtilsTest {
     return GlobalRtDivBlobTransferUtils.readEntries(newMetadataService(engine), TOPIC, PARTITION);
   }
 
+  private static InMemoryStorageEngine newDonor() {
+    InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
+    donor.addStoragePartitionIfAbsent(PARTITION);
+    return donor;
+  }
+
+  private static BlobTransferPartitionMetadata transferMetadata(BlobSnapshotManager snapshotManager) {
+    return snapshotManager.getTransferMetadata(newPayload(), new AtomicBoolean());
+  }
+
   private static BlobSnapshotManager newSnapshotManager(InMemoryStorageEngine donor, boolean globalRtDivEnabled) {
     StorageEngineRepository repository = mock(StorageEngineRepository.class);
     doReturn(donor).when(repository).getLocalStorageEngine(TOPIC);
@@ -208,15 +228,18 @@ public class GlobalRtDivBlobTransferUtilsTest {
             DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING))
         .when(metadataService)
         .getLastOffset(any(), anyInt(), any());
-    return new BlobSnapshotManager(
-        repository,
-        metadataService,
-        60,
-        BLOCK_BASED_TABLE,
-        60,
-        null,
-        Thread.NORM_PRIORITY,
-        topic -> globalRtDivEnabled);
+    BlobSnapshotManager snapshotManager = spy(
+        new BlobSnapshotManager(
+            repository,
+            metadataService,
+            60,
+            BLOCK_BASED_TABLE,
+            60,
+            null,
+            Thread.NORM_PRIORITY,
+            topic -> globalRtDivEnabled));
+    doNothing().when(snapshotManager).createSnapshot(TOPIC, PARTITION);
+    return snapshotManager;
   }
 
   private static BlobTransferPayload newPayload() {
@@ -227,8 +250,7 @@ public class GlobalRtDivBlobTransferUtilsTest {
   private static BlobTransferPartitionMetadata donorMetadata(InMemoryStorageEngine donor) throws Exception {
     BlobSnapshotManager snapshotManager = newSnapshotManager(donor, true);
     try {
-      BlobTransferPartitionMetadata metadata =
-          snapshotManager.withGlobalRtDivState(snapshotManager.prepareMetadata(newPayload()));
+      BlobTransferPartitionMetadata metadata = snapshotManager.withGlobalRtDivState(transferMetadata(snapshotManager));
       return OBJECT_MAPPER.readValue(OBJECT_MAPPER.writeValueAsBytes(metadata), BlobTransferPartitionMetadata.class);
     } finally {
       snapshotManager.shutdown();

@@ -23,6 +23,7 @@ import com.linkedin.venice.utils.locks.AutoCloseableLock;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
@@ -58,6 +59,12 @@ public class BlobSnapshotManager {
   // snapshot/offset consistency
   // Example: <topicName, <partitionId, offset>>
   private VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, BlobTransferPartitionMetadata>> snapshotMetadataRecords;
+
+  // Global RT DIV records captured with each snapshot of a Global RT DIV version, kept apart from the snapshot metadata
+  // so they are only sent to receivers that restore them
+  // Example: <topicName, <partitionId, records>>
+  private final VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, List<BlobTransferMetadataEntry>>> snapshotGlobalRtDivStates =
+      new VeniceConcurrentHashMap<>();
 
   // Locks for coordinating access to each snapshot
   // Example: <topicName, <partitionId, lock>>
@@ -230,10 +237,22 @@ public class BlobSnapshotManager {
     String topicName = blobTransferRequest.getTopicName();
     int partitionId = blobTransferRequest.getPartition();
     try {
-      // 1. get the snapshot metadata before recreating the snapshot
+      // 1. get the snapshot metadata, and the Global RT DIV state paired with it, before recreating the snapshot.
+      // The drainer persists each state only after the version-topic records preceding it, so the snapshot's data is at
+      // least as new as the captured state.
       BlobTransferPartitionMetadata metadataBeforeRecreateSnapshot = prepareMetadata(blobTransferRequest);
+      List<BlobTransferMetadataEntry> globalRtDivState = isGlobalRtDivEnabledForTopic.test(topicName)
+          ? GlobalRtDivBlobTransferUtils.readEntries(storageMetadataService, topicName, partitionId)
+          : null;
       // 2. recreate the snapshot
       createSnapshot(topicName, partitionId);
+
+      if (globalRtDivState == null) {
+        removePartitionEntry(snapshotGlobalRtDivStates, topicName, partitionId);
+      } else {
+        snapshotGlobalRtDivStates.computeIfAbsent(topicName, k -> new VeniceConcurrentHashMap<>())
+            .put(partitionId, globalRtDivState);
+      }
 
       // update the snapshot timestamp to reflect the latest snapshot creation time
       snapshotTimestamps.get(topicName).put(partitionId, System.currentTimeMillis());
@@ -395,17 +414,19 @@ public class BlobSnapshotManager {
   }
 
   /**
-   * Returns the metadata to send for one transfer: the given snapshot metadata plus the partition's current Global RT
-   * DIV records when the version uses Global RT DIV. The records are read into a per-transfer copy, so the snapshot
-   * metadata cached for the snapshot's lifetime never retains them and concurrent transfers never share them. Each
-   * per-broker state is a self-consistent pair of producer states and the RT position they are valid at. The state may
-   * be newer than the snapshot's offset record; the receiver re-consumes the version topic from that offset record,
-   * overwriting the state with later checkpoints. This matches a restart, where the WAL-backed metadata partition can
-   * hold state newer than the unflushed data partition, and relies on the same leader-promotion guards.
+   * Returns the metadata to send for one transfer: the given snapshot metadata plus the Global RT DIV records captured
+   * with that snapshot, when the version uses Global RT DIV. The captured state is never newer than the snapshot's data,
+   * so a receiver that becomes leader without replaying the version topic resumes RT no further than the restored data
+   * covers. The records are attached to a per-transfer copy, so the cached snapshot metadata, which client-origin
+   * transfers send as is, never carries them.
    */
   public BlobTransferPartitionMetadata withGlobalRtDivState(BlobTransferPartitionMetadata snapshotMetadata) {
     String topicName = snapshotMetadata.getTopicName();
-    if (!isGlobalRtDivEnabledForTopic.test(topicName)) {
+    VeniceConcurrentHashMap<Integer, List<BlobTransferMetadataEntry>> partitionStates =
+        snapshotGlobalRtDivStates.get(topicName);
+    List<BlobTransferMetadataEntry> globalRtDivState =
+        partitionStates == null ? null : partitionStates.get(snapshotMetadata.getPartitionId());
+    if (globalRtDivState == null) {
       return snapshotMetadata;
     }
     BlobTransferPartitionMetadata metadata = new BlobTransferPartitionMetadata(
@@ -413,8 +434,7 @@ public class BlobSnapshotManager {
         snapshotMetadata.getPartitionId(),
         snapshotMetadata.getOffsetRecord(),
         snapshotMetadata.getStoreVersionState());
-    metadata.setGlobalRtDivState(
-        GlobalRtDivBlobTransferUtils.readEntries(storageMetadataService, topicName, snapshotMetadata.getPartitionId()));
+    metadata.setGlobalRtDivState(globalRtDivState);
     return metadata;
   }
 
@@ -450,6 +470,7 @@ public class BlobSnapshotManager {
   public void removeTrackingValues(String topicName, int partitionId) {
     removePartitionEntry(snapshotTimestamps, topicName, partitionId);
     removePartitionEntry(snapshotMetadataRecords, topicName, partitionId);
+    removePartitionEntry(snapshotGlobalRtDivStates, topicName, partitionId);
     removePartitionEntry(concurrentSnapshotUsers, topicName, partitionId);
     snapshotAccessLocks.computeIfPresent(topicName, (key, lockList) -> {
       lockList.remove(partitionId);
@@ -549,6 +570,7 @@ public class BlobSnapshotManager {
     concurrentSnapshotUsers.clear();
     snapshotTimestamps.clear();
     snapshotMetadataRecords.clear();
+    snapshotGlobalRtDivStates.clear();
     snapshotAccessLocks.clear();
 
     if (snapshotCleanupScheduler != null) {
