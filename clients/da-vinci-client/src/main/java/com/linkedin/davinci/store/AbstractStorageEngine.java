@@ -257,7 +257,9 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
       // A compaction-tuning reopen preserves the database and its checkpoint files.
       boolean preserveSnapshot =
           !partitionConfig.isBlobTransferInProgress() && (mode == StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER
-              || mode == StoragePartitionAdjustmentTrigger.DEMOTE_TO_FOLLOWER);
+              || mode == StoragePartitionAdjustmentTrigger.DEMOTE_TO_FOLLOWER
+              || (mode == StoragePartitionAdjustmentTrigger.PREPARE_FOR_READ && !partitionConfig.isReadOnly()
+                  && !partitionConfig.isWriteOnlyConfig() && !partitionConfig.isDeferredWrite()));
       addStoragePartition(partitionConfig, preserveSnapshot ? partition.getSnapshotIdentity() : null);
     } finally {
       readWriteLock.writeLock().unlock();

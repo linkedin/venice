@@ -31,6 +31,7 @@ import com.linkedin.davinci.storage.StorageEngineRepository;
 import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.davinci.store.AbstractStorageEngineTest;
 import com.linkedin.davinci.store.AbstractStoragePartition;
+import com.linkedin.davinci.store.DelegatingStorageEngine;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.StoragePartitionAdjustmentTrigger;
 import com.linkedin.davinci.store.StoragePartitionConfig;
@@ -711,6 +712,60 @@ public class TestNettyP2PBlobTransferManager {
         donor.engine.dropPartition(TEST_PARTITION, false);
         donor.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
         Assert.expectThrows(VeniceException.class, () -> snapshots.validateSnapshotSelection(payload, initial));
+      } finally {
+        snapshots.shutdown();
+      }
+    }
+  }
+
+  @Test
+  public void testTracksSnapshotAfterPrepareForReadReopen() throws Exception {
+    try (RocksNode donor = new RocksNode(tmpSnapshotDir)) {
+      String topic = donor.engine.getStoreVersionName();
+      donor.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
+      donor.checkpoint(100, true);
+      AbstractStoragePartition original = donor.engine.getPartitionOrThrow(TEST_PARTITION);
+      Path checkpoint = Paths.get(RocksDBUtils.composeSnapshotDir(donor.rocksPath, topic, TEST_PARTITION), "CURRENT");
+      StoragePartitionConfig readConfig = new StoragePartitionConfig(topic, TEST_PARTITION);
+      readConfig.setWriteOnlyConfig(false);
+
+      StorageEngine<?> engine = Mockito.spy(new DelegatingStorageEngine<>(donor.engine));
+      AtomicBoolean reopened = new AtomicBoolean();
+      // Reopen on the first lookup after RocksDB creates the checkpoint, before the manager tracks it.
+      Mockito.doAnswer(invocation -> {
+        if (Files.isRegularFile(checkpoint) && reopened.compareAndSet(false, true)) {
+          donor.engine
+              .adjustStoragePartition(TEST_PARTITION, StoragePartitionAdjustmentTrigger.PREPARE_FOR_READ, readConfig);
+        }
+        return donor.engine.getPartitionOrThrow(TEST_PARTITION);
+      }).when(engine).getPartitionOrThrow(TEST_PARTITION);
+      doReturn(engine).when(donor.repository).getLocalStorageEngine(topic);
+
+      BlobSnapshotManager snapshots = new BlobSnapshotManager(donor.repository, donor.metadata);
+      BlobTransferPayload payload = new BlobTransferPayload(
+          donor.rocksPath,
+          TEST_STORE,
+          TEST_VERSION,
+          TEST_PARTITION,
+          BlobTransferTableFormat.BLOCK_BASED_TABLE);
+      try {
+        BlobTransferPartitionMetadata metadata = snapshots.getTransferMetadata(payload, new AtomicBoolean());
+        Assert.assertTrue(reopened.get());
+        Assert.assertNotSame(donor.engine.getPartitionOrThrow(TEST_PARTITION), original);
+        Assert.assertTrue(Files.isRegularFile(checkpoint));
+        snapshots.validateSnapshotSelection(payload, metadata);
+        Assert.assertSame(snapshots.getTransferMetadata(payload, new AtomicBoolean()), metadata);
+        snapshots.decreaseConcurrentUserCount(payload);
+        snapshots.decreaseConcurrentUserCount(payload);
+
+        donor.engine.dropPartition(TEST_PARTITION, false);
+        donor.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
+        donor.checkpoint(2, false);
+        Assert.assertFalse(Files.exists(checkpoint));
+        Assert.expectThrows(VeniceException.class, () -> snapshots.validateSnapshotSelection(payload, metadata));
+        VeniceException rejection = Assert
+            .expectThrows(VeniceException.class, () -> snapshots.getTransferMetadata(payload, new AtomicBoolean()));
+        Assert.assertTrue(rejection.getMessage().contains("Cannot serve a snapshot before end of push"));
       } finally {
         snapshots.shutdown();
       }
