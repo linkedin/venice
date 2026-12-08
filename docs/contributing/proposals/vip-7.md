@@ -2,7 +2,7 @@
 
 - **Status**: _Under Discussion_
 - **Author(s)**: _Leo Li_
-- **Pull Request**: _TBD_
+- **Pull Request**: [PR 3181](https://github.com/linkedin/venice/pull/3181)
 - **Release**: _N/A_
 
 ## Introduction
