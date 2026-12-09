@@ -1,0 +1,97 @@
+package com.linkedin.venice.controller.systemstore;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
+
+import com.linkedin.venice.common.VeniceSystemStoreType;
+import com.linkedin.venice.controller.versionlifecycle.VersionLifecyclePolicy;
+import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.MultiStoreInfoResponse;
+import com.linkedin.venice.controllerapi.StoreResponse;
+import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.meta.StoreInfo;
+import com.linkedin.venice.pushmonitor.ExecutionStatus;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.testng.annotations.Test;
+
+
+public class SystemStoreRegionUtilsTest {
+  @Test
+  public void testOnlyKnownChildLocalDisableExcludesRegionAndUnknownStateCannotSucceed() {
+    String storeName = "regional-store";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    ControllerClient retired = mock(ControllerClient.class);
+    ControllerClient enabled = mock(ControllerClient.class);
+    ControllerClient unavailable = mock(ControllerClient.class);
+    StoreInfo retiredInfo = new StoreInfo();
+    retiredInfo.setName(storeName);
+    retiredInfo.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    StoreResponse retiredResponse = new StoreResponse();
+    retiredResponse.setStore(retiredInfo);
+    when(retired.getStore(storeName)).thenReturn(retiredResponse);
+    StoreResponse enabledResponse = new StoreResponse();
+    enabledResponse.setStore(new StoreInfo());
+    when(enabled.getStore(storeName)).thenReturn(enabledResponse);
+    StoreResponse failed = new StoreResponse();
+    failed.setError("region unavailable");
+    when(unavailable.getStore(storeName)).thenReturn(failed);
+    Map<String, ControllerClient> clients = new LinkedHashMap<>();
+    clients.put("retired", retired);
+    clients.put("enabled", enabled);
+
+    Map<String, ControllerClient> required = SystemStoreRegionUtils.getEnabledRegions("cluster", metaName, clients);
+
+    assertEquals(required.keySet(), Collections.singleton("enabled"));
+    assertEquals(clients.size(), 2);
+    for (ExecutionStatus status: new ExecutionStatus[] { ExecutionStatus.COMPLETED, ExecutionStatus.ERROR,
+        ExecutionStatus.UNKNOWN }) {
+      Map<String, ExecutionStatus> statuses = Collections.singletonMap("enabled", status);
+      assertEquals(
+          VersionLifecyclePolicy.getFinalReturnStatus(statuses, required.keySet(), 0, new StringBuilder()),
+          status,
+          "intentional retirement cannot hide enabled-sibling failure or unknown status");
+    }
+    clients.put("unknown", unavailable);
+    expectThrows(VeniceException.class, () -> SystemStoreRegionUtils.getEnabledRegions("cluster", metaName, clients));
+    when(unavailable.getStore(storeName)).thenThrow(new VeniceException("connection failed"));
+    expectThrows(VeniceException.class, () -> SystemStoreRegionUtils.getEnabledRegions("cluster", metaName, clients));
+  }
+
+  @Test
+  public void testBatchMetadataKeepsUnknownRegionsAndDoesNotAffectPushStatusStores() {
+    String storeName = "regional-store";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    ControllerClient retired = mock(ControllerClient.class);
+    ControllerClient unknown = mock(ControllerClient.class);
+    StoreInfo store = new StoreInfo();
+    store.setName(storeName);
+    store.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    MultiStoreInfoResponse response = new MultiStoreInfoResponse();
+    response.setStoreInfoList(Collections.singletonList(store));
+    when(retired.getClusterStores("cluster")).thenReturn(response);
+    Map<String, ControllerClient> clients = new LinkedHashMap<>();
+    clients.put("retired", retired);
+    clients.put("unknown", unknown);
+
+    Map<String, Map<String, StoreInfo>> states = SystemStoreRegionUtils.getRegularStoresByRegion("cluster", clients);
+
+    assertEquals(states.get("retired").get(storeName), store);
+    assertEquals(states.get("unknown"), Collections.emptyMap());
+    expectThrows(VeniceException.class, () -> SystemStoreRegionUtils.getEnabledRegions(metaName, clients, states));
+    clients.remove("unknown");
+    assertEquals(SystemStoreRegionUtils.getEnabledRegions(metaName, clients, states), Collections.emptyMap());
+    String pushStatus = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(storeName);
+    assertEquals(SystemStoreRegionUtils.getEnabledRegions("cluster", pushStatus, clients), clients);
+    assertEquals(SystemStoreRegionUtils.getEnabledRegions(pushStatus, clients, states), clients);
+    verify(retired, never()).getStore(storeName);
+    verify(unknown, never()).getStore(storeName);
+    verify(retired).getClusterStores("cluster");
+    verify(unknown).getClusterStores("cluster");
+  }
+}

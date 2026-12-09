@@ -68,6 +68,16 @@ public class UserSystemStoreLifeCycleHelper {
         clusterToAutoCreateEnabledSystemStoresMap.get(clusterName);
     for (VeniceSystemStoreType systemStoreType: autoCreateEnabledSystemStores) {
       String systemStoreName = systemStoreType.getSystemStoreName(userStoreName);
+      if (systemStoreType == VeniceSystemStoreType.META_STORE) {
+        Store regularStore = parentAdmin.getStore(clusterName, userStoreName);
+        if (regularStore == null) {
+          throw new com.linkedin.venice.exceptions.VeniceNoStoreException(userStoreName, clusterName);
+        }
+        if (regularStore.isStoreMetaSystemStoreExplicitlyDisabled()) {
+          LOGGER.info("Skipping automatic metadata materialization for explicitly disabled store {}", userStoreName);
+          continue;
+        }
+      }
       String pushJobId = AUTO_META_SYSTEM_STORE_PUSH_ID_PREFIX + System.currentTimeMillis();
       materializeSystemStore(parentAdmin, clusterName, systemStoreName, pushJobId);
       createdSystemStoreTypes.add(systemStoreType);
@@ -80,44 +90,56 @@ public class UserSystemStoreLifeCycleHelper {
       String clusterName,
       String systemStoreName,
       String pushJobId) {
-    Version version;
-
-    int partitionCount = parentAdmin.calculateNumberOfPartitions(clusterName, systemStoreName);
-    int replicationFactor = parentAdmin.getReplicationFactor(clusterName, systemStoreName);
-    final int systemStoreLargestUsedVersionNumber = parentAdmin.getLargestUsedVersion(clusterName, systemStoreName);
-    LOGGER.info(
-        "Get largest used version: {} for system store: {} in cluster: {}",
-        systemStoreLargestUsedVersionNumber,
-        systemStoreName,
-        clusterName);
-    if (systemStoreLargestUsedVersionNumber == Store.NON_EXISTING_VERSION) {
-      version = parentAdmin
-          .incrementVersionIdempotent(clusterName, systemStoreName, pushJobId, partitionCount, replicationFactor);
-    } else {
-      version = parentAdmin.addVersionAndTopicOnly(
-          clusterName,
-          systemStoreName,
-          pushJobId,
-          systemStoreLargestUsedVersionNumber + 1,
-          partitionCount,
-          replicationFactor,
-          Version.PushType.BATCH,
-          false,
-          false,
-          null,
-          Optional.empty(),
-          -1,
-          -1,
-          Optional.empty(),
-          false,
-          null,
-          -1,
-          DEFAULT_RT_VERSION_NUMBER,
-          -1,
-          false);
+    boolean metadataStore =
+        VeniceSystemStoreType.getSystemStoreType(systemStoreName) == VeniceSystemStoreType.META_STORE;
+    if (metadataStore) {
+      parentAdmin.acquireAdminMessageLock(clusterName, systemStoreName);
     }
-    parentAdmin.writeEndOfPush(clusterName, systemStoreName, version.getNumber(), true);
-    return version;
+    try {
+      parentAdmin.checkMetaSystemStoreNotExplicitlyDisabled(clusterName, systemStoreName);
+      Version version;
+
+      int partitionCount = parentAdmin.calculateNumberOfPartitions(clusterName, systemStoreName);
+      int replicationFactor = parentAdmin.getReplicationFactor(clusterName, systemStoreName);
+      final int systemStoreLargestUsedVersionNumber = parentAdmin.getLargestUsedVersion(clusterName, systemStoreName);
+      LOGGER.info(
+          "Get largest used version: {} for system store: {} in cluster: {}",
+          systemStoreLargestUsedVersionNumber,
+          systemStoreName,
+          clusterName);
+      if (systemStoreLargestUsedVersionNumber == Store.NON_EXISTING_VERSION) {
+        version = parentAdmin
+            .incrementVersionIdempotent(clusterName, systemStoreName, pushJobId, partitionCount, replicationFactor);
+      } else {
+        version = parentAdmin.addVersionAndTopicOnly(
+            clusterName,
+            systemStoreName,
+            pushJobId,
+            systemStoreLargestUsedVersionNumber + 1,
+            partitionCount,
+            replicationFactor,
+            Version.PushType.BATCH,
+            false,
+            false,
+            null,
+            Optional.empty(),
+            -1,
+            -1,
+            Optional.empty(),
+            false,
+            null,
+            -1,
+            DEFAULT_RT_VERSION_NUMBER,
+            -1,
+            false);
+      }
+      parentAdmin.writeEndOfPush(clusterName, systemStoreName, version.getNumber(), true);
+      return version;
+    } finally {
+      if (metadataStore) {
+        parentAdmin.releaseAdminMessageLock(clusterName, systemStoreName);
+      }
+    }
   }
 
   public void maybeCreateSystemStoreWildcardAcl(String storeName) {

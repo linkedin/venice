@@ -7,20 +7,26 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.ReadWriteStoreRepository;
 import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.Version;
+import com.linkedin.venice.meta.VersionImpl;
 import com.linkedin.venice.pushmonitor.PushMonitorDelegator;
 import com.linkedin.venice.pushstatushelper.PushStatusStoreWriter;
 import com.linkedin.venice.system.store.MetaStoreWriter;
+import java.util.Collections;
+import java.util.Optional;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.mockito.InOrder;
@@ -89,6 +95,45 @@ public class TestUserSystemStoreLifeCycleHelper {
     cleanupOrder.verify(mockMetaStoreWriter).removeMetaStoreWriter(META_STORE_NAME);
     cleanupOrder.verify(mockAdmin).cleanupRealTimeTopicsForStoreDeletion(CLUSTER_NAME, META_STORE_NAME, false);
     verify(mockAdmin).truncateOldTopics(CLUSTER_NAME, mockStore, true);
+  }
+
+  @Test
+  public void testExplicitMetadataVetoSkipsOnlyMetadataAutomaticMaterialization() {
+    VeniceParentHelixAdmin parent = mock(VeniceParentHelixAdmin.class);
+    VeniceControllerMultiClusterConfig multi = mock(VeniceControllerMultiClusterConfig.class);
+    VeniceControllerClusterConfig config = mock(VeniceControllerClusterConfig.class);
+    doReturn(Collections.singleton(CLUSTER_NAME)).when(multi).getClusters();
+    doReturn(config).when(multi).getControllerConfig(CLUSTER_NAME);
+    doReturn(true).when(config).isZkSharedMetaSystemSchemaStoreAutoCreationEnabled();
+    doReturn(true).when(config).isAutoMaterializeMetaSystemStoreEnabled();
+    doReturn(true).when(config).isZkSharedDaVinciPushStatusSystemSchemaStoreAutoCreationEnabled();
+    doReturn(true).when(config).isAutoMaterializeDaVinciPushStatusSystemStoreEnabled();
+    doReturn(mockStore).when(parent).getStore(CLUSTER_NAME, STORE_NAME);
+    doReturn(true).when(mockStore).isStoreMetaSystemStoreExplicitlyDisabled();
+    doReturn(1).when(parent).calculateNumberOfPartitions(CLUSTER_NAME, DAVINCI_STORE_NAME);
+    doReturn(1).when(parent).getReplicationFactor(CLUSTER_NAME, DAVINCI_STORE_NAME);
+    Version control = new VersionImpl(DAVINCI_STORE_NAME, 1, "control-push");
+    doReturn(control).when(parent)
+        .incrementVersionIdempotent(
+            org.mockito.ArgumentMatchers.eq(CLUSTER_NAME),
+            org.mockito.ArgumentMatchers.eq(DAVINCI_STORE_NAME),
+            anyString(),
+            org.mockito.ArgumentMatchers.eq(1),
+            org.mockito.ArgumentMatchers.eq(1));
+    UserSystemStoreLifeCycleHelper helper = new UserSystemStoreLifeCycleHelper(parent, Optional.empty(), multi);
+
+    assertEquals(
+        helper.materializeSystemStoresForUserStore(CLUSTER_NAME, STORE_NAME),
+        Collections.singletonList(DAVINCI_PUSH_STATUS_STORE));
+
+    verify(parent, never()).incrementVersionIdempotent(
+        org.mockito.ArgumentMatchers.eq(CLUSTER_NAME),
+        org.mockito.ArgumentMatchers.eq(META_STORE_NAME),
+        anyString(),
+        org.mockito.ArgumentMatchers.anyInt(),
+        org.mockito.ArgumentMatchers.anyInt());
+    verify(parent).writeEndOfPush(CLUSTER_NAME, DAVINCI_STORE_NAME, 1, true);
+    assertTrue(mockStore.isStoreMetaSystemStoreExplicitlyDisabled());
   }
 
   @Test

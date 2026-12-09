@@ -72,6 +72,7 @@ public class StoreInfo {
     storeInfo.setSchemaAutoRegisterFromPushJobEnabled(store.isSchemaAutoRegisterFromPushJobEnabled());
     storeInfo.setStorageQuotaInByte(store.getStorageQuotaInByte());
     storeInfo.setStoreMetaSystemStoreEnabled(store.isStoreMetaSystemStoreEnabled());
+    storeInfo.setStoreMetaSystemStoreExplicitlyDisabled(store.isStoreMetaSystemStoreExplicitlyDisabled());
     storeInfo.setStoreMetadataSystemStoreEnabled(store.isStoreMetadataSystemStoreEnabled());
     storeInfo.setVersions(store.getVersions());
     storeInfo.setWriteComputationEnabled(store.isWriteComputationEnabled());
@@ -339,6 +340,8 @@ public class StoreInfo {
    * Whether or not meta system store is enabled for this Venice store.
    */
   private boolean storeMetaSystemStoreEnabled;
+
+  private boolean storeMetaSystemStoreExplicitlyDisabled;
 
   /**
    * Whether or not Da Vinci push status system store is enabled for this Venice store.
@@ -897,6 +900,14 @@ public class StoreInfo {
 
   public void setStoreMetaSystemStoreEnabled(boolean storeMetaSystemStoreEnabled) {
     this.storeMetaSystemStoreEnabled = storeMetaSystemStoreEnabled;
+  }
+
+  public boolean isStoreMetaSystemStoreExplicitlyDisabled() {
+    return storeMetaSystemStoreExplicitlyDisabled;
+  }
+
+  public void setStoreMetaSystemStoreExplicitlyDisabled(boolean explicitlyDisabled) {
+    this.storeMetaSystemStoreExplicitlyDisabled = explicitlyDisabled;
   }
 
   public boolean isDaVinciPushStatusStoreEnabled() {

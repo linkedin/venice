@@ -1522,8 +1522,16 @@ public class AdminTool {
     boolean replicateAllConfigs = cmd.hasOption(Arg.REPLICATE_ALL_CONFIGS.toString());
     params.setReplicateAllConfigs(replicateAllConfigs);
 
-    if (cmd.hasOption(Arg.DISABLE_META_STORE.toString())) {
+    boolean disableMetaStore = cmd.hasOption(Arg.DISABLE_META_STORE.toString());
+    boolean enableMetaStore = cmd.hasOption(Arg.ENABLE_META_STORE.toString());
+    if (enableMetaStore && (disableMetaStore || replicateAllConfigs)) {
+      throw new VeniceException(
+          "--enable-meta-store cannot be combined with --disable-meta-store or --replicate-all-configs");
+    }
+    if (disableMetaStore) {
       params.setDisableMetaStore();
+    } else if (enableMetaStore) {
+      params.setDisableMetaStore(false);
     }
     if (cmd.hasOption(Arg.DISABLE_DAVINCI_PUSH_STATUS_STORE.toString())) {
       params.setDisableDavinciPushStatusStore();

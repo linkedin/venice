@@ -106,6 +106,7 @@ import com.linkedin.venice.controllerapi.UpdateStoragePersonaQueryParams;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
 import com.linkedin.venice.controllerapi.VersionResponse;
 import com.linkedin.venice.exceptions.ErrorType;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
 import com.linkedin.venice.exceptions.ResourceStillExistsException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceHttpException;
@@ -1918,53 +1919,56 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       int versionNumber,
       boolean alsoWriteStartOfPush,
       Map<Integer, Long> partitionRecordCounts) {
-    // validate store and version exist
-    Store store = getStore(clusterName, storeName);
+    try (AutoCloseableLock ignored = lockMetaSystemStoreForMutation(clusterName, storeName)) {
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
+      // validate store and version exist
+      Store store = getStore(clusterName, storeName);
 
-    if (store == null) {
-      throw new VeniceNoStoreException(storeName);
-    }
+      if (store == null) {
+        throw new VeniceNoStoreException(storeName);
+      }
 
-    if (store.getCurrentVersion() == versionNumber) {
-      if (!VeniceSystemStoreUtils.isSystemStore(storeName)) {
-        // This check should only apply to non Zk shared stores.
+      if (store.getCurrentVersion() == versionNumber) {
+        if (!VeniceSystemStoreUtils.isSystemStore(storeName)) {
+          // This check should only apply to non Zk shared stores.
+          throw new VeniceHttpException(
+              HttpStatus.SC_CONFLICT,
+              "Cannot end push for version " + versionNumber + " that is currently being served");
+        }
+      }
+
+      Version version = store.getVersion(versionNumber);
+      if (version == null) {
         throw new VeniceHttpException(
-            HttpStatus.SC_CONFLICT,
-            "Cannot end push for version " + versionNumber + " that is currently being served");
+            HttpStatus.SC_NOT_FOUND,
+            "Version " + versionNumber + " was not found for Store " + storeName
+                + ".  Cannot end push for version that does not exist");
       }
-    }
 
-    Version version = store.getVersion(versionNumber);
-    if (version == null) {
-      throw new VeniceHttpException(
-          HttpStatus.SC_NOT_FOUND,
-          "Version " + versionNumber + " was not found for Store " + storeName
-              + ".  Cannot end push for version that does not exist");
-    }
+      String topicToReceiveEndOfPush = version.getPushType().isStreamReprocessing()
+          ? Version.composeStreamReprocessingTopic(storeName, versionNumber)
+          : Version.composeKafkaTopic(storeName, versionNumber);
 
-    String topicToReceiveEndOfPush = version.getPushType().isStreamReprocessing()
-        ? Version.composeStreamReprocessingTopic(storeName, versionNumber)
-        : Version.composeKafkaTopic(storeName, versionNumber);
-
-    // write EOP message
-    VeniceWriterFactory factory = getVeniceWriterFactory();
-    int partitionCount = version.getPartitionCount() * version.getPartitionerConfig().getAmplificationFactor();
-    VeniceWriterOptions.Builder vwOptionsBuilder =
-        new VeniceWriterOptions.Builder(topicToReceiveEndOfPush).setUseKafkaKeySerializer(true)
-            .setPartitionCount(partitionCount);
-    if (multiClusterConfigs.isParent()) {
-      vwOptionsBuilder.setBrokerAddress(version.getPushStreamSourceAddress());
-    }
-    try (VeniceWriter veniceWriter = factory.createVeniceWriter(vwOptionsBuilder.build())) {
-      if (alsoWriteStartOfPush) {
-        veniceWriter.broadcastStartOfPush(
-            false,
-            version.isChunkingEnabled(),
-            version.getCompressionStrategy(),
-            new HashMap<>());
+      // write EOP message
+      VeniceWriterFactory factory = getVeniceWriterFactory();
+      int partitionCount = version.getPartitionCount() * version.getPartitionerConfig().getAmplificationFactor();
+      VeniceWriterOptions.Builder vwOptionsBuilder =
+          new VeniceWriterOptions.Builder(topicToReceiveEndOfPush).setUseKafkaKeySerializer(true)
+              .setPartitionCount(partitionCount);
+      if (multiClusterConfigs.isParent()) {
+        vwOptionsBuilder.setBrokerAddress(version.getPushStreamSourceAddress());
       }
-      veniceWriter.broadcastEndOfPush(new HashMap<>(), partitionRecordCounts);
-      veniceWriter.flush();
+      try (VeniceWriter veniceWriter = factory.createVeniceWriter(vwOptionsBuilder.build())) {
+        if (alsoWriteStartOfPush) {
+          veniceWriter.broadcastStartOfPush(
+              false,
+              version.isChunkingEnabled(),
+              version.getCompressionStrategy(),
+              new HashMap<>());
+        }
+        veniceWriter.broadcastEndOfPush(new HashMap<>(), partitionRecordCounts);
+        veniceWriter.flush();
+      }
     }
   }
 
@@ -2625,11 +2629,60 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       int repushSourceVersion,
       int currentRTVersionNumber,
       int repushTtlSeconds) {
+    boolean metadataStore = VeniceSystemStoreType.getSystemStoreType(storeName) == VeniceSystemStoreType.META_STORE;
+    if (metadataStore) {
+      try (AutoCloseableLock ignored = lockMetaSystemStoreForMutation(clusterName, storeName)) {
+        checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
+        Store current = getStore(clusterName, storeName);
+        if (current == null) {
+          throw new VeniceNoStoreException(storeName, clusterName);
+        }
+        if (versionNumber <= current.getLargestUsedVersionNumber()) {
+          Version allocated = current.getVersion(versionNumber);
+          if (allocated != null && allocated.getPushJobId().equals(pushJobId)
+              && pushJobId.startsWith(MetaStoreRecovery.PUSH_ID_PREFIX) && allocated.getStatus() == STARTED) {
+            // A crash can persist the version before topics/monitor/Helix setup. Resume the same immutable
+            // recovery version under the veto lock instead of acknowledging it forever without resources.
+            LOGGER.info(
+                "Resuming interrupted metadata recovery {} version {} in {}",
+                pushJobId,
+                versionNumber,
+                clusterName);
+            setUpMetaStoreAndMayProduceSnapshot(
+                clusterName,
+                VeniceSystemStoreType.META_STORE.extractRegularStoreName(storeName));
+            createSpecificVersionTopic(clusterName, storeName, allocated);
+            if (!containsHelixResource(clusterName, allocated.kafkaTopicName())) {
+              ExecutionStatus status = getHelixVeniceClusterResources(clusterName).getPushMonitor()
+                  .getPushStatusAndDetails(allocated.kafkaTopicName())
+                  .getStatus();
+              if (status.isError()) {
+                throw new VeniceException("Cannot resume failed metadata recovery " + pushJobId + ": " + status);
+              }
+              if (status == ExecutionStatus.NOT_CREATED) {
+                startMonitorOfflinePush(
+                    clusterName,
+                    allocated.kafkaTopicName(),
+                    allocated.getPartitionCount(),
+                    current.getReplicationFactor(),
+                    current.getOffLinePushStrategy());
+              }
+              getHelixAdminClient().createVeniceStorageClusterResources(
+                  clusterName,
+                  allocated.kafkaTopicName(),
+                  allocated.getPartitionCount(),
+                  current.getReplicationFactor());
+            }
+          }
+          return;
+        }
+      }
+    }
     Store store = getStore(clusterName, storeName);
     if (store == null) {
       throw new VeniceNoStoreException(storeName, clusterName);
     }
-    if (versionNumber <= store.getLargestUsedVersionNumber()) {
+    if (!metadataStore && versionNumber <= store.getLargestUsedVersionNumber()) {
       LOGGER.info(
           "Ignoring the add version message since version {} is less than the largestUsedVersionNumber of {} for "
               + " store: {} in cluster: {}",
@@ -2829,58 +2882,62 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       int replicationMetadataVersionId,
       int largestUsedRTVersionNumber) {
     checkControllerLeadershipFor(clusterName);
-    HelixVeniceClusterResources resources = getHelixVeniceClusterResources(clusterName);
-    ReadWriteStoreRepository repository = resources.getStoreMetadataRepository();
-    Store store = repository.getStore(storeName);
-    if (store == null) {
-      throw new VeniceNoStoreException(storeName, clusterName);
-    }
-    Version version = new VersionImpl(storeName, versionNumber, pushJobId, numberOfPartitions);
-    if (versionNumber < store.getLargestUsedVersionNumber() || store.containsVersion(versionNumber)) {
-      LOGGER.info(
-          "Ignoring the add version message since version {} is less than the largestUsedVersionNumber of {} for "
-              + "store: {} in cluster: {}",
-          versionNumber,
-          store.getLargestUsedVersionNumber(),
-          storeName,
-          clusterName);
-    } else {
-      validatePubSubEncryptionKeyUrnForVersionCreation(clusterName, store, pushType);
-      try (AutoCloseableLock ignore = resources.getClusterLockManager().createStoreWriteLock(storeName)) {
-        VeniceSystemStoreType systemStoreType = VeniceSystemStoreType.getSystemStoreType(storeName);
-        if (systemStoreType != null && systemStoreType.equals(VeniceSystemStoreType.META_STORE)) {
-          setUpMetaStoreAndMayProduceSnapshot(clusterName, systemStoreType.extractRegularStoreName(storeName));
-        }
-        if (systemStoreType != null && systemStoreType.equals(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE)) {
-          setUpDaVinciPushStatusStore(clusterName, systemStoreType.extractRegularStoreName(storeName));
-        }
-
-        // Update the store object to avoid potential system store flags reversion during repository.updateStore(store).
-        store = repository.getStore(storeName);
-        version.setPushType(pushType);
-        store.addVersion(version, false, largestUsedRTVersionNumber);
-
-        VeniceControllerClusterConfig clusterConfig = resources.getConfig();
-        version.setNativeReplicationEnabled(clusterConfig.isMultiRegion());
-
-        if (remoteKafkaBootstrapServers != null) {
-          version.setPushStreamSourceAddress(remoteKafkaBootstrapServers);
-        } else {
-          version.setPushStreamSourceAddress(getKafkaBootstrapServers(isSslToKafka()));
-        }
-
-        /**
-         * Version-level rewind time override.
-         */
-        handleRewindTimeOverride(store, version, rewindTimeInSecondsOverride, rewindEpochTimeInSecondsOverride);
-
-        version.setRmdVersionId(replicationMetadataVersionId);
-
-        repository.updateStore(store);
-        LOGGER.info("Add version: {} for store: {}", version.getNumber(), storeName);
+    try (AutoCloseableLock ignoredMeta = lockMetaSystemStoreForMutation(clusterName, storeName)) {
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
+      HelixVeniceClusterResources resources = getHelixVeniceClusterResources(clusterName);
+      ReadWriteStoreRepository repository = resources.getStoreMetadataRepository();
+      Store store = repository.getStore(storeName);
+      if (store == null) {
+        throw new VeniceNoStoreException(storeName, clusterName);
       }
+      Version version = new VersionImpl(storeName, versionNumber, pushJobId, numberOfPartitions);
+      if (versionNumber < store.getLargestUsedVersionNumber() || store.containsVersion(versionNumber)) {
+        LOGGER.info(
+            "Ignoring the add version message since version {} is less than the largestUsedVersionNumber of {} for "
+                + "store: {} in cluster: {}",
+            versionNumber,
+            store.getLargestUsedVersionNumber(),
+            storeName,
+            clusterName);
+      } else {
+        validatePubSubEncryptionKeyUrnForVersionCreation(clusterName, store, pushType);
+        try (AutoCloseableLock ignore = resources.getClusterLockManager().createStoreWriteLock(storeName)) {
+          VeniceSystemStoreType systemStoreType = VeniceSystemStoreType.getSystemStoreType(storeName);
+          if (systemStoreType != null && systemStoreType.equals(VeniceSystemStoreType.META_STORE)) {
+            setUpMetaStoreAndMayProduceSnapshot(clusterName, systemStoreType.extractRegularStoreName(storeName));
+          }
+          if (systemStoreType != null && systemStoreType.equals(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE)) {
+            setUpDaVinciPushStatusStore(clusterName, systemStoreType.extractRegularStoreName(storeName));
+          }
+
+          // Update the store object to avoid potential system store flags reversion during
+          // repository.updateStore(store).
+          store = repository.getStore(storeName);
+          version.setPushType(pushType);
+          store.addVersion(version, false, largestUsedRTVersionNumber);
+
+          VeniceControllerClusterConfig clusterConfig = resources.getConfig();
+          version.setNativeReplicationEnabled(clusterConfig.isMultiRegion());
+
+          if (remoteKafkaBootstrapServers != null) {
+            version.setPushStreamSourceAddress(remoteKafkaBootstrapServers);
+          } else {
+            version.setPushStreamSourceAddress(getKafkaBootstrapServers(isSslToKafka()));
+          }
+
+          /**
+           * Version-level rewind time override.
+           */
+          handleRewindTimeOverride(store, version, rewindTimeInSecondsOverride, rewindEpochTimeInSecondsOverride);
+
+          version.setRmdVersionId(replicationMetadataVersionId);
+
+          repository.updateStore(store);
+          LOGGER.info("Add version: {} for store: {}", version.getNumber(), storeName);
+        }
+      }
+      return version;
     }
-    return version;
   }
 
   private void handleRewindTimeOverride(
@@ -2935,6 +2992,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     try {
       try (AutoCloseableLock ignore = resources.getClusterLockManager().createClusterReadLock()) {
         try (AutoCloseableLock ignored = resources.getClusterLockManager().createStoreWriteLockOnly(storeName)) {
+          checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
           Optional<Version> existingVersionWithSamePushId =
               getVersionWithPushId(clusterName, storeName, version.getPushJobId());
           if (existingVersionWithSamePushId.isPresent()) {
@@ -2955,6 +3013,8 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       }
       LOGGER.info("Added version: {} to store: {}", versionNumber, storeName);
       return true;
+    } catch (MetaSystemStoreDisabledException e) {
+      throw e;
     } catch (Throwable e) {
       throw new VeniceException(
           "Failed to add provided version with version number: " + versionNumber + " to store: " + storeName
@@ -2971,19 +3031,22 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       throw new VeniceException("Version cannot be null");
     }
     checkControllerLeadershipFor(clusterName);
-    try {
-      VeniceControllerClusterConfig controllerConfig = getHelixVeniceClusterResources(clusterName).getConfig();
-      int amplificationFactor = version.getPartitionerConfig().getAmplificationFactor();
-      topicToCreationTime.computeIfAbsent(version.kafkaTopicName(), topic -> System.currentTimeMillis());
-      createBatchTopics(
-          version,
-          version.getPushType(),
-          getTopicManager(),
-          version.getPartitionCount() * amplificationFactor,
-          controllerConfig,
-          false);
-    } finally {
-      topicToCreationTime.remove(version.kafkaTopicName());
+    try (AutoCloseableLock ignored = lockMetaSystemStoreForMutation(clusterName, storeName)) {
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
+      try {
+        VeniceControllerClusterConfig controllerConfig = getHelixVeniceClusterResources(clusterName).getConfig();
+        int amplificationFactor = version.getPartitionerConfig().getAmplificationFactor();
+        topicToCreationTime.computeIfAbsent(version.kafkaTopicName(), topic -> System.currentTimeMillis());
+        createBatchTopics(
+            version,
+            version.getPushType(),
+            getTopicManager(),
+            version.getPartitionCount() * amplificationFactor,
+            controllerConfig,
+            false);
+      } finally {
+        topicToCreationTime.remove(version.kafkaTopicName());
+      }
     }
   }
 
@@ -2995,29 +3058,32 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       throw new VeniceException("Version cannot be null");
     }
     checkControllerLeadershipFor(clusterName);
-    Store store = getStore(clusterName, storeName);
-    if (store == null) {
-      throwStoreDoesNotExist(clusterName, storeName);
-    } else {
-      startMonitorOfflinePush(
-          clusterName,
-          version.kafkaTopicName(),
-          version.getPartitionCount(),
-          store.getReplicationFactor(),
-          store.getOffLinePushStrategy());
-      helixAdminClient.createVeniceStorageClusterResources(
-          clusterName,
-          version.kafkaTopicName(),
-          version.getPartitionCount(),
-          store.getReplicationFactor());
-      try {
-        retireOldStoreVersions(clusterName, storeName, true, store.getCurrentVersion());
-      } catch (Throwable t) {
-        LOGGER.error(
-            "Failed to delete previous backup version while data recovery to store {} in cluster {}",
-            storeName,
+    try (AutoCloseableLock ignored = lockMetaSystemStoreForMutation(clusterName, storeName)) {
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
+      Store store = getStore(clusterName, storeName);
+      if (store == null) {
+        throwStoreDoesNotExist(clusterName, storeName);
+      } else {
+        startMonitorOfflinePush(
             clusterName,
-            t);
+            version.kafkaTopicName(),
+            version.getPartitionCount(),
+            store.getReplicationFactor(),
+            store.getOffLinePushStrategy());
+        helixAdminClient.createVeniceStorageClusterResources(
+            clusterName,
+            version.kafkaTopicName(),
+            version.getPartitionCount(),
+            store.getReplicationFactor());
+        try {
+          retireOldStoreVersions(clusterName, storeName, true, store.getCurrentVersion());
+        } catch (Throwable t) {
+          LOGGER.error(
+              "Failed to delete previous backup version while data recovery to store {} in cluster {}",
+              storeName,
+              clusterName,
+              t);
+        }
       }
     }
   }
@@ -3374,6 +3440,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     try {
       try (AutoCloseableLock ignore = resources.getClusterLockManager().createClusterReadLock()) {
         try (AutoCloseableLock ignored = resources.getClusterLockManager().createStoreWriteLockOnly(storeName)) {
+          checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
           Optional<Version> versionWithPushId = getVersionWithPushId(clusterName, storeName, pushJobId);
           if (versionWithPushId.isPresent()) {
             return new Pair<>(false, versionWithPushId.get());
@@ -3728,6 +3795,9 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       }
       return new Pair<>(true, version);
 
+    } catch (MetaSystemStoreDisabledException e) {
+      // Preserve the typed veto so queued admin work can terminally skip it rather than retrying forever.
+      throw e;
     } catch (Throwable e) {
       if (useFastKafkaOperationTimeout && e instanceof PubSubOpTimeoutException) {
         // Expected and retriable exception skip error handling within VeniceHelixAdmin and let the caller to
@@ -3893,30 +3963,33 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    * @throws VeniceException if the partition count of an existing topic does not match the expected value
    */
   void createOrUpdateRealTimeTopic(String clusterName, Store store, Version version, PubSubTopic realTimeTopic) {
-    int expectedNumOfPartitions = version.getPartitionCount();
-    TopicManager topicManager = getTopicManager();
-    if (topicManager.containsTopic(realTimeTopic)) {
-      validateAndUpdateTopic(realTimeTopic, store, version, expectedNumOfPartitions, topicManager);
-    } else {
-      VeniceControllerClusterConfig clusterConfig = getControllerConfig(clusterName);
-      topicManager.createTopic(
-          realTimeTopic,
-          expectedNumOfPartitions,
-          clusterConfig.getKafkaReplicationFactorRTTopics(),
-          StoreUtils.getExpectedRetentionTimeInMs(store, store.getHybridStoreConfig()),
-          false,
-          // Note: do not enable RT compaction! Might make jobs in Online/Offline model stuck
-          clusterConfig.getMinInSyncReplicasRealTimeTopics(),
-          false,
-          clusterConfig.shouldUseAlternativePubSubBackend(store.getName(), true, store.isHybrid()),
-          clusterConfig.getUncleanLeaderElectionEnableRealTimeTopics());
+    try (AutoCloseableLock ignored = lockMetaSystemStoreForMutation(clusterName, store.getName())) {
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, store.getName());
+      int expectedNumOfPartitions = version.getPartitionCount();
+      TopicManager topicManager = getTopicManager();
+      if (topicManager.containsTopic(realTimeTopic)) {
+        validateAndUpdateTopic(realTimeTopic, store, version, expectedNumOfPartitions, topicManager);
+      } else {
+        VeniceControllerClusterConfig clusterConfig = getControllerConfig(clusterName);
+        topicManager.createTopic(
+            realTimeTopic,
+            expectedNumOfPartitions,
+            clusterConfig.getKafkaReplicationFactorRTTopics(),
+            StoreUtils.getExpectedRetentionTimeInMs(store, store.getHybridStoreConfig()),
+            false,
+            // Note: do not enable RT compaction! Might make jobs in Online/Offline model stuck
+            clusterConfig.getMinInSyncReplicasRealTimeTopics(),
+            false,
+            clusterConfig.shouldUseAlternativePubSubBackend(store.getName(), true, store.isHybrid()),
+            clusterConfig.getUncleanLeaderElectionEnableRealTimeTopics());
+      }
+      LOGGER.info(
+          "Completed setup for real-time topic: {} for store: {} with reference hybrid version: {} and partition count: {}",
+          realTimeTopic.getName(),
+          store.getName(),
+          version.getNumber(),
+          expectedNumOfPartitions);
     }
-    LOGGER.info(
-        "Completed setup for real-time topic: {} for store: {} with reference hybrid version: {} and partition count: {}",
-        realTimeTopic.getName(),
-        store.getName(),
-        version.getNumber(),
-        expectedNumOfPartitions);
   }
 
   /**
@@ -4212,6 +4285,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
 
     HelixVeniceClusterResources resources = getHelixVeniceClusterResources(clusterName);
     try (AutoCloseableLock ignore = resources.getClusterLockManager().createStoreWriteLock(storeName)) {
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
       // check again that the real-time topic does not exist
       if (topicManager.containsTopic(realTimeTopic)) {
         return;
@@ -4288,6 +4362,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   }
 
   void validateStoreSetupForRTWrites(String clusterName, String storeName, String pushJobId, PushType pushType) {
+    checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
     Store store = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository().getStore(storeName);
     if (store == null) {
       throwStoreDoesNotExist(clusterName, storeName);
@@ -6084,8 +6159,18 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   public void disableMetaSystemStore(String clusterName, String storeName) {
     LOGGER.info("Disabling meta system store for store: {} of cluster: {}", storeName, clusterName);
     storeMetadataUpdate(clusterName, storeName, (store, resources) -> {
+      store.setStoreMetaSystemStoreExplicitlyDisabled(true);
       store.setStoreMetaSystemStoreEnabled(false);
       store.setStoreMetadataSystemStoreEnabled(false);
+      return store;
+    });
+  }
+
+  /** Called only for an explicitly selected UPDATE_STORE recovery after the ordered admin queue has drained. */
+  public void clearMetaSystemStoreExplicitDisable(String clusterName, String storeName) {
+    storeMetadataUpdate(clusterName, storeName, (store, resources) -> {
+      store.setStoreMetaSystemStoreExplicitlyDisabled(false);
+      // Do not set the observed enabled flag: setup must create RT before any metadata writes.
       return store;
     });
   }
@@ -6121,6 +6206,30 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    */
   @Override
   public void updateStore(String clusterName, String storeName, UpdateStoreQueryParams params) {
+    if (params.disableMetaStore().equals(Optional.of(false))) {
+      throw new VeniceHttpException(
+          HttpStatus.SC_BAD_REQUEST,
+          "Metadata recovery must be requested through the parent controller to drain older admin work",
+          ErrorType.BAD_REQUEST);
+    }
+    updateStoreWithLock(clusterName, storeName, params);
+  }
+
+  /**
+   * The caller is the admin consumer, which serializes regular and synthetic store operations under the regular
+   * store's FIFO/checkpoint key. A direct child HTTP update must not bypass that consumption barrier.
+   */
+  public void applyMetaStoreRecoveryFromAdminMessage(
+      String clusterName,
+      String storeName,
+      UpdateStoreQueryParams params) {
+    if (!params.disableMetaStore().equals(Optional.of(false)) || params.getReplicateAllConfigs().orElse(false)) {
+      throw new VeniceException("Expected an explicitly selected metadata recovery admin operation");
+    }
+    updateStoreWithLock(clusterName, storeName, params);
+  }
+
+  private void updateStoreWithLock(String clusterName, String storeName, UpdateStoreQueryParams params) {
     checkControllerLeadershipFor(clusterName);
     HelixVeniceClusterResources resources = getHelixVeniceClusterResources(clusterName);
     try (AutoCloseableLock ignore = resources.getClusterLockManager().createStoreWriteLock(storeName)) {
@@ -7031,53 +7140,57 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       String clusterName,
       String storeName,
       VeniceSystemStoreType systemStoreType) {
-    if (isParent()) {
-      // We will only verify system store auto creation in child regions.
-      return;
-    }
     checkControllerLeadershipFor(clusterName);
-    ReadWriteStoreRepository repository = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository();
-    Store store = repository.getStoreOrThrow(storeName);
-    String systemStoreName = systemStoreType.getSystemStoreName(storeName);
-    if (!UserSystemStoreLifeCycleHelper.isSystemStoreTypeEnabledInUserStore(store, systemStoreType)) {
-      LOGGER.warn(
-          "System store type {} is not enabled in user store: {}, will skip the validation.",
-          systemStoreType,
-          storeName);
-      return;
-    }
-    SystemStoreAttributes systemStoreAttributes = store.getSystemStores().get(systemStoreType.getPrefix());
-    if (systemStoreAttributes.getCurrentVersion() == NON_EXISTING_VERSION) {
-      int latestVersionNumber = systemStoreAttributes.getLargestUsedVersionNumber();
-      List<Version> filteredVersionList = systemStoreAttributes.getVersions()
-          .stream()
-          .filter(v -> (v.getNumber() == latestVersionNumber))
-          .collect(Collectors.toList());
-      if (filteredVersionList.isEmpty() || filteredVersionList.get(0).getStatus().equals(ERROR)) {
-        // Latest push failed, we should issue a local empty push to create a new version.
-        String pushJobId = AUTO_META_SYSTEM_STORE_PUSH_ID_PREFIX + System.currentTimeMillis();
-        LOGGER.info("Empty push is triggered to store: {} in cluster: {}", storeName, clusterName);
-        Version version = incrementVersionIdempotent(
-            clusterName,
-            systemStoreName,
-            pushJobId,
-            calculateNumberOfPartitions(clusterName, systemStoreName),
-            getReplicationFactor(clusterName, systemStoreName));
-        int versionNumber = version.getNumber();
-        writeEndOfPush(clusterName, systemStoreName, versionNumber, true);
-        LOGGER.warn(
-            "System store: {} pushed failed. Issuing a new empty push to create version: {} ",
-            systemStoreName,
-            versionNumber);
-      } else {
-        throw new VeniceRetriableException(
-            "System store:" + systemStoreName + " push is still ongoing, will check it again. This is not an error.");
+    try (AutoCloseableLock ignored =
+        lockMetaSystemStoreForMutation(clusterName, systemStoreType.getSystemStoreName(storeName))) {
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, systemStoreType.getSystemStoreName(storeName));
+      if (isParent()) {
+        // Parent validation has no ingestion to retry, but an intentional veto still terminally skips queued work.
+        return;
       }
-    } else {
-      LOGGER.info(
-          "System store: {} pushed with version id: {}",
-          systemStoreName,
-          systemStoreAttributes.getCurrentVersion());
+      ReadWriteStoreRepository repository = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository();
+      Store store = repository.getStoreOrThrow(storeName);
+      String systemStoreName = systemStoreType.getSystemStoreName(storeName);
+      if (!UserSystemStoreLifeCycleHelper.isSystemStoreTypeEnabledInUserStore(store, systemStoreType)) {
+        LOGGER.warn(
+            "System store type {} is not enabled in user store: {}, will skip the validation.",
+            systemStoreType,
+            storeName);
+        return;
+      }
+      SystemStoreAttributes systemStoreAttributes = store.getSystemStores().get(systemStoreType.getPrefix());
+      if (systemStoreAttributes.getCurrentVersion() == NON_EXISTING_VERSION) {
+        int latestVersionNumber = systemStoreAttributes.getLargestUsedVersionNumber();
+        List<Version> filteredVersionList = systemStoreAttributes.getVersions()
+            .stream()
+            .filter(v -> (v.getNumber() == latestVersionNumber))
+            .collect(Collectors.toList());
+        if (filteredVersionList.isEmpty() || filteredVersionList.get(0).getStatus().equals(ERROR)) {
+          // Latest push failed, we should issue a local empty push to create a new version.
+          String pushJobId = AUTO_META_SYSTEM_STORE_PUSH_ID_PREFIX + System.currentTimeMillis();
+          LOGGER.info("Empty push is triggered to store: {} in cluster: {}", storeName, clusterName);
+          Version version = incrementVersionIdempotent(
+              clusterName,
+              systemStoreName,
+              pushJobId,
+              calculateNumberOfPartitions(clusterName, systemStoreName),
+              getReplicationFactor(clusterName, systemStoreName));
+          int versionNumber = version.getNumber();
+          writeEndOfPush(clusterName, systemStoreName, versionNumber, true);
+          LOGGER.warn(
+              "System store: {} pushed failed. Issuing a new empty push to create version: {} ",
+              systemStoreName,
+              versionNumber);
+        } else {
+          throw new VeniceRetriableException(
+              "System store:" + systemStoreName + " push is still ongoing, will check it again. This is not an error.");
+        }
+      } else {
+        LOGGER.info(
+            "System store: {} pushed with version id: {}",
+            systemStoreName,
+            systemStoreAttributes.getCurrentVersion());
+      }
     }
   }
 
@@ -8265,6 +8378,26 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     }
   }
 
+  /**
+   * A null result means a legacy store has no per-store checkpoint, after its parent FIFO is proven drained.
+   * Uninitialized, pending, or unobserved work is an explicit retry, never an absent-checkpoint success.
+   */
+  public AdminMetadata getProcessedStoreAdminCheckpoint(String clusterName, String storeName, long generatedPrefix) {
+    AdminConsumerService service = adminConsumerServices.get(clusterName);
+    if (service == null || !service.hasProcessedStoreAdminOperations(storeName, generatedPrefix)) {
+      throw new VeniceRetriableException(
+          "Prior admin work is still pending for " + storeName + " through " + generatedPrefix);
+    }
+    String regularName = VeniceSystemStoreType.extractUserStoreName(storeName);
+    Long checkpoint = getExecutionIdAccessor().getLastSucceededExecutionIdMap(clusterName).get(regularName);
+    if (checkpoint == null) {
+      return null;
+    }
+    AdminMetadata metadata = new AdminMetadata();
+    metadata.setExecutionId(checkpoint);
+    return metadata;
+  }
+
   Exception getLastExceptionForStore(String clusterName, String storeName) {
     return adminConsumerServices.containsKey(clusterName)
         ? adminConsumerServices.get(clusterName).getLastExceptionForStore(storeName)
@@ -9332,59 +9465,93 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    */
   void setUpMetaStoreAndMayProduceSnapshot(String clusterName, String regularStoreName) {
     checkControllerLeadershipFor(clusterName);
-    ReadWriteStoreRepository repository = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository();
-    Store store = repository.getStore(regularStoreName);
-    if (store == null) {
-      throwStoreDoesNotExist(clusterName, regularStoreName);
-    }
-
-    // Make sure RT topic exists before producing.
-    if (!isParent()) {
-      // We do not materialize meta store for parent region. Hence, skip RT topic creation.
-      ensureRealTimeTopicExistsForUserSystemStores(
+    try (AutoCloseableLock ignored =
+        getHelixVeniceClusterResources(clusterName).getClusterLockManager().createStoreWriteLock(regularStoreName)) {
+      checkMetaSystemStoreNotExplicitlyDisabled(
           clusterName,
           VeniceSystemStoreType.META_STORE.getSystemStoreName(regularStoreName));
-    }
+      ReadWriteStoreRepository repository = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository();
+      Store store = repository.getStore(regularStoreName);
+      if (store == null) {
+        throwStoreDoesNotExist(clusterName, regularStoreName);
+      }
 
-    // Update the store flag to enable meta system store.
-    if (!store.isStoreMetaSystemStoreEnabled()) {
-      storeMetadataUpdate(clusterName, regularStoreName, (s, resources) -> {
-        s.setStoreMetaSystemStoreEnabled(true);
-        return s;
-      });
-    }
+      // Make sure RT topic exists before producing.
+      if (!isParent()) {
+        // We do not materialize meta store for parent region. Hence, skip RT topic creation.
+        ensureRealTimeTopicExistsForUserSystemStores(
+            clusterName,
+            VeniceSystemStoreType.META_STORE.getSystemStoreName(regularStoreName));
+      }
 
-    Optional<MetaStoreWriter> metaStoreWriter = getHelixVeniceClusterResources(clusterName).getMetaStoreWriter();
-    if (!metaStoreWriter.isPresent()) {
+      // Update the store flag to enable meta system store.
+      if (!store.isStoreMetaSystemStoreEnabled()) {
+        storeMetadataUpdate(clusterName, regularStoreName, (s, resources) -> {
+          s.setStoreMetaSystemStoreEnabled(true);
+          return s;
+        });
+      }
+
+      Optional<MetaStoreWriter> metaStoreWriter = getHelixVeniceClusterResources(clusterName).getMetaStoreWriter();
+      if (!metaStoreWriter.isPresent()) {
+        LOGGER.info(
+            "MetaStoreWriter from VeniceHelixResource is absent, will skip producing snapshot to meta store RT for store: {}",
+            regularStoreName);
+        return;
+      }
+      // Get updated store
+      store = repository.getStore(regularStoreName);
+      // Local store properties
+      metaStoreWriter.get().writeStoreProperties(clusterName, store);
+      // Store cluster configs
+      metaStoreWriter.get()
+          .writeStoreClusterConfig(
+              getHelixVeniceClusterResources(clusterName).getStoreConfigAccessor().getStoreConfig(regularStoreName));
       LOGGER.info(
-          "MetaStoreWriter from VeniceHelixResource is absent, will skip producing snapshot to meta store RT for store: {}",
-          regularStoreName);
+          "Wrote store property snapshot to meta system store for venice store: {} in cluster: {}",
+          regularStoreName,
+          clusterName);
+      // Key/value schemas
+      Collection<SchemaEntry> keySchemas = new HashSet<>();
+      keySchemas.add(getKeySchema(clusterName, regularStoreName));
+      metaStoreWriter.get().writeStoreKeySchemas(regularStoreName, keySchemas);
+      LOGGER.info(
+          "Wrote key schema to meta system store for venice store: " + regularStoreName + " in cluster: "
+              + clusterName);
+      Collection<SchemaEntry> valueSchemas = getValueSchemas(clusterName, regularStoreName);
+      metaStoreWriter.get().writeStoreValueSchemas(regularStoreName, valueSchemas);
+      LOGGER.info(
+          "Wrote value schemas to meta system store for venice store: {} in cluster: {}",
+          regularStoreName,
+          clusterName);
+    }
+  }
+
+  /**
+   * Must run under the normalized regular-store lock at each mutation boundary, before even an idempotent return.
+   * Checking the synthetic Store or its shared schema store would read the wrong metadata.
+   */
+  public void checkMetaSystemStoreNotExplicitlyDisabled(String clusterName, String storeName) {
+    if (VeniceSystemStoreType.getSystemStoreType(storeName) != VeniceSystemStoreType.META_STORE) {
       return;
     }
-    // Get updated store
-    store = repository.getStore(regularStoreName);
-    // Local store properties
-    metaStoreWriter.get().writeStoreProperties(clusterName, store);
-    // Store cluster configs
-    metaStoreWriter.get()
-        .writeStoreClusterConfig(
-            getHelixVeniceClusterResources(clusterName).getStoreConfigAccessor().getStoreConfig(regularStoreName));
-    LOGGER.info(
-        "Wrote store property snapshot to meta system store for venice store: {} in cluster: {}",
-        regularStoreName,
-        clusterName);
-    // Key/value schemas
-    Collection<SchemaEntry> keySchemas = new HashSet<>();
-    keySchemas.add(getKeySchema(clusterName, regularStoreName));
-    metaStoreWriter.get().writeStoreKeySchemas(regularStoreName, keySchemas);
-    LOGGER.info(
-        "Wrote key schema to meta system store for venice store: " + regularStoreName + " in cluster: " + clusterName);
-    Collection<SchemaEntry> valueSchemas = getValueSchemas(clusterName, regularStoreName);
-    metaStoreWriter.get().writeStoreValueSchemas(regularStoreName, valueSchemas);
-    LOGGER.info(
-        "Wrote value schemas to meta system store for venice store: {} in cluster: {}",
-        regularStoreName,
-        clusterName);
+    String regularStoreName = VeniceSystemStoreType.META_STORE.extractRegularStoreName(storeName);
+    HelixVeniceClusterResources resources = getHelixVeniceClusterResources(clusterName);
+    try (AutoCloseableLock ignored = resources.getClusterLockManager().createStoreReadLock(regularStoreName)) {
+      Store regularStore = resources.getStoreMetadataRepository().getStore(regularStoreName);
+      if (regularStore == null) {
+        throw new VeniceNoStoreException(regularStoreName, clusterName);
+      }
+      if (regularStore.isStoreMetaSystemStoreExplicitlyDisabled()) {
+        throw new MetaSystemStoreDisabledException(storeName);
+      }
+    }
+  }
+
+  private AutoCloseableLock lockMetaSystemStoreForMutation(String clusterName, String storeName) {
+    return VeniceSystemStoreType.getSystemStoreType(storeName) == VeniceSystemStoreType.META_STORE
+        ? getHelixVeniceClusterResources(clusterName).getClusterLockManager().createStoreWriteLock(storeName)
+        : null;
   }
 
   private boolean isAmplificationFactorUpdateOnly(
@@ -9739,12 +9906,15 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     if (isParent()) {
       return;
     }
-    VeniceSystemStoreType systemStoreType = VeniceSystemStoreType.getSystemStoreType(storeName);
-    String userStoreName = systemStoreType.extractRegularStoreName(storeName);
-    if (VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.equals(systemStoreType)) {
-      getPushStatusStoreWriter().writeHeartbeat(userStoreName, heartbeatTimeStamp);
-    } else {
-      getMetaStoreWriter().writeHeartbeat(userStoreName, heartbeatTimeStamp);
+    try (AutoCloseableLock ignored = lockMetaSystemStoreForMutation(clusterName, storeName)) {
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
+      VeniceSystemStoreType systemStoreType = VeniceSystemStoreType.getSystemStoreType(storeName);
+      String userStoreName = systemStoreType.extractRegularStoreName(storeName);
+      if (VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.equals(systemStoreType)) {
+        getPushStatusStoreWriter().writeHeartbeat(userStoreName, heartbeatTimeStamp);
+      } else {
+        getMetaStoreWriter().writeHeartbeat(userStoreName, heartbeatTimeStamp);
+      }
     }
   }
 
@@ -9759,7 +9929,21 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
           retrievedTimestamp =
               getPushStatusStoreReader().getHeartbeat(userStoreName, CONTROLLER_HEARTBEAT_INSTANCE_NAME);
         } else {
-          retrievedTimestamp = getMetaStoreReader().getHeartbeat(userStoreName);
+          Store store = getStore(clusterName, userStoreName);
+          if (store == null || store.isStoreMetaSystemStoreExplicitlyDisabled()) {
+            return -1L;
+          }
+          Store metadata = getStore(clusterName, systemStoreName);
+          Version current = metadata == null ? null : metadata.getVersion(metadata.getCurrentVersion());
+          if (current != null && current.getPushJobId().startsWith(MetaStoreRecovery.PUSH_ID_PREFIX)) {
+            if (!store.isStoreMetaSystemStoreEnabled()) {
+              return -1L;
+            }
+            retrievedTimestamp = getMetaStoreReader().getHeartbeat(clusterName, store);
+          } else {
+            // Preserve ordinary META heartbeat reads; the additional snapshot proof belongs to operator recovery.
+            retrievedTimestamp = getMetaStoreReader().getHeartbeat(userStoreName);
+          }
         }
         return retrievedTimestamp;
       }, 3, Duration.ofSeconds(1), Collections.singletonList(VeniceException.class));

@@ -1,5 +1,6 @@
 package com.linkedin.venice.controller.kafka.consumer;
 
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.DISABLE_META_STORE;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.GLOBAL_RT_DIV_ENABLED;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.READ_QUOTA_IN_CU;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.THROUGHPUT_QUOTA_IN_BYTES;
@@ -13,6 +14,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -26,12 +28,14 @@ import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
+import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.controller.ExecutionIdAccessor;
 import com.linkedin.venice.controller.StoreUpdateCallbackException;
 import com.linkedin.venice.controller.StoreUpdateHandler;
 import com.linkedin.venice.controller.VeniceHelixAdmin;
 import com.linkedin.venice.controller.kafka.protocol.admin.AddVersion;
 import com.linkedin.venice.controller.kafka.protocol.admin.AdminOperation;
+import com.linkedin.venice.controller.kafka.protocol.admin.MetaSystemStoreAutoCreationValidation;
 import com.linkedin.venice.controller.kafka.protocol.admin.StoreCreation;
 import com.linkedin.venice.controller.kafka.protocol.admin.UpdateStore;
 import com.linkedin.venice.controller.kafka.protocol.enums.AdminMessageType;
@@ -39,6 +43,8 @@ import com.linkedin.venice.controller.kafka.protocol.enums.SchemaType;
 import com.linkedin.venice.controller.kafka.protocol.serializer.AdminOperationSerializer;
 import com.linkedin.venice.controller.stats.AdminConsumptionStats;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
+import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceNoStoreException;
 import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.exceptions.VeniceUnsupportedOperationException;
@@ -58,7 +64,11 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.logging.log4j.Logger;
@@ -148,6 +158,10 @@ public class AdminExecutionTaskTest {
   private void runWriteQuotaTask(AdminOperationWrapper wrapper, boolean parent, StoreUpdateHandler handler) {
     Queue<AdminOperationWrapper> queue = new ConcurrentLinkedQueue<>();
     queue.add(wrapper);
+    runAdminQueue(queue, parent, handler);
+  }
+
+  private void runAdminQueue(Queue<AdminOperationWrapper> queue, boolean parent, StoreUpdateHandler handler) {
     new AdminExecutionTask(
         mockLogger,
         clusterName,
@@ -162,6 +176,102 @@ public class AdminExecutionTaskTest {
         regionName,
         inflightThreadsByStore,
         handler).call();
+  }
+
+  @DataProvider(name = "metaStoreUpdatePresence")
+  public Object[][] metaStoreUpdatePresence() {
+    return new Object[][] { { true, false, true }, { false, false, true }, { false, false, false },
+        { false, true, false }, { false, true, true }, { true, true, false } };
+  }
+
+  @Test(dataProvider = "metaStoreUpdatePresence")
+  public void testOnlyExplicitChangedFieldCanRecoverMetaStore(boolean disable, boolean replicateAll, boolean selected) {
+    when(mockAdmin.isLeaderControllerFor(clusterName)).thenReturn(true);
+    AdminOperationWrapper wrapper = createUpdateStoreWrapper(1L, false);
+    UpdateStore message = (UpdateStore) wrapper.getAdminOperation().payloadUnion;
+    message.disableMetaStore = disable;
+    message.replicateAllConfigs = replicateAll;
+    message.updatedConfigsList = Collections.singletonList(selected ? DISABLE_META_STORE : READ_QUOTA_IN_CU);
+
+    runWriteQuotaTask(wrapper, false, StoreUpdateHandler.NO_OP);
+
+    ArgumentCaptor<UpdateStoreQueryParams> params = ArgumentCaptor.forClass(UpdateStoreQueryParams.class);
+    boolean recovery = !disable && !replicateAll && selected;
+    if (recovery) {
+      verify(mockAdmin).applyMetaStoreRecoveryFromAdminMessage(eq(clusterName), eq(storeName), params.capture());
+      verify(mockAdmin, never()).updateStore(anyString(), anyString(), any());
+    } else {
+      verify(mockAdmin).updateStore(eq(clusterName), eq(storeName), params.capture());
+      verify(mockAdmin, never()).applyMetaStoreRecoveryFromAdminMessage(anyString(), anyString(), any());
+    }
+    assertEquals(
+        params.getValue().disableMetaStore(),
+        recovery ? Optional.of(false) : disable && (selected || replicateAll) ? Optional.of(true) : Optional.empty());
+  }
+
+  @Test
+  public void testDisabledMetadataWorkIsCheckpointedAndReplayDoesNotBlockNextOperation() {
+    when(mockAdmin.isLeaderControllerFor(clusterName)).thenReturn(true);
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    doThrow(new MetaSystemStoreDisabledException(metaName)).when(mockAdmin)
+        .addVersionAndStartIngestion(
+            anyString(), anyString(), anyString(), anyInt(), anyInt(), any(), any(), anyLong(), anyLong(), anyInt(),
+            any(Boolean.class), anyString(), anyInt(), anyInt(), anyInt());
+    doThrow(new MetaSystemStoreDisabledException(metaName)).when(mockAdmin)
+        .validateAndMaybeRetrySystemStoreAutoCreation(clusterName, storeName, VeniceSystemStoreType.META_STORE);
+    AdminOperationWrapper creation = createAddVersionWrapper(1L, Collections.emptyList(), false, null);
+    ((AddVersion) creation.getAdminOperation().payloadUnion).storeName = metaName;
+    AdminOperationWrapper validation = createMockAdminOperationWrapper(2L);
+    validation.getAdminOperation().operationType = AdminMessageType.META_SYSTEM_STORE_AUTO_CREATION_VALIDATION.getValue();
+    MetaSystemStoreAutoCreationValidation payload = new MetaSystemStoreAutoCreationValidation();
+    payload.clusterName = clusterName;
+    payload.storeName = storeName;
+    validation.getAdminOperation().payloadUnion = payload;
+    Queue<AdminOperationWrapper> queue = new ConcurrentLinkedQueue<>();
+    queue.add(creation);
+    queue.add(validation);
+    queue.add(createUpdateStoreWrapper(3L, false));
+    runAdminQueue(queue, false, StoreUpdateHandler.NO_OP);
+    assertTrue(queue.isEmpty());
+    assertEquals(lastSucceededExecutionIdMap.get(storeName), Long.valueOf(3));
+    verify(mockExecutionIdAccessor).updateLastSucceededExecutionIdMap(clusterName, storeName, 1L);
+    verify(mockExecutionIdAccessor).updateLastSucceededExecutionIdMap(clusterName, storeName, 2L);
+    verify(mockStats, never()).recordFailedAdminConsumption();
+
+    // Restart from the persisted regular-store checkpoint, then replay an old recovery and creation.
+    lastSucceededExecutionIdMap = new ConcurrentHashMap<>(lastSucceededExecutionIdMap);
+    AdminOperationWrapper oldRecovery = createUpdateStoreWrapper(2L, false);
+    UpdateStore update = (UpdateStore) oldRecovery.getAdminOperation().payloadUnion;
+    update.replicateAllConfigs = false;
+    update.updatedConfigsList = Collections.singletonList(DISABLE_META_STORE);
+    queue.add(oldRecovery);
+    queue.add(creation);
+    queue.add(createUpdateStoreWrapper(4L, false));
+    runAdminQueue(queue, false, StoreUpdateHandler.NO_OP);
+    assertTrue(queue.isEmpty());
+    assertEquals(lastSucceededExecutionIdMap.get(storeName), Long.valueOf(4));
+    verify(mockAdmin, never()).applyMetaStoreRecoveryFromAdminMessage(anyString(), anyString(), any());
+    verify(mockAdmin, org.mockito.Mockito.times(2)).updateStore(eq(clusterName), eq(storeName), any());
+  }
+
+  @Test
+  public void testGenuineMetadataCreationFailureRetainsQueueAndCheckpoint() {
+    when(mockAdmin.isLeaderControllerFor(clusterName)).thenReturn(true);
+    doThrow(new VeniceException("topic creation failed")).when(mockAdmin)
+        .addVersionAndStartIngestion(
+            anyString(), anyString(), anyString(), anyInt(), anyInt(), any(), any(), anyLong(), anyLong(), anyInt(),
+            any(Boolean.class), anyString(), anyInt(), anyInt(), anyInt());
+    Queue<AdminOperationWrapper> queue = new ConcurrentLinkedQueue<>();
+    queue.add(createAddVersionWrapper(1L, Collections.emptyList(), false, null));
+    queue.add(createUpdateStoreWrapper(2L, false));
+
+    expectThrows(VeniceException.class, () -> runAdminQueue(queue, false, StoreUpdateHandler.NO_OP));
+
+    assertEquals(queue.size(), 2);
+    assertNull(lastSucceededExecutionIdMap.get(storeName));
+    verify(mockExecutionIdAccessor, never()).updateLastSucceededExecutionIdMap(anyString(), anyString(), anyLong());
+    verify(mockAdmin, never()).updateStore(anyString(), anyString(), any());
+    verify(mockStats).recordFailedAdminConsumption();
   }
 
   private Logger mockLogger;
@@ -288,148 +398,139 @@ public class AdminExecutionTaskTest {
     assertEquals(internalTopic.size(), 1, "The internal topic queue should have operation after exception.");
   }
 
-  /**
-   * Test concurrent execution where one thread gets a CancellationException.
-   * This test verifies that:
-   * 1. Two threads start processing the same store (counter reaches 2)
-   * 2. One thread throws a CancellationException
-   * 3. The counter is properly decremented even when exception occurs
-   * 4. The other thread continues and completes successfully
-   * 5. Violation stats are correctly recorded and cleaned up
-   */
-  @Test
-  public void testConcurrentExecutionWithCancellationException() throws Exception {
-    // Add messages
-    Queue<AdminOperationWrapper> internalTopic = new ConcurrentLinkedQueue<>();
-    internalTopic.add(createMockAdminOperationWrapper(1L));
-    internalTopic.add(createMockAdminOperationWrapper(2L));
-
-    // Latches to control execution flow
-    CountDownLatch thread1StartedLatch = new CountDownLatch(1);
-    CountDownLatch thread2StartedLatch = new CountDownLatch(1);
-    CountDownLatch verificationDoneLatch = new CountDownLatch(1);
-    CountDownLatch completionLatch = new CountDownLatch(2);
-
-    AtomicReference<Exception> thread1Exception = new AtomicReference<>();
-    AtomicReference<Exception> thread2Exception = new AtomicReference<>();
-
-    // Latch to ensure thread 1 does not proceed to throw (and decrement the counter) until
-    // the main thread has verified the counter value.
-    CountDownLatch thread1ProceedLatch = new CountDownLatch(1);
-
-    // Mock admin to introduce controlled delays and throw exception for thread 1
-    when(mockAdmin.isLeaderControllerFor(clusterName)).thenAnswer(invocation -> {
-      String threadName = Thread.currentThread().getName();
-      if (threadName.equals("thread-with-exception")) {
-        // Thread 1: Signal that it has started
-        thread1StartedLatch.countDown();
-        // // Wait for thread 2 to start
-        assertTrue(thread2StartedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS));
-        // Wait for the main thread to finish verifying the counter before throwing
-        assertTrue(thread1ProceedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS));
-        // Throw CancellationException
-        throw new CancellationException("Task was cancelled");
-      } else if (threadName.equals("thread-normal")) {
-        // Thread 2: Wait for thread 1 to start first
-        assertTrue(thread1StartedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS));
-        // Signal that thread 2 has started
-        thread2StartedLatch.countDown();
-        // Wait for verification
-        assertTrue(verificationDoneLatch.await(5, java.util.concurrent.TimeUnit.SECONDS));
-        return true;
+  @Test(timeOut = 30_000)
+  public void testCancelledWorkerMustDrainBeforeRecoveryCanConsume() throws Exception {
+    when(mockAdmin.isLeaderControllerFor(clusterName)).thenReturn(true);
+    CountDownLatch olderWorkEntered = new CountDownLatch(1);
+    CountDownLatch releaseOlderWork = new CountDownLatch(1);
+    CountDownLatch ownerFinished = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      olderWorkEntered.countDown();
+      boolean interrupted = false;
+      while (true) {
+        try {
+          assertTrue(releaseOlderWork.await(10, TimeUnit.SECONDS));
+          break;
+        } catch (InterruptedException e) {
+          // Model an operation which outlives invokeAll's cancellation, such as a blocking external operation.
+          interrupted = true;
+        }
       }
-      return true;
-    });
-
-    // Create two tasks for the same store
-    AdminExecutionTask task1 = new AdminExecutionTask(
-        mockLogger,
-        clusterName,
-        storeName,
-        lastSucceededExecutionIdMap,
-        lastPersistedExecutionId,
-        internalTopic,
-        mockAdmin,
-        mockExecutionIdAccessor,
-        isParentController,
-        mockStats,
-        regionName,
-        inflightThreadsByStore);
-
-    AdminExecutionTask task2 = new AdminExecutionTask(
-        mockLogger,
-        clusterName,
-        storeName,
-        lastSucceededExecutionIdMap,
-        lastPersistedExecutionId,
-        internalTopic,
-        mockAdmin,
-        mockExecutionIdAccessor,
-        isParentController,
-        mockStats,
-        regionName,
-        inflightThreadsByStore);
-
-    // Thread 1 (will throw CancellationException)
-    Thread thread1 = new Thread(() -> {
-      try {
-        task1.call();
-      } catch (Exception e) {
-        thread1Exception.set(e);
-      } finally {
-        completionLatch.countDown();
+      if (interrupted) {
+        Thread.currentThread().interrupt();
       }
-    }, "thread-with-exception");
+      return null;
+    }).when(mockAdmin).addVersionAndStartIngestion(
+        anyString(), anyString(), anyString(), anyInt(), anyInt(), any(), any(), anyLong(), anyLong(), anyInt(),
+        any(Boolean.class), anyString(), anyInt(), anyInt(), anyInt());
+    Queue<AdminOperationWrapper> queue = new ConcurrentLinkedQueue<>();
+    AdminOperationWrapper creation = createAddVersionWrapper(1L, Collections.emptyList(), false, null);
+    ((AddVersion) creation.getAdminOperation().payloadUnion).storeName =
+        VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    queue.add(creation);
+    AdminOperationWrapper recovery = createUpdateStoreWrapper(2L, false);
+    UpdateStore message = (UpdateStore) recovery.getAdminOperation().payloadUnion;
+    message.replicateAllConfigs = false;
+    message.updatedConfigsList = Collections.singletonList(DISABLE_META_STORE);
+    queue.add(recovery);
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> cancelled = worker.submit(() -> {
+        try {
+          runAdminQueue(queue, false, StoreUpdateHandler.NO_OP);
+        } finally {
+          ownerFinished.countDown();
+        }
+      });
+      assertTrue(olderWorkEntered.await(10, TimeUnit.SECONDS));
+      assertTrue(cancelled.cancel(true));
 
-    // Thread 2 (normal execution)
-    Thread thread2 = new Thread(() -> {
-      try {
-        task2.call();
-      } catch (Exception e) {
-        thread2Exception.set(e);
-      } finally {
-        completionLatch.countDown();
+      expectThrows(VeniceRetriableException.class, () -> runAdminQueue(queue, false, StoreUpdateHandler.NO_OP));
+
+      assertEquals(inflightThreadsByStore.get(storeName).get(), 1);
+      assertNull(lastSucceededExecutionIdMap.get(storeName));
+      assertEquals(queue.size(), 2);
+      verify(mockAdmin, never()).applyMetaStoreRecoveryFromAdminMessage(anyString(), anyString(), any());
+      releaseOlderWork.countDown();
+      assertTrue(ownerFinished.await(10, TimeUnit.SECONDS));
+      assertTrue(queue.isEmpty());
+      assertNull(inflightThreadsByStore.get(storeName));
+      assertEquals(lastSucceededExecutionIdMap.get(storeName), Long.valueOf(2));
+      verify(mockAdmin).applyMetaStoreRecoveryFromAdminMessage(eq(clusterName), eq(storeName), any());
+      queue.add(createUpdateStoreWrapper(3L, false));
+      runAdminQueue(queue, false, StoreUpdateHandler.NO_OP);
+      assertEquals(lastSucceededExecutionIdMap.get(storeName), Long.valueOf(3));
+    } finally {
+      releaseOlderWork.countDown();
+      worker.shutdownNow();
+      assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test(timeOut = 30_000)
+  public void testReplacementQueueRefreshesCheckpointAfterOlderWorkerFinishesOppositeControl() throws Exception {
+    when(mockAdmin.isLeaderControllerFor(clusterName)).thenReturn(true);
+    ConcurrentHashMap<String, Long> durable = new ConcurrentHashMap<>();
+    durable.put(storeName, 9L);
+    lastSucceededExecutionIdMap.put(storeName, 9L);
+    doReturn(durable).when(mockExecutionIdAccessor).getLastSucceededExecutionIdMap(clusterName);
+    doAnswer(invocation -> {
+      durable.put(storeName, invocation.getArgument(2));
+      return null;
+    }).when(mockExecutionIdAccessor).updateLastSucceededExecutionIdMap(eq(clusterName), eq(storeName), anyLong());
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicBoolean disabled = new AtomicBoolean(true);
+    doAnswer(invocation -> {
+      disabled.set(false);
+      entered.countDown();
+      assertTrue(release.await(10, TimeUnit.SECONDS));
+      return null;
+    }).when(mockAdmin).applyMetaStoreRecoveryFromAdminMessage(eq(clusterName), eq(storeName), any());
+    doAnswer(invocation -> {
+      UpdateStoreQueryParams params = invocation.getArgument(2);
+      if (params.disableMetaStore().orElse(false)) {
+        disabled.set(true);
       }
-    }, "thread-normal");
+      return null;
+    }).when(mockAdmin).updateStore(eq(clusterName), eq(storeName), any());
+    AdminOperationWrapper recovery = createUpdateStoreWrapper(10L, false);
+    UpdateStore recoverPayload = (UpdateStore) recovery.getAdminOperation().payloadUnion;
+    recoverPayload.replicateAllConfigs = false;
+    recoverPayload.updatedConfigsList = Collections.singletonList(DISABLE_META_STORE);
+    AdminOperationWrapper disable = createUpdateStoreWrapper(11L, false);
+    UpdateStore disablePayload = (UpdateStore) disable.getAdminOperation().payloadUnion;
+    disablePayload.disableMetaStore = true;
+    disablePayload.replicateAllConfigs = false;
+    disablePayload.updatedConfigsList = Collections.singletonList(DISABLE_META_STORE);
+    Queue<AdminOperationWrapper> abandoned = new ConcurrentLinkedQueue<>(Arrays.asList(recovery, disable));
+    Queue<AdminOperationWrapper> replacementQueue =
+        new ConcurrentLinkedQueue<>(Arrays.asList(recovery, createUpdateStoreWrapper(12L, false)));
+    ConcurrentHashMap<String, Long> staleSnapshot = new ConcurrentHashMap<>(durable);
+    AdminExecutionTask replacement = new AdminExecutionTask(
+        mockLogger, clusterName, storeName, staleSnapshot, 9L, replacementQueue, mockAdmin, mockExecutionIdAccessor,
+        false, mockStats, regionName, inflightThreadsByStore);
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> older = worker.submit(() -> runAdminQueue(abandoned, false, StoreUpdateHandler.NO_OP));
+      assertTrue(entered.await(10, TimeUnit.SECONDS));
+      expectThrows(VeniceRetriableException.class, replacement::call);
+      release.countDown();
+      older.get(10, TimeUnit.SECONDS);
+      assertEquals(durable.get(storeName), Long.valueOf(11));
 
-    // Start both threads
-    thread1.start();
-    thread2.start();
+      replacement.call();
 
-    // Wait for both threads to have started
-    boolean thread1Ready = thread1StartedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
-    boolean thread2Ready = thread2StartedLatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
-
-    assertTrue(thread1Ready, "Thread 1 should have started");
-    assertTrue(thread2Ready, "Thread 2 should have started");
-
-    // At this point, both threads have incremented the counter
-    // Verify that the counter value is 2 before exception occurs
-    AtomicInteger counter = inflightThreadsByStore.get(storeName);
-    assertNotNull(counter, "Counter should exist when both threads are running");
-    assertEquals(counter.get(), 2, "Counter should be 2 when both threads are executing concurrently");
-
-    // Allow thread 1 to proceed and throw CancellationException (which decrements the counter)
-    thread1ProceedLatch.countDown();
-    // Release thread 2 to complete
-    verificationDoneLatch.countDown();
-
-    // Wait for both threads to complete
-    boolean completed = completionLatch.await(5, TimeUnit.SECONDS);
-    assertTrue(completed, "Both threads should complete within timeout");
-
-    // Verify: Thread 1 should have CancellationException
-    assertNotNull(thread1Exception.get(), "Thread 1 should have thrown an exception");
-    assertTrue(
-        thread1Exception.get() instanceof CancellationException,
-        "Thread 1 should have thrown CancellationException");
-
-    // Verify: Thread 2 should complete successfully without exception
-    assertNull(thread2Exception.get(), "Thread 2 should not have thrown an exception");
-
-    // Verify: After both threads finish, the counter should be cleaned up
-    // Even though one thread threw an exception, the finally block should decrement the counter
-    assertNull(inflightThreadsByStore.get(storeName), "Counter should be removed after both threads complete");
+      assertTrue(disabled.get(), "the old recovery must not clear the newer persisted disable");
+      assertTrue(replacementQueue.isEmpty());
+      assertEquals(durable.get(storeName), Long.valueOf(12));
+      verify(mockAdmin, org.mockito.Mockito.times(1)).applyMetaStoreRecoveryFromAdminMessage(eq(clusterName), eq(storeName), any());
+      verify(mockExecutionIdAccessor, org.mockito.Mockito.times(1)).updateLastSucceededExecutionIdMap(clusterName, storeName, 10L);
+    } finally {
+      release.countDown();
+      worker.shutdownNow();
+      assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS));
+    }
   }
 
   /**

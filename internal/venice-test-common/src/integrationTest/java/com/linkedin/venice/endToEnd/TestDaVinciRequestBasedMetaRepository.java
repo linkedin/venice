@@ -15,16 +15,17 @@ import com.linkedin.davinci.client.DaVinciClient;
 import com.linkedin.davinci.client.DaVinciConfig;
 import com.linkedin.davinci.client.factory.CachingDaVinciClientFactory;
 import com.linkedin.venice.D2.D2ClientUtils;
-import com.linkedin.venice.common.VeniceSystemStoreType;
+import com.linkedin.venice.controller.VeniceHelixAdmin;
+import com.linkedin.venice.controller.systemstore.MetadataRetirementTestSupport;
 import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.SchemaResponse;
+import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
 import com.linkedin.venice.integration.utils.D2TestUtils;
 import com.linkedin.venice.integration.utils.ServiceFactory;
 import com.linkedin.venice.integration.utils.VeniceClusterCreateOptions;
 import com.linkedin.venice.integration.utils.VeniceClusterWrapper;
 import com.linkedin.venice.integration.utils.VeniceRouterWrapper;
 import com.linkedin.venice.meta.PersistenceType;
-import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.utils.IntegrationTestPushUtils;
 import com.linkedin.venice.utils.PropertyBuilder;
 import com.linkedin.venice.utils.TestUtils;
@@ -122,15 +123,12 @@ public class TestDaVinciRequestBasedMetaRepository {
     runPushJob( // String to String
         storeName,
         TestWriteUtils.writeSimpleAvroFileWithStringToStringSchema(getPushJobAvroFileDirectory(storeName)));
+    TestUtils.assertCommand(
+        controllerClients.get(storeName).updateStore(storeName, new UpdateStoreQueryParams().setDisableMetaStore()));
 
     try (DaVinciClient<String, Object> storeClient =
         daVinciClientFactory.getAndStartGenericAvroClient(storeName, daVinciConfig)) {
-      String metaStoreName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
-      Store metaStore =
-          clusterWrapper.getLeaderVeniceController().getVeniceAdmin().getStore(CLUSTER_NAME, metaStoreName);
-      Assert.assertTrue(
-          metaStore == null || metaStore.getVersions().isEmpty(),
-          "This test must run without a materialized per-user metadata store");
+      assertMetadataResourcesRemainAbsent(storeName);
       storeClient.subscribeAll().get();
 
       int recordCount = TestWriteUtils.DEFAULT_USER_DATA_RECORD_COUNT;
@@ -158,9 +156,15 @@ public class TestDaVinciRequestBasedMetaRepository {
             storeClient.get(Integer.toString(i)).get().toString(),
             TestWriteUtils.DEFAULT_USER_DATA_VALUE_PREFIX + i);
       }
+      assertMetadataResourcesRemainAbsent(storeName);
     } finally {
       deleteStore(storeName);
     }
+  }
+
+  private void assertMetadataResourcesRemainAbsent(String storeName) {
+    VeniceHelixAdmin admin = clusterWrapper.getLeaderVeniceController().getVeniceHelixAdmin();
+    MetadataRetirementTestSupport.assertMetadataAbsent(admin, CLUSTER_NAME, storeName);
   }
 
   @Test(timeOut = TEST_TIMEOUT)

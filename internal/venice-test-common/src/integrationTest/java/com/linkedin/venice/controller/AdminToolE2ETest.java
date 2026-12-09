@@ -2,6 +2,14 @@ package com.linkedin.venice.controller;
 
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_AUTO_MATERIALIZE_DAVINCI_PUSH_STATUS_SYSTEM_STORE;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE;
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.DISABLE_META_STORE;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -10,6 +18,14 @@ import static org.testng.Assert.fail;
 
 import com.linkedin.venice.AdminTool;
 import com.linkedin.venice.common.VeniceSystemStoreType;
+import com.linkedin.venice.controller.kafka.AdminTopicUtils;
+import com.linkedin.venice.controller.kafka.protocol.admin.AdminOperation;
+import com.linkedin.venice.controller.kafka.protocol.admin.MetaSystemStoreAutoCreationValidation;
+import com.linkedin.venice.controller.kafka.protocol.admin.UpdateStore;
+import com.linkedin.venice.controller.kafka.protocol.enums.AdminMessageType;
+import com.linkedin.venice.controller.kafka.protocol.serializer.AdminOperationSerializer;
+import com.linkedin.venice.controller.storeconfig.StoreConfigUpdater;
+import com.linkedin.venice.controller.systemstore.MetadataRetirementTestSupport;
 import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.ControllerResponse;
 import com.linkedin.venice.controllerapi.MultiStoreResponse;
@@ -17,23 +33,37 @@ import com.linkedin.venice.controllerapi.NewStoreResponse;
 import com.linkedin.venice.controllerapi.StoreResponse;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
 import com.linkedin.venice.exceptions.ErrorType;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
 import com.linkedin.venice.integration.utils.ServiceFactory;
 import com.linkedin.venice.integration.utils.VeniceControllerWrapper;
 import com.linkedin.venice.integration.utils.VeniceMultiClusterWrapper;
 import com.linkedin.venice.integration.utils.VeniceMultiRegionClusterCreateOptions;
 import com.linkedin.venice.integration.utils.VeniceTwoLayerMultiRegionMultiClusterWrapper;
+import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreInfo;
+import com.linkedin.venice.meta.Version;
+import com.linkedin.venice.meta.VersionStatus;
+import com.linkedin.venice.utils.AvroRecordUtils;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.TestWriteUtils;
 import com.linkedin.venice.utils.Utils;
+import com.linkedin.venice.writer.VeniceWriter;
+import com.linkedin.venice.writer.VeniceWriterOptions;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.apache.commons.cli.AlreadySelectedException;
 import org.testng.Assert;
@@ -84,6 +114,10 @@ public class AdminToolE2ETest {
 
   @Test(timeOut = TEST_TIMEOUT)
   public void testMetaSystemStoreBackfill() throws Exception {
+    runMetaSystemStoreBackfill(false);
+  }
+
+  void runMetaSystemStoreBackfill(boolean durableRecovery) throws Exception {
     String clusterName = clusterNames[0];
     String testStoreName = Utils.getUniqueString("test-store");
 
@@ -105,6 +139,11 @@ public class AdminToolE2ETest {
     NewStoreResponse newStoreResponse = parentControllerClient
         .retryableRequest(5, c -> c.createNewStore(testStoreName, "test", "\"string\"", "\"string\""));
     assertFalse(newStoreResponse.isError(), "Test store creation failed - " + newStoreResponse.getError());
+    String controlStoreName = Utils.getUniqueString("enabled-metadata-control");
+    if (durableRecovery) {
+      TestUtils
+          .assertCommand(parentControllerClient.createNewStore(controlStoreName, "test", "\"string\"", "\"string\""));
+    }
 
     verifyMetaSystemStoreStatus(parentControllerClient, "parentController", testStoreName, false);
     verifyMetaSystemStoreStatus(dc0Client, "dc0ControllerClient", testStoreName, false);
@@ -121,6 +160,16 @@ public class AdminToolE2ETest {
     verifyListStoreContainsMetaSystemStore(parentControllerClient, "parentController", testStoreName);
     verifyListStoreContainsMetaSystemStore(dc0Client, "dc0ControllerClient", testStoreName);
     verifyListStoreContainsMetaSystemStore(dc1Client, "dc1ControllerClient", testStoreName);
+    if (durableRecovery) {
+      AdminTool.main(
+          new String[] { "--url", parentControllerClient.getLeaderControllerUrl(), "--cluster", clusterName,
+              "--backfill-system-stores", "--system-store-type", "davinci_push_status_store" });
+      TestUtils.waitForNonDeterministicPushCompletion(
+          Version.composeKafkaTopic(VeniceSystemStoreType.META_STORE.getSystemStoreName(testStoreName), 1),
+          parentControllerClient,
+          60,
+          TimeUnit.SECONDS);
+    }
 
     /* Test - disable meta store */
 
@@ -142,6 +191,16 @@ public class AdminToolE2ETest {
     verifyMetaSystemStoreStatus(dc0Client, "dc0ControllerClient", testStoreName, true);
     verifyMetaSystemStoreStatus(dc1Client, "dc1ControllerClient", testStoreName, true);
 
+    Optional<Version> replaySeed = Optional.empty();
+    if (durableRecovery) {
+      provePendingChildDisableFencesParentSourceAllocation(
+          clusterName,
+          testStoreName,
+          parentControllerClient,
+          dc0Client);
+      replaySeed =
+          Optional.of(proveParentMaterializationAndDisableOrderings(clusterName, testStoreName, dc0Client, dc1Client));
+    }
     adminToolArgs = new String[] { "--url", parentControllerClient.getLeaderControllerUrl(), "--cluster", clusterName,
         "--store", testStoreName, "--update-store", "--disable-meta-store", };
     AdminTool.main(adminToolArgs);
@@ -149,6 +208,536 @@ public class AdminToolE2ETest {
     verifyMetaSystemStoreStatus(parentControllerClient, "parentController", testStoreName, false);
     verifyMetaSystemStoreStatus(dc0Client, "dc0ControllerClient", testStoreName, false);
     verifyMetaSystemStoreStatus(dc1Client, "dc1ControllerClient", testStoreName, false);
+    if (replaySeed.isPresent()) {
+      exerciseDurableMetadataRetirement(
+          clusterName,
+          testStoreName,
+          controlStoreName,
+          parentControllerClient,
+          dc0Client,
+          dc1Client,
+          replaySeed.get());
+    }
+  }
+
+  private Version proveParentMaterializationAndDisableOrderings(
+      String cluster,
+      String store,
+      ControllerClient firstClient,
+      ControllerClient secondClient) throws Exception {
+    VeniceParentHelixAdmin parent = spy(parentAdmin(cluster));
+    VeniceHelixAdmin internal = spy(parent.getVeniceHelixAdmin());
+    doReturn(internal).when(parent).getVeniceHelixAdmin();
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(store);
+    Store staleSelection = parent.getStore(cluster, metaName).cloneStore();
+    String sourceRegion = childDatacenters.get(0).getRegionName();
+    String pushId = "materialization-wins-" + store;
+    CountDownLatch creatingTopic = new CountDownLatch(1);
+    CountDownLatch finishMaterialization = new CountDownLatch(1);
+    CountDownLatch disableEnteredLock = new CountDownLatch(1);
+    CountDownLatch staleSelected = new CountDownLatch(1);
+    CountDownLatch runStaleSelection = new CountDownLatch(1);
+    AtomicBoolean disablePublished = new AtomicBoolean();
+    AtomicBoolean topicWrittenAfterDisable = new AtomicBoolean();
+    doAnswer(invocation -> {
+      Version version = invocation.getArgument(0);
+      boolean selectedPush = version.getStoreName().equals(metaName) && version.getPushJobId().equals(pushId);
+      if (selectedPush) {
+        creatingTopic.countDown();
+        assertTrue(finishMaterialization.await(120, TimeUnit.SECONDS));
+      }
+
+      Object result = invocation.callRealMethod();
+      if (selectedPush && disablePublished.get()) {
+        topicWrittenAfterDisable.set(true);
+      }
+      return result;
+    }).when(internal).createBatchTopics(any(), any(), any(), anyInt(), any(), anyBoolean());
+    doAnswer(invocation -> {
+      AdminOperation operation = invocation.getArgument(2);
+      if (operation.payloadUnion instanceof UpdateStore && ((UpdateStore) operation.payloadUnion).disableMetaStore) {
+        disablePublished.set(true);
+      }
+      return invocation.callRealMethod();
+    }).when(parent).sendAdminMessageAndWaitForConsumed(anyString(), anyString(), any());
+    doAnswer(invocation -> {
+      if (store.equals(invocation.getArgument(1))) {
+        disableEnteredLock.countDown();
+      }
+      return invocation.callRealMethod();
+    }).when(parent).acquireAdminMessageLock(anyString(), anyString());
+    ExecutorService workers = Executors.newFixedThreadPool(3);
+    try {
+      Future<?> stale = workers.submit(() -> {
+        staleSelected.countDown();
+        assertTrue(runStaleSelection.await(120, TimeUnit.SECONDS));
+        expectThrows(
+            MetaSystemStoreDisabledException.class,
+            () -> parent.addVersionAndTopicOnly(
+                cluster,
+                staleSelection.getName(),
+                "stale-selected-push",
+                staleSelection.getLargestUsedVersionNumber() + 1,
+                1,
+                1,
+                Version.PushType.BATCH,
+                false,
+                false,
+                null,
+                Optional.of(sourceRegion),
+                -1,
+                -1,
+                Optional.empty(),
+                false,
+                sourceRegion,
+                -1,
+                Version.DEFAULT_RT_VERSION_NUMBER,
+                -1,
+                false));
+        return null;
+      });
+      assertTrue(staleSelected.await(30, TimeUnit.SECONDS));
+      Future<Version> materialize = workers.submit(() -> {
+        parent.acquireAdminMessageLock(cluster, metaName);
+        try {
+          Version version = parent.addVersionAndTopicOnly(
+              cluster,
+              metaName,
+              pushId,
+              staleSelection.getLargestUsedVersionNumber() + 1,
+              parent.calculateNumberOfPartitions(cluster, metaName),
+              parent.getReplicationFactor(cluster, metaName),
+              Version.PushType.BATCH,
+              false,
+              false,
+              null,
+              Optional.of(sourceRegion),
+              -1,
+              -1,
+              Optional.empty(),
+              false,
+              sourceRegion,
+              -1,
+              Version.DEFAULT_RT_VERSION_NUMBER,
+              -1,
+              false);
+          parent.writeEndOfPush(cluster, metaName, version.getNumber(), true);
+          return version;
+        } finally {
+          parent.releaseAdminMessageLock(cluster, metaName);
+        }
+      });
+      assertTrue(creatingTopic.await(60, TimeUnit.SECONDS));
+      Future<?> disable =
+          workers.submit(() -> parent.updateStore(cluster, store, new UpdateStoreQueryParams().setDisableMetaStore()));
+      assertTrue(disableEnteredLock.await(30, TimeUnit.SECONDS));
+      finishMaterialization.countDown();
+      Version allocated = materialize.get(120, TimeUnit.SECONDS);
+      disable.get(120, TimeUnit.SECONDS);
+      assertTrue(disablePublished.get());
+      assertFalse(
+          topicWrittenAfterDisable.get(),
+          "the normalized parent lock must finish materialization before publishing disable");
+      verifyMarker(firstClient, store, true);
+      verifyMarker(secondClient, store, true);
+      VeniceHelixAdmin source = childDatacenters.get(0).getLeaderController(cluster).getVeniceHelixAdmin();
+      assertTrue(
+          source.getTopicManager()
+              .containsTopic(source.getPubSubTopicRepository().getTopic(allocated.kafkaTopicName())));
+      cleanupMetadata(parent.getVeniceHelixAdmin(), cluster, store);
+      for (VeniceMultiClusterWrapper child: childDatacenters) {
+        cleanupMetadata(child.getLeaderController(cluster).getVeniceHelixAdmin(), cluster, store);
+      }
+      runStaleSelection.countDown();
+      stale.get(30, TimeUnit.SECONDS);
+      assertMetadataAbsent(cluster, store);
+      assertEquals(parent.getStore(cluster, metaName).getLargestUsedVersionNumber(), allocated.getNumber());
+      return allocated;
+    } finally {
+      finishMaterialization.countDown();
+      runStaleSelection.countDown();
+      workers.shutdownNow();
+      assertTrue(workers.awaitTermination(30, TimeUnit.SECONDS));
+    }
+  }
+
+  private void provePendingChildDisableFencesParentSourceAllocation(
+      String cluster,
+      String store,
+      ControllerClient parentClient,
+      ControllerClient childClient) throws Exception {
+    VeniceMultiClusterWrapper child = childDatacenters.get(0);
+    String region = child.getRegionName();
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(store);
+    VeniceParentHelixAdmin parent = spy(parentAdmin(cluster));
+    VeniceHelixAdmin internal = spy(parent.getVeniceHelixAdmin());
+    doReturn(internal).when(parent).getVeniceHelixAdmin();
+    ControllerClient observedChild = spy(childClient);
+    java.util.Map<String, ControllerClient> clients = new java.util.HashMap<>(internal.getControllerClientMap(cluster));
+    clients.put(region, observedChild);
+    doReturn(clients).when(internal).getControllerClientMap(cluster);
+    CountDownLatch checkedPending = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      checkedPending.countDown();
+      return invocation.callRealMethod();
+    }).when(observedChild).getAdminTopicMetadata(any());
+    for (VeniceControllerWrapper controller: child.getControllers().values()) {
+      controller.getAdminConsumerServiceByCluster(cluster).stop();
+    }
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      TestUtils.assertCommand(
+          parentClient.updateStore(store, new UpdateStoreQueryParams().setDisableMetaStore().setRegionsFilter(region)));
+      long disableId = parentClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId();
+      assertFalse(childClient.getStore(store).getStore().isStoreMetaSystemStoreExplicitlyDisabled());
+      int requestedVersion = parent.getStore(cluster, metaName).getLargestUsedVersionNumber() + 1;
+      Future<?> materialize = worker.submit(
+          () -> expectThrows(
+              MetaSystemStoreDisabledException.class,
+              () -> parent.addVersionAndTopicOnly(
+                  cluster,
+                  metaName,
+                  "after-pending-disable",
+                  requestedVersion,
+                  1,
+                  1,
+                  Version.PushType.BATCH,
+                  false,
+                  false,
+                  null,
+                  Optional.of(region),
+                  -1,
+                  -1,
+                  Optional.empty(),
+                  false,
+                  region,
+                  -1,
+                  Version.DEFAULT_RT_VERSION_NUMBER,
+                  -1,
+                  false)));
+      assertTrue(checkedPending.await(30, TimeUnit.SECONDS));
+      VeniceHelixAdmin local = child.getLeaderController(cluster).getVeniceHelixAdmin();
+      assertFalse(
+          local.getTopicManager()
+              .containsTopic(
+                  local.getPubSubTopicRepository().getTopic(Version.composeKafkaTopic(metaName, requestedVersion))));
+      for (VeniceControllerWrapper controller: child.getControllers().values()) {
+        controller.getAdminConsumerServiceByCluster(cluster).start();
+      }
+      materialize.get(60, TimeUnit.SECONDS);
+      TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, () -> {
+        verifyMarker(childClient, store, true);
+        assertTrue(childClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId() >= disableId);
+      });
+      assertEquals(parent.getStore(cluster, metaName).getLargestUsedVersionNumber(), requestedVersion - 1);
+      cleanupMetadata(local, cluster, store);
+      updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", region);
+      verifyMarker(childClient, store, false);
+    } finally {
+      for (VeniceControllerWrapper controller: child.getControllers().values()) {
+        if (!controller.getAdminConsumerServiceByCluster(cluster).isRunning()) {
+          controller.getAdminConsumerServiceByCluster(cluster).start();
+        }
+      }
+      worker.shutdownNow();
+      assertTrue(worker.awaitTermination(30, TimeUnit.SECONDS));
+    }
+  }
+
+  private void exerciseDurableMetadataRetirement(
+      String cluster,
+      String store,
+      String control,
+      ControllerClient parentClient,
+      ControllerClient firstClient,
+      ControllerClient secondClient,
+      Version replaySeed) throws Exception {
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(store);
+    String firstRegion = childDatacenters.get(0).getRegionName();
+    VeniceParentHelixAdmin parent = parentAdmin(cluster);
+    String parentRegion = parent.getVeniceHelixAdmin().getMultiClusterConfigs().getRegionName();
+    verifyMarker(parentClient, store, true);
+    verifyMarker(firstClient, store, true);
+    verifyMarker(secondClient, store, true);
+    long oldDisable = parentClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId();
+    Version oldVersion = replaySeed.cloneVersion();
+    int largestBeforeCleanup = parent.getStore(cluster, metaName).getLargestUsedVersionNumber();
+    TestUtils.assertCommand(parentClient.updateStore(store, new UpdateStoreQueryParams().setReplicateAllConfigs(true)));
+    cleanupMetadata(parent.getVeniceHelixAdmin(), cluster, store);
+    for (VeniceMultiClusterWrapper child: childDatacenters) {
+      cleanupMetadata(child.getLeaderController(cluster).getVeniceHelixAdmin(), cluster, store);
+    }
+
+    // Leave real metadata work in Kafka while this child's controllers are down. Restart from persisted intent,
+    // consume both creation and validation as terminal skips, and require the next regular update to checkpoint.
+    VeniceMultiClusterWrapper first = childDatacenters.get(0);
+    for (VeniceControllerWrapper controller: first.getControllers().values()) {
+      controller.stopForTest();
+    }
+    parent.sendAddVersionAdminMessage(
+        cluster,
+        metaName,
+        oldVersion.getPushJobId(),
+        oldVersion,
+        oldVersion.getPartitionCount(),
+        Version.PushType.BATCH,
+        null,
+        -1,
+        Version.DEFAULT_RT_VERSION_NUMBER);
+    AdminOperation validation = new AdminOperation();
+    validation.operationType = AdminMessageType.META_SYSTEM_STORE_AUTO_CREATION_VALIDATION.getValue();
+    MetaSystemStoreAutoCreationValidation payload = new MetaSystemStoreAutoCreationValidation();
+    payload.clusterName = cluster;
+    payload.storeName = store;
+    validation.payloadUnion = payload;
+    parent.sendAdminMessageAndWaitForConsumed(cluster, store, validation);
+    TestUtils
+        .assertCommand(parentClient.updateStore(store, new UpdateStoreQueryParams().setOwner("after-terminal-skip")));
+    long afterSkip = parentClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId();
+    for (VeniceControllerWrapper controller: first.getControllers().values()) {
+      controller.restartForTest();
+    }
+    TestUtils.waitForNonDeterministicAssertion(60, TimeUnit.SECONDS, () -> {
+      assertTrue(firstClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId() >= afterSkip);
+      assertEquals(firstClient.getStore(store).getStore().getOwner(), "after-terminal-skip");
+      verifyMarker(firstClient, store, true);
+    });
+
+    VeniceControllerWrapper oldParent = parentController(cluster);
+    VeniceControllerWrapper stoppedChild = null;
+    oldParent.stopForTest();
+    try {
+      parent = parentAdmin(cluster); // actual leadership failover reloads persisted regular-store intent
+      // Keep membership fixed while counting completed rounds; rejoining the old parent may elect it again.
+      verifyMarker(parentClient, store, true);
+      MetadataRetirementTestSupport.runRepairRounds(parent, cluster, 3, () -> {
+        assertMetadataAbsent(cluster, store);
+        assertFalse(parentClient.getStore(control).getStore().isStoreMetaSystemStoreExplicitlyDisabled());
+        assertTrue(secondClient.getStore(control).getStore().isStoreMetaSystemStoreEnabled());
+        assertTrue(
+            secondClient.getStore(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(store))
+                .getStore()
+                .getCurrentVersion() > 0);
+      });
+
+      // Selected recovery after a global disable must explicitly include the parent's coordination region.
+      String selected = parentRegion + "," + firstRegion;
+      // Model an interrupted recovery after its durable clear and parent allocation, but before child Helix setup.
+      // The child persists a STARTED version with no resource, restarts, and must resume that same push on replay.
+      parent = parentAdmin(cluster);
+      long clearId = StoreConfigUpdater.applyOnParent(
+          parent,
+          cluster,
+          store,
+          new UpdateStoreQueryParams().setDisableMetaStore(false).setRegionsFilter(selected));
+      verifyMarker(parentClient, store, false);
+      verifyMarker(firstClient, store, false);
+      for (VeniceControllerWrapper controller: first.getControllers().values()) {
+        controller.getAdminConsumerServiceByCluster(cluster).stop();
+      }
+      int partialNumber = parent.getStore(cluster, metaName).getLargestUsedVersionNumber() + 1;
+      Version partial = parent.addVersionAndTopicOnly(
+          cluster,
+          metaName,
+          MetaStoreRecovery.PUSH_ID_PREFIX + clearId,
+          partialNumber,
+          parent.calculateNumberOfPartitions(cluster, metaName),
+          parent.getReplicationFactor(cluster, metaName),
+          Version.PushType.BATCH,
+          false,
+          false,
+          null,
+          Optional.of(firstRegion),
+          -1,
+          -1,
+          Optional.empty(),
+          false,
+          selected,
+          -1,
+          Version.DEFAULT_RT_VERSION_NUMBER,
+          -1,
+          false);
+      VeniceHelixAdmin partialChild = first.getLeaderController(cluster).getVeniceHelixAdmin();
+      partialChild.addSpecificVersion(cluster, metaName, partial.cloneVersion());
+      Store partialStore = partialChild.getStore(cluster, metaName);
+      partialChild.getHelixVeniceClusterResources(cluster)
+          .getPushMonitor()
+          .startMonitorOfflinePush(
+              partial.kafkaTopicName(),
+              partial.getPartitionCount(),
+              partialStore.getReplicationFactor(),
+              partialStore.getOffLinePushStrategy());
+      assertFalse(partialChild.containsHelixResource(cluster, partial.kafkaTopicName()));
+      assertEquals(partialChild.getStore(cluster, metaName).getLargestUsedVersionNumber(), partialNumber);
+      for (VeniceControllerWrapper controller: first.getControllers().values()) {
+        controller.stopForTest();
+      }
+      for (VeniceControllerWrapper controller: first.getControllers().values()) {
+        controller.restartForTest();
+      }
+      updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", selected);
+      verifyMarker(parentClient, store, false);
+      verifyMarker(firstClient, store, false);
+      verifyMarker(secondClient, store, true);
+      int recovered = firstClient.getStore(metaName).getStore().getCurrentVersion();
+      assertEquals(recovered, partialNumber, "restart/retry must finish the allocated recovery push, not replace it");
+      assertTrue(recovered > largestBeforeCleanup);
+      assertMetadataOnline(firstClient, store, recovered);
+      assertMetadataAbsent(childDatacenters.get(1).getLeaderController(cluster).getVeniceHelixAdmin(), cluster, store);
+      updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", selected);
+      assertEquals(firstClient.getStore(metaName).getStore().getCurrentVersion(), recovered);
+      assertEquals(parentClient.getStore(metaName).getStore().getLargestUsedVersionNumber(), recovered);
+
+      updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", null);
+      verifyMarker(secondClient, store, false);
+      int globalVersion = secondClient.getStore(metaName).getStore().getCurrentVersion();
+      assertMetadataOnline(secondClient, store, globalVersion);
+      replayControl(parentAdmin(cluster), cluster, store, oldDisable, true);
+      TestUtils
+          .assertCommand(parentClient.updateStore(store, new UpdateStoreQueryParams().setOwner("after-old-disable")));
+      verifyMarker(firstClient, store, false);
+      verifyMarker(secondClient, store, false);
+
+      // Child-only and parent-only disable are local intent, not parent roll-ups of the other regions.
+      updateMetaFlag(parentClient, cluster, store, "--disable-meta-store", firstRegion);
+      verifyMarker(firstClient, store, true);
+      verifyMarker(parentClient, store, false);
+      verifyMarker(secondClient, store, false);
+      updateMetaFlag(parentClient, cluster, store, "--disable-meta-store", parentRegion);
+      verifyMarker(parentClient, store, true);
+      assertEquals(secondClient.getStore(metaName).getStore().getCurrentVersion(), globalVersion);
+      assertEquals(
+          parentClient.queryJobStatus(Version.composeKafkaTopic(metaName, globalVersion)).getStatus(),
+          com.linkedin.venice.pushmonitor.ExecutionStatus.COMPLETED.toString());
+      updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", parentRegion);
+      verifyMarker(parentClient, store, false);
+      verifyMarker(firstClient, store, true);
+      updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", firstRegion);
+      verifyMarker(firstClient, store, false);
+      assertEquals(secondClient.getStore(metaName).getStore().getCurrentVersion(), globalVersion);
+
+      long oldRecovery = parentClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId();
+      updateMetaFlag(parentClient, cluster, store, "--disable-meta-store", null);
+      cleanupMetadata(parentAdmin(cluster).getVeniceHelixAdmin(), cluster, store);
+      for (VeniceMultiClusterWrapper child: childDatacenters) {
+        cleanupMetadata(child.getLeaderController(cluster).getVeniceHelixAdmin(), cluster, store);
+      }
+      stoppedChild = first.getLeaderController(cluster);
+      stoppedChild.stopForTest();
+      first.getLeaderController(cluster); // actual failover before replaying an older opposite control
+      // This embedded wrapper configures only one bootstrap URL per child region. Restore the stopped member
+      // after proving failover so the following healthy repair rounds retain a live discovery endpoint.
+      stoppedChild.restartForTest();
+      replayControl(parentAdmin(cluster), cluster, store, oldRecovery, false);
+      TestUtils
+          .assertCommand(parentClient.updateStore(store, new UpdateStoreQueryParams().setOwner("after-old-recovery")));
+      long finalCheckpoint = parentClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId();
+      TestUtils.waitForNonDeterministicAssertion(60, TimeUnit.SECONDS, () -> {
+        assertTrue(firstClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId() >= finalCheckpoint);
+        assertTrue(secondClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId() >= finalCheckpoint);
+      });
+      MetadataRetirementTestSupport
+          .runRepairRounds(parentAdmin(cluster), cluster, 3, () -> assertMetadataAbsent(cluster, store));
+    } finally {
+      if (stoppedChild != null && !stoppedChild.isRunning()) {
+        stoppedChild.restartForTest();
+      }
+      if (!oldParent.isRunning()) {
+        oldParent.restartForTest();
+      }
+    }
+  }
+
+  private void updateMetaFlag(ControllerClient client, String cluster, String store, String flag, String regions)
+      throws Exception {
+    List<String> args = new ArrayList<>(
+        Arrays.asList(
+            "--url",
+            client.getLeaderControllerUrl(),
+            "--cluster",
+            cluster,
+            "--store",
+            store,
+            "--update-store",
+            flag));
+    if (regions != null) {
+      args.addAll(Arrays.asList("--regions-filter", regions));
+    }
+    AdminTool.main(args.toArray(new String[0]));
+  }
+
+  private void verifyMarker(ControllerClient client, String store, boolean disabled) {
+    TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, () -> {
+      StoreResponse response = client.getStore(store);
+      assertFalse(response.isError(), response.getError());
+      assertEquals(response.getStore().isStoreMetaSystemStoreExplicitlyDisabled(), disabled);
+      if (disabled) {
+        assertFalse(response.getStore().isStoreMetaSystemStoreEnabled());
+        assertFalse(response.getStore().isStoreMetadataSystemStoreEnabled());
+      }
+    });
+  }
+
+  private VeniceControllerWrapper parentController(String cluster) {
+    return multiRegionMultiClusterWrapper.getLeaderParentControllerWithRetries(cluster);
+  }
+
+  private VeniceParentHelixAdmin parentAdmin(String cluster) {
+    return (VeniceParentHelixAdmin) parentController(cluster).getVeniceAdmin();
+  }
+
+  private void cleanupMetadata(VeniceHelixAdmin admin, String cluster, String store) {
+    MetadataRetirementTestSupport.cleanupMetadata(admin, cluster, store);
+  }
+
+  private void assertMetadataAbsent(String cluster, String store) {
+    assertMetadataAbsent(parentAdmin(cluster).getVeniceHelixAdmin(), cluster, store);
+    for (VeniceMultiClusterWrapper child: childDatacenters) {
+      assertMetadataAbsent(child.getLeaderController(cluster).getVeniceHelixAdmin(), cluster, store);
+    }
+  }
+
+  private void assertMetadataAbsent(VeniceHelixAdmin admin, String cluster, String store) {
+    MetadataRetirementTestSupport.assertMetadataAbsent(admin, cluster, store);
+  }
+
+  private void assertMetadataOnline(ControllerClient client, String store, int version) {
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(store);
+    StoreInfo metadata = client.getStore(metaName).getStore();
+    assertEquals(metadata.getCurrentVersion(), version);
+    assertEquals(
+        metadata.getVersions().stream().filter(v -> v.getNumber() == version).findFirst().get().getStatus(),
+        VersionStatus.ONLINE);
+    assertFalse(client.getKafkaTopicConfigs(Version.composeKafkaTopic(metaName, version)).isError());
+    assertFalse(client.getKafkaTopicConfigs(Utils.getRealTimeTopicName(metadata)).isError());
+    assertTrue(client.getHeartbeatFromSystemStore(metaName).getHeartbeatTimestamp() > 0);
+  }
+
+  private void replayControl(
+      VeniceParentHelixAdmin parent,
+      String cluster,
+      String store,
+      long executionId,
+      boolean disable) throws Exception {
+    UpdateStore payload = AvroRecordUtils.prefillAvroRecordWithDefaultValue(new UpdateStore());
+    payload.clusterName = cluster;
+    payload.storeName = store;
+    payload.owner = "stale-control";
+    payload.disableMetaStore = disable;
+    payload.replicateAllConfigs = false;
+    payload.updatedConfigsList = Collections.singletonList(DISABLE_META_STORE);
+    AdminOperation operation = new AdminOperation();
+    operation.operationType = AdminMessageType.UPDATE_STORE.getValue();
+    operation.executionId = executionId;
+    operation.payloadUnion = payload;
+    int schema = AdminOperationSerializer.LATEST_SCHEMA_ID_FOR_ADMIN_OPERATION;
+    try (VeniceWriter<byte[], byte[], byte[]> writer = parent.getVeniceWriterFactory()
+        .createVeniceWriter(
+            new VeniceWriterOptions.Builder(AdminTopicUtils.getTopicNameFromClusterName(cluster)).setPartitionCount(1)
+                .build())) {
+      writer.put(new byte[0], new AdminOperationSerializer().serialize(operation, schema), schema).get();
+      writer.flush();
+    }
   }
 
   @Test(timeOut = TEST_TIMEOUT)

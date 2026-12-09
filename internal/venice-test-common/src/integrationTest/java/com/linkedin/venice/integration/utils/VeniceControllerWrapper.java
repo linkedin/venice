@@ -578,6 +578,16 @@ public class VeniceControllerWrapper extends ProcessWrapper {
     return service.getVeniceControllerService().getAdminConsumerServiceByCluster(cluster);
   }
 
+  /** Stop the embedded controller while retaining its wrapper for restart/failover regression tests. */
+  public void stopForTest() throws Exception {
+    stop();
+  }
+
+  /** Restart with the wrapper's existing fresh-process/D2 setup, rather than reusing closed services. */
+  public void restartForTest() throws Exception {
+    restart();
+  }
+
   public String getZkAddress() {
     return this.zkAddress;
   }

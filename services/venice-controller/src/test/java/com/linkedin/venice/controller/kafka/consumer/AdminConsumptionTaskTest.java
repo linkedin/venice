@@ -31,6 +31,7 @@ import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyDouble;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.anyLong;
+import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
@@ -130,6 +131,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -2059,6 +2061,72 @@ public class AdminConsumptionTaskTest {
 
     verify(admin, atLeastOnce()).createStore(clusterName, storeName1, owner, keySchema, valueSchema, false);
     verify(admin, times(1)).createStore(clusterName, storeName2, owner, keySchema, valueSchema, false);
+  }
+
+  @Test(timeOut = 30_000)
+  public void testStorePrefixReadinessWaitsForItsOwnerButNotAnUnrelatedBlockedStore() throws Exception {
+    String healthyStore = "healthy-store";
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      if (storeName.equals(invocation.getArgument(1))) {
+        entered.countDown();
+        boolean interrupted = false;
+        while (true) {
+          try {
+            Assert.assertTrue(release.await(20, TimeUnit.SECONDS));
+            break;
+          } catch (InterruptedException e) {
+            interrupted = true;
+          }
+        }
+        if (interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return null;
+    }).when(admin).createStore(anyString(), anyString(), anyString(), anyString(), anyString(), anyBoolean());
+    AdminConsumptionTask task =
+        getAdminConsumptionTask(new RandomPollStrategy(), false, mock(AdminConsumptionStats.class), 1000);
+    Assert.assertFalse(task.hasProcessedStoreAdminOperations(storeName, 2));
+    veniceWriter.put(
+        emptyKeyBytes,
+        getStoreCreationMessage(clusterName, storeName, owner, keySchema, valueSchema, 1),
+        AdminOperationSerializer.LATEST_SCHEMA_ID_FOR_ADMIN_OPERATION);
+    veniceWriter.put(
+        emptyKeyBytes,
+        getStoreCreationMessage(clusterName, healthyStore, owner, keySchema, valueSchema, 2),
+        AdminOperationSerializer.LATEST_SCHEMA_ID_FOR_ADMIN_OPERATION);
+    Future<?> running = executor.submit(task);
+    try {
+      Assert.assertTrue(entered.await(10, TimeUnit.SECONDS));
+      TestUtils.waitForNonDeterministicAssertion(20, TimeUnit.SECONDS, () -> {
+        Assert.assertEquals(
+            executionIdAccessor.getLastSucceededExecutionIdMap(clusterName).get(healthyStore),
+            Long.valueOf(2));
+        Assert.assertTrue(task.hasProcessedStoreAdminOperations(healthyStore, 2));
+      });
+      Assert.assertFalse(task.hasProcessedStoreAdminOperations(storeName, 2));
+      Assert.assertFalse(
+          task.hasProcessedStoreAdminOperations(VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName), 2));
+      release.countDown();
+      TestUtils.waitForNonDeterministicAssertion(10, TimeUnit.SECONDS, () -> {
+        Assert.assertEquals(
+            executionIdAccessor.getLastSucceededExecutionIdMap(clusterName).get(storeName),
+            Long.valueOf(1));
+        Assert.assertNull(
+            task.getLastExceptionForStore(storeName),
+            "a drained cancelled worker must not leave the store wedged");
+        Assert.assertTrue(task.hasProcessedStoreAdminOperations(storeName, 2));
+        Assert.assertTrue(
+            task.hasProcessedStoreAdminOperations(VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName), 2));
+      });
+      Assert.assertFalse(task.hasProcessedStoreAdminOperations(storeName, 3));
+    } finally {
+      release.countDown();
+      task.close();
+      running.get(10, TimeUnit.SECONDS);
+    }
   }
 
   @Test(timeOut = TIMEOUT)
