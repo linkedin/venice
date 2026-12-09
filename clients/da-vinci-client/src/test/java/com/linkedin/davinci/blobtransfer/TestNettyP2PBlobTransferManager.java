@@ -687,13 +687,18 @@ public class TestNettyP2PBlobTransferManager {
       Path checkpoint = Paths.get(RocksDBUtils.composeSnapshotDir(donor.rocksPath, topic, TEST_PARTITION), "CURRENT");
       StoragePartitionConfig readConfig = new StoragePartitionConfig(topic, TEST_PARTITION);
       readConfig.setWriteOnlyConfig(false);
+      StoragePartitionConfig readOnlyConfig = new StoragePartitionConfig(topic, TEST_PARTITION);
+      readOnlyConfig.setReadOnly(true);
+      StoragePartitionConfig defaults = new StoragePartitionConfig(topic, TEST_PARTITION);
 
       StorageEngine<?> engine = Mockito.spy(new DelegatingStorageEngine<>(donor.engine));
-      // Reopen on the first lookup after RocksDB creates the checkpoint, before the manager tracks it.
+      // Exercise the data-preserving reopens before the first checkpoint is tracked.
       Mockito.doAnswer(invocation -> {
         if (Files.isRegularFile(checkpoint) && donor.engine.getPartitionOrThrow(TEST_PARTITION) == original) {
-          donor.engine
-              .adjustStoragePartition(TEST_PARTITION, StoragePartitionAdjustmentTrigger.PREPARE_FOR_READ, readConfig);
+          reopen(donor.engine, StoragePartitionAdjustmentTrigger.PREPARE_FOR_READ, readConfig);
+          reopen(donor.engine, StoragePartitionAdjustmentTrigger.CHECK_DATABASE_INTEGRITY, defaults);
+          reopen(donor.engine, StoragePartitionAdjustmentTrigger.PREPARE_FOR_READ, readOnlyConfig);
+          reopen(donor.engine, StoragePartitionAdjustmentTrigger.REOPEN_WITH_DEFAULTS, defaults);
         }
         return donor.engine.getPartitionOrThrow(TEST_PARTITION);
       }).when(engine).getPartitionOrThrow(TEST_PARTITION);
@@ -715,12 +720,10 @@ public class TestNettyP2PBlobTransferManager {
         for (StoragePartitionAdjustmentTrigger trigger: Arrays.asList(
             StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER,
             StoragePartitionAdjustmentTrigger.DEMOTE_TO_FOLLOWER)) {
-          AbstractStoragePartition before = donor.engine.getPartitionOrThrow(TEST_PARTITION);
           StoragePartitionConfig config = new StoragePartitionConfig(topic, TEST_PARTITION);
           config.setWriteOnlyConfig(false);
           config.setReadWriteLeaderForDefaultCF(trigger == StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER);
-          donor.engine.adjustStoragePartition(TEST_PARTITION, trigger, config);
-          Assert.assertNotSame(donor.engine.getPartitionOrThrow(TEST_PARTITION), before, trigger.name());
+          reopen(donor.engine, trigger, config);
           Assert.assertSame(snapshots.getTransferMetadata(payload, new AtomicBoolean()), metadata, trigger.name());
           snapshots.decreaseConcurrentUserCount(payload);
         }
@@ -739,6 +742,15 @@ public class TestNettyP2PBlobTransferManager {
         snapshots.shutdown();
       }
     }
+  }
+
+  private void reopen(
+      StorageEngine<?> engine,
+      StoragePartitionAdjustmentTrigger trigger,
+      StoragePartitionConfig config) {
+    AbstractStoragePartition before = engine.getPartitionOrThrow(TEST_PARTITION);
+    engine.adjustStoragePartition(TEST_PARTITION, trigger, config);
+    Assert.assertNotSame(engine.getPartitionOrThrow(TEST_PARTITION), before, trigger.name());
   }
 
   private final class RocksNode implements AutoCloseable {
