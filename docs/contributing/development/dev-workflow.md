@@ -7,13 +7,13 @@ you add a design document and solicit comments from the community before submitt
 
 Please follow the [Design Document Guide](../documentation/design-docs.md).
 
-## Creating GitHub issue
+## Linking GitHub issues
 
-Every PR should be preceded by a GitHub issue to explain the problem statement unless it's a trivial bug fixes or a
-documentation change. If your change is significant, please make sure your PR reviewers can align on the problem
-statement via GitHub issues first.
+If your PR relates to an existing GitHub issue, link it in the PR description.
 
-The GitHub issue should contain the detailed problem statement.
+You do not need to create an issue just to open a PR.
+
+If you choose to open an issue, include a detailed problem statement.
 
 ## Pull Request
 
@@ -68,7 +68,7 @@ Describe
 Checklist that might be helpful to facilitate the review:
 
 - Design one-pager, design doc, or RFC
-- GitHub Issue
+- GitHub issue, if the PR relates to an existing one
 
 ### Added new dependencies?
 
