@@ -185,6 +185,7 @@ import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_BACKUP_STRATEGY;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_BATCH_VERSION_STALENESS_THRESHOLD_MS;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_DUPLICATE_KEY_THRESHOLD;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_ENABLED;
+import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_INITIAL_DELAY_MS;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_INTERVAL_MS;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_PRESERVE_BACKUP_VERSION_ENABLED;
 import static com.linkedin.venice.ConfigKeys.LOG_COMPACTION_SCHEDULING_ENABLED;
@@ -695,6 +696,7 @@ public class VeniceControllerClusterConfig {
   private final BackupStrategy logCompactionBackupStrategy;
   private final int logCompactionThreadCount;
   private final long logCompactionIntervalMS;
+  private final long logCompactionInitialDelayMS;
   private final long logCompactionVersionStalenessThresholdMS;
   private final long logCompactionBatchVersionStalenessThresholdMS;
   private final long logCompactionDuplicateKeyThreshold;
@@ -1304,6 +1306,7 @@ public class VeniceControllerClusterConfig {
     this.repushOrchestratorConfigs = props.clipAndFilterNamespace(CONTROLLER_REPUSH_PREFIX);
     this.logCompactionThreadCount = props.getInt(LOG_COMPACTION_THREAD_COUNT, 1);
     this.logCompactionIntervalMS = props.getLong(LOG_COMPACTION_INTERVAL_MS, TimeUnit.HOURS.toMillis(1));
+    this.logCompactionInitialDelayMS = props.getLong(LOG_COMPACTION_INITIAL_DELAY_MS, 0);
     this.logCompactionVersionStalenessThresholdMS = props.getLong(
         LOG_COMPACTION_VERSION_STALENESS_THRESHOLD_MS,
         props.getLong(LOG_COMPACTION_THRESHOLD_MS, TimeUnit.HOURS.toMillis(24)));
@@ -1456,6 +1459,7 @@ public class VeniceControllerClusterConfig {
     LOGGER.info("\tlogCompactionBackupStrategy: {}", logCompactionBackupStrategy);
     LOGGER.info("\tlogCompactionThreadCount: {}", logCompactionThreadCount);
     LOGGER.info("\tlogCompactionIntervalMS: {}", logCompactionIntervalMS);
+    LOGGER.info("\tlogCompactionInitialDelayMS: {}", logCompactionInitialDelayMS);
     LOGGER.info("\tlogCompactionVersionStalenessThresholdMS: {}", logCompactionVersionStalenessThresholdMS);
     LOGGER.info("\tlogCompactionBatchVersionStalenessThresholdMS: {}", logCompactionBatchVersionStalenessThresholdMS);
     LOGGER.info("\tlogCompactionDuplicateKeyThreshold: {}", logCompactionDuplicateKeyThreshold);
@@ -2611,6 +2615,10 @@ public class VeniceControllerClusterConfig {
 
   public long getLogCompactionIntervalMS() {
     return logCompactionIntervalMS;
+  }
+
+  public long getLogCompactionInitialDelayMS() {
+    return logCompactionInitialDelayMS;
   }
 
   public long getLogCompactionVersionStalenessThresholdMS() {
