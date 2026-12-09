@@ -1,7 +1,12 @@
 package com.linkedin.venice.controller.systemstore;
 
+import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.controller.VeniceParentHelixAdmin;
 import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.ControllerResponse;
+import com.linkedin.venice.controllerapi.SystemStoreHeartbeatResponse;
+import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.meta.StoreInfo;
 import com.linkedin.venice.utils.LatencyUtils;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,14 +59,24 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
 
     // Phase 1: Send heartbeats to all stores
     Map<String, Long> storeToHeartbeatTimestamp = new HashMap<>();
+    Map<String, Map<String, StoreInfo>> storesByRegion = null;
     int count = 0;
     long startTimestamp = System.currentTimeMillis();
     for (String storeName: systemStoreNames) {
       if (!shouldContinue(clusterName)) {
         return results;
       }
+      if (storesByRegion == null) {
+        storesByRegion = getRegularStoresByRegion(clusterName, systemStoreNames);
+      }
       long currentTimestamp = System.currentTimeMillis();
-      sendHeartbeatToSystemStore(clusterName, storeName, currentTimestamp);
+      try {
+        sendHeartbeatToSystemStore(clusterName, storeName, currentTimestamp, storesByRegion);
+      } catch (VeniceException e) {
+        LOGGER.debug("Cannot establish regional metadata intent for {}", storeName, e);
+        results.put(storeName, HealthCheckResult.UNHEALTHY);
+        continue;
+      }
       storeToHeartbeatTimestamp.put(storeName, currentTimestamp);
       count++;
       if ((count % DEFAULT_CHECK_LOGGING_COUNT) == 0) {
@@ -84,20 +99,97 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
   }
 
   void sendHeartbeatToSystemStore(String clusterName, String systemStoreName, long heartbeatTimestamp) {
-    for (Map.Entry<String, ControllerClient> entry: getControllerClientMap(clusterName).entrySet()) {
-      entry.getValue().sendHeartbeatToSystemStore(systemStoreName, heartbeatTimestamp);
+    sendHeartbeatToRegions(
+        systemStoreName,
+        heartbeatTimestamp,
+        SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, getControllerClientMap(clusterName)));
+  }
+
+  private void sendHeartbeatToSystemStore(
+      String clusterName,
+      String systemStoreName,
+      long heartbeatTimestamp,
+      Map<String, Map<String, StoreInfo>> storesByRegion) {
+    if (storesByRegion.isEmpty()) {
+      sendHeartbeatToSystemStore(clusterName, systemStoreName, heartbeatTimestamp);
+    } else {
+      sendHeartbeatToRegions(
+          systemStoreName,
+          heartbeatTimestamp,
+          SystemStoreRegionUtils
+              .getEnabledRegions(systemStoreName, getControllerClientMap(clusterName), storesByRegion));
+    }
+  }
+
+  private void sendHeartbeatToRegions(
+      String systemStoreName,
+      long heartbeatTimestamp,
+      Map<String, ControllerClient> clients) {
+    for (Map.Entry<String, ControllerClient> entry: clients.entrySet()) {
+      try {
+        ControllerResponse response = entry.getValue().sendHeartbeatToSystemStore(systemStoreName, heartbeatTimestamp);
+        if (response == null || response.isError()) {
+          LOGGER.warn("Heartbeat write failed for {} in {}; will verify by reading", systemStoreName, entry.getKey());
+        }
+      } catch (VeniceException e) {
+        LOGGER.warn("Heartbeat write failed for {} in {}; will verify by reading", systemStoreName, entry.getKey(), e);
+      }
     }
   }
 
   long getHeartbeatFromSystemStore(String clusterName, String systemStoreName) {
+    try {
+      return getHeartbeatFromRegions(
+          systemStoreName,
+          SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, getControllerClientMap(clusterName)));
+    } catch (VeniceException e) {
+      LOGGER.debug("Cannot establish regional metadata intent for {}", systemStoreName, e);
+      return -1;
+    }
+  }
+
+  private long getHeartbeatFromSystemStore(
+      String clusterName,
+      String systemStoreName,
+      Map<String, Map<String, StoreInfo>> storesByRegion) {
+    try {
+      return storesByRegion.isEmpty()
+          ? getHeartbeatFromSystemStore(clusterName, systemStoreName)
+          : getHeartbeatFromRegions(
+              systemStoreName,
+              SystemStoreRegionUtils
+                  .getEnabledRegions(systemStoreName, getControllerClientMap(clusterName), storesByRegion));
+    } catch (VeniceException e) {
+      LOGGER.debug("Cannot establish regional metadata intent for {}", systemStoreName, e);
+      return -1;
+    }
+  }
+
+  private long getHeartbeatFromRegions(String systemStoreName, Map<String, ControllerClient> clients) {
     long oldestHeartbeatTimestamp = Long.MAX_VALUE;
-    for (Map.Entry<String, ControllerClient> entry: getControllerClientMap(clusterName).entrySet()) {
-      long timestamp = entry.getValue().getHeartbeatFromSystemStore(systemStoreName).getHeartbeatTimestamp();
-      if (oldestHeartbeatTimestamp > timestamp) {
-        oldestHeartbeatTimestamp = timestamp;
+    for (Map.Entry<String, ControllerClient> entry: clients.entrySet()) {
+      try {
+        SystemStoreHeartbeatResponse response = entry.getValue().getHeartbeatFromSystemStore(systemStoreName);
+        if (response == null || response.isError()) {
+          return -1;
+        }
+        oldestHeartbeatTimestamp = Math.min(oldestHeartbeatTimestamp, response.getHeartbeatTimestamp());
+      } catch (VeniceException e) {
+        LOGGER.warn("Heartbeat read failed for {} in {}", systemStoreName, entry.getKey(), e);
+        return -1;
       }
     }
     return oldestHeartbeatTimestamp;
+  }
+
+  private Map<String, Map<String, StoreInfo>> getRegularStoresByRegion(
+      String clusterName,
+      Set<String> systemStoreNames) {
+    if (systemStoreNames.stream()
+        .noneMatch(name -> VeniceSystemStoreType.getSystemStoreType(name) == VeniceSystemStoreType.META_STORE)) {
+      return Collections.emptyMap();
+    }
+    return SystemStoreRegionUtils.getRegularStoresByRegion(clusterName, getControllerClientMap(clusterName));
   }
 
   Map<String, ControllerClient> getControllerClientMap(String clusterName) {
@@ -112,6 +204,8 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
     Map<String, Long> pendingStores = new HashMap<>(storeToHeartbeatTimestamp);
 
     periodicCheckTask(clusterName, heartbeatWaitTimeInSeconds, getHeartbeatCheckIntervalInSeconds(), () -> {
+      Map<String, Map<String, StoreInfo>> storesByRegion =
+          getRegularStoresByRegion(clusterName, pendingStores.keySet());
       List<String> listToRemove = new ArrayList<>();
       int checkCount = 0;
       long checkStartTimestamp = System.currentTimeMillis();
@@ -120,7 +214,7 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
           return true;
         }
 
-        long retrievedHeartbeatTimestamp = getHeartbeatFromSystemStore(clusterName, entry.getKey());
+        long retrievedHeartbeatTimestamp = getHeartbeatFromSystemStore(clusterName, entry.getKey(), storesByRegion);
         if (retrievedHeartbeatTimestamp >= entry.getValue()) {
           // Fresh heartbeat received
           listToRemove.add(entry.getKey());

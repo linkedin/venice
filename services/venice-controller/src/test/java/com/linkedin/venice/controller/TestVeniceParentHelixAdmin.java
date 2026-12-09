@@ -76,6 +76,7 @@ import com.linkedin.venice.exceptions.AdminMessageTooLargeException;
 import com.linkedin.venice.exceptions.ConcurrentBatchPushException;
 import com.linkedin.venice.exceptions.ConfigurationException;
 import com.linkedin.venice.exceptions.ErrorType;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceHttpException;
 import com.linkedin.venice.exceptions.VeniceNoStoreException;
@@ -989,8 +990,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       doReturn(
           CompletableFuture.completedFuture(
               new SimplePubSubProduceResultImpl(topicName, partitionId, mock(PubSubPosition.class), -1)))
-                  .when(veniceWriter)
-                  .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+          .when(veniceWriter)
+          .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
       partialMockParentAdmin.incrementVersionIdempotent(clusterName, storeName, pushJobId, 1, 1);
       verify(internalAdmin).addVersionAndTopicOnly(
           clusterName,
@@ -1323,8 +1324,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       doReturn(
           CompletableFuture.completedFuture(
               new SimplePubSubProduceResultImpl(topicName, partitionId, mock(PubSubPosition.class), -1)))
-                  .when(veniceWriter)
-                  .put(any(), any(), anyInt());
+          .when(veniceWriter)
+          .put(any(), any(), anyInt());
       Version newVersion = partialMockParentAdmin.incrementVersionIdempotent(
           clusterName,
           storeName,
@@ -1422,8 +1423,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       doReturn(
           CompletableFuture.completedFuture(
               new SimplePubSubProduceResultImpl(topicName, partitionId, mock(PubSubPosition.class), -1)))
-                  .when(veniceWriter)
-                  .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+          .when(veniceWriter)
+          .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
       partialMockParentAdmin.incrementVersionIdempotent(
           clusterName,
           storeName,
@@ -1594,7 +1595,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -1707,7 +1710,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -1822,7 +1827,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -1910,7 +1917,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -2026,7 +2035,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -2120,7 +2131,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -4695,8 +4708,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       doReturn(
           CompletableFuture.completedFuture(
               new SimplePubSubProduceResultImpl(topicName, partitionId, mock(PubSubPosition.class), -1)))
-                  .when(veniceWriter)
-                  .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+          .when(veniceWriter)
+          .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
       mockControllerClients(storeName);
 
       if (isIncrementalPush) {
@@ -5292,6 +5305,7 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     // For system stores the configs should be reset; for regular stores they should pass through unchanged
     boolean expectedVersionSwapDeferred = !isSystemStore;
     String expectedTargetedRegions = isSystemStore ? null : regionName;
+    Optional<String> expectedSourceRegion = isSystemStore ? Optional.of(regionName) : Optional.empty();
 
     doReturn(new Pair<>(false, newVersion)).when(internalAdmin)
         .addVersionAndTopicOnly(
@@ -5306,7 +5320,7 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             Version.PushType.BATCH,
             null,
             null,
-            Optional.empty(),
+            expectedSourceRegion,
             -1,
             -1,
             0,
@@ -5360,7 +5374,7 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
           Version.PushType.BATCH,
           null,
           null,
-          Optional.empty(),
+          expectedSourceRegion,
           -1,
           -1,
           0,
@@ -5371,6 +5385,257 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
           DEFAULT_RT_VERSION_NUMBER,
           -1,
           false);
+    }
+  }
+
+  @Test
+  public void testExplicitDisableRejectsParentMetadataAllocationBeforeFirstVersion() {
+    String regularName = "disabled-before-parent-allocation";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(regularName);
+    Store regular = TestUtils.createTestStore(regularName, "owner", 1L);
+    regular.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    com.linkedin.venice.meta.ReadWriteStoreRepository repository = resources.getStoreMetadataRepository();
+    doReturn(regular).when(repository).getStore(regularName);
+    doCallRealMethod().when(internalAdmin).checkMetaSystemStoreNotExplicitlyDisabled(clusterName, metaName);
+    parentAdmin.initStorageCluster(clusterName);
+
+    expectThrows(
+        MetaSystemStoreDisabledException.class,
+        () -> parentAdmin.addVersionAndTopicOnly(
+            clusterName,
+            metaName,
+            "blocked",
+            1,
+            1,
+            1,
+            Version.PushType.BATCH,
+            false,
+            false,
+            null,
+            Optional.empty(),
+            -1,
+            -1,
+            Optional.empty(),
+            false,
+            null,
+            -1,
+            DEFAULT_RT_VERSION_NUMBER,
+            -1,
+            false));
+
+    assertTrue(regular.getSystemStores().isEmpty());
+    verify(internalAdmin, never()).addVersionAndTopicOnly(
+        anyString(),
+        anyString(),
+        anyString(),
+        anyInt(),
+        anyInt(),
+        anyInt(),
+        anyBoolean(),
+        anyBoolean(),
+        any(),
+        any(),
+        any(),
+        any(),
+        anyLong(),
+        anyLong(),
+        anyInt(),
+        any(),
+        anyBoolean(),
+        any(),
+        anyInt(),
+        anyInt(),
+        anyInt(),
+        anyBoolean());
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testMetadataSourceRejectsEffectiveEmergencyOutsideEnabledTargets(boolean explicitOverride) {
+    String regularName = "regional-source";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(regularName);
+    Store regular = TestUtils.createTestStore(regularName, "owner", 1L);
+    Store metadata = TestUtils.createTestStore(metaName, "owner", 1L);
+    metadata.setNativeReplicationSourceFabric("west");
+    doReturn(metadata).when(internalAdmin).getStore(clusterName, metaName);
+    com.linkedin.venice.meta.ReadWriteStoreRepository repository = resources.getStoreMetadataRepository();
+    doReturn(regular).when(repository).getStore(regularName);
+    doCallRealMethod().when(internalAdmin).checkMetaSystemStoreNotExplicitlyDisabled(clusterName, metaName);
+    ControllerClient west = mock(ControllerClient.class);
+    ControllerClient east = mock(ControllerClient.class);
+    StoreResponse westResponse = new StoreResponse();
+    westResponse.setStore(StoreInfo.fromStore(regular));
+    doReturn(westResponse).when(west).getStore(regularName);
+    Map<String, ControllerClient> clients = new HashMap<>();
+    clients.put("east", east);
+    clients.put("west", west);
+    doReturn(clients).when(internalAdmin).getControllerClientMap(clusterName);
+    if (!explicitOverride) {
+      doReturn("east").when(config).getEmergencySourceRegion();
+    }
+    parentAdmin.initStorageCluster(clusterName);
+
+    VeniceHttpException failure = expectThrows(
+        VeniceHttpException.class,
+        () -> parentAdmin.addVersionAndTopicOnly(
+            clusterName,
+            metaName,
+            "blocked-emergency",
+            1,
+            1,
+            1,
+            Version.PushType.BATCH,
+            false,
+            false,
+            null,
+            Optional.of("west"),
+            -1,
+            -1,
+            explicitOverride ? Optional.of("east") : Optional.empty(),
+            false,
+            "west",
+            -1,
+            DEFAULT_RT_VERSION_NUMBER,
+            -1,
+            false));
+
+    assertTrue(failure.getMessage().contains("Emergency source east"));
+    verify(east, never()).getStore(anyString());
+    assertTrue(metadata.getVersions().isEmpty());
+  }
+
+  @Test
+  public void testRegularIdempotentVersionDoesNotReleaseAnUnacquiredMetadataLock() {
+    String storeName = "regular-idempotent";
+    Store regular = TestUtils.createTestStore(storeName, "owner", 1L);
+    Version version = new VersionImpl(storeName, 1, "existing-push");
+    regular.addVersion(version);
+    doReturn(regular).when(internalAdmin).getStore(clusterName, storeName);
+    doReturn(new Pair<>(false, version)).when(internalAdmin)
+        .addVersionAndTopicOnly(
+            anyString(),
+            anyString(),
+            anyString(),
+            anyInt(),
+            anyInt(),
+            anyInt(),
+            anyBoolean(),
+            anyBoolean(),
+            any(),
+            any(),
+            any(),
+            any(),
+            anyLong(),
+            anyLong(),
+            anyInt(),
+            any(),
+            anyBoolean(),
+            any(),
+            anyInt(),
+            anyInt(),
+            anyInt(),
+            anyBoolean());
+    parentAdmin.initStorageCluster(clusterName);
+    VeniceParentHelixAdmin parent = spy(parentAdmin);
+    doNothing().when(parent).deleteStrandedNonCurrentVersions(anyString(), anyString());
+    doNothing().when(parent).cleanupHistoricalVersions(anyString(), anyString(), anyInt());
+    parent.acquireAdminMessageLock(clusterName, storeName);
+    parent.releaseAdminMessageLock(clusterName, storeName);
+
+    Version result = parent.addVersionAndTopicOnly(
+        clusterName,
+        storeName,
+        version.getPushJobId(),
+        1,
+        1,
+        1,
+        Version.PushType.BATCH,
+        false,
+        false,
+        null,
+        Optional.empty(),
+        -1,
+        -1,
+        Optional.empty(),
+        false,
+        null,
+        -1,
+        DEFAULT_RT_VERSION_NUMBER,
+        -1,
+        false);
+
+    assertEquals(result, version);
+    assertEquals(regular.getVersions().size(), 1);
+    verify(parent, times(1)).releaseAdminMessageLock(clusterName, storeName);
+  }
+
+  @DataProvider(name = "metadataEndOfPushSourceStates")
+  public Object[][] metadataEndOfPushSourceStates() {
+    return new Object[][] { { "disabled" }, { "unknown" }, { "enabled" } };
+  }
+
+  @Test(dataProvider = "metadataEndOfPushSourceStates")
+  public void testMetadataEndOfPushRequiresItsPersistedSourceRegionToRemainEnabled(String sourceState) {
+    String regularName = "metadata-eop-source";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(regularName);
+    Store regular = TestUtils.createTestStore(regularName, "owner", 1L);
+    Store metadata = TestUtils.createTestStore(metaName, "owner", 1L);
+    metadata.setNativeReplicationSourceFabric("source");
+    Version version = new VersionImpl(metaName, 1, "persisted-source");
+    version.setNativeReplicationSourceFabric("source");
+    metadata.addVersion(version);
+    doReturn(metadata).when(internalAdmin).getStore(clusterName, metaName);
+    com.linkedin.venice.meta.ReadWriteStoreRepository repository = resources.getStoreMetadataRepository();
+    doReturn(regular).when(repository).getStore(regularName);
+    doCallRealMethod().when(internalAdmin).checkMetaSystemStoreNotExplicitlyDisabled(clusterName, metaName);
+    ControllerClient source = mock(ControllerClient.class);
+    StoreResponse response = new StoreResponse();
+    if (sourceState.equals("unknown")) {
+      response.setError("unavailable authoritative source");
+    } else {
+      StoreInfo info = StoreInfo.fromStore(regular);
+      info.setStoreMetaSystemStoreExplicitlyDisabled(sourceState.equals("disabled"));
+      response.setStore(info);
+    }
+    doReturn(response).when(source).getStore(regularName);
+    doReturn(Collections.singletonMap("source", source)).when(internalAdmin).getControllerClientMap(clusterName);
+    parentAdmin.initStorageCluster(clusterName);
+    Runnable eop = () -> parentAdmin.writeEndOfPush(clusterName, metaName, 1, true);
+
+    if (sourceState.equals("enabled")) {
+      eop.run();
+    } else {
+      VeniceException failure = expectThrows(VeniceException.class, eop::run);
+      assertEquals(failure instanceof MetaSystemStoreDisabledException, sourceState.equals("disabled"));
+    }
+    verify(internalAdmin, sourceState.equals("enabled") ? times(1) : never())
+        .writeEndOfPush(eq(clusterName), eq(metaName), eq(1), eq(true), any());
+    assertEquals(metadata.getLargestUsedVersionNumber(), 1);
+    assertEquals(metadata.getVersions().size(), 1);
+  }
+
+  @Test(timeOut = 30_000)
+  public void testMetadataRecoveryDoesNotChangeDavinciPushStatusIssueLockScope() throws Exception {
+    String regularName = "independent-davinci-lock";
+    String davinciName = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(regularName);
+    parentAdmin.initStorageCluster(clusterName);
+    java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+    java.util.concurrent.atomic.AtomicInteger regularUpdates = new java.util.concurrent.atomic.AtomicInteger();
+    parentAdmin.acquireAdminMessageLock(clusterName, davinciName);
+    try {
+      java.util.concurrent.Future<?> regularOperation = worker.submit(() -> {
+        parentAdmin.acquireAdminMessageLock(clusterName, regularName);
+        try {
+          regularUpdates.incrementAndGet();
+        } finally {
+          parentAdmin.releaseAdminMessageLock(clusterName, regularName);
+        }
+      });
+      regularOperation.get(10, java.util.concurrent.TimeUnit.SECONDS);
+      assertEquals(regularUpdates.get(), 1, "regular work must complete while the independent DVC issue lock is held");
+    } finally {
+      parentAdmin.releaseAdminMessageLock(clusterName, davinciName);
+      worker.shutdownNow();
+      assertTrue(worker.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS));
     }
   }
 

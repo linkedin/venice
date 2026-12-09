@@ -198,6 +198,11 @@ public class AdminConsumerService extends AbstractVeniceService {
     return consumerTask == null ? null : consumerTask.getLastSucceededExecutionId(storeName);
   }
 
+  /** Read-only readiness for the existing regular/system-store FIFO and admin execution prefix. */
+  public boolean hasProcessedStoreAdminOperations(String storeName, long generatedPrefix) {
+    return consumerTask != null && consumerTask.hasProcessedStoreAdminOperations(storeName, generatedPrefix);
+  }
+
   /**
    * Get the encountered exception during admin message consumption for the given store.
    * @param storeName name of the store.

@@ -15,6 +15,8 @@ import com.linkedin.venice.client.store.ClientConfig;
 import com.linkedin.venice.client.store.ClientFactory;
 import com.linkedin.venice.client.store.StatTrackingStoreClient;
 import com.linkedin.venice.compression.CompressionStrategy;
+import com.linkedin.venice.controller.VeniceParentHelixAdmin;
+import com.linkedin.venice.controller.systemstore.MetadataRetirementTestSupport;
 import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.ControllerResponse;
 import com.linkedin.venice.controllerapi.StoreResponse;
@@ -126,6 +128,27 @@ public class TestStoreMigrationMultiRegion {
     pushJob("Test push job 3", props, srcClusterName, storeName, 3);
     // Push v4, failed on dc-1
     pushJob("Test push job 4", props, srcClusterName, storeName, 4);
+    try (ControllerClient source = new ControllerClient(srcClusterName, parentControllerUrl)) {
+      TestUtils.assertCommand(source.updateStore(storeName, new UpdateStoreQueryParams().setDisableMetaStore()));
+    }
+    for (VeniceMultiClusterWrapper region: twoLayerMultiRegionMultiClusterWrapper.getChildRegions()) {
+      try (ControllerClient source = new ControllerClient(srcClusterName, region.getControllerConnectString())) {
+        TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, () -> {
+          Assert.assertTrue(source.getStore(storeName).getStore().isStoreMetaSystemStoreExplicitlyDisabled());
+          Assert.assertFalse(source.getStore(storeName).getStore().isStoreMetaSystemStoreEnabled());
+        });
+      }
+    }
+    // Disable is not cleanup: remove the source's physical resources explicitly before testing that migration
+    // preserves retirement. The two clusters share brokers, so retained source topics are not destination creation.
+    VeniceParentHelixAdmin sourceParent = (VeniceParentHelixAdmin) twoLayerMultiRegionMultiClusterWrapper
+        .getLeaderParentControllerWithRetries(srcClusterName)
+        .getVeniceAdmin();
+    MetadataRetirementTestSupport.cleanupMetadata(sourceParent.getVeniceHelixAdmin(), srcClusterName, storeName);
+    for (VeniceMultiClusterWrapper region: twoLayerMultiRegionMultiClusterWrapper.getChildRegions()) {
+      MetadataRetirementTestSupport
+          .cleanupMetadata(region.getLeaderController(srcClusterName).getVeniceHelixAdmin(), srcClusterName, storeName);
+    }
 
     String srcD2ServiceName = multiClusterWrapper0.getClusterToD2().get(srcClusterName);
     String destD2ServiceName = multiClusterWrapper0.getClusterToD2().get(destClusterName);
@@ -146,6 +169,7 @@ public class TestStoreMigrationMultiRegion {
       StoreMigrationTestUtil.startMigration(parentControllerUrl, storeName, srcClusterName, destClusterName);
       StoreMigrationTestUtil
           .completeMigration(parentControllerUrl, storeName, srcClusterName, destClusterName, fabricList);
+      assertMigrationPreservesMetadataVeto(storeName, destClusterName);
 
       TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, () -> {
         // StoreConfig in router might not be up-to-date. Keep reading from the store. Finally, router will find that
@@ -176,6 +200,28 @@ public class TestStoreMigrationMultiRegion {
               destParentControllerClient,
               storeName,
               srcClusterName));
+      Assert.assertTrue(
+          srcParentControllerClient.getStore(storeName).getStore().isStoreMetaSystemStoreExplicitlyDisabled());
+    }
+  }
+
+  private void assertMigrationPreservesMetadataVeto(String storeName, String cluster) {
+    try (ControllerClient parent = new ControllerClient(cluster, parentControllerUrl)) {
+      StoreInfo migrated = parent.getStore(storeName).getStore();
+      Assert.assertTrue(migrated.isStoreMetaSystemStoreExplicitlyDisabled());
+      Assert.assertFalse(migrated.isStoreMetaSystemStoreEnabled());
+    }
+    for (VeniceMultiClusterWrapper region: twoLayerMultiRegionMultiClusterWrapper.getChildRegions()) {
+      try (ControllerClient child = new ControllerClient(cluster, region.getControllerConnectString())) {
+        TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, () -> {
+          StoreInfo migrated = child.getStore(storeName).getStore();
+          Assert.assertTrue(migrated.isStoreMetaSystemStoreExplicitlyDisabled());
+          Assert.assertFalse(migrated.isStoreMetaSystemStoreEnabled());
+          com.linkedin.venice.controller.VeniceHelixAdmin admin =
+              region.getLeaderController(cluster).getVeniceHelixAdmin();
+          MetadataRetirementTestSupport.assertMetadataAbsent(admin, cluster, storeName);
+        });
+      }
     }
   }
 

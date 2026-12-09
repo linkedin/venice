@@ -220,6 +220,11 @@ public class UpdateStoreQueryParams extends QueryParams {
                     .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().toString())))
             .setFlinkVeniceViewsEnabled(srcStore.isFlinkVeniceViewsEnabled());
 
+    // Config copies may preserve a veto, but must never turn a source's default false into recovery.
+    if (srcStore.isStoreMetaSystemStoreExplicitlyDisabled()) {
+      updateStoreQueryParams.setDisableMetaStore();
+    }
+
     if (pubSubEncryptionKeyUrn != null && !pubSubEncryptionKeyUrn.trim().isEmpty()) {
       updateStoreQueryParams.setPubSubEncryptionKeyUrn(pubSubEncryptionKeyUrn);
     }
@@ -375,7 +380,12 @@ public class UpdateStoreQueryParams extends QueryParams {
   }
 
   public UpdateStoreQueryParams setDisableMetaStore() {
-    return putBoolean(DISABLE_META_STORE, true);
+    return setDisableMetaStore(true);
+  }
+
+  /** An explicit false requests operator recovery; an absent value must leave disable intent unchanged. */
+  public UpdateStoreQueryParams setDisableMetaStore(boolean disableMetaStore) {
+    return putBoolean(DISABLE_META_STORE, disableMetaStore);
   }
 
   public UpdateStoreQueryParams setDisableDavinciPushStatusStore() {

@@ -54,7 +54,11 @@ public enum Arg {
   WRITE_QUOTA_ENABLED("write-quota-enabled", "wqe", true, "whether write quota enforcement is enabled for this store"),
   DISABLE_META_STORE(
       "disable-meta-store", "dms", false,
-      "disable meta system store. This command sets storeMetaSystemStoreEnabled flag to false but does not delete any resources associated with the meta store. Please use this option with caution"
+      "Persistently disable the metadata system store in the selected regions. Blocks automatic creation and repair but does not delete resources. Send through the parent; omit --regions-filter for parent and all children."
+  ),
+  ENABLE_META_STORE(
+      "enable-meta-store", "ems", false,
+      "Explicitly recover the metadata system store: drain older admin work while disabled, clear the veto in selected regions, rebuild current metadata, and verify recovery. Send through the parent; include the parent region if its veto is set. Cannot combine with --disable-meta-store or --replicate-all-configs."
   ),
   DISABLE_DAVINCI_PUSH_STATUS_STORE(
       "disable-davinci-push-status-store", "ddvc", false,

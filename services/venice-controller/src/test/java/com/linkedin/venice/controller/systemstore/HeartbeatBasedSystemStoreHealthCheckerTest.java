@@ -2,9 +2,11 @@ package com.linkedin.venice.controller.systemstore;
 
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -14,7 +16,11 @@ import com.linkedin.venice.controller.VeniceHelixAdmin;
 import com.linkedin.venice.controller.VeniceParentHelixAdmin;
 import com.linkedin.venice.controller.systemstore.SystemStoreHealthChecker.HealthCheckResult;
 import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.MultiStoreInfoResponse;
+import com.linkedin.venice.controllerapi.StoreResponse;
 import com.linkedin.venice.controllerapi.SystemStoreHeartbeatResponse;
+import com.linkedin.venice.meta.StoreInfo;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -26,6 +32,61 @@ import org.testng.annotations.Test;
 
 
 public class HeartbeatBasedSystemStoreHealthCheckerTest {
+  @Test
+  public void testRegionalDisableExcludesOnlyRetiredChildAndUnavailableSiblingStaysUnhealthy() {
+    String cluster = "cluster";
+    String storeName = "regional-store";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    ControllerClient retired = mock(ControllerClient.class);
+    ControllerClient sibling = mock(ControllerClient.class);
+    StoreInfo disabled = new StoreInfo();
+    disabled.setName(storeName);
+    disabled.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    MultiStoreInfoResponse disabledResponse = new MultiStoreInfoResponse();
+    disabledResponse.setStoreInfoList(Collections.singletonList(disabled));
+    when(retired.getClusterStores(cluster)).thenReturn(disabledResponse);
+    MultiStoreInfoResponse enabledResponse = new MultiStoreInfoResponse();
+    StoreInfo enabled = new StoreInfo();
+    enabled.setName(storeName);
+    enabledResponse.setStoreInfoList(Collections.singletonList(enabled));
+    when(sibling.getClusterStores(cluster)).thenReturn(enabledResponse);
+    SystemStoreHeartbeatResponse fresh = new SystemStoreHeartbeatResponse();
+    fresh.setHeartbeatTimestamp(Long.MAX_VALUE);
+    when(sibling.getHeartbeatFromSystemStore(metaName)).thenReturn(fresh);
+    Map<String, ControllerClient> clients = new HashMap<>();
+    clients.put("retired", retired);
+    clients.put("enabled-sibling", sibling);
+    HeartbeatBasedSystemStoreHealthChecker checker =
+        spy(new HeartbeatBasedSystemStoreHealthChecker(mock(VeniceParentHelixAdmin.class), 0, new AtomicBoolean(true)));
+    doReturn(true).when(checker).shouldContinue(cluster);
+    doReturn(clients).when(checker).getControllerClientMap(cluster);
+    doAnswer(invocation -> {
+      invocation.getArgument(3, java.util.function.BooleanSupplier.class).getAsBoolean();
+      return null;
+    }).when(checker)
+        .periodicCheckTask(
+            anyString(),
+            org.mockito.ArgumentMatchers.anyInt(),
+            org.mockito.ArgumentMatchers.anyInt(),
+            org.mockito.ArgumentMatchers.any());
+
+    Assert.assertEquals(
+        checker.checkHealth(cluster, Collections.singleton(metaName)).get(metaName),
+        HealthCheckResult.HEALTHY);
+    verify(retired, never()).sendHeartbeatToSystemStore(anyString(), org.mockito.ArgumentMatchers.anyLong());
+    verify(retired, never()).getHeartbeatFromSystemStore(anyString());
+    verify(sibling)
+        .sendHeartbeatToSystemStore(org.mockito.ArgumentMatchers.eq(metaName), org.mockito.ArgumentMatchers.anyLong());
+
+    MultiStoreInfoResponse unavailable = new MultiStoreInfoResponse();
+    unavailable.setError("unavailable");
+    when(sibling.getClusterStores(cluster)).thenReturn(unavailable);
+    // Even a fresh data-plane heartbeat must not hide an unavailable authoritative intent read.
+    Assert.assertEquals(
+        checker.checkHealth(cluster, Collections.singleton(metaName)).get(metaName),
+        HealthCheckResult.UNHEALTHY);
+  }
+
   @Test
   public void testGetHeartbeatFromSystemStore() {
     String clusterName = "venice";
@@ -62,6 +123,10 @@ public class HeartbeatBasedSystemStoreHealthCheckerTest {
     controllerClientMap.put("region1", client1);
     controllerClientMap.put("region2", client2);
     when(checker.getControllerClientMap(clusterName)).thenReturn(controllerClientMap);
+    StoreResponse regular = new StoreResponse();
+    regular.setStore(new StoreInfo());
+    when(client1.getStore(anyString())).thenReturn(regular);
+    when(client2.getStore(anyString())).thenReturn(regular);
 
     Assert.assertEquals(checker.getHeartbeatFromSystemStore(clusterName, metaStoreName1), 10L);
     Assert.assertEquals(checker.getHeartbeatFromSystemStore(clusterName, pushStatusStoreName1), -1L);

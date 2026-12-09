@@ -4,11 +4,15 @@ import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.controller.Admin;
 import com.linkedin.venice.controller.UserSystemStoreLifeCycleHelper;
+import com.linkedin.venice.controller.VeniceHelixAdmin;
 import com.linkedin.venice.controller.VeniceParentHelixAdmin;
 import com.linkedin.venice.controller.stats.SystemStoreHealthCheckStats;
 import com.linkedin.venice.controller.systemstore.SystemStoreHealthChecker.HealthCheckResult;
+import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
+import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.Store;
-import com.linkedin.venice.meta.SystemStoreAttributes;
+import com.linkedin.venice.meta.StoreInfo;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.utils.LatencyUtils;
@@ -122,6 +126,11 @@ public class SystemStoreRepairTask implements Runnable {
       repairCount++;
       String pushJobId = SYSTEM_STORE_REPAIR_JOB_PREFIX + System.currentTimeMillis();
       try {
+        if (isMetaStoreDisabledInAllChildRegions(clusterName, systemStoreName)) {
+          unhealthySystemStoreSet.remove(systemStoreName);
+          attemptedStores.remove(systemStoreName);
+          continue;
+        }
         Version version = getNewSystemStoreVersion(clusterName, systemStoreName, pushJobId);
         systemStoreToRepairJobVersionMap.put(systemStoreName, version.getNumber());
         LOGGER.info(
@@ -129,6 +138,16 @@ public class SystemStoreRepairTask implements Runnable {
             systemStoreName,
             clusterName,
             version.getNumber());
+      } catch (MetaSystemStoreDisabledException e) {
+        if (isMetaStoreDisabledInAllChildRegions(clusterName, systemStoreName)) {
+          LOGGER.info("Retiring stale repair selection for explicitly disabled metadata store {}", systemStoreName);
+          unhealthySystemStoreSet.remove(systemStoreName);
+          attemptedStores.remove(systemStoreName);
+        } else {
+          LOGGER.warn(
+              "Parent metadata materialization is disabled for {}, but an enabled/unknown child remains unhealthy",
+              systemStoreName);
+        }
       } catch (Exception e) {
         LOGGER.warn("Unable to run empty push job for store: {} in cluster: {}", systemStoreName, clusterName, e);
       }
@@ -227,7 +246,7 @@ public class SystemStoreRepairTask implements Runnable {
   /**
    * Pre-filter system stores to identify candidates for health checking:
    * 1. Add missing DaVinci push-status stores directly to unhealthySet. Add missing metadata system stores only
-   *    when metadata auto-materialization is enabled and no metadata version has been allocated.
+   *    when metadata auto-materialization is enabled and there is no explicit operator veto.
    * 2. For created system stores, check if version needs refresh; stale versions go directly to unhealthySet.
    * 3. Remaining stores become candidates for health checking (heartbeat or metrics).
    *
@@ -240,6 +259,11 @@ public class SystemStoreRepairTask implements Runnable {
   Set<String> preFilterSystemStores(String clusterName, Set<String> unhealthySystemStoreSet) {
     Set<String> candidates = new HashSet<>();
     Map<String, Long> userStoreToCreationTimestampMap = new HashMap<>();
+    Set<String> explicitlyDisabledMetaStores = new HashSet<>();
+    Set<String> parentDisabledMetaStores = new HashSet<>();
+    Map<String, ControllerClient> children = getParentAdmin().getVeniceHelixAdmin().getControllerClientMap(clusterName);
+    Map<String, Map<String, StoreInfo>> regionalStores =
+        SystemStoreRegionUtils.getRegularStoresByRegion(clusterName, children);
     List<Store> storeList = getParentAdmin().getAllStores(clusterName);
     boolean autoMaterializeMetaSystemStore = getParentAdmin().getVeniceHelixAdmin()
         .getMultiClusterConfigs()
@@ -253,6 +277,23 @@ public class SystemStoreRepairTask implements Runnable {
       }
 
       if (!VeniceSystemStoreUtils.isSystemStore(store.getName())) {
+        String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(store.getName());
+        boolean noRequiredChildren = children.isEmpty() && store.isStoreMetaSystemStoreExplicitlyDisabled();
+        if (!children.isEmpty()) {
+          try {
+            noRequiredChildren = SystemStoreRegionUtils.getEnabledRegions(metaName, children, regionalStores).isEmpty();
+          } catch (VeniceException e) {
+            LOGGER
+                .debug("Cannot establish regional metadata intent for {}; health check remains required", metaName, e);
+          }
+        }
+        if (noRequiredChildren) {
+          explicitlyDisabledMetaStores.add(metaName);
+          unhealthySystemStoreSet.remove(metaName);
+        }
+        if (store.isStoreMetaSystemStoreExplicitlyDisabled()) {
+          parentDisabledMetaStores.add(metaName);
+        }
         userStoreToCreationTimestampMap
             .put(VeniceSystemStoreType.META_STORE.getSystemStoreName(store.getName()), store.getCreatedTime());
         userStoreToCreationTimestampMap.put(
@@ -265,12 +306,17 @@ public class SystemStoreRepairTask implements Runnable {
           LOGGER.info("Store: {} is being migrated, will skip it for now.", store.getName());
           continue;
         }
+        if (store.isStoreMetaSystemStoreExplicitlyDisabled() && !noRequiredChildren) {
+          // getAllStores hides the synthetic store when the parent flag is false. Still observe enabled
+          // siblings; a parent-only disable must not turn their failures into a healthy global result.
+          candidates.add(metaName);
+        }
         if (!store.isDaVinciPushStatusStoreEnabled()) {
           unhealthySystemStoreSet
               .add(VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(store.getName()));
         }
         if (autoMaterializeMetaSystemStore && !store.isStoreMetaSystemStoreEnabled()
-            && !hasMetaStoreVersionHistory(store)) {
+            && !store.isStoreMetaSystemStoreExplicitlyDisabled() && !noRequiredChildren) {
           unhealthySystemStoreSet.add(VeniceSystemStoreType.META_STORE.getSystemStoreName(store.getName()));
         }
       }
@@ -284,6 +330,15 @@ public class SystemStoreRepairTask implements Runnable {
 
       if (!(VeniceSystemStoreUtils.isSystemStore(store.getName())
           && VeniceSystemStoreUtils.isUserSystemStore(store.getName()))) {
+        continue;
+      }
+
+      // Defensive for a stale snapshot containing a synthetic store no longer exposed by getAllStores().
+      if (explicitlyDisabledMetaStores.contains(store.getName())) {
+        unhealthySystemStoreSet.remove(store.getName());
+        continue;
+      }
+      if (parentDisabledMetaStores.contains(store.getName())) {
         continue;
       }
 
@@ -325,10 +380,17 @@ public class SystemStoreRepairTask implements Runnable {
     return candidates;
   }
 
-  private static boolean hasMetaStoreVersionHistory(Store store) {
-    SystemStoreAttributes attributes = store.getSystemStores().get(VeniceSystemStoreType.META_STORE.getPrefix());
-    // The version counter survives version deletion, so retired stores are not mistaken for first-time failures.
-    return attributes != null && attributes.getLargestUsedVersionNumber() > Store.NON_EXISTING_VERSION;
+  private boolean isMetaStoreDisabledInAllChildRegions(String clusterName, String systemStoreName) {
+    if (VeniceSystemStoreType.getSystemStoreType(systemStoreName) != VeniceSystemStoreType.META_STORE) {
+      return false;
+    }
+    Store regularStore = getParentAdmin()
+        .getStore(clusterName, VeniceSystemStoreType.META_STORE.extractRegularStoreName(systemStoreName));
+    VeniceHelixAdmin admin = getParentAdmin().getVeniceHelixAdmin();
+    Map<String, ControllerClient> clients = admin.getControllerClientMap(clusterName);
+    return clients.isEmpty()
+        ? regularStore != null && regularStore.isStoreMetaSystemStoreExplicitlyDisabled()
+        : SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, clients).isEmpty();
   }
 
   /**
@@ -345,6 +407,11 @@ public class SystemStoreRepairTask implements Runnable {
       List<String> keyToRemove = new ArrayList<>();
       for (Map.Entry<String, Integer> entry: systemStoreToRepairJobVersionMap.entrySet()) {
         try {
+          if (isMetaStoreDisabledInAllChildRegions(clusterName, entry.getKey())) {
+            keyToRemove.add(entry.getKey());
+            unhealthySystemStoreSet.remove(entry.getKey());
+            continue;
+          }
           String kafkaTopic = Version.composeKafkaTopic(entry.getKey(), entry.getValue());
           Admin.OfflinePushStatusInfo pushStatus = getParentAdmin().getOffLinePushStatus(clusterName, kafkaTopic);
           if (pushStatus.getExecutionStatus().isTerminal()) {

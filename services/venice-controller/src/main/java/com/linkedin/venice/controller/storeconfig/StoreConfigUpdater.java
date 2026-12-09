@@ -793,8 +793,12 @@ public final class StoreConfigUpdater {
         admin.setNativeReplicationSourceFabric(clusterName, storeName, nativeReplicationSourceFabric.get());
       }
 
-      if (params.disableMetaStore().isPresent() && params.disableMetaStore().get()) {
-        admin.disableMetaSystemStore(clusterName, storeName);
+      if (params.disableMetaStore().isPresent()) {
+        if (params.disableMetaStore().get()) {
+          admin.disableMetaSystemStore(clusterName, storeName);
+        } else {
+          admin.clearMetaSystemStoreExplicitDisable(clusterName, storeName);
+        }
       }
 
       if (params.disableDavinciPushStatusStore().isPresent() && params.disableDavinciPushStatusStore().get()) {
@@ -1032,7 +1036,7 @@ public final class StoreConfigUpdater {
    * {@code VeniceParentHelixAdmin.updateStore}'s {@code acquireAdminMessageLock} try-finally; the
    * lock acquire/release stays in the public wrapper there.
    */
-  public static void applyOnParent(
+  public static long applyOnParent(
       VeniceParentHelixAdmin admin,
       String clusterName,
       String storeName,
@@ -1738,5 +1742,6 @@ public final class StoreConfigUpdater {
     if (activeActiveReplicationJustEnabled) {
       admin.updateReplicationMetadataSchemaForAllValueSchema(clusterName, storeName);
     }
+    return message.executionId;
   }
 }
