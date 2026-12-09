@@ -4,7 +4,6 @@ import static com.linkedin.davinci.blobtransfer.BlobTransferGlobalTrafficShaping
 
 import com.linkedin.davinci.blobtransfer.client.NettyFileTransferClient;
 import com.linkedin.davinci.blobtransfer.server.P2PBlobTransferService;
-import com.linkedin.davinci.kafka.consumer.StoreIngestionTask;
 import com.linkedin.davinci.notifier.VeniceNotifier;
 import com.linkedin.davinci.stats.AggBlobTransferStats;
 import com.linkedin.davinci.storage.StorageEngineRepository;
@@ -50,7 +49,6 @@ public class BlobTransferManagerBuilder {
   private Supplier<VeniceNotifier> veniceNotifier;
   private LogContext logContext;
   private boolean serverFallbackEnabled = false;
-  private boolean globalRtDivEnabled = false;
 
   public BlobTransferManagerBuilder() {
   }
@@ -120,15 +118,6 @@ public class BlobTransferManagerBuilder {
     return this;
   }
 
-  /**
-   * When enabled, per-partition Global RT DIV state is shipped with served snapshots and restored on received ones, but
-   * only for versions where Global RT DIV is active. Leave disabled where Global RT DIV never applies (e.g. Da Vinci).
-   */
-  public BlobTransferManagerBuilder setGlobalRtDivEnabled(boolean globalRtDivEnabled) {
-    this.globalRtDivEnabled = globalRtDivEnabled;
-    return this;
-  }
-
   public BlobTransferManagerBuilder setLogContext(LogContext logContext) {
     this.logContext = logContext;
     return this;
@@ -151,8 +140,9 @@ public class BlobTransferManagerBuilder {
     try {
       validateFields();
       // initialize the P2P blob transfer manager
+      boolean isServer = customizedViewFuture != null && clientConfig == null;
       BlobFinder blobFinder;
-      if (customizedViewFuture != null && clientConfig == null) {
+      if (isServer) {
         blobFinder = new ServerBlobFinder(customizedViewFuture);
       } else if (customizedViewFuture == null && clientConfig != null) {
         if (serverFallbackEnabled) {
@@ -176,7 +166,9 @@ public class BlobTransferManagerBuilder {
         adaptiveBlobTransferReadTrafficThrottler.setGlobalChannelTrafficShapingHandler(globalTrafficHandler);
       }
 
-      Predicate<String> isGlobalRtDivEnabledForTopic = this::isGlobalRtDivEnabledForTopic;
+      // Global RT DIV applies only to Venice servers, never Da Vinci clients.
+      Predicate<String> isGlobalRtDivEnabledForTopic =
+          isServer ? this::isGlobalRtDivEnabledForTopic : versionTopic -> false;
       BlobSnapshotManager blobSnapshotManager = new BlobSnapshotManager(
           storageEngineRepository,
           storageMetadataService,
@@ -237,13 +229,13 @@ public class BlobTransferManagerBuilder {
     }
   }
 
+  /**
+   * Mirrors the ingestion-side activation: Global RT DIV state only exists for hybrid versions that enable it.
+   */
   private boolean isGlobalRtDivEnabledForTopic(String versionTopic) {
-    if (!globalRtDivEnabled) {
-      return false;
-    }
     Store store = readOnlyStoreRepository.getStore(Version.parseStoreFromKafkaTopicName(versionTopic));
     Version version = store == null ? null : store.getVersion(Version.parseVersionFromKafkaTopicName(versionTopic));
-    return version != null && StoreIngestionTask.isGlobalRtDivEnabledForVersion(store, version);
+    return version != null && version.isGlobalRtDivEnabled() && version.isHybrid();
   }
 
   private void validateFields() {

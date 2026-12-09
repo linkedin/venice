@@ -153,11 +153,12 @@ public final class GlobalRtDivBlobTransferUtils {
       if (!new ByteArray(key).startsWith(keyPrefix)) {
         throw new VeniceException("Rejecting Global RT DIV record keyed outside partition " + partition);
       }
-      if (!keys.add(ByteBuffer.wrap(key))) {
+      ByteBuffer keyBuffer = ByteBuffer.wrap(key);
+      if (!keys.add(keyBuffer)) {
         throw new VeniceException("Rejecting duplicate Global RT DIV record key for partition " + partition);
       }
       if (isChunk(ByteUtils.extractByteArray(entry.getValue()))) {
-        chunkKeys.add(ByteBuffer.wrap(key));
+        chunkKeys.add(keyBuffer);
       }
     }
     for (BlobTransferMetadataEntry entry: entries) {
@@ -184,8 +185,9 @@ public final class GlobalRtDivBlobTransferUtils {
   private static boolean isChunkKeyOf(byte[] chunkKey, byte[] ownerKey) {
     int rawKeyLength = ownerKey.length - NON_CHUNKED_KEY_SUFFIX.length;
     if (rawKeyLength < 0 || chunkKey.length <= rawKeyLength
-        || !Arrays.equals(Arrays.copyOfRange(ownerKey, rawKeyLength, ownerKey.length), NON_CHUNKED_KEY_SUFFIX)
-        || !Arrays.equals(Arrays.copyOf(chunkKey, rawKeyLength), Arrays.copyOf(ownerKey, rawKeyLength))) {
+        || !Arrays
+            .equals(ownerKey, rawKeyLength, ownerKey.length, NON_CHUNKED_KEY_SUFFIX, 0, NON_CHUNKED_KEY_SUFFIX.length)
+        || !Arrays.equals(chunkKey, 0, rawKeyLength, ownerKey, 0, rawKeyLength)) {
       return false;
     }
     byte[] suffix = Arrays.copyOfRange(chunkKey, rawKeyLength, chunkKey.length);

@@ -112,16 +112,12 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
               + " but requested " + Utils.getReplicaId(payload.getTopicName(), payload.getPartition()));
     }
 
-    if (globalRtDivEnabled && transferredMetadata.getGlobalRtDivState() != null) {
-      GlobalRtDivBlobTransferUtils
-          .validateEntries(transferredMetadata.getGlobalRtDivState(), transferredMetadata.partitionId);
-    }
     metadata = transferredMetadata;
   }
 
   /**
-   * Publishes the validated metadata received for this transfer. Called by {@link P2PFileTransferClientHandler} only
-   * after file checksums succeed and the transferred snapshot directory is installed.
+   * Publishes the metadata received for this transfer. Called by {@link P2PFileTransferClientHandler} only after file
+   * checksums succeed and the transferred snapshot directory is installed.
    */
   void applyPendingMetadata() {
     if (metadata == null) {
@@ -175,8 +171,8 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
         updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
       }
     } catch (Exception e) {
-      // Roll back the offset and any partially written Global RT DIV state if a write fails after step 2, so an abort
-      // or unsubscribe cannot leave them behind.
+      // Roll back the offset and any partially written Global RT DIV state if a write fails after step 2, so a failed
+      // update never leaves this donor's offset or a partial Global RT DIV state behind.
       if (offsetWritten) {
         try {
           storageMetadataService

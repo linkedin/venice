@@ -583,7 +583,6 @@ public class VeniceServer {
           .setAdaptiveBlobTransferReadTrafficThrottler(readThrottler)
           .setPushStatusNotifierSupplier(
               () -> helixParticipationService != null ? helixParticipationService.getPushStatusNotifier() : null)
-          .setGlobalRtDivEnabled(true)
           .setLogContext(serverConfig.getLogContext())
           .build();
     } else {

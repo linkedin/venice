@@ -89,13 +89,12 @@ public class GlobalRtDivBlobTransferUtilsTest {
         .deleteGlobalRtDivMetadata(TOPIC, chunkKey(PARTITION, BROKER_A, "stale", 0));
 
     // The previous donor's state is dropped before this donor's offset record is written, even if a later step fails
-    StorageEngineMetadataService failingMetadataService = spy(receiverMetadataService);
-    doThrow(new VeniceException("SVS update failed")).when(failingMetadataService)
+    doThrow(new VeniceException("SVS update failed")).when(receiverMetadataService)
         .computeStoreVersionState(any(), any());
     metadata.setGlobalRtDivState(null);
     assertThrows(
         VeniceException.class,
-        () -> newMetadataHandler().updateStorePartitionMetadata(failingMetadataService, metadata));
+        () -> newMetadataHandler().updateStorePartitionMetadata(receiverMetadataService, metadata));
 
     assertTrue(readEntries(receiver).isEmpty());
     assertFalse(receiver.getPartitionOffset(PARTITION, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).isPresent());
