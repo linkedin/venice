@@ -179,16 +179,20 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
       // or unsubscribe cannot leave them behind.
       if (offsetWritten) {
         try {
-          if (globalRtDivEnabled) {
-            GlobalRtDivBlobTransferUtils.deleteState(
-                storageMetadataService,
-                transferredPartitionMetadata.topicName,
-                transferredPartitionMetadata.partitionId);
-          }
           storageMetadataService
               .clearOffset(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId);
         } catch (Exception cleanupException) {
           e.addSuppressed(cleanupException);
+        }
+        if (globalRtDivEnabled) {
+          try {
+            GlobalRtDivBlobTransferUtils.deleteState(
+                storageMetadataService,
+                transferredPartitionMetadata.topicName,
+                transferredPartitionMetadata.partitionId);
+          } catch (Exception cleanupException) {
+            e.addSuppressed(cleanupException);
+          }
         }
       }
       throw e;
