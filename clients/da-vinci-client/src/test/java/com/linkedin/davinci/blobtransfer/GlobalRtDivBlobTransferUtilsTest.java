@@ -233,6 +233,24 @@ public class GlobalRtDivBlobTransferUtilsTest {
     assertTrue(GlobalRtDivBlobTransferUtils.readEntries(newMetadataService(donor), TOPIC, PARTITION, 1000).isEmpty());
   }
 
+  @Test
+  public void testReadEntriesOmitsIncompleteManifestWhileKeepingChunksAndValidBrokers() {
+    InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
+    putState(donor, PARTITION, BROKER_A, "partial", 2, 8);
+    donor.deleteGlobalRtDivMetadata(chunkKey(PARTITION, BROKER_A, "partial", 0));
+    byte[] validState = putState(donor, PARTITION, BROKER_B, "valid", 0, 8);
+
+    List<BlobTransferMetadataEntry> entries = readEntries(donor);
+
+    // Broker A's incomplete manifest is omitted, while its remaining chunk and Broker B's valid state are kept.
+    assertEquals(entries.size(), 2);
+    GlobalRtDivBlobTransferUtils.validateEntries(entries, PARTITION);
+    assertTrue(entries.stream().noneMatch(e -> Arrays.equals(bytes(e.getKey()), topLevelKey(PARTITION, BROKER_A))));
+    assertTrue(
+        entries.stream().anyMatch(e -> Arrays.equals(bytes(e.getKey()), chunkKey(PARTITION, BROKER_A, "partial", 1))));
+    assertTrue(entries.stream().anyMatch(e -> Arrays.equals(bytes(e.getValue()), validState)));
+  }
+
   private static List<BlobTransferMetadataEntry> readEntries(InMemoryStorageEngine engine) {
     return GlobalRtDivBlobTransferUtils.readEntries(newMetadataService(engine), TOPIC, PARTITION);
   }

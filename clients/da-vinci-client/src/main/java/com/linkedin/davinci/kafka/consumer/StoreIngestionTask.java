@@ -3152,7 +3152,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
       // Adjust storage partition: drop the blob-transfer-in-progress partition and create a new one
       // with default options (RocksDB open, read/write enabled).
-      blobTransferHelper.adjustStoragePartitionWhenBlobTransferComplete(storageEngine, partition, replicaId);
+      blobTransferHelper
+          .adjustStoragePartitionWhenBlobTransferComplete(storageEngine, partition, replicaId, isGlobalRtDivEnabled());
 
       // Clear blob transfer tracking so isBlobTransferInProgress() returns false.
       pcs.setPendingBlobTransfer(null);

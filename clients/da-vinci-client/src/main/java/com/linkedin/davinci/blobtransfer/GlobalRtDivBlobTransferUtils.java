@@ -90,7 +90,26 @@ public final class GlobalRtDivBlobTransferUtils {
           Utils.getReplicaId(topicName, partition),
           totalBytes[0],
           maxTotalBytes);
+      return entries;
     }
+    Set<ByteBuffer> chunkKeys = new HashSet<>();
+    for (BlobTransferMetadataEntry entry: entries) {
+      if (isChunk(ByteUtils.extractByteArray(entry.getValue()))) {
+        chunkKeys.add(entry.getKey());
+      }
+    }
+    // Omit manifests whose chunks are not all present (e.g. after replay started mid-checkpoint), while keeping
+    // standalone chunks that subsequent replay can still assemble; otherwise receiver validation rejects the snapshot.
+    entries.removeIf(entry -> {
+      ChunkedValueManifest manifest = ChunkingUtils.getManifestIfChunked(ByteUtils.extractByteArray(entry.getValue()));
+      if (manifest != null && !chunkKeys.containsAll(manifest.getKeysWithChunkIdSuffix())) {
+        LOGGER.warn(
+            "Omitting incomplete Global RT DIV manifest for blob transfer of {}",
+            Utils.getReplicaId(topicName, partition));
+        return true;
+      }
+      return false;
+    });
     return entries;
   }
 

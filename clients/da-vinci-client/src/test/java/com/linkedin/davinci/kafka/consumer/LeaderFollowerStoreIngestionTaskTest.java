@@ -4379,6 +4379,49 @@ public class LeaderFollowerStoreIngestionTaskTest {
   }
 
   @Test
+  public void testCompleteBlobTransferAdjustmentFailureClearsGlobalRtDivBeforeDrop() throws Exception {
+    setUpWithBlobTransfer(true);
+    setUpCompleteBlobTransferMocks();
+    doReturn(true).when(leaderFollowerStoreIngestionTask).isGlobalRtDivEnabled();
+
+    PubSubTopic versionTopic = leaderFollowerStoreIngestionTask.getVersionTopic();
+    String topicName = versionTopic.getName();
+    PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(versionTopic, 0);
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    when(pcs.getPartition()).thenReturn(0);
+    when(pcs.getReplicaId()).thenReturn(topicName + "-0");
+    when(pcs.getReplicaTopicPartition()).thenReturn(topicPartition);
+    when(pcs.getPendingBlobTransfer()).thenReturn(CompletableFuture.completedFuture(null));
+
+    StorageEngine storageEngine = leaderFollowerStoreIngestionTask.getStorageEngine();
+    doThrow(new VeniceException("Failed to open RocksDB")).when(storageEngine)
+        .adjustStoragePartition(eq(0), any(), any());
+    byte[] importedDivKey = "GLOBAL_RT_DIV_KEY.0.broker:1234".getBytes();
+    doAnswer(invocation -> {
+      java.util.function.BiConsumer<byte[], byte[]> consumer = invocation.getArgument(2);
+      consumer.accept(importedDivKey, new byte[] { 0, 0, 0, 1 });
+      return null;
+    }).when(mockStorageMetadataService).forEachGlobalRtDivMetadata(eq(topicName), any(), any());
+
+    leaderFollowerStoreIngestionTask.completeBlobTransferAndSubscribe(pcs);
+
+    InOrder dropOrder = inOrder(mockStorageMetadataService, storageEngine);
+    dropOrder.verify(mockStorageMetadataService).deleteGlobalRtDivMetadata(topicName, importedDivKey);
+    dropOrder.verify(storageEngine).dropPartition(0, false);
+    verify(leaderFollowerStoreIngestionTask).reportError(anyString(), eq(0), any(VeniceException.class));
+
+    // If Global RT DIV cleanup throws, do not drop the partition behind it.
+    clearInvocations(storageEngine, leaderFollowerStoreIngestionTask);
+    doThrow(new VeniceException("DIV cleanup failed")).when(mockStorageMetadataService)
+        .forEachGlobalRtDivMetadata(eq(topicName), any(), any());
+
+    leaderFollowerStoreIngestionTask.completeBlobTransferAndSubscribe(pcs);
+
+    verify(storageEngine, never()).dropPartition(0, false);
+    verify(leaderFollowerStoreIngestionTask).reportError(anyString(), eq(0), any(VeniceException.class));
+  }
+
+  @Test
   public void testTrackRecordReceivedSkipsBeforeEOP() throws Exception {
     HeartbeatMonitoringService heartbeatMonitoringService = mock(HeartbeatMonitoringService.class);
 

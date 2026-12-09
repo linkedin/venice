@@ -16,7 +16,6 @@ import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
 import com.linkedin.venice.utils.DaemonThreadFactory;
 import com.linkedin.venice.utils.LogContext;
-import com.linkedin.venice.utils.SparseConcurrentList;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import com.linkedin.venice.utils.locks.AutoCloseableLock;
@@ -45,6 +44,7 @@ public class BlobSnapshotManager {
       AvroProtocolDefinition.STORE_VERSION_STATE.getSerializer();
   private final static int DEFAULT_SNAPSHOT_RETENTION_TIME_IN_MIN = 30;
   public final static int DEFAULT_SNAPSHOT_CLEANUP_INTERVAL_IN_MINS = 120;
+  private static final int SNAPSHOT_LOCK_STRIPES = 1024;
 
   // A map to keep track of the number of hosts using a snapshot for a particular topic and partition, use to restrict
   // concurrent user count
@@ -59,9 +59,9 @@ public class BlobSnapshotManager {
   // Example: <topicName, <partitionId, offset>>
   private VeniceConcurrentHashMap<String, VeniceConcurrentHashMap<Integer, BlobTransferPartitionMetadata>> snapshotMetadataRecords;
 
-  // Locks for coordinating access to each snapshot
-  // Example: <topicName, <partitionId, lock>>
-  private VeniceConcurrentHashMap<String, SparseConcurrentList<ReentrantLock>> snapshotAccessLocks;
+  // Bounded lock stripes for coordinating access to snapshots without unbounded per-topic lock retention or
+  // lock-replacement races during eviction.
+  private final ReentrantLock[] snapshotAccessLocks;
 
   private final StorageEngineRepository storageEngineRepository;
   private final StorageMetadataService storageMetadataService;
@@ -117,7 +117,10 @@ public class BlobSnapshotManager {
     this.snapshotTimestamps = new VeniceConcurrentHashMap<>();
     this.snapshotMetadataRecords = new VeniceConcurrentHashMap<>();
 
-    this.snapshotAccessLocks = new VeniceConcurrentHashMap<>();
+    this.snapshotAccessLocks = new ReentrantLock[SNAPSHOT_LOCK_STRIPES];
+    for (int i = 0; i < SNAPSHOT_LOCK_STRIPES; i++) {
+      this.snapshotAccessLocks[i] = new ReentrantLock();
+    }
 
     this.snapshotCleanupScheduler = Executors.newSingleThreadScheduledExecutor(
         new DaemonThreadFactory("Venice-BlobTransfer-Snapshot-Cleanup-Scheduler", writePathThreadPriority, logContext));
@@ -424,17 +427,15 @@ public class BlobSnapshotManager {
   }
 
   /**
-   * Get the lock for a particular topic and partition
+   * Get the striped lock for a particular topic and partition
    */
   private ReentrantLock getSnapshotLock(String topicName, int partitionId) {
-    return snapshotAccessLocks.computeIfAbsent(topicName, k -> new SparseConcurrentList<>())
-        .computeIfAbsent(partitionId, p -> new ReentrantLock());
+    int hash = Objects.hash(topicName, partitionId);
+    return snapshotAccessLocks[(hash & Integer.MAX_VALUE) % SNAPSHOT_LOCK_STRIPES];
   }
 
   /**
    * Remove tracking values for a topic-partition when the snapshot is cleaned up.
-   * The per-partition lock in {@link #snapshotAccessLocks} is intentionally kept stable so a thread waiting on the lock
-   * and a new caller cannot acquire different lock instances and concurrently rebuild the same snapshot.
    */
   public void removeTrackingValues(String topicName, int partitionId) {
     removePartitionEntry(snapshotTimestamps, topicName, partitionId);
@@ -534,7 +535,6 @@ public class BlobSnapshotManager {
     concurrentSnapshotUsers.clear();
     snapshotTimestamps.clear();
     snapshotMetadataRecords.clear();
-    snapshotAccessLocks.clear();
 
     if (snapshotCleanupScheduler != null) {
       snapshotCleanupScheduler.shutdown();

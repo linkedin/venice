@@ -454,7 +454,8 @@ public class BlobTransferIngestionHelper {
   public void adjustStoragePartitionWhenBlobTransferComplete(
       StorageEngine storageEngine,
       int partition,
-      String replicaId) {
+      String replicaId,
+      boolean globalRtDivEnabled) {
     try {
       StoragePartitionConfig defaultStoragePartitionConfig =
           new StoragePartitionConfig(storageEngine.getStoreVersionName(), partition);
@@ -467,6 +468,10 @@ public class BlobTransferIngestionHelper {
           "Failed to adjust storage partition for replica {} after blob transfer completed, dropping the partition.",
           replicaId,
           e);
+      if (globalRtDivEnabled) {
+        GlobalRtDivBlobTransferUtils
+            .deleteState(storageMetadataService, storageEngine.getStoreVersionName(), partition);
+      }
       storageEngine.dropPartition(partition, false);
       throw new VeniceException("Failed to adjust storage partition after blob transfer for replica: " + replicaId, e);
     }
