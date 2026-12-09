@@ -609,7 +609,6 @@ public class TestNettyP2PBlobTransferManager {
         RocksNode healthy = new RocksNode(Files.createDirectory(tmpSnapshotDir.resolve("healthy")));
         RocksNode receiver = new RocksNode(tmpPartitionDir);
         P2PBlobTransferService badServer = rebuilding.server(badPort, traffic)) {
-      String topic = Version.composeKafkaTopic(TEST_STORE, TEST_VERSION);
       byte[] key = { 1 };
       byte[] healthyValue = { 9 };
       rebuilding.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
@@ -632,28 +631,27 @@ public class TestNettyP2PBlobTransferManager {
       doReturn(response).when(finder).discoverBlobPeers(TEST_STORE, TEST_VERSION, TEST_PARTITION);
       NettyFileTransferClient badConnection = receiver.client(badPort, traffic, logContext);
       try {
-        NettyFileTransferClient goodConnection = Mockito.spy(receiver.client(goodPort, traffic, logContext));
-        // Production uses one port on distinct hosts. Dispatch to distinct ports for the loopback fixture.
+        NettyFileTransferClient client = Mockito.spy(receiver.client(goodPort, traffic, logContext));
         try (NettyP2PBlobTransferManager transfer = new NettyP2PBlobTransferManager(
             healthy.server(goodPort, traffic),
-            goodConnection,
+            client,
             finder,
             receiver.rocksPath,
             versionedBlobTransferStats,
             1,
             logContext)) {
           transfer.start();
-          doReturn(Set.of(badHost, goodHost)).when(goodConnection)
-              .getConnectableHosts(any(), eq(TEST_STORE), eq(TEST_VERSION), eq(TEST_PARTITION));
+          doReturn(Set.of(badHost, goodHost)).when(client).getConnectableHosts(any(), anyString(), anyInt(), anyInt());
           CompletableFuture<Throwable> rejected = new CompletableFuture<>();
+          BlobTransferTableFormat format = BlobTransferTableFormat.BLOCK_BASED_TABLE;
+          // Route the two peer names to distinct ports on loopback.
           Mockito
               .doAnswer(
-                  invocation -> badConnection
-                      .get(badHost, TEST_STORE, TEST_VERSION, TEST_PARTITION, BlobTransferTableFormat.BLOCK_BASED_TABLE)
+                  invocation -> badConnection.get(badHost, TEST_STORE, TEST_VERSION, TEST_PARTITION, format)
                       .whenComplete((result, error) -> rejected.complete(error)))
-              .when(goodConnection)
-              .get(badHost, TEST_STORE, TEST_VERSION, TEST_PARTITION, BlobTransferTableFormat.BLOCK_BASED_TABLE);
-          transfer.get(TEST_STORE, TEST_VERSION, TEST_PARTITION, BlobTransferTableFormat.BLOCK_BASED_TABLE)
+              .when(client)
+              .get(badHost, TEST_STORE, TEST_VERSION, TEST_PARTITION, format);
+          transfer.get(TEST_STORE, TEST_VERSION, TEST_PARTITION, format)
               .toCompletableFuture()
               .get(30, TimeUnit.SECONDS);
 
@@ -662,11 +660,13 @@ public class TestNettyP2PBlobTransferManager {
           Assert.assertTrue(rejection.getMessage().contains("404"));
           receiver.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
           Assert.assertEquals(receiver.engine.get(TEST_PARTITION, key), healthyValue);
-          OffsetRecord offset =
-              receiver.metadata.getLastOffset(topic, TEST_PARTITION, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
-          Assert.assertTrue(offset.isEndOfPushReceived());
+          OffsetRecord installed = receiver.metadata.getLastOffset(
+              receiver.engine.getStoreVersionName(),
+              TEST_PARTITION,
+              DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+          Assert.assertTrue(installed.isEndOfPushReceived());
           Assert.assertEquals(
-              offset.getCheckpointedLocalVtPosition(),
+              installed.getCheckpointedLocalVtPosition(),
               healthyCheckpoint.getCheckpointedLocalVtPosition());
           Mockito.verify(versionedBlobTransferStats, Mockito.never())
               .recordBlobTransferVersionTopicFallback(anyString(), anyInt(), any());
@@ -678,48 +678,7 @@ public class TestNettyP2PBlobTransferManager {
   }
 
   @Test
-  public void testReusesSnapshotAcrossCompactionTuningReopen() throws Exception {
-    try (RocksNode donor = new RocksNode(tmpSnapshotDir)) {
-      String topic = Version.composeKafkaTopic(TEST_STORE, TEST_VERSION);
-      donor.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
-      donor.checkpoint(100, true);
-      BlobSnapshotManager snapshots = new BlobSnapshotManager(donor.repository, donor.metadata);
-      BlobTransferPayload payload = new BlobTransferPayload(
-          donor.rocksPath,
-          TEST_STORE,
-          TEST_VERSION,
-          TEST_PARTITION,
-          BlobTransferTableFormat.BLOCK_BASED_TABLE);
-      try {
-        BlobTransferPartitionMetadata initial = snapshots.getTransferMetadata(payload, new AtomicBoolean());
-        AbstractStoragePartition before = donor.engine.getPartitionOrThrow(TEST_PARTITION);
-        StoragePartitionConfig leaderConfig = new StoragePartitionConfig(topic, TEST_PARTITION);
-        leaderConfig.setReadWriteLeaderForDefaultCF(true);
-        donor.engine
-            .adjustStoragePartition(TEST_PARTITION, StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER, leaderConfig);
-        AbstractStoragePartition leader = donor.engine.getPartitionOrThrow(TEST_PARTITION);
-        Assert.assertNotSame(leader, before);
-        Assert.assertSame(snapshots.getTransferMetadata(payload, new AtomicBoolean()), initial);
-        snapshots.validateSnapshotSelection(payload, initial);
-
-        donor.engine.adjustStoragePartition(
-            TEST_PARTITION,
-            StoragePartitionAdjustmentTrigger.DEMOTE_TO_FOLLOWER,
-            new StoragePartitionConfig(topic, TEST_PARTITION));
-        Assert.assertNotSame(donor.engine.getPartitionOrThrow(TEST_PARTITION), leader);
-        Assert.assertSame(snapshots.getTransferMetadata(payload, new AtomicBoolean()), initial);
-
-        donor.engine.dropPartition(TEST_PARTITION, false);
-        donor.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
-        Assert.expectThrows(VeniceException.class, () -> snapshots.validateSnapshotSelection(payload, initial));
-      } finally {
-        snapshots.shutdown();
-      }
-    }
-  }
-
-  @Test
-  public void testTracksSnapshotAfterPrepareForReadReopen() throws Exception {
+  public void testReusesSnapshotAcrossReopensButNotAfterDrop() throws Exception {
     try (RocksNode donor = new RocksNode(tmpSnapshotDir)) {
       String topic = donor.engine.getStoreVersionName();
       donor.engine.addStoragePartitionIfAbsent(TEST_PARTITION);
@@ -730,10 +689,9 @@ public class TestNettyP2PBlobTransferManager {
       readConfig.setWriteOnlyConfig(false);
 
       StorageEngine<?> engine = Mockito.spy(new DelegatingStorageEngine<>(donor.engine));
-      AtomicBoolean reopened = new AtomicBoolean();
       // Reopen on the first lookup after RocksDB creates the checkpoint, before the manager tracks it.
       Mockito.doAnswer(invocation -> {
-        if (Files.isRegularFile(checkpoint) && reopened.compareAndSet(false, true)) {
+        if (Files.isRegularFile(checkpoint) && donor.engine.getPartitionOrThrow(TEST_PARTITION) == original) {
           donor.engine
               .adjustStoragePartition(TEST_PARTITION, StoragePartitionAdjustmentTrigger.PREPARE_FOR_READ, readConfig);
         }
@@ -750,12 +708,23 @@ public class TestNettyP2PBlobTransferManager {
           BlobTransferTableFormat.BLOCK_BASED_TABLE);
       try {
         BlobTransferPartitionMetadata metadata = snapshots.getTransferMetadata(payload, new AtomicBoolean());
-        Assert.assertTrue(reopened.get());
-        Assert.assertNotSame(donor.engine.getPartitionOrThrow(TEST_PARTITION), original);
         Assert.assertTrue(Files.isRegularFile(checkpoint));
+        Assert.assertNotSame(donor.engine.getPartitionOrThrow(TEST_PARTITION), original);
+        Assert.assertSame(snapshots.getTransferredSnapshotMetadata(topic, TEST_PARTITION), metadata);
+
+        for (StoragePartitionAdjustmentTrigger trigger: Arrays.asList(
+            StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER,
+            StoragePartitionAdjustmentTrigger.DEMOTE_TO_FOLLOWER)) {
+          AbstractStoragePartition before = donor.engine.getPartitionOrThrow(TEST_PARTITION);
+          StoragePartitionConfig config = new StoragePartitionConfig(topic, TEST_PARTITION);
+          config.setWriteOnlyConfig(false);
+          config.setReadWriteLeaderForDefaultCF(trigger == StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER);
+          donor.engine.adjustStoragePartition(TEST_PARTITION, trigger, config);
+          Assert.assertNotSame(donor.engine.getPartitionOrThrow(TEST_PARTITION), before, trigger.name());
+          Assert.assertSame(snapshots.getTransferMetadata(payload, new AtomicBoolean()), metadata, trigger.name());
+          snapshots.decreaseConcurrentUserCount(payload);
+        }
         snapshots.validateSnapshotSelection(payload, metadata);
-        Assert.assertSame(snapshots.getTransferMetadata(payload, new AtomicBoolean()), metadata);
-        snapshots.decreaseConcurrentUserCount(payload);
         snapshots.decreaseConcurrentUserCount(payload);
 
         donor.engine.dropPartition(TEST_PARTITION, false);
