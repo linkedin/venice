@@ -149,9 +149,7 @@ public class BlobSnapshotManager {
 
     ReentrantLock lock = getSnapshotLock(topicName, partitionId);
     try (AutoCloseableLock ignored = AutoCloseableLock.of(lock)) {
-      initializeTrackingValues(topicName, partitionId);
-
-      Snapshot snapshot = snapshotMetadataRecords.get(topicName).get(partitionId);
+      Snapshot snapshot = getPartitionEntry(snapshotMetadataRecords, topicName, partitionId);
       if (isSnapshotStale(topicName, partitionId) || snapshot == null
           || snapshot.partitionIdentity != partition.getSnapshotIdentity()) {
         if (getConcurrentSnapshotUsers(topicName, partitionId) > 0) {
@@ -206,8 +204,7 @@ public class BlobSnapshotManager {
   public void validateSnapshotSelection(BlobTransferPayload payload, BlobTransferPartitionMetadata metadata) {
     String topicName = payload.getTopicName();
     int partitionId = payload.getPartition();
-    Map<Integer, Snapshot> snapshots = snapshotMetadataRecords.get(topicName);
-    Snapshot snapshot = snapshots == null ? null : snapshots.get(partitionId);
+    Snapshot snapshot = getPartitionEntry(snapshotMetadataRecords, topicName, partitionId);
     if (snapshot == null || snapshot.metadata != metadata) {
       throw new VeniceException("Snapshot selection changed for replica " + Utils.getReplicaId(topicName, partitionId));
     }
@@ -237,8 +234,8 @@ public class BlobSnapshotManager {
     // A compaction-only reopen after creation preserves the checkpoint files.
     Snapshot snapshot = new Snapshot(partition, metadata);
     ensureCurrentSnapshotPartition(topicName, partitionId, snapshot.partitionIdentity);
-    snapshotTimestamps.get(topicName).put(partitionId, System.currentTimeMillis());
-    snapshotMetadataRecords.get(topicName).put(partitionId, snapshot);
+    putPartitionEntry(snapshotTimestamps, topicName, partitionId, System.currentTimeMillis());
+    putPartitionEntry(snapshotMetadataRecords, topicName, partitionId, snapshot);
     LOGGER.info("Successfully recreated snapshot for topic-partition: {}.", Utils.getReplicaId(topicName, partitionId));
     return snapshot;
   }
@@ -250,20 +247,21 @@ public class BlobSnapshotManager {
    * @return true if the snapshot is stale, false otherwise
    */
   private boolean isSnapshotStale(String topicName, int partitionId) {
-    if (!snapshotTimestamps.containsKey(topicName) || !snapshotTimestamps.get(topicName).containsKey(partitionId)) {
-      return true;
-    }
-    return System.currentTimeMillis()
-        - snapshotTimestamps.get(topicName).get(partitionId) > snapshotRetentionTimeInMillis;
+    Long timestamp = getPartitionEntry(snapshotTimestamps, topicName, partitionId);
+    return timestamp == null || System.currentTimeMillis() - timestamp > snapshotRetentionTimeInMillis;
   }
 
   /**
    * Increase the count of hosts using the snapshot
    */
   void increaseConcurrentUserCount(String topicName, int partitionId) {
-    concurrentSnapshotUsers.computeIfAbsent(topicName, k -> new VeniceConcurrentHashMap<>())
-        .computeIfAbsent(partitionId, k -> new AtomicInteger(0))
-        .incrementAndGet();
+    concurrentSnapshotUsers.compute(topicName, (key, partitionMap) -> {
+      if (partitionMap == null) {
+        partitionMap = new VeniceConcurrentHashMap<>();
+      }
+      partitionMap.computeIfAbsent(partitionId, k -> new AtomicInteger(0)).incrementAndGet();
+      return partitionMap;
+    });
   }
 
   /**
@@ -344,7 +342,7 @@ public class BlobSnapshotManager {
    * @return the snapshot metadata
    */
   public BlobTransferPartitionMetadata getTransferredSnapshotMetadata(String topicName, int partitionId) {
-    Snapshot snapshot = snapshotMetadataRecords.get(topicName).get(partitionId);
+    Snapshot snapshot = getPartitionEntry(snapshotMetadataRecords, topicName, partitionId);
     return snapshot == null ? null : snapshot.metadata;
   }
 
@@ -402,14 +400,27 @@ public class BlobSnapshotManager {
     return snapshotAccessLocks.get(Utils.getReplicaId(topicName, partitionId));
   }
 
-  /**
-   * Initialize tracking values for a topic-partition
-   */
-  private void initializeTrackingValues(String topicName, int partitionId) {
-    snapshotTimestamps.computeIfAbsent(topicName, k -> new VeniceConcurrentHashMap<>());
-    snapshotMetadataRecords.computeIfAbsent(topicName, k -> new VeniceConcurrentHashMap<>());
-    concurrentSnapshotUsers.computeIfAbsent(topicName, k -> new VeniceConcurrentHashMap<>())
-        .computeIfAbsent(partitionId, k -> new AtomicInteger(0));
+  private static <V> V getPartitionEntry(
+      Map<String, VeniceConcurrentHashMap<Integer, V>> map,
+      String topicName,
+      int partitionId) {
+    Map<Integer, V> partitionMap = map.get(topicName);
+    return partitionMap == null ? null : partitionMap.get(partitionId);
+  }
+
+  private static <V> void putPartitionEntry(
+      Map<String, VeniceConcurrentHashMap<Integer, V>> map,
+      String topicName,
+      int partitionId,
+      V value) {
+    // Serialize insertion with removal of the last partition under the same topic key.
+    map.compute(topicName, (key, partitionMap) -> {
+      if (partitionMap == null) {
+        partitionMap = new VeniceConcurrentHashMap<>();
+      }
+      partitionMap.put(partitionId, value);
+      return partitionMap;
+    });
   }
 
   /**

@@ -324,6 +324,66 @@ public class BlobSnapshotManagerTest {
   }
 
   @Test(timeOut = TIMEOUT)
+  public void testRegistersSnapshotWhenCleanupRemovesAnotherPartitionsTracking() {
+    int otherPartitionId = PARTITION_ID + 1;
+    BlobTransferPayload otherPayload = new BlobTransferPayload(
+        BASE_PATH,
+        STORE_NAME,
+        VERSION_ID,
+        otherPartitionId,
+        BlobTransferTableFormat.BLOCK_BASED_TABLE);
+    StorageEngineRepository engineRepository = mock(StorageEngineRepository.class);
+    StorageMetadataService metadataService = mock(StorageMetadataService.class);
+    StorageEngine engine = mock(StorageEngine.class);
+    AbstractStoragePartition partition = mock(AbstractStoragePartition.class);
+    AbstractStoragePartition otherPartition = mock(AbstractStoragePartition.class);
+    doReturn(engine).when(engineRepository).getLocalStorageEngine(TOPIC_NAME);
+    doReturn(true).when(engine).containsPartition(PARTITION_ID);
+    doReturn(true).when(engine).containsPartition(otherPartitionId);
+    doReturn(partition).when(engine).getPartitionOrThrow(PARTITION_ID);
+    doReturn(otherPartition).when(engine).getPartitionOrThrow(otherPartitionId);
+    when(metadataService.getStoreVersionState(TOPIC_NAME)).thenReturn(new StoreVersionState());
+    OffsetRecord completed = checkpoint(100);
+    completed.endOfPushReceived();
+    when(metadataService.getLastOffset(TOPIC_NAME, PARTITION_ID, null)).thenReturn(completed);
+    when(metadataService.getLastOffset(TOPIC_NAME, otherPartitionId, null)).thenReturn(completed);
+
+    BlobSnapshotManager manager = new BlobSnapshotManager(
+        engineRepository,
+        metadataService,
+        0,
+        BlobTransferTableFormat.BLOCK_BASED_TABLE,
+        2,
+        LogContext.forTests("snapshot-cross-partition-cleanup"));
+    try {
+      manager.getTransferMetadata(otherPayload, new AtomicBoolean());
+      manager.decreaseConcurrentUserCount(otherPayload);
+      doAnswer(invocation -> {
+        waitForNonDeterministicAssertion(5, TimeUnit.SECONDS, () -> {
+          manager.cleanupOutOfRetentionSnapshot(TOPIC_NAME, otherPartitionId);
+          verify(otherPartition).cleanupSnapshot();
+        });
+        return null;
+      }).when(partition).createSnapshot();
+
+      BlobTransferPartitionMetadata metadata = manager.getTransferMetadata(blobTransferPayload, new AtomicBoolean());
+      manager.validateSnapshotSelection(blobTransferPayload, metadata);
+      Assert.assertSame(manager.getTransferredSnapshotMetadata(TOPIC_NAME, PARTITION_ID), metadata);
+      Assert.assertNull(manager.getTransferredSnapshotMetadata(TOPIC_NAME, otherPartitionId));
+      Assert.assertEquals(manager.getConcurrentSnapshotUsers(TOPIC_NAME, PARTITION_ID), 1);
+
+      manager.decreaseConcurrentUserCount(blobTransferPayload);
+      waitForNonDeterministicAssertion(5, TimeUnit.SECONDS, () -> {
+        manager.cleanupOutOfRetentionSnapshot(TOPIC_NAME, PARTITION_ID);
+        verify(partition).cleanupSnapshot();
+      });
+      Assert.assertNull(manager.getTransferredSnapshotMetadata(TOPIC_NAME, PARTITION_ID));
+    } finally {
+      manager.shutdown();
+    }
+  }
+
+  @Test(timeOut = TIMEOUT)
   public void testMultipleThreads() throws InterruptedException {
     final int numberOfThreads = 2;
     final ExecutorService asyncExecutor = Executors.newFixedThreadPool(numberOfThreads);
