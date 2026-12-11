@@ -4,11 +4,14 @@ import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTa
 import static com.linkedin.venice.utils.TestUtils.DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -100,6 +103,18 @@ public class GlobalRtDivBlobTransferUtilsTest {
     assertTrue(readEntries(receiver).isEmpty());
     assertFalse(receiver.getPartitionOffset(PARTITION, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).isPresent());
     assertEquals(getState(receiver, OTHER_PARTITION, BROKER_A), otherPartitionState);
+
+    // A failed Global RT DIV write never publishes the donor's version-wide SVS, which rollback cannot undo
+    clearInvocations(receiverMetadataService);
+    doThrow(new VeniceException("DIV write failed")).when(receiverMetadataService)
+        .putGlobalRtDivMetadata(any(), any(), any());
+    BlobTransferPartitionMetadata failingMetadata = donorMetadata(donor);
+    assertThrows(
+        VeniceException.class,
+        () -> newMetadataHandler().updateStorePartitionMetadata(receiverMetadataService, failingMetadata));
+    verify(receiverMetadataService, never()).computeStoreVersionState(any(), any());
+    assertTrue(readEntries(receiver).isEmpty());
+    assertFalse(receiver.getPartitionOffset(PARTITION, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).isPresent());
   }
 
   /**

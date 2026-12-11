@@ -163,13 +163,14 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
           transferredPartitionMetadata.partitionId,
           transferredOffsetRecord);
       offsetWritten = true;
-      // 3. update the metadata SVS
-      updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
-      // 4. install the donor's Global RT DIV state so a later promotion pairs the restored data with matching producer
-      // state. Versions without Global RT DIV never use it.
+      // 3. install the donor's Global RT DIV state so a later promotion pairs the restored data with matching producer
+      // state. Versions without Global RT DIV never use it. This precedes the version-wide SVS update, which rollback
+      // cannot undo, so a failed DIV write never publishes this donor's SVS.
       if (globalRtDivEnabled) {
         updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
       }
+      // 4. update the metadata SVS
+      updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
     } catch (Exception e) {
       // Roll back the offset and any partially written Global RT DIV state if a write fails after step 2, so a failed
       // update never leaves this donor's offset or a partial Global RT DIV state behind.
