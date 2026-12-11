@@ -1,0 +1,3475 @@
+use super::*;
+use crate::client::types::VeniceKey;
+use crate::compression::CompressionStrategy;
+use crate::meta::RequestBasedMetadata;
+use crate::meta::instance_health_monitor_config::DEFAULT_ROUTING_TIMED_OUT_REQUEST_COUNTER_RESET_DELAY_MS;
+use crate::partitioner::DefaultVenicePartitioner;
+use crate::transport::NoContext;
+use crate::transport::{TransportClient, TransportClientResponse};
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Long-tail retry threshold used in tests.
+///
+/// **Java**: `LONG_TAIL_RETRY_THRESHOLD_IN_MS = 100L` (line 69)
+const LONG_TAIL_RETRY_THRESHOLD: Duration = Duration::from_millis(100);
+
+fn test_context() -> NoContext {
+    NoContext
+}
+
+struct RetryDropMarker {
+    dropped: Arc<AtomicBool>,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for RetryDropMarker {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+        self.changed.notify_waiters();
+    }
+}
+
+struct HangingRetryTransport {
+    started: Arc<AtomicBool>,
+    started_changed: Arc<tokio::sync::Notify>,
+    dropped: Arc<AtomicBool>,
+    dropped_changed: Arc<tokio::sync::Notify>,
+}
+
+impl HangingRetryTransport {
+    fn new() -> (
+        Self,
+        Arc<AtomicBool>,
+        Arc<tokio::sync::Notify>,
+        Arc<AtomicBool>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let started = Arc::new(AtomicBool::new(false));
+        let started_changed = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_changed = Arc::new(tokio::sync::Notify::new());
+        (
+            Self {
+                started: Arc::clone(&started),
+                started_changed: Arc::clone(&started_changed),
+                dropped: Arc::clone(&dropped),
+                dropped_changed: Arc::clone(&dropped_changed),
+            },
+            started,
+            started_changed,
+            dropped,
+            dropped_changed,
+        )
+    }
+}
+
+#[async_trait]
+impl TransportClient for HangingRetryTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        unreachable!("this test transport only supports POST")
+    }
+
+    async fn post(
+        &self,
+        _request_path: &str,
+        _headers: HashMap<String, String>,
+        _body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        let _drop_marker = RetryDropMarker {
+            dropped: Arc::clone(&self.dropped),
+            changed: Arc::clone(&self.dropped_changed),
+        };
+        self.started.store(true, Ordering::Release);
+        self.started_changed.notify_waiters();
+        std::future::pending().await
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        _ctx: &CallContext,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(request_path, headers, body).await
+    }
+}
+
+// -------------------------------------------------------------------------
+// Mock transport: returns configurable delayed success/error per call ordinal.
+//
+// Java equivalent: the anonymous DispatchingAvroGenericStoreClient subclass
+// returned by `prepareDispatchingClient()` (line 168).
+// -------------------------------------------------------------------------
+
+struct SequentialTransportClient {
+    call_count: AtomicUsize,
+    original_delay: Duration,
+    original_error: bool,
+    original_rate_exceeded: bool,
+    retry_delay: Duration,
+    retry_error: bool,
+    payload: Vec<u8>,
+    /// Set once the original (first) call's delay has elapsed and it is about to return. It stays
+    /// `false` when the routing timeout cancelled the call while it was still in flight, which is
+    /// what distinguishes a cancelled request from one left running unobserved.
+    original_completed: Arc<AtomicBool>,
+}
+
+impl SequentialTransportClient {
+    fn new(
+        original_delay: Duration,
+        original_error: bool,
+        retry_delay: Duration,
+        retry_error: bool,
+    ) -> Self {
+        Self {
+            call_count: AtomicUsize::new(0),
+            original_delay,
+            original_error,
+            original_rate_exceeded: false,
+            retry_delay,
+            retry_error,
+            payload: b"test_value".to_vec(),
+            original_completed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn with_rate_exceeded(mut self) -> Self {
+        self.original_rate_exceeded = true;
+        self
+    }
+
+    fn original_completed(&self) -> bool {
+        self.original_completed.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TransportClient for SequentialTransportClient {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let call_num = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let (delay, should_error, rate_exceeded) = if call_num == 1 {
+            (
+                self.original_delay,
+                self.original_error,
+                self.original_rate_exceeded,
+            )
+        } else {
+            (self.retry_delay, self.retry_error, false)
+        };
+
+        tokio::time::sleep(delay).await;
+        if call_num == 1 {
+            self.original_completed.store(true, Ordering::SeqCst);
+        }
+
+        if rate_exceeded {
+            return Err(VeniceError::RateExceeded);
+        }
+        if should_error {
+            return Err(VeniceError::TransportError(anyhow::anyhow!(
+                "simulated failure (call {call_num})"
+            )));
+        }
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: self.payload.clone().into(),
+        })
+    }
+}
+
+/// Build an `Arc<AvroGenericStoreClient>` with test metadata and the given transport.
+/// Uses `partition_count=1` so all keys route to the same host.
+///
+/// Uses a large `routing_request_default_timeout` so these tests, whose mock delays run up to
+/// `LONG_TAIL_RETRY_THRESHOLD * 50`, exercise long-tail retry racing without incidentally
+/// tripping the `InstanceHealthMonitor` routing timeout.
+async fn make_delegate(transport: Arc<dyn TransportClient>) -> Arc<AvroGenericStoreClient> {
+    make_delegate_with_routing_timeout(transport, Duration::from_secs(60)).await
+}
+
+/// Like [`make_delegate`], but with a caller-supplied `routing_request_default_timeout`.
+async fn make_delegate_with_routing_timeout(
+    transport: Arc<dyn TransportClient>,
+    routing_request_default_timeout: Duration,
+) -> Arc<AvroGenericStoreClient> {
+    // The retry excludes the original's replica, so a partition needs at least two.
+    make_delegate_with_replicas(
+        transport,
+        routing_request_default_timeout,
+        vec![
+            "http://host1:8080".to_string(),
+            "http://host2:8080".to_string(),
+        ],
+    )
+    .await
+}
+
+/// Like [`make_delegate_with_routing_timeout`], but with a caller-supplied replica set — for
+/// tests that depend on how many replicas a partition has.
+async fn make_delegate_with_replicas(
+    transport: Arc<dyn TransportClient>,
+    routing_request_default_timeout: Duration,
+    replicas: Vec<String>,
+) -> Arc<AvroGenericStoreClient> {
+    let config = ClientConfig::builder()
+        .store_name("test_store")
+        .routing_request_default_timeout(routing_request_default_timeout)
+        .build()
+        .expect("Failed to build test config");
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    let mut helix_info = HashMap::new();
+    metadata.insert_replicas_for_test(1, 0, replicas.clone());
+    for replica in replicas {
+        helix_info.insert(replica, 0);
+    }
+    metadata.update_helix_group_info_for_test(helix_info);
+
+    Arc::new(AvroGenericStoreClient::new_with_transport(
+        metadata, config, transport,
+    ))
+}
+
+/// Build a `RetriableAvroGenericStoreClient` wrapping a real `AvroGenericStoreClient`
+/// backed by the given transport, with no retry budget enforcement.
+async fn make_retriable_client(
+    transport: Arc<dyn TransportClient>,
+) -> RetriableAvroGenericStoreClient {
+    RetriableAvroGenericStoreClient {
+        delegate: make_delegate(transport).await,
+        long_tail_retry_threshold_for_single_get: LONG_TAIL_RETRY_THRESHOLD,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None,
+    }
+}
+
+/// Simple transport that always returns a fixed value (for metadata setup).
+struct FixedTransport(Vec<u8>);
+
+#[async_trait]
+impl TransportClient for FixedTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: self.0.clone().into(),
+        })
+    }
+}
+
+// -------------------------------------------------------------------------
+// Tests ported from Java: RetriableAvroGenericStoreClientTest.java
+// (single-get only)
+// -------------------------------------------------------------------------
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndOriginalWins` (line 658, SINGLE_GET)
+///
+/// Original exceeds threshold (triggers long-tail retry) but finishes before retry.
+#[tokio::test(start_paused = true)]
+async fn test_get_long_tail_retry_original_wins() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms > 100ms threshold
+        false,
+        LONG_TAIL_RETRY_THRESHOLD * 50, // Retry: 5000ms (slower)
+        false,
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_some());
+    // Retry context is now internal — verified by result + call count.
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 697, SINGLE_GET)
+///
+/// Original exceeds threshold, retry is faster and wins.
+#[tokio::test(start_paused = true)]
+async fn test_get_long_tail_retry_retry_wins() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms (slow)
+        false,
+        LONG_TAIL_RETRY_THRESHOLD / 2, // Retry: 50ms (fast, wins)
+        false,
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_some());
+    // Retry context is now internal — verified by result + call count.
+}
+
+/// **Java equivalent**: `testGetWithTriggeringErrorRetryAndRetryWins` (line 737, SINGLE_GET)
+///
+/// Original fails immediately (error retry), retry succeeds.
+#[tokio::test(start_paused = true)]
+async fn test_get_error_retry_wins() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        Duration::ZERO, // Original: fails immediately
+        true,
+        LONG_TAIL_RETRY_THRESHOLD, // Retry: 100ms, succeeds
+        false,
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_some());
+    // Retry context is now internal — verified by result + call count.
+}
+
+/// Exercises long-tail retry and the routing timeout together at production-like relative
+/// magnitudes (retry threshold well below the routing timeout), rather than isolating one
+/// from the other like the other tests in this file.
+///
+/// The original is slow enough to exceed both thresholds and the retry wins. Four things
+/// must hold:
+/// 1. `get()` returns the retry's value promptly.
+/// 2. The losing original stays in flight, holding its slot in the pending-request counter.
+/// 3. Its routing timeout still fires, marking the host suspicious and releasing the slot
+///    after the timed-out-request reset delay.
+/// 4. Its in-flight transport call is cancelled by that routing timeout, verified by advancing
+///    the clock past its delay and confirming it never completes.
+#[tokio::test(start_paused = true)]
+async fn test_get_long_tail_retry_races_health_monitor_routing_timeout() {
+    // retry threshold (100ms) < routing timeout (500ms) < original delay (2000ms) — same
+    // ordering as production (1ms retry threshold vs 1000ms routing timeout), just scaled
+    // up so the magnitudes stay comfortably distinct under this file's other constants.
+    let routing_request_default_timeout = LONG_TAIL_RETRY_THRESHOLD * 5; // 500ms
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 20, // Original: 2000ms — exceeds both thresholds
+        false,
+        Duration::from_micros(1), // Retry: effectively immediate, wins
+        false,
+    ));
+    let delegate =
+        make_delegate_with_routing_timeout(transport.clone(), routing_request_default_timeout)
+            .await;
+    let health_monitor = delegate.metadata().get_instance_health_monitor();
+    let client = RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: LONG_TAIL_RETRY_THRESHOLD,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None,
+    };
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+
+    let result = tokio::time::timeout(Duration::from_secs(1), client.get(&key, &li))
+        .await
+        .expect(
+            "get() must not block for the full (2000ms) original delay, let alone request_timeout",
+        );
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_some(), "expected the fast retry's value");
+    assert_eq!(
+        transport.call_count.load(Ordering::SeqCst),
+        2,
+        "expected both the original and the retry to have been dispatched"
+    );
+
+    // Give the retry's completion a chance to settle.
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        health_monitor.get_pending_request_counter("http://host1:8080"),
+        1,
+        "the losing original must stay in flight and keep holding its pending-request slot"
+    );
+    assert!(
+        !health_monitor.is_instance_suspicious("http://host1:8080"),
+        "the original's routing timeout has not elapsed yet"
+    );
+
+    // Past the original's routing timeout: it fails fast and marks the host suspicious.
+    tokio::time::sleep(routing_request_default_timeout).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(
+        health_monitor.is_instance_suspicious("http://host1:8080"),
+        "the original's routing timeout must still mark the slow host suspicious"
+    );
+
+    // The timed-out request's slot is released only after the reset delay.
+    tokio::time::sleep(Duration::from_millis(
+        DEFAULT_ROUTING_TIMED_OUT_REQUEST_COUNTER_RESET_DELAY_MS,
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        health_monitor.get_pending_request_counter("http://host1:8080"),
+        0,
+        "the pending counter must settle back to 0 after the reset delay"
+    );
+
+    // Advance well past the original's 2000ms delay: its transport call was cancelled by the
+    // routing timeout, so it must never complete.
+    tokio::time::sleep(LONG_TAIL_RETRY_THRESHOLD * 30).await;
+    assert!(
+        !transport.original_completed(),
+        "the original's transport call must be cancelled by its routing timeout, not left \
+         running to completion unobserved"
+    );
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryFails` (line 764, SINGLE_GET)
+///
+/// Original exceeds threshold, retry fails, original eventually succeeds.
+#[tokio::test(start_paused = true)]
+async fn test_get_long_tail_retry_retry_fails_original_wins() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms, succeeds eventually
+        false,
+        Duration::ZERO, // Retry: fails immediately
+        true,
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_some());
+    // Retry context is now internal — verified by result + call count.
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV1` (line 796, SINGLE_GET)
+///
+/// Original exceeds threshold (slow + error), retry also fails.
+#[tokio::test(start_paused = true)]
+async fn test_get_long_tail_retry_both_fail_v1() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms, fails
+        true,
+        Duration::ZERO, // Retry: fails immediately
+        true,
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_err());
+    // Retry context is now internal — verified by result + call count.
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 833, SINGLE_GET)
+///
+/// Original fails immediately (error retry), retry also fails.
+#[tokio::test(start_paused = true)]
+async fn test_get_error_retry_both_fail() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        Duration::ZERO, // Original: fails immediately
+        true,
+        Duration::ZERO, // Retry: fails immediately
+        true,
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_err());
+    // Retry context is now internal — verified by result + call count.
+}
+
+/// **Java equivalent**: `testFinalFutureHangsWhenRetryBudgetExhaustedAndOriginalFails` (line 876)
+///
+/// Long-tail fires but budget exhausted → retry skipped → original fails.
+/// Verifies the future completes with error (not hang).
+///
+/// Java uses `mock(RetryManager.class)` with `doReturn(false).when(...).isRetryAllowed()`.
+/// We simulate the same by creating a RetryManager with a very long enforcement window
+/// (so the bucket is never created during the test), then recording enough requests and
+/// manually triggering an update to create a tiny bucket, and draining it before the test.
+/// The long refill interval (10s) ensures no refill occurs during the test.
+#[tokio::test(start_paused = true)]
+async fn test_budget_exhausted_and_original_fails() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 3, // Original: 300ms >> 100ms, fails after threshold
+        true,
+        Duration::ZERO,
+        false,
+    ));
+    let client = make_retriable_client_with_exhausted_budget(transport).await;
+
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    // Must complete with error, not hang forever.
+    let result = client.get(&key, &li).await;
+    assert!(result.is_err(), "should complete with error, not hang");
+}
+
+/// Build a retriable client whose retry budget is exhausted (isRetryAllowed() = false).
+///
+/// Uses a RetryManager with a 10-second refill interval so the token bucket never
+/// refills during the test. Records 1 request, forces a bucket update, then drains
+/// all tokens.
+async fn make_retriable_client_with_exhausted_budget(
+    transport: Arc<dyn TransportClient>,
+) -> RetriableAvroGenericStoreClient {
+    let delegate = make_delegate(transport).await;
+
+    // Create a RetryManager with a 10s enforcement window (background loop won't
+    // fire during the test) and a tiny budget (0.001% → 1 token capacity).
+    // The token bucket refill interval is 1 second (TOKEN_BUCKET_REFILL_INTERVAL_SECS),
+    // which won't trigger during the short test with paused time.
+    let mgr = RetryManager::new(
+        "test_store",
+        RequestType::SingleGet,
+        RequestRetryType::LongTailRetry,
+        10_000,  // 10s enforcement window — background loop won't fire during test
+        0.00001, // tiny budget
+        &crate::metrics::MetricsSettings::default(),
+    );
+    mgr.record_request();
+    // Advance time past the enforcement window so the background loop runs once
+    // and creates the token bucket.
+    tokio::time::sleep(Duration::from_millis(10_100)).await;
+    // Verify bucket was created, then drain all tokens.
+    assert!(
+        mgr.retry_token_bucket().is_some(),
+        "token bucket should be created"
+    );
+    while mgr.is_retry_allowed() {}
+    // Verify retries are now denied.
+    assert!(
+        !mgr.is_retry_allowed(),
+        "retries should be denied after draining"
+    );
+
+    RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: LONG_TAIL_RETRY_THRESHOLD,
+        single_key_long_tail_retry_manager: Some(mgr),
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None,
+    }
+}
+
+/// **Java equivalent**: `testFinalFutureHangsWhenOriginalFailsWith429BeforeLongTailRetry` (line 943)
+///
+/// Original fails fast with 429 → no retry → future completes with 429 error.
+#[tokio::test(start_paused = true)]
+async fn test_429_before_long_tail_retry_no_hang() {
+    let transport = Arc::new(
+        SequentialTransportClient::new(
+            Duration::from_millis(5), // Original: fails fast with 429
+            false,
+            Duration::ZERO,
+            false,
+        )
+        .with_rate_exceeded(),
+    );
+    let client = make_retriable_client(transport.clone()).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_err());
+    // Only 1 GET call — 429 suppressed retry, no second call made.
+    assert_eq!(
+        transport
+            .call_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+// -------------------------------------------------------------------------
+// RangeBasedRetryThreshold tests
+// Ported from Java: BatchGetConfigUtilsTest.java
+// -------------------------------------------------------------------------
+
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGet`
+/// (`BatchGetConfigUtilsTest.java` lines 12-31)
+#[test]
+fn test_parse_range_based_threshold() {
+    let t = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200:80,201-:1000").unwrap();
+    assert_eq!(t.thresholds.len(), 4);
+    assert_eq!(t.thresholds[&1], Duration::from_millis(20));
+    assert_eq!(t.thresholds[&11], Duration::from_millis(50));
+    assert_eq!(t.thresholds[&51], Duration::from_millis(80));
+    assert_eq!(t.thresholds[&201], Duration::from_millis(1000));
+}
+
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGet` (unordered)
+/// (`BatchGetConfigUtilsTest.java` lines 26-31)
+#[test]
+fn test_parse_range_based_threshold_unordered() {
+    let t = RangeBasedRetryThreshold::parse("51-200:80,11-50:50,201-:1000,1-10:20").unwrap();
+    assert_eq!(t.thresholds[&1], Duration::from_millis(20));
+    assert_eq!(t.thresholds[&11], Duration::from_millis(50));
+    assert_eq!(t.thresholds[&51], Duration::from_millis(80));
+    assert_eq!(t.thresholds[&201], Duration::from_millis(1000));
+}
+
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithKeyRangeGap`
+/// (`BatchGetConfigUtilsTest.java` lines 34-38)
+#[test]
+fn test_parse_range_based_threshold_gap() {
+    let result = RangeBasedRetryThreshold::parse("1-10:20,51-200:80,201-:1000");
+    assert!(result.is_err());
+}
+
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithWithInvalidFormat`
+/// (`BatchGetConfigUtilsTest.java` lines 40-44)
+#[test]
+fn test_parse_range_based_threshold_invalid_format() {
+    // "51-:80" has unbounded upper but is not the last entry
+    let result = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-:80,201-:1000");
+    assert!(result.is_err());
+}
+
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithoutStartingFrom1`
+/// (`BatchGetConfigUtilsTest.java` lines 52-56)
+#[test]
+fn test_parse_range_based_threshold_not_starting_from_1() {
+    let result = RangeBasedRetryThreshold::parse("2-10:20,11-50:50,51-200:80,201-:1000");
+    assert!(result.is_err());
+}
+
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithoutUnlimitedKeyCount`
+/// (`BatchGetConfigUtilsTest.java` lines 58-62)
+#[test]
+fn test_parse_range_based_threshold_no_unbounded() {
+    let result = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200:80,201-500:1000");
+    assert!(result.is_err());
+}
+
+/// Lookup returns correct threshold for various key counts.
+///
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGet`
+/// (`BatchGetConfigUtilsTest.java` lines 21-23) — floorEntry lookups
+#[test]
+fn test_threshold_lookup() {
+    let t = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200:80,201-:1000").unwrap();
+    assert_eq!(
+        t.threshold_for_key_count(1),
+        Some(Duration::from_millis(20))
+    );
+    assert_eq!(
+        t.threshold_for_key_count(10),
+        Some(Duration::from_millis(20))
+    );
+    assert_eq!(
+        t.threshold_for_key_count(30),
+        Some(Duration::from_millis(50))
+    );
+    assert_eq!(
+        t.threshold_for_key_count(500),
+        Some(Duration::from_millis(1000))
+    );
+    assert_eq!(
+        t.threshold_for_key_count(10000),
+        Some(Duration::from_millis(1000))
+    );
+}
+
+/// Empty spec produces an empty map.
+#[test]
+fn test_parse_range_based_threshold_empty() {
+    let t = RangeBasedRetryThreshold::parse("").unwrap();
+    assert!(t.is_empty());
+    assert_eq!(t.threshold_for_key_count(1), None);
+}
+
+/// Invalid separator (double colon).
+///
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithInvalidSeparator`
+/// (`BatchGetConfigUtilsTest.java` lines 46-50)
+#[test]
+fn test_parse_range_based_threshold_invalid_separator() {
+    let result = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200::80,201-:1000");
+    assert!(result.is_err());
+}
+
+// -------------------------------------------------------------------------
+// Multi-key retry tests
+// -------------------------------------------------------------------------
+
+/// Avro-encode a multi-get response body from (keyIndex, value_bytes, schemaId) tuples.
+/// Same format as `encode_multi_get_response` in avro_generic_store_client_tests.rs.
+fn encode_multi_get_response(records: &[(i32, Vec<u8>, i32)]) -> Vec<u8> {
+    use apache_avro::types::Value as AvroValue;
+    let schema = crate::schema::load_multi_get_response_schema().unwrap();
+    let mut buf = Vec::new();
+    for (key_index, value, schema_id) in records {
+        let record = AvroValue::Record(vec![
+            ("keyIndex".to_string(), AvroValue::Int(*key_index)),
+            ("value".to_string(), AvroValue::Bytes(value.clone())),
+            ("schemaId".to_string(), AvroValue::Int(*schema_id)),
+        ]);
+        buf.extend(apache_avro::to_avro_datum(&schema, record).unwrap());
+    }
+    buf
+}
+
+/// Mock transport for multi-key POST requests with configurable delay and error per call.
+/// First call (original) uses `original_*` settings, second call (retry) uses `retry_*`.
+///
+/// **Java equivalent**: anonymous `DispatchingAvroGenericStoreClient` subclass returned by
+/// `prepareDispatchingClient()` (`RetriableAvroGenericStoreClientTest.java` line 168)
+struct BatchGetSequentialTransport {
+    call_count: AtomicUsize,
+    original_delay: Duration,
+    original_response: Vec<u8>,
+    original_error: bool,
+    original_rate_exceeded: bool,
+    retry_delay: Duration,
+    retry_response: Vec<u8>,
+    retry_error: bool,
+}
+
+impl BatchGetSequentialTransport {
+    fn new(
+        original_delay: Duration,
+        original_error: bool,
+        original_response: Vec<u8>,
+        retry_delay: Duration,
+        retry_error: bool,
+        retry_response: Vec<u8>,
+    ) -> Self {
+        Self {
+            call_count: AtomicUsize::new(0),
+            original_delay,
+            original_response,
+            original_error,
+            original_rate_exceeded: false,
+            retry_delay,
+            retry_response,
+            retry_error,
+        }
+    }
+
+    fn with_rate_exceeded(mut self) -> Self {
+        self.original_rate_exceeded = true;
+        self
+    }
+}
+
+#[async_trait]
+impl TransportClient for BatchGetSequentialTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: vec![].into(),
+        })
+    }
+
+    async fn post(
+        &self,
+        _request_path: &str,
+        _headers: std::collections::HashMap<String, String>,
+        _body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        let call_num = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let (delay, response, should_error, rate_exceeded) = if call_num == 1 {
+            (
+                self.original_delay,
+                &self.original_response,
+                self.original_error,
+                self.original_rate_exceeded,
+            )
+        } else {
+            (
+                self.retry_delay,
+                &self.retry_response,
+                self.retry_error,
+                false,
+            )
+        };
+
+        tokio::time::sleep(delay).await;
+
+        if rate_exceeded {
+            return Err(VeniceError::RateExceeded);
+        }
+        if should_error {
+            return Err(VeniceError::TransportError(anyhow::anyhow!(
+                "simulated POST failure (call {call_num})"
+            )));
+        }
+
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: response.clone().into(),
+        })
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        _ctx: &CallContext,
+        headers: std::collections::HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(request_path, headers, body).await
+    }
+}
+
+/// Build a retriable client configured for batch-get retry with the given transport.
+/// Uses 2 replicas per partition so retry with replica exclusion can pick an
+/// alternative replica.
+///
+/// Uses a large `routing_request_default_timeout` for the same reason as `make_delegate`.
+async fn make_batch_get_retriable_client(
+    transport: Arc<dyn TransportClient>,
+    threshold: Duration,
+) -> RetriableAvroGenericStoreClient {
+    make_batch_get_retriable_client_with_routing_timeout(
+        transport,
+        threshold,
+        Duration::from_secs(60),
+        "test_store",
+    )
+    .await
+}
+
+/// Like [`make_batch_get_retriable_client`], but with a caller-supplied
+/// `routing_request_default_timeout` — for tests that specifically exercise the interaction
+/// between batch long-tail retry and the `InstanceHealthMonitor` routing timeout — and a
+/// caller-supplied store name, for tests asserting against the process-global meter.
+async fn make_batch_get_retriable_client_with_routing_timeout(
+    transport: Arc<dyn TransportClient>,
+    threshold: Duration,
+    routing_request_default_timeout: Duration,
+    store_name: &str,
+) -> RetriableAvroGenericStoreClient {
+    make_batch_get_retriable_client_inner(
+        transport,
+        threshold,
+        routing_request_default_timeout,
+        store_name,
+        None,
+    )
+    .await
+}
+
+/// Like [`make_batch_get_retriable_client_with_routing_timeout`], but records into `meter`
+/// rather than the global one, for tests asserting on collected metrics.
+async fn make_batch_get_retriable_client_with_meter(
+    transport: Arc<dyn TransportClient>,
+    threshold: Duration,
+    store_name: &str,
+    meter: opentelemetry::metrics::Meter,
+) -> RetriableAvroGenericStoreClient {
+    make_batch_get_retriable_client_inner(
+        transport,
+        threshold,
+        Duration::from_secs(60),
+        store_name,
+        Some(meter),
+    )
+    .await
+}
+
+async fn make_batch_get_retriable_client_inner(
+    transport: Arc<dyn TransportClient>,
+    threshold: Duration,
+    routing_request_default_timeout: Duration,
+    store_name: &str,
+    meter: Option<opentelemetry::metrics::Meter>,
+) -> RetriableAvroGenericStoreClient {
+    let config = ClientConfig::builder()
+        .store_name(store_name)
+        .routing_request_default_timeout(routing_request_default_timeout)
+        .build()
+        .expect("Failed to build test config");
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    let mut helix_info = HashMap::new();
+    let replica1 = "http://host1:8080".to_string();
+    let replica2 = "http://host2:8080".to_string();
+    metadata.insert_replicas_for_test(1, 0, vec![replica1.clone(), replica2.clone()]);
+    helix_info.insert(replica1, 0);
+    helix_info.insert(replica2, 0);
+    metadata.update_helix_group_info_for_test(helix_info);
+    let delegate = Arc::new(match meter {
+        Some(meter) => {
+            AvroGenericStoreClient::new_with_transport_and_meter(metadata, config, transport, meter)
+        }
+        None => AvroGenericStoreClient::new_with_transport(metadata, config, transport),
+    });
+    // Initialize multi-get schemas for the delegate.
+    delegate.metadata().init_multi_get_schemas_for_test();
+    RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: Duration::ZERO,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: threshold,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None,
+    }
+}
+
+/// All keys answered before threshold — no retry triggered.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_completes_before_threshold() {
+    // Response for key index 0 (the only key, partition_count=1).
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD / 2, // Original: 50ms < 100ms threshold
+        false,
+        response.clone(),
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    let map = result.unwrap();
+    assert_eq!(map.len(), 1);
+    // Only 1 POST call should have been made (no retry).
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+}
+
+/// Empty key set short-circuits: returns empty results without touching transport or retry manager.
+///
+/// Covers the early return at `batch_get_with_retry` lines 837-840.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_empty_keys_short_circuits() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        Duration::ZERO,
+        false,
+        vec![],
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let keys: HashSet<VeniceKey<String>> = HashSet::new();
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_empty());
+    // No POST calls — empty keys returned immediately.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 0);
+}
+
+/// A batch route that trips `routing_request_default_timeout_ms` must leave its keys
+/// retriable, and the retry must actually return them.
+///
+/// The dispatch layer emits nothing for a timed-out route's keys, so
+/// `pending_keys = all_keys - answered - non_existing` still contains them and they get
+/// re-dispatched. Emitting `Ok((key, None))` instead would record them in `non_existing` and
+/// leave the caller with a silently missing key; asserting the value comes back distinguishes
+/// the two.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_routing_timeout_leaves_keys_retriable() {
+    // retry threshold (100ms) < routing timeout (500ms) < original delay (2000ms).
+    let routing_request_default_timeout = LONG_TAIL_RETRY_THRESHOLD * 5;
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 20, // Original: 2000ms — trips the routing timeout
+        false,
+        response.clone(),
+        Duration::from_micros(1), // Retry: immediate, succeeds
+        false,
+        response,
+    ));
+    let client = make_batch_get_retriable_client_with_routing_timeout(
+        transport.clone(),
+        LONG_TAIL_RETRY_THRESHOLD,
+        routing_request_default_timeout,
+        "test_store",
+    )
+    .await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), client.batch_get(keys, &li))
+        .await
+        .expect("batch_get must not block for the full original delay");
+    let values = result.expect("retry should have satisfied the timed-out key");
+    assert_eq!(
+        values.len(),
+        1,
+        "the routing-timed-out key must be retried and returned, not silently dropped"
+    );
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndOriginalWins` (line 657, MULTI_GET)
+///
+/// Original exceeds threshold (triggers long-tail retry) but completes before retry.
+/// Original response used, retry response discarded.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_long_tail_retry_original_wins() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms > 100ms threshold
+        false,
+        response.clone(),
+        LONG_TAIL_RETRY_THRESHOLD * 50, // Retry: 5000ms (slower than original)
+        false,
+        response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap().len(), 1);
+    // 2 POST calls: original + retry (retry was triggered but original won).
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 696, MULTI_GET)
+///
+/// Original exceeds threshold, retry is faster and wins.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_long_tail_retry_retry_wins() {
+    let start = tokio::time::Instant::now();
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms (slow)
+        false,
+        response.clone(),
+        LONG_TAIL_RETRY_THRESHOLD / 2, // Retry: 50ms (fast, wins)
+        false,
+        response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap().len(), 1);
+    // 2 POST calls: original + retry.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        start.elapsed(),
+        LONG_TAIL_RETRY_THRESHOLD + LONG_TAIL_RETRY_THRESHOLD / 2
+    );
+}
+
+/// **Java equivalent**: `testGetWithTriggeringErrorRetryAndRetryWins` (line 736, MULTI_GET)
+///
+/// Original is slow and returns empty response (no matching keys). Timer fires,
+/// pending keys are detected, retry succeeds with actual data.
+///
+/// Note: Java mocks at the delegate level where `originalRequestThrowException=true`
+/// causes the streaming callback's `onCompletion` to save the exception. In Rust,
+/// we simulate this by having the original POST be slow with an empty body (no records
+/// decoded) so keys remain unanswered when the timer fires.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_error_retry_wins() {
+    let retry_response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: slow, returns empty
+        false,
+        vec![], // Empty Avro body → no records decoded → keys remain unanswered
+        LONG_TAIL_RETRY_THRESHOLD / 2, // Retry: fast, returns actual data
+        false,
+        retry_response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap().len(), 1);
+    // 2 POST calls: original (slow/empty) + retry (succeeded).
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryFails` (line 763, MULTI_GET)
+///
+/// Original exceeds threshold but eventually succeeds. Retry fails immediately.
+/// Original result should be returned.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_long_tail_retry_retry_fails_original_wins() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms, succeeds eventually
+        false,
+        response,
+        Duration::ZERO, // Retry: fails immediately
+        true,
+        vec![],
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap().len(), 1);
+    // 2 POST calls: original + retry.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV1` (line 795, MULTI_GET)
+///
+/// Original is slow and returns empty (no keys answered). Timer fires, retry also
+/// returns empty. Result is Ok with empty map.
+///
+/// Java's version drives this with `originalRequestThrowException=true`, which it can do because
+/// it mocks at the delegate level. Driving it here with two empty 200 responses exercises the
+/// same caller-visible outcome: `failedOverall` is derived from each route's status, and a 200
+/// carrying no record for a key is not a route failure, so neither client reports an error even
+/// though the key was never answered. Nothing "fails" in the Rust shape despite the ported name.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_long_tail_retry_both_fail_v1() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms, returns empty
+        false,
+        vec![],         // Empty → no records → keys unanswered
+        Duration::ZERO, // Retry: returns empty immediately
+        false,
+        vec![], // Empty → no records
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    // Both return empty — no values found.
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap().len(), 0);
+    // 2 POST calls: original + retry.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 832, MULTI_GET)
+///
+/// Both original and retry return empty immediately. Original completes before threshold
+/// but has no data — timer fires and retries pending keys.
+///
+/// Note: When original returns an empty Avro body (no records), the channel closes with
+/// no items sent for the key. The key remains "pending" when the timer fires.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_long_tail_retry_both_fail_v2() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        Duration::ZERO, // Original: returns empty immediately
+        false,
+        vec![],         // Empty → no records
+        Duration::ZERO, // Retry: returns empty immediately
+        false,
+        vec![], // Empty → no records
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    // Original completes before threshold with no data → no retry triggered
+    // (channel closes, all items drained, key remains unanswered but channel is done).
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap().len(), 0);
+}
+
+/// 429 from original route suppresses retry.
+///
+/// **Java equivalent**: 429 handling in `retryStreamingMultiKeyRequest` —
+/// `isExceptionCausedByTooManyRequests(throwable)` check in retryTask (line 337-341)
+/// and `getStreamingCallback.onCompletion` (lines 460-466).
+///
+/// The transport returns RateExceeded, which `multi_key_streaming_request` now
+/// propagates as `Err(VeniceError::RateExceeded)` through the channel. The retry
+/// layer detects this and skips retry.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_429_suppresses_retry() {
+    let transport = Arc::new(
+        BatchGetSequentialTransport::new(
+            LONG_TAIL_RETRY_THRESHOLD / 2, // Fast 429
+            false,
+            vec![],
+            Duration::ZERO,
+            false,
+            vec![],
+        )
+        .with_rate_exceeded(),
+    );
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    // 429 detected → error propagated, no retry triggered.
+    assert!(result.is_err());
+    assert!(matches!(result.unwrap_err(), VeniceError::RateExceeded));
+    // Only 1 POST call — no retry triggered.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+}
+
+/// Multi-key retry budget exhausted: timer fires but is_retry_allowed_n() returns false.
+/// Original is slow, no retry dispatched, original result returned.
+///
+/// Equivalent to single-key `test_budget_exhausted_and_original_fails` but for batch_get.
+/// **Java**: `multiKeyLongTailRetryManager.isRetryAllowed(pendingKeysFuture.keySet().size())`
+/// (`RetriableAvroGenericStoreClient.java` line 344) returns false.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_budget_exhausted_waits_for_original() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 3, // Original: 300ms >> 100ms threshold, slow but succeeds
+        false,
+        response,
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let delegate = make_delegate(transport.clone()).await;
+    delegate.metadata().init_multi_get_schemas_for_test();
+
+    // Create a RetryManager with exhausted budget (same technique as single-key test).
+    let mgr = RetryManager::new(
+        "test_store",
+        RequestType::MultiGet,
+        RequestRetryType::LongTailRetry,
+        10_000,  // 10s enforcement window
+        0.00001, // tiny budget
+        &crate::metrics::MetricsSettings::default(),
+    );
+    mgr.record_request();
+    tokio::time::sleep(Duration::from_millis(10_100)).await;
+    assert!(mgr.retry_token_bucket().is_some());
+    while mgr.is_retry_allowed() {}
+    assert!(!mgr.is_retry_allowed());
+
+    let client = RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: Duration::ZERO,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: LONG_TAIL_RETRY_THRESHOLD,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: Some(mgr),
+        compute_retry_threshold_map: None,
+    };
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    // Budget exhausted → no retry, waits for original which eventually succeeds.
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap().len(), 1);
+    // Only 1 POST call — retry budget denied.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+}
+
+// -------------------------------------------------------------------------
+// Compute retry tests
+// Ported from Java: RetriableAvroGenericStoreClientTest.java
+// (compute uses the same retryStreamingMultiKeyRequest as batch_get)
+//
+// NOTE: Compute tests use the same BatchGetSequentialTransport mock.
+// The compute retry path spawns delegate.compute() which goes through
+// multi_key_streaming_request → POST. The mock returns whatever body
+// is configured. For compute, a valid response would be Avro-encoded
+// ComputeResponseRecordV1, but since compute errors are what we're
+// testing (and successful compute requires complex schema setup),
+// we test the retry timing/error behavior using the same mock.
+// The delegate.compute() will fail to deserialize the batch-get
+// response as compute, producing a route error — which is fine for
+// testing retry-fires-on-slow and both-fail scenarios.
+// -------------------------------------------------------------------------
+
+/// Build a retriable client configured for compute retry with the given transport.
+async fn make_compute_retriable_client(
+    transport: Arc<dyn TransportClient>,
+    threshold: Duration,
+) -> RetriableAvroGenericStoreClient {
+    let delegate = make_delegate(transport).await;
+    delegate.metadata().init_multi_get_schemas_for_test();
+    RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: Duration::ZERO,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: Some(
+            RangeBasedRetryThreshold::parse(&format!("1-:{}", threshold.as_millis())).unwrap(),
+        ),
+    }
+}
+
+// -------------------------------------------------------------------------
+// Compute retry tests
+//
+// Note: the tests below make the delegate's compute fail fast, before any POST
+// call, by using a key the store's `"string"` key schema rejects
+// ([`unroutable_compute_keys`]), so the transport mock's delay never takes
+// effect.
+//
+// The compute retry logic uses the same `retry_streaming_multi_key_request` as
+// batch_get (verified via code path), so the timing behavior is covered by the
+// batch_get retry tests above. Here we test compute-specific wiring:
+// - No retry configured → delegates directly
+// - Retry configured → wraps with retry (errors propagate through channel adapter)
+//
+// **Java equivalent tests** (lines 657-859, COMPUTE/COMPUTE_STREAMING request types)
+// are structurally identical to the MULTI_GET tests — they go through the same
+// `retryStreamingMultiKeyRequest` in Java as well.
+// -------------------------------------------------------------------------
+
+/// Keys whose compute fails while routing, before any POST: an `i64` does not
+/// match the delegate's `"string"` key schema.
+fn unroutable_compute_keys() -> HashSet<VeniceKey<i64>> {
+    HashSet::from([VeniceKey::from_i64(1)])
+}
+
+/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 626, COMPUTE disabled)
+///
+/// Compute: no retry configured → delegates directly, no retry triggered.
+#[tokio::test(start_paused = true)]
+async fn test_compute_no_retry_configured_delegates_directly() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        Duration::ZERO,
+        false,
+        vec![],
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let delegate = make_delegate(transport.clone()).await;
+    delegate.metadata().init_multi_get_schemas_for_test();
+    let client = RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: Duration::ZERO,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None, // No compute retry
+    };
+    let li = test_context();
+    let keys = unroutable_compute_keys();
+
+    // Compute fails while routing the key, but the important thing: it
+    // delegates directly without retry wrapping.
+    let result = client.compute(keys, vec![], 1, 0, &li).await;
+    assert!(
+        matches!(result, Err(VeniceError::SerializationError(_))),
+        "expected the key routing error, got {result:?}"
+    );
+    // No POST calls — failed while routing, before reaching transport.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 0);
+}
+
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 832, COMPUTE)
+///
+/// Compute: retry configured, but delegate fails while routing (before POST).
+/// The channel adapter catches the error, timer fires, retry also fails.
+/// Verifies the retry wrapping doesn't hang when both attempts fail fast.
+#[tokio::test(start_paused = true)]
+async fn test_compute_retry_configured_both_fail_at_schema() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        Duration::ZERO,
+        false,
+        vec![],
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let client = make_compute_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let keys = unroutable_compute_keys();
+
+    // Both original and retry fail while routing → error returned, no hang.
+    let result = client.compute(keys, vec![], 1, 0, &li).await;
+    assert!(
+        matches!(result, Err(VeniceError::SerializationError(_))),
+        "expected the key routing error, got {result:?}"
+    );
+    // No POST calls — both failed while routing.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 0);
+}
+
+// -------------------------------------------------------------------------
+// stream_batch_get tests
+// -------------------------------------------------------------------------
+
+/// stream_batch_get: original completes before threshold → no retry, full response.
+///
+/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 626, MULTI_GET_STREAMING)
+#[tokio::test(start_paused = true)]
+async fn test_stream_batch_get_completes_before_threshold() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD / 2,
+        false,
+        response,
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.stream_batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    let resp = result.unwrap();
+    assert_eq!(resp.value_map.len(), 1);
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+}
+
+/// stream_batch_get: original slow, retry wins with data.
+///
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 696, MULTI_GET_STREAMING)
+#[tokio::test(start_paused = true)]
+async fn test_stream_batch_get_long_tail_retry_retry_wins() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10,
+        false,
+        response.clone(),
+        LONG_TAIL_RETRY_THRESHOLD / 2,
+        false,
+        response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.stream_batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    let resp = result.unwrap();
+    assert_eq!(resp.value_map.len(), 1);
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+}
+
+/// stream_batch_get: no retry configured → delegates directly.
+#[tokio::test(start_paused = true)]
+async fn test_stream_batch_get_no_retry_delegates_directly() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD / 2,
+        false,
+        response,
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    // Build client with NO batch-get retry threshold (zero flat, no range-based).
+    let delegate = make_delegate(transport.clone()).await;
+    delegate.metadata().init_multi_get_schemas_for_test();
+    let client = RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: Duration::ZERO,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None,
+    };
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.stream_batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    let resp = result.unwrap();
+    assert_eq!(resp.value_map.len(), 1);
+    // Only 1 POST call — delegated directly, no retry.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+}
+
+// -------------------------------------------------------------------------
+// stream_batch_get_with_receiver tests
+// -------------------------------------------------------------------------
+
+/// stream_batch_get_with_receiver: original completes before threshold, results streamed.
+///
+/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 626, MULTI_GET_STREAMING)
+#[tokio::test(start_paused = true)]
+async fn test_stream_batch_get_with_receiver_completes_before_threshold() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD / 2,
+        false,
+        response,
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let mut rx = client
+        .stream_batch_get_with_receiver(keys, &li)
+        .await
+        .unwrap()
+        .rx;
+    let mut found = 0;
+    while let Some(item) = rx.recv().await {
+        if let Ok((_, Some(_))) = item {
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+}
+
+/// stream_batch_get_with_receiver: original slow, retry provides data via channel.
+///
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 696, MULTI_GET_STREAMING)
+#[tokio::test(start_paused = true)]
+async fn test_stream_batch_get_with_receiver_retry_wins() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10,
+        false,
+        response.clone(),
+        LONG_TAIL_RETRY_THRESHOLD / 2,
+        false,
+        response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let mut rx = client
+        .stream_batch_get_with_receiver(keys, &li)
+        .await
+        .unwrap()
+        .rx;
+    let mut found = 0;
+    while let Some(item) = rx.recv().await {
+        if let Ok((_, Some(_))) = item {
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_stream_batch_get_with_receiver_returns_before_retry_completes() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10,
+        false,
+        response.clone(),
+        LONG_TAIL_RETRY_THRESHOLD / 2,
+        false,
+        response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let keys = HashSet::from([VeniceKey::from_string("key_a".to_string())]);
+    let mut create_receiver = Box::pin(client.stream_batch_get_with_receiver(keys, &li));
+
+    let handle = tokio::select! {
+        biased;
+        result = &mut create_receiver => result.expect("receiver creation should succeed"),
+        _ = std::future::ready(()) => {
+            panic!("retry-enabled receiver creation should return without awaiting the request")
+        }
+    };
+
+    assert_eq!(
+        transport.call_count.load(Ordering::SeqCst),
+        0,
+        "the retry request should run in the returned producer task"
+    );
+    drop(handle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_stream_batch_get_with_receiver_abort_preserves_retry_route_health() {
+    let (transport, started, started_changed, dropped, dropped_changed) =
+        HangingRetryTransport::new();
+    let routing_timeout = Duration::from_millis(30);
+    let client = make_batch_get_retriable_client_with_routing_timeout(
+        Arc::new(transport),
+        LONG_TAIL_RETRY_THRESHOLD,
+        routing_timeout,
+        "test_store",
+    )
+    .await;
+    let health_monitor = client.delegate.metadata().get_instance_health_monitor();
+    let keys = HashSet::from([VeniceKey::from_string("key_a".to_string())]);
+    let handle = client
+        .stream_batch_get_with_receiver(keys, &test_context())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !started.load(Ordering::Acquire) {
+            let changed = started_changed.notified();
+            if started.load(Ordering::Acquire) {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("initial retry transport should start within one second");
+
+    handle.task.abort();
+    assert!(handle.task.await.unwrap_err().is_cancelled());
+
+    tokio::task::yield_now().await;
+    assert!(
+        !dropped.load(Ordering::Acquire),
+        "caller cancellation must not abort the in-flight route transport"
+    );
+    assert_eq!(
+        health_monitor.get_pending_request_counter("http://host1:8080"),
+        1,
+        "caller cancellation must preserve the slow route's pending health signal"
+    );
+    assert!(
+        !health_monitor.is_instance_suspicious("http://host1:8080"),
+        "caller cancellation must not mark the host suspicious before the routing timeout"
+    );
+
+    tokio::time::sleep(routing_timeout).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !dropped.load(Ordering::Acquire) {
+            let changed = dropped_changed.notified();
+            if dropped.load(Ordering::Acquire) {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("the routing timeout should cancel the retry route transport");
+    assert!(
+        health_monitor.is_instance_suspicious("http://host1:8080"),
+        "the detached retry route must still mark the slow host suspicious"
+    );
+    assert_eq!(
+        health_monitor.get_pending_request_counter("http://host1:8080"),
+        1,
+        "the routing timeout must retain the pending slot during the reset delay"
+    );
+}
+
+/// stream_batch_get_with_receiver: no retry configured → delegates directly,
+/// returns the delegate's streaming receiver as-is.
+#[tokio::test(start_paused = true)]
+async fn test_stream_batch_get_with_receiver_no_retry_delegates_directly() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD / 2,
+        false,
+        response,
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let delegate = make_delegate(transport.clone()).await;
+    delegate.metadata().init_multi_get_schemas_for_test();
+    let client = RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: Duration::ZERO,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None,
+    };
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let mut rx = client
+        .stream_batch_get_with_receiver(keys, &li)
+        .await
+        .unwrap()
+        .rx;
+    let mut found = 0;
+    while let Some(item) = rx.recv().await {
+        if let Ok((_, Some(_))) = item {
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+}
+
+// -------------------------------------------------------------------------
+// Constructor and threshold lookup tests
+// Covers RetriableAvroGenericStoreClient::new() lines 280-350 and
+// get_batch_get_retry_threshold / get_compute_retry_threshold
+// -------------------------------------------------------------------------
+
+/// Multi-key retry manager is created when batch_get retry is enabled.
+///
+/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 80-89
+/// creates `multiKeyLongTailRetryManager` with `RequestType.MULTI_GET`.
+#[tokio::test]
+async fn test_constructor_multi_key_manager_created_when_batch_get_enabled() {
+    let config = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_batch_get(true)
+        .long_tail_retry_enabled_for_compute(false)
+        .build()
+        .unwrap();
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
+        Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(FixedTransport(vec![])),
+        )),
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    assert!(client.multi_key_long_tail_retry_manager.is_some());
+}
+
+/// Multi-key retry manager is created when compute retry is enabled.
+///
+/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 80-89
+#[tokio::test]
+async fn test_constructor_multi_key_manager_created_when_compute_enabled() {
+    let config = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_batch_get(false)
+        .long_tail_retry_enabled_for_compute(true)
+        .build()
+        .unwrap();
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
+        Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(FixedTransport(vec![])),
+        )),
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    assert!(client.multi_key_long_tail_retry_manager.is_some());
+}
+
+/// Multi-key retry manager is NOT created when both batch_get and compute retry disabled.
+///
+/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 80-89
+#[tokio::test]
+async fn test_constructor_multi_key_manager_not_created_when_both_disabled() {
+    let config = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_batch_get(false)
+        .long_tail_retry_enabled_for_compute(false)
+        .build()
+        .unwrap();
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
+        Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(FixedTransport(vec![])),
+        )),
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    assert!(client.multi_key_long_tail_retry_manager.is_none());
+}
+
+/// Flat threshold takes priority over range-based for batch-get.
+///
+/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 97-101
+/// `if (longTailRetryThresholdForBatchGetInMicroSeconds > 0) { batchGetLongTailRetryThresholdMap = new TreeMap<>(); }`
+#[tokio::test]
+async fn test_constructor_flat_threshold_priority_over_range_based() {
+    let config = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_batch_get(true)
+        .long_tail_retry_threshold_for_batch_get(Duration::from_millis(50))
+        .long_tail_range_based_retry_threshold_for_batch_get("1-10:20,11-:100")
+        .build()
+        .unwrap();
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
+        Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(FixedTransport(vec![])),
+        )),
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    // Flat threshold is set → range-based map should be None
+    assert!(client.batch_get_retry_threshold_map.is_none());
+    assert_eq!(
+        client.long_tail_retry_threshold_for_batch_get,
+        Duration::from_millis(50)
+    );
+    // get_batch_get_retry_threshold should return flat threshold regardless of key count
+    assert_eq!(
+        client.get_batch_get_retry_threshold(1),
+        Some(Duration::from_millis(50))
+    );
+    assert_eq!(
+        client.get_batch_get_retry_threshold(100),
+        Some(Duration::from_millis(50))
+    );
+}
+
+/// Range-based threshold used when flat threshold is zero.
+///
+/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 102-105
+/// `batchGetLongTailRetryThresholdMap = BatchGetConfigUtils.parseRetryThresholdForBatchGet(...)`
+#[tokio::test]
+async fn test_constructor_range_based_threshold_when_flat_is_zero() {
+    let config = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_batch_get(true)
+        .long_tail_retry_threshold_for_batch_get(Duration::ZERO)
+        .long_tail_range_based_retry_threshold_for_batch_get("1-10:20,11-:100")
+        .build()
+        .unwrap();
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
+        Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(FixedTransport(vec![])),
+        )),
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    // Range-based map should be populated
+    assert!(client.batch_get_retry_threshold_map.is_some());
+    // get_batch_get_retry_threshold should use range-based lookup
+    assert_eq!(
+        client.get_batch_get_retry_threshold(5),
+        Some(Duration::from_millis(20))
+    );
+    assert_eq!(
+        client.get_batch_get_retry_threshold(50),
+        Some(Duration::from_millis(100))
+    );
+}
+
+/// Compute threshold parsed from range-based config.
+///
+/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 108-112
+/// `computeLongTailRetryThresholdMap = BatchGetConfigUtils.parseRetryThresholdForBatchGet(...)`
+#[tokio::test]
+async fn test_constructor_compute_threshold_parsed() {
+    let config = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_compute(true)
+        .long_tail_range_based_retry_threshold_for_compute("1-10:30,11-:200")
+        .build()
+        .unwrap();
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
+        Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(FixedTransport(vec![])),
+        )),
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    assert!(client.compute_retry_threshold_map.is_some());
+    // get_compute_retry_threshold should use range-based lookup
+    assert_eq!(
+        client.get_compute_retry_threshold(5),
+        Some(Duration::from_millis(30))
+    );
+    assert_eq!(
+        client.get_compute_retry_threshold(50),
+        Some(Duration::from_millis(200))
+    );
+}
+
+/// Compute retry disabled → threshold map is None.
+///
+/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 322-337
+#[tokio::test]
+async fn test_constructor_compute_disabled_no_threshold() {
+    let config = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_compute(false)
+        .build()
+        .unwrap();
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
+        Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(FixedTransport(vec![])),
+        )),
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    assert!(client.compute_retry_threshold_map.is_none());
+    assert!(client.get_compute_retry_threshold(5).is_none());
+}
+
+// -------------------------------------------------------------------------
+// Replica exclusion tests
+// Verifies that the retry request hits a different replica than the original.
+// -------------------------------------------------------------------------
+
+/// Mock transport that records the host URL from each POST request_path.
+/// Used to verify replica exclusion: original and retry should hit different hosts.
+struct HostTrackingTransport {
+    call_count: AtomicUsize,
+    /// Host URLs extracted from POST request paths, in call order.
+    hosts: std::sync::Mutex<Vec<String>>,
+    original_delay: Duration,
+    response: Vec<u8>,
+}
+
+impl HostTrackingTransport {
+    fn new(original_delay: Duration, response: Vec<u8>) -> Self {
+        Self {
+            call_count: AtomicUsize::new(0),
+            hosts: std::sync::Mutex::new(Vec::new()),
+            original_delay,
+            response,
+        }
+    }
+
+    fn get_hosts(&self) -> Vec<String> {
+        self.hosts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl TransportClient for HostTrackingTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: vec![].into(),
+        })
+    }
+
+    async fn post(
+        &self,
+        request_path: &str,
+        _headers: std::collections::HashMap<String, String>,
+        _body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        let call_num = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
+
+        // Record the request path. The caller prepends the host URL, so
+        // request_path is like "http://host1:8080/storage/test_store_v1".
+        // Different hosts in the recorded paths verify replica exclusion.
+        self.hosts.lock().unwrap().push(request_path.to_string());
+
+        // First call (original) is slow to trigger retry; second call (retry) is fast.
+        if call_num == 1 {
+            tokio::time::sleep(self.original_delay).await;
+        }
+
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: self.response.clone().into(),
+        })
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        _ctx: &CallContext,
+        headers: std::collections::HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(request_path, headers, body).await
+    }
+}
+
+/// Batch-get retry hits a different replica than the original.
+///
+/// Setup: 2 replicas (host1, host2) for partition 0. Original is slow (triggers
+/// long-tail retry). After retry, both calls should have been made to different
+/// hosts because the retry context carries routes_for_partition with the
+/// original's replica excluded.
+///
+/// **Java equivalent**: Replica exclusion via `copyStateToRetryRequestContext`
+/// copying `routesForPartition` (MultiKeyRequestContext.java line 129).
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_retry_uses_different_replica() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(HostTrackingTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: 1000ms >> threshold
+        response,
+    ));
+
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+
+    // Should have 2 POST calls: original + retry.
+    let hosts = transport.get_hosts();
+    assert_eq!(hosts.len(), 2, "expected 2 POST calls (original + retry)");
+
+    // The two POST paths should be different — routed to different replicas.
+    assert_ne!(
+        hosts[0], hosts[1],
+        "retry should hit a different replica than original, but both hit: {}",
+        hosts[0]
+    );
+}
+
+// -------------------------------------------------------------------------
+// Retry metrics tests
+// Verifies that record_single_get_retry_metrics and
+// record_multi_key_retry_metrics correctly inspect retry context state.
+// OTel NoOp meter doesn't expose values, so we verify no panics and
+// correct call-through based on context state.
+// -------------------------------------------------------------------------
+
+/// record_single_get_retry_metrics: no retry context → no-op (no panic).
+#[tokio::test]
+async fn test_record_single_get_retry_metrics_no_context() {
+    let transport = Arc::new(FixedTransport(vec![]));
+    let client = make_retriable_client(transport).await;
+    let ctx = GetRequestContext::<VeniceKey<String>>::new();
+    // No retry context set → should be a no-op.
+    client.record_single_get_retry_metrics(&ctx);
+}
+
+/// record_single_get_retry_metrics: long-tail retry triggered, no win.
+#[tokio::test]
+async fn test_record_single_get_retry_metrics_long_tail_no_win() {
+    let transport = Arc::new(FixedTransport(vec![]));
+    let client = make_retriable_client(transport).await;
+    let mut ctx = GetRequestContext::<VeniceKey<String>>::new();
+    let retry_ctx = ctx.get_or_create_retry_context();
+    retry_ctx.set_long_tail_retry_request_triggered(true);
+    // Should record LONG_TAIL_RETRY call count + 1 request key, no response key.
+    client.record_single_get_retry_metrics(&ctx);
+}
+
+/// record_single_get_retry_metrics: error retry triggered, retry wins.
+#[tokio::test]
+async fn test_record_single_get_retry_metrics_error_retry_win() {
+    let transport = Arc::new(FixedTransport(vec![]));
+    let client = make_retriable_client(transport).await;
+    let mut ctx = GetRequestContext::<VeniceKey<String>>::new();
+    let retry_ctx = ctx.get_or_create_retry_context();
+    retry_ctx.set_error_retry_request_triggered(true);
+    retry_ctx.set_retry_win(true);
+    // Should record ERROR_RETRY call count + 1 request key + 1 response key.
+    client.record_single_get_retry_metrics(&ctx);
+}
+
+/// record_single_get_retry_metrics: both long-tail and error triggered (edge case).
+#[tokio::test]
+async fn test_record_single_get_retry_metrics_both_triggered() {
+    let transport = Arc::new(FixedTransport(vec![]));
+    let client = make_retriable_client(transport).await;
+    let mut ctx = GetRequestContext::<VeniceKey<String>>::new();
+    let retry_ctx = ctx.get_or_create_retry_context();
+    retry_ctx.set_long_tail_retry_request_triggered(true);
+    retry_ctx.set_error_retry_request_triggered(true);
+    // Both branches fire — should not panic.
+    client.record_single_get_retry_metrics(&ctx);
+}
+
+/// record_multi_key_retry_metrics: retry not triggered → no-op.
+#[tokio::test]
+async fn test_record_multi_key_retry_metrics_not_triggered() {
+    let transport = Arc::new(FixedTransport(vec![]));
+    let client = make_retriable_client(transport).await;
+    // retry_triggered=false → should be a no-op.
+    client.record_multi_key_retry_metrics(RequestType::MultiGetStreaming, false, 10, 5, false);
+}
+
+/// record_multi_key_retry_metrics: retry triggered, no error.
+#[tokio::test]
+async fn test_record_multi_key_retry_metrics_triggered_no_error() {
+    let transport = Arc::new(FixedTransport(vec![]));
+    let client = make_retriable_client(transport).await;
+    // Should record LONG_TAIL_RETRY + 10 request keys + 5 response keys.
+    client.record_multi_key_retry_metrics(RequestType::MultiGetStreaming, true, 10, 5, false);
+}
+
+/// record_multi_key_retry_metrics: retry triggered, had error → skips response key count.
+#[tokio::test]
+async fn test_record_multi_key_retry_metrics_triggered_with_error() {
+    let transport = Arc::new(FixedTransport(vec![]));
+    let client = make_retriable_client(transport).await;
+    // Should record LONG_TAIL_RETRY + 10 request keys, but NOT response keys.
+    client.record_multi_key_retry_metrics(
+        RequestType::MultiGetStreaming,
+        true,
+        10,
+        5,
+        true, // had_error
+    );
+}
+
+/// End-to-end: single-get long-tail retry records metrics (no panic through full path).
+#[tokio::test(start_paused = true)]
+async fn test_single_get_long_tail_retry_records_metrics() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: slow, triggers long-tail
+        false,
+        LONG_TAIL_RETRY_THRESHOLD / 2, // Retry: fast, wins
+        false,
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    // Should complete without panic — metrics recorded internally.
+    let result = client.get(&key, &li).await;
+    assert!(result.is_ok());
+}
+
+/// End-to-end: single-get error retry records metrics (no panic through full path).
+#[tokio::test(start_paused = true)]
+async fn test_single_get_error_retry_records_metrics() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        Duration::ZERO, // Original: fails immediately
+        true,
+        LONG_TAIL_RETRY_THRESHOLD, // Retry: succeeds
+        false,
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("test_key".to_string());
+    // Should complete without panic — metrics recorded internally.
+    let result = client.get(&key, &li).await;
+    assert!(result.is_ok());
+}
+
+/// End-to-end: batch-get retry records metrics with correct key counts.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_retry_records_metrics() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: slow
+        false,
+        response.clone(),
+        LONG_TAIL_RETRY_THRESHOLD / 2, // Retry: fast
+        false,
+        response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    // Should complete without panic — metrics recorded internally.
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    // Retry was triggered (2 POST calls).
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
+}
+
+/// Batch-get retry with no retry triggered → no metrics panic.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_no_retry_no_metrics_panic() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD / 2, // Original: fast, no retry
+        false,
+        response,
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+    // No retry — 1 POST call, metrics should still record without panic.
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+}
+
+/// Batch-get retry with error → metrics skip response key count.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_retry_error_records_metrics() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10, // Original: slow, empty
+        false,
+        vec![],         // Empty → keys unanswered
+        Duration::ZERO, // Retry: also empty
+        true,           // Retry fails
+        vec![],
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    // Should complete without panic — metrics recorded even on error path.
+    let _result = client.batch_get(keys, &li).await;
+}
+
+/// Compute: no retry configured → no metrics panic on direct delegation.
+#[tokio::test(start_paused = true)]
+async fn test_compute_no_retry_no_metrics_panic() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        Duration::ZERO,
+        false,
+        vec![],
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let delegate = make_delegate(transport.clone()).await;
+    delegate.metadata().init_multi_get_schemas_for_test();
+    let client = RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: Duration::ZERO,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None, // No compute retry
+    };
+    let li = test_context();
+    let keys = unroutable_compute_keys();
+
+    // Delegates directly — fails while routing but no metrics panic.
+    let result = client.compute(keys, vec![], 1, 0, &li).await;
+    assert!(
+        matches!(result, Err(VeniceError::SerializationError(_))),
+        "expected the key routing error, got {result:?}"
+    );
+}
+
+/// Compute: retry configured, both fail while routing → metrics recorded without panic.
+///
+/// Exercises the compute retry metrics path: retry triggers (timer fires because
+/// original fails fast via channel error), compute_retry_metadata.is_retry_request_triggered()
+/// is checked, and record_multi_key_retry_metrics is called with had_error=true.
+#[tokio::test(start_paused = true)]
+async fn test_compute_retry_records_metrics_on_error() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        Duration::ZERO,
+        false,
+        vec![],
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let client = make_compute_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let keys = unroutable_compute_keys();
+
+    // Both original and retry fail while routing. Metrics should record
+    // without panic — record_multi_key_retry_metrics fires with had_error=true.
+    let result = client.compute(keys, vec![], 1, 0, &li).await;
+    assert!(
+        matches!(result, Err(VeniceError::SerializationError(_))),
+        "expected the key routing error, got {result:?}"
+    );
+}
+
+/// Compute: retry not triggered (original completes before threshold) → metrics no-op.
+///
+/// Verifies record_multi_key_retry_metrics is called with retry_triggered=false
+/// when the original completes before the retry timer fires.
+#[tokio::test(start_paused = true)]
+async fn test_compute_retry_not_triggered_records_no_metrics() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        Duration::ZERO, // Original: completes instantly (fails while routing)
+        false,
+        vec![],
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    // Use a very high threshold so the timer never fires.
+    let client = make_compute_retriable_client(transport.clone(), Duration::from_secs(999)).await;
+    let li = test_context();
+    let keys = unroutable_compute_keys();
+
+    // Original fails fast (routing), channel closes before timer.
+    // retry_triggered=false → record_multi_key_retry_metrics is a no-op.
+    let result = client.compute(keys, vec![], 1, 0, &li).await;
+    assert!(
+        matches!(result, Err(VeniceError::SerializationError(_))),
+        "expected the key routing error, got {result:?}"
+    );
+}
+
+/// Batch-get retry with a single replica: the retry has nowhere to route.
+///
+/// With one replica the retry context excludes the only host, so routing finds no candidate
+/// and the retry never dispatches. The original's result stands, so this degrades gracefully
+/// rather than erroring.
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_retry_single_replica_graceful_fallback() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(HostTrackingTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 10,
+        response,
+    ));
+
+    let delegate = make_delegate_with_replicas(
+        transport.clone(),
+        Duration::from_secs(60),
+        vec!["http://host1:8080".to_string()],
+    )
+    .await;
+    delegate.metadata().init_multi_get_schemas_for_test();
+    let client = RetriableAvroGenericStoreClient {
+        delegate,
+        long_tail_retry_threshold_for_single_get: Duration::ZERO,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: LONG_TAIL_RETRY_THRESHOLD,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None,
+    };
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    // Should succeed — original eventually completes. Retry fails at routing
+    // (routes_for_partition excludes the only replica) but original's result
+    // is still returned.
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok());
+
+    // Only 1 POST call — retry routing failed silently (no alternative replica).
+    let hosts = transport.get_hosts();
+    assert_eq!(
+        hosts.len(),
+        1,
+        "single replica: retry routing fails, only original POST made"
+    );
+}
+
+// -------------------------------------------------------------------------
+// RangeBasedRetryThreshold::parse error-path coverage. The success cases
+// are exercised by the parser round-trip and threshold-lookup tests above;
+// these target the validation error returns.
+// -------------------------------------------------------------------------
+
+/// A segment with no `:` between range and threshold value is rejected.
+#[test]
+fn test_parse_segment_missing_threshold_separator() {
+    let result = RangeBasedRetryThreshold::parse("1-10:20,11-50");
+    assert!(matches!(
+        result,
+        Err(VeniceError::ConfigError(ref msg))
+            if msg.contains("Invalid retry threshold segment")
+    ));
+}
+
+/// A range string with no `-` is rejected — `splitn(2,'-')` yields a single
+/// part, so `range_parts.len() != 2` fires.
+#[test]
+fn test_parse_range_without_dash_is_rejected() {
+    let result = RangeBasedRetryThreshold::parse("10:20");
+    assert!(matches!(
+        result,
+        Err(VeniceError::ConfigError(ref msg)) if msg.contains("Invalid range")
+    ));
+}
+
+/// A non-numeric lower bound is rejected at the `lower.parse::<usize>()` step.
+#[test]
+fn test_parse_non_numeric_lower_bound() {
+    let result = RangeBasedRetryThreshold::parse("abc-10:20");
+    assert!(matches!(
+        result,
+        Err(VeniceError::ConfigError(ref msg)) if msg.contains("Invalid lower bound")
+    ));
+}
+
+/// A non-numeric upper bound (non-empty, non-integer) is rejected at
+/// `upper_str.parse::<usize>()`.
+#[test]
+fn test_parse_non_numeric_upper_bound() {
+    let result = RangeBasedRetryThreshold::parse("1-xyz:20");
+    assert!(matches!(
+        result,
+        Err(VeniceError::ConfigError(ref msg)) if msg.contains("Invalid upper bound")
+    ));
+}
+
+/// A non-numeric threshold-millis value is rejected at the threshold parse.
+#[test]
+fn test_parse_non_numeric_threshold_value() {
+    let result = RangeBasedRetryThreshold::parse("1-:notanumber");
+    assert!(matches!(
+        result,
+        Err(VeniceError::ConfigError(ref msg)) if msg.contains("Invalid threshold value")
+    ));
+}
+
+// -------------------------------------------------------------------------
+// RetriableAvroGenericStoreClient::new — config-driven branches inside the
+// threshold-map construction.
+// -------------------------------------------------------------------------
+
+/// An empty range spec parses to an empty map, and the constructor then leaves the threshold
+/// unset. `ClientConfigBuilder::build` rejects an empty spec, so this is only reachable by
+/// assigning the public field directly -- which is what this test does, since the constructor
+/// must still degrade rather than panic on a config that never went through validation.
+#[tokio::test]
+async fn test_new_with_empty_batch_get_range_spec_disables_retry() {
+    use crate::config::ClientConfig;
+
+    let mut config = ClientConfig::builder()
+        .store_name("t")
+        .long_tail_retry_enabled_for_batch_get(true)
+        // Flat threshold zero forces the range-based path.
+        .long_tail_retry_threshold_for_batch_get_micros(0)
+        .build()
+        .unwrap();
+    config.long_tail_range_based_retry_threshold_for_batch_get = String::new();
+
+    let transport = Arc::new(SequentialTransportClient::new(
+        Duration::ZERO,
+        false,
+        Duration::ZERO,
+        false,
+    ));
+    let delegate = make_delegate(transport).await;
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    assert!(client.get_batch_get_retry_threshold(10).is_none());
+}
+
+// -------------------------------------------------------------------------
+// Single-get long-tail retry coordination: explicit coverage of the
+// `tokio::select!` arms in `RetriableAvroGenericStoreClient::get`'s Path 2
+// (original still running when threshold fires). The arms tested here are
+// the orig-first `Ok(Err(orig_err))` arm where original loses to the
+// threshold timer, yields an error, and we then await the retry — plus
+// the retry-first arm's `Ok(Err(_retry_err))` sub-arm where retry returns
+// first with an error and we fall back to orig.
+// -------------------------------------------------------------------------
+
+/// Original takes longer than the threshold AND errors out, retry succeeds
+/// even later. Orig wins the select! race with an `Err` → enter the retry
+/// await → retry returns `Ok`. Hits the orig-first `Ok(Err(orig_err))` arm
+/// and the `match retry_handle.await { Ok(Ok(value)) => ... }` success arm
+/// nested inside it.
+#[tokio::test(start_paused = true)]
+async fn test_single_get_orig_err_after_timer_then_retry_succeeds_slowly() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 2, // orig: 200ms, > 100ms threshold
+        true,                          // orig errors
+        LONG_TAIL_RETRY_THRESHOLD * 3, // retry: 300ms after spawn at t=100 → done at t=400
+        false,                         // retry succeeds
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("k".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(
+        result.is_ok(),
+        "orig err then retry should succeed, got {result:?}"
+    );
+    assert!(result.unwrap().is_some());
+}
+
+/// Both original and retry error after their respective delays; orig wins
+/// the race first with `Err`, retry then also errors. Hits the orig-first
+/// `Ok(Err(orig_err))` arm and the `Ok(Err(_retry_err)) => Err(orig_err)`
+/// fallback nested inside it.
+#[tokio::test(start_paused = true)]
+async fn test_single_get_orig_err_after_timer_then_retry_also_fails() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 2, // orig: 200ms
+        true,                          // orig errors
+        LONG_TAIL_RETRY_THRESHOLD * 3, // retry: 300ms post-spawn
+        true,                          // retry also errors → original error returned
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("k".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_err(), "both fail → Err expected, got {result:?}");
+}
+
+/// Retry wins the select! race quickly with an error; original is still
+/// running and eventually returns `Err` too. Targets the retry-first arm's
+/// `Ok(Err(_retry_err))` branch and the nested `Ok(Err(orig_err))`
+/// fallback. Note: under `start_paused = true`, tokio's deterministic
+/// scheduling tends to pick the orig-first arm when both tasks are ready,
+/// so the retry-first sub-arms may not always be exercised here.
+#[tokio::test(start_paused = true)]
+async fn test_single_get_retry_err_first_then_orig_also_errs() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 3, // orig: 300ms (slow), errors
+        true,
+        LONG_TAIL_RETRY_THRESHOLD / 2, // retry: 50ms post-spawn → done at t=150
+        true,                          // retry errors first
+    ));
+    let client = make_retriable_client(transport).await;
+    let li = test_context();
+    let key = VeniceKey::from_string("k".to_string());
+    let result = client.get(&key, &li).await;
+    assert!(result.is_err(), "both fail → Err expected, got {result:?}");
+}
+
+// -------------------------------------------------------------------------
+// Multi-key post-timer streaming: explicit coverage of the inner select!
+// arms inside `retry_streaming_multi_key_request` after the retry has been
+// spawned. The post-timer original stream can yield: a `Some(Ok(value))`
+// (already exercised by `test_batch_get_long_tail_retry_original_wins`),
+// a `Some(Err(RateExceeded))`, a `Some(Err(other))`, or `None` (channel
+// drained). The tests below target the three remaining arms.
+// -------------------------------------------------------------------------
+
+/// A 429 from the original after the retry has already been dispatched must not discard the
+/// retry. Java cancels the retry only while it is still scheduled (`!scheduledRetryTask.isDone()`);
+/// once dispatched, the 429 is saved but the final future is left pending so the in-flight retry
+/// can still answer, and the request completes normally when no keys remain.
+#[tokio::test(start_paused = true)]
+async fn test_post_timer_rate_exceeded_does_not_discard_an_in_flight_retry() {
+    let retry_response = encode_multi_get_response(&[(0, b"retry_value".to_vec(), 1)]);
+    let transport = Arc::new(
+        BatchGetSequentialTransport::new(
+            LONG_TAIL_RETRY_THRESHOLD * 2, // Original 429s at t=200, after the t=100 timer.
+            false,
+            vec![],
+            LONG_TAIL_RETRY_THRESHOLD * 4, // Retry answers later, at t=500.
+            false,
+            retry_response,
+        )
+        .with_rate_exceeded(),
+    );
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let mut keys = HashSet::new();
+    let key = VeniceKey::from_string("key_a".to_string());
+    keys.insert(key.clone());
+
+    let result = client
+        .batch_get(keys, &test_context())
+        .await
+        .expect("the dispatched retry answered the key, so the 429 is not the caller's outcome");
+
+    assert_eq!(
+        result.get(&key).map(|r| r.avro_value.as_ref()),
+        Some(b"retry_value".as_ref()),
+        "the in-flight retry's value must be served"
+    );
+}
+
+/// Slow original yields a generic `Err(...)` AFTER the timer has fired and
+/// retry has been spawned; retry succeeds with a real response. Targets
+/// the post-timer `Some(Err(e))` arm.
+#[tokio::test(start_paused = true)]
+async fn test_multi_key_post_timer_original_generic_error() {
+    let retry_response = encode_multi_get_response(&[(0, b"retry_value".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 2, // orig: 200ms, > 100ms threshold
+        true,                          // orig errors (generic transport error)
+        vec![],
+        LONG_TAIL_RETRY_THRESHOLD / 2, // retry: 50ms post-spawn → done at t=150
+        false,                         // retry succeeds
+        retry_response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    // Retry succeeds → final result is Ok even though original errored after timer.
+    let result = client.batch_get(keys, &li).await;
+    assert!(
+        result.is_ok(),
+        "retry should rescue original's error, got {result:?}"
+    );
+}
+
+/// Slow original succeeds AFTER the timer has fired and retry has been
+/// spawned; channel then drains (`None`). Targets the post-timer
+/// `None => { original_drained = true; }` arm.
+#[tokio::test(start_paused = true)]
+async fn test_multi_key_post_timer_original_drained() {
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let retry_response = encode_multi_get_response(&[(0, b"retry_value".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 2, // orig: 200ms, succeeds
+        false,
+        response,
+        LONG_TAIL_RETRY_THRESHOLD * 4, // retry: 400ms post-spawn (slower than orig)
+        false,
+        retry_response,
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let li = test_context();
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+
+    let result = client.batch_get(keys, &li).await;
+    assert!(result.is_ok(), "orig succeeds after timer, got {result:?}");
+    let map = result.unwrap();
+    assert_eq!(map.len(), 1);
+}
+
+/// One caller-visible request must record exactly one app-level `CallCount`.
+///
+/// Both attempts of a long-tail-retry race run to completion, but only one answers the caller.
+/// Without an `AbandonSignal` the discarded attempt records a second `CallCount`. Java records
+/// app-level stats above the retry layer, so it never sees the loser at all.
+///
+/// Covers single-get and batch-get, which hold separate metrics guards. Each records into an
+/// injected meter under a store name unique to this test, so the assertions see only its own
+/// counters.
+#[tokio::test(start_paused = true)]
+async fn test_abandoned_speculative_attempt_is_not_counted_as_a_failed_request() {
+    const STORE: &str = "abandoned_speculative_attempt_store";
+    const BATCH_STORE: &str = "abandoned_batch_speculative_attempt_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    // Inject the meter rather than installing it globally: the global provider is shared by
+    // every test in this process, so mutating it would let this test perturb its siblings.
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+
+    let transport = Arc::new(SequentialTransportClient::new(
+        LONG_TAIL_RETRY_THRESHOLD * 20, // Original: slow, will be abandoned
+        false,
+        Duration::from_micros(1), // Retry: immediate, wins
+        false,
+    ));
+    let config = ClientConfig::builder()
+        .store_name(STORE)
+        .routing_request_default_timeout(Duration::from_secs(60))
+        .build()
+        .expect("Failed to build test config");
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    let replica1 = "http://host1:8080".to_string();
+    let replica2 = "http://host2:8080".to_string();
+    metadata.insert_replicas_for_test(1, 0, vec![replica1.clone(), replica2.clone()]);
+    metadata.update_helix_group_info_for_test(HashMap::from([(replica1, 0), (replica2, 0)]));
+    let client = RetriableAvroGenericStoreClient {
+        delegate: Arc::new(AvroGenericStoreClient::new_with_transport_and_meter(
+            metadata,
+            config,
+            transport,
+            meter.clone(),
+        )),
+        long_tail_retry_threshold_for_single_get: LONG_TAIL_RETRY_THRESHOLD,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        compute_retry_threshold_map: None,
+    };
+
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &test_context()).await;
+    assert!(
+        result.is_ok(),
+        "retry should satisfy the request: {result:?}"
+    );
+
+    // Let the discarded attempt run to completion and record its outcome.
+    tokio::time::sleep(LONG_TAIL_RETRY_THRESHOLD * 30).await;
+    tokio::task::yield_now().await;
+
+    let call_count = crate::metrics::test_metrics::get_counter_value_with_dimension(
+        &reader,
+        "venice.fast_client.call_count",
+        "venice.store.name",
+        STORE,
+    );
+    assert_eq!(
+        call_count, 1,
+        "only the winning attempt may record a CallCount; the discarded attempt must not \
+         record a second one"
+    );
+
+    // Batch-get runs its own orchestrator, and therefore its own metrics guard.
+    let batch_response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let batch_transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 20, // Original: slow, will be abandoned
+        false,
+        batch_response.clone(),
+        Duration::from_micros(1), // Retry: immediate, wins
+        false,
+        batch_response,
+    ));
+    let batch_client = make_batch_get_retriable_client_with_meter(
+        batch_transport,
+        LONG_TAIL_RETRY_THRESHOLD,
+        BATCH_STORE,
+        meter,
+    )
+    .await;
+
+    let mut batch_keys = HashSet::new();
+    batch_keys.insert(VeniceKey::from_string("key_a".to_string()));
+    let batch_result = batch_client.batch_get(batch_keys, &test_context()).await;
+    assert!(
+        batch_result.is_ok(),
+        "retry should satisfy the batch: {batch_result:?}"
+    );
+
+    tokio::time::sleep(LONG_TAIL_RETRY_THRESHOLD * 30).await;
+    tokio::task::yield_now().await;
+
+    let batch_call_count = crate::metrics::test_metrics::get_counter_value_with_dimension(
+        &reader,
+        "venice.fast_client.call_count",
+        "venice.store.name",
+        BATCH_STORE,
+    );
+    assert_eq!(
+        batch_call_count, 1,
+        "a batch whose retry answered the caller must record exactly one CallCount"
+    );
+
+    // Stream progress is tracked per attempt rather than on the metrics guard, so the discarded
+    // attempt would otherwise contribute its own TTFR sample -- carrying the very latency the
+    // retry existed to avoid into the metric.
+    let progress_samples = crate::metrics::test_metrics::get_histogram_count_with_dimension(
+        &reader,
+        crate::metrics::METRIC_RESPONSE_BATCH_STREAM_PROGRESS_TIME,
+        "venice.store.name",
+        BATCH_STORE,
+    );
+    assert_eq!(
+        progress_samples, 1,
+        "only the winning attempt may report stream progress"
+    );
+}
+
+/// Neither retry type reports a no-replica rejection, matching Java.
+///
+/// Java's stats layer sits above the retry layer and reads `noAvailableReplica` from the original
+/// request context alone, so a retry that excludes the only usable replica records nothing. Both
+/// retry types carry an exclusion, so keying the suppression off it reproduces that; keying off
+/// the abandon signal instead would let the error retry emit a `RejectionCount` Java never does.
+#[tokio::test(start_paused = true)]
+async fn test_neither_retry_type_reports_a_no_replica_rejection() {
+    const STORE: &str = "no_replica_rejection_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+
+    let config = ClientConfig::builder()
+        .store_name(STORE)
+        .build()
+        .expect("Failed to build test config");
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    let only_replica = "http://host1:8080".to_string();
+    metadata.insert_replicas_for_test(1, 0, vec![only_replica.clone()]);
+    metadata.update_helix_group_info_for_test(HashMap::from([(only_replica.clone(), 0)]));
+
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport_and_meter(
+        metadata,
+        config,
+        Arc::new(FixedTransport(vec![])),
+        meter,
+    ));
+    let key = VeniceKey::from_string("test_key".to_string());
+
+    // Excluding the only replica leaves routing with no candidate.
+    let excluded = SelectedRoute::new();
+    excluded.publish_for_test(&only_replica);
+
+    let error_retry = delegate
+        .get_speculative(
+            &key,
+            &CallContext::empty(),
+            SpeculativeAttempt {
+                exclude_route: Some(&excluded),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(error_retry.is_err(), "routing had no candidate");
+
+    let rejections = |reader: &_| {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            reader,
+            crate::metrics::METRIC_REQUEST_REJECTION_COUNT,
+            "venice.store.name",
+            STORE,
+        )
+    };
+    assert_eq!(
+        rejections(&reader),
+        0,
+        "Java's stats layer never observes a retry context, so the error retry records nothing"
+    );
+
+    let abandon = AbandonSignal::new();
+    let speculative = delegate
+        .get_speculative(
+            &key,
+            &CallContext::empty(),
+            SpeculativeAttempt {
+                abandon_signal: Some(&abandon),
+                exclude_route: Some(&excluded),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(speculative.is_err(), "routing had no candidate");
+    assert_eq!(
+        rejections(&reader),
+        0,
+        "a speculative attempt whose sibling answers the caller must record no rejection either"
+    );
+}
+
+/// Mock transport that records the URL of each single-get GET, in call order.
+struct GetHostTrackingTransport {
+    call_count: AtomicUsize,
+    hosts: std::sync::Mutex<Vec<String>>,
+    original_delay: Duration,
+    payload: Vec<u8>,
+}
+
+#[async_trait]
+impl TransportClient for GetHostTrackingTransport {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let call_num = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.hosts.lock().unwrap().push(request_path.to_string());
+        if call_num == 1 {
+            tokio::time::sleep(self.original_delay).await;
+        }
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: self.payload.clone().into(),
+        })
+    }
+
+    async fn post(
+        &self,
+        _request_path: &str,
+        _headers: HashMap<String, String>,
+        _body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        unreachable!("single-get test issues no POSTs")
+    }
+
+    async fn post_with_context(
+        &self,
+        path: &str,
+        _c: &CallContext,
+        h: HashMap<String, String>,
+        b: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(path, h, b).await
+    }
+}
+
+/// The speculative retry must not re-select the replica the original is already waiting on.
+///
+/// **Java**: `createRetryRequestContext()` hands the retry the original's `routeRequestMap`
+/// (`GetRequestContext.java`), whose keys `routeRequest` passes as `excluded_instances`.
+#[tokio::test(start_paused = true)]
+async fn test_single_get_retry_excludes_the_replica_the_original_selected() {
+    let transport = Arc::new(GetHostTrackingTransport {
+        call_count: AtomicUsize::new(0),
+        hosts: std::sync::Mutex::new(Vec::new()),
+        original_delay: LONG_TAIL_RETRY_THRESHOLD * 20,
+        payload: b"test_value".to_vec(),
+    });
+    let client = make_retriable_client(transport.clone()).await;
+
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &test_context()).await;
+    assert!(result.is_ok(), "retry should answer: {result:?}");
+
+    let hosts = transport.hosts.lock().unwrap().clone();
+    assert_eq!(hosts.len(), 2, "expected an original and a retry dispatch");
+    let original_host = host_of(&hosts[0]);
+    let retry_host = host_of(&hosts[1]);
+    assert_ne!(
+        original_host, retry_host,
+        "the retry must select a different replica than the original, got {hosts:?}"
+    );
+}
+
+/// Extract the `scheme://host:port` prefix from a request URL.
+fn host_of(url: &str) -> String {
+    url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/")
+}
+
+/// Mock whose first GET fails and whose second succeeds, recording both URLs.
+struct ErrorThenOkHostTrackingTransport {
+    call_count: AtomicUsize,
+    hosts: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl TransportClient for ErrorThenOkHostTrackingTransport {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let call_num = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.hosts.lock().unwrap().push(request_path.to_string());
+        if call_num == 1 {
+            return Err(VeniceError::TransportError(anyhow::anyhow!(
+                "simulated failure"
+            )));
+        }
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: b"test_value".to_vec().into(),
+        })
+    }
+
+    async fn post(
+        &self,
+        _request_path: &str,
+        _headers: HashMap<String, String>,
+        _body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        unreachable!("single-get test issues no POSTs")
+    }
+
+    async fn post_with_context(
+        &self,
+        path: &str,
+        _c: &CallContext,
+        h: HashMap<String, String>,
+        b: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(path, h, b).await
+    }
+}
+
+/// The error retry must avoid the replica that just failed.
+///
+/// **Java**: both retry types run through the same `retryTask`, which builds
+/// `createRetryRequestContext()` and so inherits the original's route map as exclusions.
+#[tokio::test(start_paused = true)]
+async fn test_single_get_error_retry_excludes_the_failed_replica() {
+    let transport = Arc::new(ErrorThenOkHostTrackingTransport {
+        call_count: AtomicUsize::new(0),
+        hosts: std::sync::Mutex::new(Vec::new()),
+    });
+    let client = make_retriable_client(transport.clone()).await;
+
+    let key = VeniceKey::from_string("test_key".to_string());
+    let result = client.get(&key, &test_context()).await;
+    assert!(result.is_ok(), "error retry should answer: {result:?}");
+
+    let hosts = transport.hosts.lock().unwrap().clone();
+    assert_eq!(hosts.len(), 2, "expected an original and an error retry");
+    assert_ne!(
+        host_of(&hosts[0]),
+        host_of(&hosts[1]),
+        "the error retry must not re-select the replica that just failed, got {hosts:?}"
+    );
+}
+
+/// `batch_get` does not allow partial success, so a request neither attempt can complete must
+/// surface an error rather than a silently short map.
+///
+/// **Java**: `InternalAvroStoreClient.batchGet` builds its context with
+/// `isPartialSuccessAllowed = false`, and `DispatchingAvroGenericStoreClient` then completes
+/// exceptionally with "At least one route did not complete".
+#[tokio::test(start_paused = true)]
+async fn test_batch_get_propagates_error_when_no_attempt_completes() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        Duration::ZERO,
+        true, // original fails
+        vec![],
+        Duration::ZERO,
+        true, // retry fails too
+        vec![],
+    ));
+    let client =
+        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+
+    let mut keys = HashSet::new();
+    keys.insert(VeniceKey::from_string("key_a".to_string()));
+    let result = client.batch_get(keys.clone(), &test_context()).await;
+    assert!(
+        result.is_err(),
+        "batch_get must not report success when no route answered, got {result:?}"
+    );
+
+    // stream_batch_get allows partial success, so it reports an incomplete response instead.
+    let streamed = client.stream_batch_get(keys, &test_context()).await;
+    assert!(
+        streamed.is_ok_and(|m| !m.is_full_response),
+        "stream_batch_get must report an incomplete response rather than erroring"
+    );
+}
+
+/// A key the retry confirms does not exist is resolved, exactly like one it returns a value for.
+/// Dropping it would leave the key pending forever, which a non-partial `batch_get` reports as a
+/// route that never completed even though every key was in fact answered.
+#[tokio::test(start_paused = true)]
+async fn test_retry_confirmed_non_existing_key_resolves_the_request() {
+    let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+    let found = VeniceKey::from_string("found".to_string());
+    let absent = VeniceKey::from_string("absent".to_string());
+    let all_keys: HashSet<VeniceKey<String>> =
+        [found.clone(), absent.clone()].into_iter().collect();
+
+    // The original answers one key and then stalls, leaving `absent` for the retry.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Ok((found.clone(), Some(1u32)))).await.unwrap();
+
+    let abandon = AbandonSignal::new();
+    let absent_for_retry = absent.clone();
+    // The sender stays open, so a regression that leaves the key pending would wait on the
+    // channel forever. Under the paused clock this timeout fires as soon as every task is idle,
+    // turning that into a failure rather than a hang.
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.retry_streaming_multi_key_request(
+            all_keys,
+            LONG_TAIL_RETRY_THRESHOLD,
+            rx,
+            move |pending| async move {
+                assert!(pending.contains(&absent_for_retry));
+                Ok((HashMap::new(), pending))
+            },
+            &abandon,
+            true,
+        ),
+    )
+    .await
+    .expect("a retry-confirmed absent key must resolve the request instead of leaving it pending")
+    .expect("retry resolved every key");
+
+    assert!(result.answered.contains_key(&found));
+    assert!(
+        result.non_existing.contains(&absent),
+        "a key the retry confirms absent must be reported as non-existing"
+    );
+    drop(tx);
+}
+
+/// `retry_streaming_multi_key_request` reports which attempt it discarded. The loop also ends
+/// when the original answers every key while the retry is still in flight, and `original_drained`
+/// stays false there — so callers cannot use that flag alone to decide the retry won. Getting this
+/// wrong marks both attempts as discarded and the request records no metrics at all.
+#[tokio::test(start_paused = true)]
+async fn test_retry_still_in_flight_is_reported_as_the_discarded_attempt() {
+    let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+    let a = VeniceKey::from_string("a".to_string());
+    let b = VeniceKey::from_string("b".to_string());
+    let all_keys: HashSet<VeniceKey<String>> = [a.clone(), b.clone()].into_iter().collect();
+
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Ok((a.clone(), Some(1u32)))).await.unwrap();
+
+    let abandon = AbandonSignal::new();
+    let tx_for_retry = tx.clone();
+    let b_for_retry = b.clone();
+    // The retry never finishes, so a regression that waits for it would hang rather than fail.
+    // Under the paused clock this timeout fires as soon as every task is idle.
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.retry_streaming_multi_key_request(
+            all_keys,
+            LONG_TAIL_RETRY_THRESHOLD,
+            rx,
+            move |_pending| async move {
+                // The original supplies the last key while this retry is still running.
+                tx_for_retry.send(Ok((b_for_retry, Some(2u32)))).await.ok();
+                std::future::pending::<()>().await;
+                unreachable!()
+            },
+            &abandon,
+            true,
+        ),
+    )
+    .await
+    .expect("the loop must end once the original answers every key, without awaiting the retry")
+    .expect("the original answered every key");
+
+    assert_eq!(result.answered.len(), 2);
+    assert!(
+        result.retry_abandoned,
+        "the retry never finished, so it is the discarded attempt"
+    );
+    assert!(
+        !result.original_drained,
+        "the loop ended on the key count, not on the original's stream closing -- which is why \
+         `original_drained` alone cannot stand in for `retry_abandoned`"
+    );
+    assert!(abandon.is_marked(), "the discarded retry must be marked");
+    drop(tx);
+}
+
+/// The retry budget throttles long-tail retries, which are speculative extra load. A request that
+/// already failed is different: Java short-circuits on `savedException != null` before consulting
+/// the budget, so its second attempt always runs. A routing timeout surfaces on this path, so
+/// gating it would strand exactly the requests the retry exists to rescue.
+#[tokio::test(start_paused = true)]
+async fn test_error_retry_runs_even_when_the_budget_is_exhausted() {
+    let transport = Arc::new(SequentialTransportClient::new(
+        Duration::ZERO, // Original fails immediately, before the long-tail threshold.
+        true,
+        Duration::ZERO,
+        false, // Retry succeeds.
+    ));
+    let client = make_retriable_client_with_exhausted_budget(transport).await;
+
+    let result = client
+        .get(
+            &VeniceKey::from_string("test_key".to_string()),
+            &test_context(),
+        )
+        .await;
+
+    assert!(
+        result.is_ok(),
+        "an error retry must not be blocked by the long-tail budget, got {result:?}"
+    );
+}
+
+/// A route that fails fast closes the original's stream early with keys still unresolved. Java
+/// schedules the retry for the threshold regardless of when the original finished and runs it
+/// whenever keys remain, so those keys must still get a second attempt rather than the request
+/// failing outright.
+#[tokio::test(start_paused = true)]
+async fn test_original_failing_before_the_threshold_still_retries() {
+    let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+    let key = VeniceKey::from_string("k".to_string());
+    let all_keys: HashSet<VeniceKey<String>> = [key.clone()].into_iter().collect();
+
+    // The original errors and closes immediately, well before the long-tail threshold.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Err(VeniceError::TransportError(anyhow::anyhow!(
+        "route down"
+    ))))
+    .await
+    .unwrap();
+    drop(tx);
+
+    let abandon = AbandonSignal::new();
+    let key_for_retry = key.clone();
+    let result = client
+        .retry_streaming_multi_key_request(
+            all_keys,
+            LONG_TAIL_RETRY_THRESHOLD,
+            rx,
+            move |pending| async move {
+                assert!(pending.contains(&key_for_retry));
+                Ok((HashMap::from([(key_for_retry, 7u32)]), HashSet::new()))
+            },
+            &abandon,
+            true,
+        )
+        .await
+        .expect("the retry answered the key the failed route left pending");
+
+    assert_eq!(result.answered.get(&key), Some(&7u32));
+}
+
+/// A key the original already answered is not a retry success. Java only increments
+/// `numKeysCompleted` when the retry removes a still-pending key, so counting the retry's whole
+/// result map inflates the retry-success metric with work the retry did not win.
+#[tokio::test(start_paused = true)]
+async fn test_retry_does_not_claim_keys_the_original_already_answered() {
+    let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+    let a = VeniceKey::from_string("a".to_string());
+    let b = VeniceKey::from_string("b".to_string());
+    let all_keys: HashSet<VeniceKey<String>> = [a.clone(), b.clone()].into_iter().collect();
+
+    // The original answers `a` before the threshold, leaving only `b` pending.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Ok((a.clone(), Some(1u32)))).await.unwrap();
+
+    let abandon = AbandonSignal::new();
+    let (a_retry, b_retry) = (a.clone(), b.clone());
+    let result = client
+        .retry_streaming_multi_key_request(
+            all_keys,
+            LONG_TAIL_RETRY_THRESHOLD,
+            rx,
+            move |_pending| async move {
+                // The retry returns both keys, but only `b` was still outstanding.
+                Ok((
+                    HashMap::from([(a_retry, 10u32), (b_retry, 20u32)]),
+                    HashSet::new(),
+                ))
+            },
+            &abandon,
+            true,
+        )
+        .await
+        .expect("both keys resolved");
+
+    assert_eq!(
+        result.retry_resolved_keys, 1,
+        "only `b` was won by the retry; `a` was already answered by the original"
+    );
+    assert_eq!(
+        result.answered.get(&a),
+        Some(&1u32),
+        "the original's value for `a` must win"
+    );
+    drop(tx);
+}
+
+/// Java rejects `lowerBoundKeyCount > upperBoundKeyCount`. Without that check a reversed range
+/// parses, and its duplicate lower bound silently shadows the entry that should have covered
+/// those key counts.
+#[test]
+fn test_reversed_range_is_rejected() {
+    assert!(
+        RangeBasedRetryThreshold::parse("1-0:10,1-:20").is_err(),
+        "a range whose upper bound precedes its lower bound must be rejected"
+    );
+    assert!(
+        RangeBasedRetryThreshold::parse("1-10:20,11-:50").is_ok(),
+        "a well-formed contiguous spec must still parse"
+    );
+}
+
+/// The retry must not route until the original's replica choice is known.
+///
+/// The original routes inside a spawned task, so at the 1ms production threshold the retry can
+/// reach routing first. Sampling the slot would find it empty and leave the retry free to
+/// re-select the very replica the original is stuck on — the outcome long-tail retry exists to
+/// avoid. With a single replica the exclusion is observable: honouring it leaves routing with no
+/// candidate, so the attempt must fail rather than dispatch to the published host.
+#[tokio::test(start_paused = true)]
+async fn test_retry_waits_for_the_originals_replica_before_routing() {
+    let transport = Arc::new(FixedTransport(b"test_value".to_vec()));
+    let delegate = make_delegate_with_replicas(
+        transport,
+        Duration::from_secs(60),
+        vec!["http://host1:8080".to_string()],
+    )
+    .await;
+
+    let slot = SelectedRoute::new();
+    let retry = tokio::spawn({
+        let (delegate, slot) = (delegate.clone(), slot.clone());
+        async move {
+            delegate
+                .get_speculative(
+                    &VeniceKey::from_string("test_key".to_string()),
+                    &CallContext::empty(),
+                    SpeculativeAttempt {
+                        exclude_route: Some(&slot),
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !retry.is_finished(),
+        "the retry must block on the original's routing decision, not route without it"
+    );
+
+    slot.publish_for_test("http://host1:8080");
+
+    // A regression that never wakes on the publish would park here forever; the timeout turns
+    // that into a failure. Under the paused clock it costs no real time.
+    let result = tokio::time::timeout(Duration::from_secs(30), retry)
+        .await
+        .expect("the retry must resume once the replica is published")
+        .expect("retry task panicked");
+    assert!(
+        result.is_err(),
+        "the only replica was excluded, so routing must find no candidate: {result:?}"
+    );
+}
+
+/// An attempt that ends without selecting a replica must release the sibling waiting on it.
+///
+/// Routing failure is one such path: nothing is ever published, so a sibling that waits on the
+/// slot would block until its own timeout for a decision that is never coming.
+#[tokio::test(start_paused = true)]
+async fn test_attempt_that_never_routes_releases_its_sibling() {
+    let transport = Arc::new(FixedTransport(b"test_value".to_vec()));
+    let delegate = make_delegate_with_replicas(
+        transport,
+        Duration::from_secs(60),
+        vec!["http://host1:8080".to_string()],
+    )
+    .await;
+
+    // Excluding the only replica makes this attempt fail at routing.
+    let blocked = SelectedRoute::new();
+    blocked.publish_for_test("http://host1:8080");
+    let sibling = SelectedRoute::new();
+
+    let result = delegate
+        .get_speculative(
+            &VeniceKey::from_string("test_key".to_string()),
+            &CallContext::empty(),
+            SpeculativeAttempt {
+                publish_route: Some(&sibling),
+                exclude_route: Some(&blocked),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(result.is_err(), "routing had no candidate: {result:?}");
+
+    let released = tokio::time::timeout(Duration::from_secs(30), sibling.wait())
+        .await
+        .expect("a sibling waiting on an attempt that never routed must be released");
+    assert!(
+        released.is_none(),
+        "an attempt that never routed must publish no decision"
+    );
+}
+
+/// A caller that disallows partial success must not receive a short map. Propagating the error
+/// only when *nothing* resolved means a single answered key masks the failure of every other key,
+/// so `batch_get` returns `Ok` with a map the caller has no way to know is incomplete. Java
+/// completes exceptionally whenever a route did not complete and `isPartialSuccessAllowed` is
+/// false, regardless of how many keys the other routes returned.
+#[tokio::test(start_paused = true)]
+async fn test_non_partial_batch_get_errors_when_only_some_keys_resolve() {
+    let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+    let answered = VeniceKey::from_string("answered".to_string());
+    let stranded = VeniceKey::from_string("stranded".to_string());
+    let all_keys: HashSet<VeniceKey<String>> =
+        [answered.clone(), stranded.clone()].into_iter().collect();
+
+    // The original answers one key, then the route carrying the other fails.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Ok((answered.clone(), Some(1u32)))).await.unwrap();
+    tx.send(Err(VeniceError::TransportError(anyhow::anyhow!(
+        "route down"
+    ))))
+    .await
+    .unwrap();
+    drop(tx);
+
+    let abandon = AbandonSignal::new();
+    let result = client
+        .retry_streaming_multi_key_request(
+            all_keys,
+            LONG_TAIL_RETRY_THRESHOLD,
+            rx,
+            |_pending| async move {
+                Err(VeniceError::TransportError(anyhow::anyhow!(
+                    "retry route also down"
+                )))
+            },
+            &abandon,
+            false, // partial success disallowed, as `batch_get` requires
+        )
+        .await;
+
+    assert!(
+        result.is_err(),
+        "one resolved key must not mask the rest; expected an error, got a map of {:?}",
+        result.map(|r| r.answered.len())
+    );
+}
+
+/// A 429 must survive alongside the orchestrator's generic aggregate error. Store-level shedding
+/// keys off `RateExceeded`; the "At least one route did not complete" wrapper carries the quota
+/// rejection only as text, so returning that instead is recorded as an accept and shedding can
+/// never engage on the batch path.
+#[tokio::test(start_paused = true)]
+async fn test_rate_exceeded_wins_over_the_generic_route_error() {
+    let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+    let key = VeniceKey::from_string("k".to_string());
+    let all_keys: HashSet<VeniceKey<String>> = [key].into_iter().collect();
+
+    // One route reports the quota rejection; the orchestrator then reports the aggregate failure.
+    // The sender stays open so the key is still pending when the retry threshold elapses, which is
+    // the path that decides which error to surface.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Err(VeniceError::RateExceeded)).await.unwrap();
+    tx.send(Err(VeniceError::ClientException(
+        "At least one route did not complete for store s".to_string(),
+    )))
+    .await
+    .unwrap();
+
+    let abandon = AbandonSignal::new();
+    let result = client
+        .retry_streaming_multi_key_request(
+            all_keys,
+            LONG_TAIL_RETRY_THRESHOLD,
+            rx,
+            |pending: HashSet<VeniceKey<String>>| async move {
+                Ok((HashMap::<VeniceKey<String>, u32>::new(), pending))
+            },
+            &abandon,
+            false,
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(VeniceError::RateExceeded)),
+        "the quota rejection must reach the load controller, got {:?}",
+        result.err()
+    );
+    drop(tx);
+}

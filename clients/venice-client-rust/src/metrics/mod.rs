@@ -1,0 +1,373 @@
+//! OpenTelemetry metrics for Venice operations.
+//!
+//! ## Naming
+//!
+//! Metric names and attribute keys are defined in `snake_case`, as in the Java
+//! client: the fast client's metric names are `venice.fast_client.` followed
+//! by the metric, and attribute keys are like `venice.store.name`. They are
+//! written in the format selected with
+//! [`ClientConfigBuilder::metric_naming_format`](crate::config::ClientConfigBuilder::metric_naming_format)
+//! (default [`MetricNamingFormat::Snake`]); see [`MetricNamingFormat`] for the
+//! other formats. Attribute values are not transformed.
+//!
+//! The client records into the global meter provider's meter named
+//! [`DEFAULT_METER_NAME`] (`venice-client`), or the one set with
+//! [`ClientConfigBuilder::meter_name`](crate::config::ClientConfigBuilder::meter_name).
+//!
+//! ## Application-level metrics (`ClientMetrics`)
+//!
+//! Equivalent to Java's `StatsAvroGenericStoreClient` — recorded once per
+//! user-facing request (`get`, `batch_get`, `stream_batch_get`) with the same
+//! store and request-type dimensions as the Java fast client's metrics.
+//!
+//! | Metric | Type | Dimensions |
+//! |--------|------|------------|
+//! | `venice.fast_client.call_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
+//! | `venice.fast_client.call_time` | Histogram | (same) |
+//! | `venice.fast_client.request.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.response.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.route.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
+//! | `venice.fast_client.route.call_time` | Histogram | (same) |
+//! | `venice.fast_client.route.request.pending_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name` |
+//! | `venice.fast_client.route.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.request.rejection_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.store.version.update_failure_count` | Counter | `venice.store.name` |
+//! | `venice.fast_client.store.version.current` | Gauge | `venice.store.name` |
+//! | `venice.fast_client.metadata.staleness_duration` | Gauge (ms) | `venice.store.name` |
+//! | `venice.fast_client.request.fanout_count` | Histogram | `venice.store.name`, `venice.request.method`, `venice.request.fanout_type` |
+//! | `venice.fast_client.instance.error_count` | Histogram | `venice.store.name`, `venice.instance.error_type` |
+//! | `venice.fast_client.request.serialization_time` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.rate_limit.target_tokens` | Gauge | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.retry.rate_limit.remaining_tokens` | Gauge | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.retry.rate_limit.rejection_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.retry.call_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.retry.request.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.response.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.request.win_count` | Counter | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.call_submission_to_handling_time` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.transport_time` | Histogram | `venice.store.name`, `venice.request.method`, `http.response.status_code_category` |
+//! | `venice.fast_client.response.decompression_time` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.response.deserialization_time` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.response.batch_stream_progress_time` | Histogram | `venice.store.name`, `venice.request.method`, `venice.stream.progress` |
+//! | `venice.fast_client.helix_group.count` | Histogram | `venice.store.name` |
+//! | `venice.fast_client.helix_group.call_count` | Counter | `venice.store.name`, `venice.helix_group.id` |
+//! | `venice.fast_client.helix_group.call_time` | Histogram | `venice.store.name`, `venice.helix_group.id` |
+//!
+//! Time spent in a [`KeyTranscoder`](crate::client::KeyTranscoder) is not
+//! recorded here; it is reported to the store's
+//! [`MetadataExtension`](crate::meta::MetadataExtension) instead.
+
+mod client_metrics;
+mod cluster_metrics;
+pub(crate) mod helix_group_stats;
+mod naming;
+mod streaming_response_tracker;
+#[cfg(test)]
+pub(crate) mod test_metrics;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_util;
+
+pub(crate) use client_metrics::AbandonSignal;
+pub(crate) use client_metrics::ClientMetrics;
+#[cfg(test)]
+pub(crate) use client_metrics::take_call_submission_records_for_test;
+pub(crate) use cluster_metrics::ClusterMetrics;
+pub use naming::{DEFAULT_METER_NAME, MetricNamingFormat};
+pub(crate) use naming::{MetricNames, MetricsSettings};
+
+use crate::client::request_context::RequestType;
+use crate::error::VeniceError;
+
+// Metric names and attribute keys, in `snake_case`. Instruments and attributes
+// are created with these names rendered in the configured `MetricNamingFormat`
+// (see `MetricNames`).
+//
+// The names are the Java fast client's: Java's full metric name is
+// `"venice." + ClientType.FAST_CLIENT.getMetricsPrefix() ("fast_client") + "." + metric`,
+// for example `BasicClientMetricEntity.CALL_COUNT` is `venice.fast_client.call_count`,
+// and attribute keys are `VeniceMetricsDimensions` (`venice.store.name`, ...).
+// A metric without a Java counterpart says so where it is recorded.
+//
+// The constants are public (hidden) so that code embedding this client can
+// check how they render.
+#[doc(hidden)]
+pub const METRIC_CALL_COUNT: &str = "venice.fast_client.call_count";
+#[doc(hidden)]
+pub const METRIC_CALL_TIME: &str = "venice.fast_client.call_time";
+#[doc(hidden)]
+pub const METRIC_REQUEST_KEY_COUNT: &str = "venice.fast_client.request.key_count";
+#[doc(hidden)]
+pub const METRIC_RESPONSE_KEY_COUNT: &str = "venice.fast_client.response.key_count";
+#[doc(hidden)]
+pub const METRIC_ROUTE_CALL_COUNT: &str = "venice.fast_client.route.call_count";
+#[doc(hidden)]
+pub const METRIC_ROUTE_CALL_TIME: &str = "venice.fast_client.route.call_time";
+#[doc(hidden)]
+pub const METRIC_ROUTE_PENDING_COUNT: &str = "venice.fast_client.route.request.pending_count";
+/// Java: `RouteStats.recordRejectionRatio`, the per-instance counterpart to the store-level
+/// `request.rejection_ratio`. Java records both.
+#[doc(hidden)]
+pub const METRIC_ROUTE_REJECTION_RATIO: &str = "venice.fast_client.route.request.rejection_ratio";
+#[doc(hidden)]
+pub const METRIC_REQUEST_REJECTION_COUNT: &str = "venice.fast_client.request.rejection_count";
+#[doc(hidden)]
+pub const METRIC_VERSION_UPDATE_FAILURE_COUNT: &str =
+    "venice.fast_client.store.version.update_failure_count";
+#[doc(hidden)]
+pub const METRIC_VERSION_CURRENT: &str = "venice.fast_client.store.version.current";
+#[doc(hidden)]
+pub const METRIC_METADATA_STALENESS: &str = "venice.fast_client.metadata.staleness_duration";
+#[doc(hidden)]
+pub const METRIC_REQUEST_FANOUT_COUNT: &str = "venice.fast_client.request.fanout_count";
+#[doc(hidden)]
+pub const METRIC_INSTANCE_ERROR_COUNT: &str = "venice.fast_client.instance.error_count";
+#[doc(hidden)]
+pub const METRIC_REQUEST_SERIALIZATION_TIME: &str = "venice.fast_client.request.serialization_time";
+#[doc(hidden)]
+pub const METRIC_RETRY_CALL_COUNT: &str = "venice.fast_client.retry.call_count";
+#[doc(hidden)]
+pub const METRIC_RETRY_REQUEST_KEY_COUNT: &str = "venice.fast_client.retry.request.key_count";
+#[doc(hidden)]
+pub const METRIC_RETRY_RESPONSE_KEY_COUNT: &str = "venice.fast_client.retry.response.key_count";
+#[doc(hidden)]
+pub const METRIC_RETRY_REQUEST_WIN_COUNT: &str = "venice.fast_client.retry.request.win_count";
+#[doc(hidden)]
+pub const METRIC_CALL_SUBMISSION_TO_HANDLING_TIME: &str =
+    "venice.fast_client.call_submission_to_handling_time";
+#[doc(hidden)]
+pub const METRIC_TRANSPORT_TIME: &str = "venice.fast_client.transport_time";
+#[doc(hidden)]
+pub const METRIC_RESPONSE_DECOMPRESSION_TIME: &str =
+    "venice.fast_client.response.decompression_time";
+#[doc(hidden)]
+pub const METRIC_RESPONSE_DESERIALIZATION_TIME: &str =
+    "venice.fast_client.response.deserialization_time";
+#[doc(hidden)]
+pub const METRIC_RESPONSE_BATCH_STREAM_PROGRESS_TIME: &str =
+    "venice.fast_client.response.batch_stream_progress_time";
+
+// Helix group metric names (Java: `RoutingMetricEntity`)
+#[doc(hidden)]
+pub const METRIC_HELIX_GROUP_COUNT: &str = "venice.fast_client.helix_group.count";
+#[doc(hidden)]
+pub const METRIC_HELIX_GROUP_CALL_COUNT: &str = "venice.fast_client.helix_group.call_count";
+#[doc(hidden)]
+pub const METRIC_HELIX_GROUP_CALL_TIME: &str = "venice.fast_client.helix_group.call_time";
+
+// Retry budget metric names (Java: `RetryManagerMetricEntity`)
+#[doc(hidden)]
+pub const METRIC_RETRY_RATE_LIMIT_TARGET_TOKENS: &str =
+    "venice.fast_client.retry.rate_limit.target_tokens";
+#[doc(hidden)]
+pub const METRIC_RETRY_RATE_LIMIT_REMAINING_TOKENS: &str =
+    "venice.fast_client.retry.rate_limit.remaining_tokens";
+#[doc(hidden)]
+pub const METRIC_RETRY_RATE_LIMIT_REJECTION_COUNT: &str =
+    "venice.fast_client.retry.rate_limit.rejection_count";
+
+// Attribute keys (Java: `VeniceMetricsDimensions`)
+#[doc(hidden)]
+pub const DIM_STORE_NAME: &str = "venice.store.name";
+#[doc(hidden)]
+pub const DIM_REQUEST_METHOD: &str = "venice.request.method";
+#[doc(hidden)]
+pub const DIM_RESPONSE_STATUS_CATEGORY: &str = "venice.response.status_code_category";
+#[doc(hidden)]
+pub const DIM_HTTP_STATUS_CODE: &str = "http.response.status_code";
+#[doc(hidden)]
+pub const DIM_HTTP_STATUS_CODE_CATEGORY: &str = "http.response.status_code_category";
+#[doc(hidden)]
+pub const DIM_CLUSTER_NAME: &str = "venice.cluster.name";
+#[doc(hidden)]
+pub const DIM_ROUTE_NAME: &str = "venice.route.name";
+#[doc(hidden)]
+pub const DIM_REJECTION_REASON: &str = "venice.request.rejection_reason";
+#[doc(hidden)]
+pub const DIM_INSTANCE_ERROR_TYPE: &str = "venice.instance.error_type";
+#[doc(hidden)]
+pub const DIM_FANOUT_TYPE: &str = "venice.request.fanout_type";
+#[doc(hidden)]
+pub const DIM_RETRY_TYPE: &str = "venice.request.retry_type";
+#[doc(hidden)]
+pub const DIM_STREAM_PROGRESS: &str = "venice.stream.progress";
+#[doc(hidden)]
+pub const DIM_HELIX_GROUP_ID: &str = "venice.helix_group.id";
+
+/// HTTP status codes used for health tracking and metrics dimensions.
+pub(crate) const SC_OK: i32 = 200;
+pub(crate) const SC_NOT_FOUND: i32 = 404;
+pub(crate) const SC_GONE: i32 = 410;
+pub(crate) const SC_TOO_MANY_REQUESTS: i32 = 429;
+pub(crate) const SC_INTERNAL_SERVER_ERROR: i32 = 500;
+pub(crate) const SC_SERVICE_UNAVAILABLE: i32 = 503;
+
+/// Outcome of a client-level request, used to populate status dimensions.
+pub(crate) struct RequestOutcome {
+    /// Whether the request succeeded (maps to `venice.response.status_code_category`).
+    ///
+    /// In Java, a request is "healthy" when it completes without exception. Key-not-found
+    /// (HTTP 404) is still healthy — the store answered, but the key doesn't exist.
+    pub is_healthy: bool,
+    /// The representative HTTP status code for the overall request.
+    ///
+    /// - Healthy single-get with value: 200
+    /// - Healthy single-get with no value (key not found): 404
+    /// - Healthy batch-get (all keys answered): 200
+    /// - Unhealthy (transport/server error): actual error code (500, 503, etc.)
+    pub http_status: u16,
+    /// Number of keys in the request (1 for single-get, N for batch-get).
+    /// Recorded as `Request.KeyCount`.
+    pub request_key_count: u64,
+    /// Number of successfully returned keys. Recorded as `Response.KeyCount`.
+    /// For single-get: 1 if value found, 0 if key not found or error.
+    /// For batch-get: number of keys that returned a value.
+    pub response_key_count: u64,
+}
+
+/// Outcome of a per-route request, used to record route-level metrics.
+///
+/// **Java equivalent**: data collected per instance in
+/// `StatsAvroGenericStoreClient.recordPerRouteMetrics()`.
+pub(crate) struct RouteRequestOutcome {
+    /// Cluster name (from `requestContext.serverClusterName`).
+    pub cluster_name: String,
+    /// Hostname of the server instance (extracted from the route URL).
+    pub route_name: String,
+    /// Request type (single_get, multi_get_streaming, etc.).
+    pub request_type: RequestType,
+    /// HTTP status code for this route's response.
+    pub http_status: u16,
+    /// Whether the route request was healthy (200/404 = true, errors = false).
+    pub is_healthy: bool,
+    /// Latency in milliseconds from request sent to response received.
+    pub latency_ms: f64,
+    /// Number of pending requests to this instance at completion time.
+    pub pending_request_count: u32,
+    /// The share of requests this client is currently shedding for this instance, from the
+    /// per-instance load controller. Zero when shedding is disabled or the instance is healthy.
+    pub rejection_ratio: f64,
+}
+
+/// Reason a request was rejected by the client.
+///
+/// **Java equivalent**: `com.linkedin.venice.stats.dimensions.RejectionReason`
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RejectionReason {
+    /// The load controller is throttling requests to this instance.
+    ThrottledByLoadController,
+    /// No replicas are available to handle the request.
+    NoReplicasAvailable,
+}
+
+impl RejectionReason {
+    pub fn dimension_value(&self) -> &'static str {
+        match self {
+            RejectionReason::ThrottledByLoadController => "THROTTLED_BY_LOAD_CONTROLLER",
+            RejectionReason::NoReplicasAvailable => "NO_REPLICAS_AVAILABLE",
+        }
+    }
+}
+
+/// Extract the hostname from a route URL.
+///
+/// Mirrors Java's `new URL(instanceUrl).getHost()` in `ClusterRouteStats.getRouteStats()`.
+/// Parses `https://host:port/...` or `http://host:port/...` and returns `host`.
+/// Falls back to the full input on parse failure.
+pub(crate) fn extract_hostname(route_url: &str) -> &str {
+    // Try to parse as a URL and extract the host portion.
+    if let Some(after_scheme) = route_url.find("://").map(|i| &route_url[i + 3..]) {
+        // Take everything before the first '/' or ':' after the scheme.
+        let host = after_scheme
+            .split(&['/', ':'][..])
+            .next()
+            .unwrap_or(after_scheme);
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    route_url
+}
+
+/// Map an HTTP status code to its category bucket (`"1xx"` – `"5xx"`).
+///
+/// Matches Java's `HttpResponseStatusCodeCategory`: codes outside 100–599 map
+/// to `"unknown"`. Used by both transport and application-level metrics.
+pub(crate) fn http_status_code_category(code: u16) -> &'static str {
+    match code {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "unknown",
+    }
+}
+
+/// Derive the HTTP status a route-level or health-level metric should carry.
+///
+/// Java falls back to `SC_SERVICE_UNAVAILABLE` for a throwable that carries no status of its own,
+/// in both `StatsAvroGenericStoreClient.recordPerRouteMetrics` and `InstanceHealthMonitor`.
+pub(crate) fn route_http_status_from_error(err: &VeniceError) -> u16 {
+    explicit_status(err).unwrap_or(SC_SERVICE_UNAVAILABLE as u16)
+}
+
+/// Derive the HTTP status a caller-facing metric should carry.
+///
+/// Java's `BasicClientStats.getUnhealthyRequestHttpStatus` falls back to
+/// `SC_INTERNAL_SERVER_ERROR` rather than 503, so app-level `CallCount` and `CallTime` report a
+/// status-less failure differently from the route metrics for the same request.
+pub(crate) fn app_http_status_from_error(err: &VeniceError) -> u16 {
+    explicit_status(err).unwrap_or(SC_INTERNAL_SERVER_ERROR as u16)
+}
+
+/// The status an error carries in its own right, if any. Java reads this from
+/// `VeniceClientHttpException`; the fallback for everything else differs by metric level.
+fn explicit_status(err: &VeniceError) -> Option<u16> {
+    match err {
+        VeniceError::KeyNotFound => Some(SC_NOT_FOUND as u16),
+        VeniceError::RateExceeded => Some(SC_TOO_MANY_REQUESTS as u16),
+        // Only our own routing timeout (InstanceHealthMonitor's routing_request_default_timeout_ms)
+        // maps to SC_GONE, matching Java. A generic transport-level `Timeout` (e.g. the transport's
+        // own `request_timeout`) is a different event and takes the caller's fallback.
+        VeniceError::RoutingTimeout => Some(SC_GONE as u16),
+        VeniceError::HttpStatus { status, .. } => Some(*status),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod status_mapping_tests {
+    use super::*;
+
+    /// A request failed by the routing timeout is the signal operators use to count them, and it
+    /// is reported through the status dimensions of `Route.CallCount` rather than a metric of its
+    /// own. Java records the same triple for this case via `recordLeakedRequest`.
+    #[test]
+    fn test_routing_timeout_reports_gone() {
+        let status = route_http_status_from_error(&VeniceError::RoutingTimeout);
+        assert_eq!(status, SC_GONE as u16);
+        assert_eq!(http_status_code_category(status), "4xx");
+        // An error that carries its own status gets it at both levels.
+        assert_eq!(
+            app_http_status_from_error(&VeniceError::RoutingTimeout),
+            SC_GONE as u16
+        );
+    }
+
+    /// The transport's own request timeout is a different event from the routing timeout and must
+    /// stay distinguishable from it. It carries no status of its own, and Java's two accounting
+    /// levels disagree on the fallback: `StatsAvroGenericStoreClient.recordPerRouteMetrics` and
+    /// `InstanceHealthMonitor` use 503, while `BasicClientStats.getUnhealthyRequestHttpStatus`,
+    /// which backs the caller-facing `CallCount` and `CallTime`, uses 500.
+    #[test]
+    fn test_transport_timeout_fallback_differs_by_accounting_level() {
+        let route = route_http_status_from_error(&VeniceError::Timeout);
+        assert_eq!(route, SC_SERVICE_UNAVAILABLE as u16);
+        assert_ne!(route, SC_GONE as u16);
+
+        let app = app_http_status_from_error(&VeniceError::Timeout);
+        assert_eq!(app, SC_INTERNAL_SERVER_ERROR as u16);
+        assert_ne!(app, SC_GONE as u16);
+    }
+}

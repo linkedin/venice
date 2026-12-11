@@ -1,0 +1,2269 @@
+//! RequestBasedMetadata - Server-based metadata fetching implementation
+//!
+//! This module provides the main implementation for fetching and managing Venice store metadata.
+//! It queries Venice servers via HTTP to retrieve schema information, routing tables, and version details.
+//!
+//! # Architecture
+//!
+//! The metadata system follows these principles:
+//! - **Server-based fetching**: Metadata is fetched directly from Venice routers/servers via HTTP
+//! - **Background refresh**: Periodic updates in background tasks (default: every 60 seconds)
+//! - **Atomic updates**: Field updates use atomic operations for lock-free reads
+//! - **Cache consistency**: Multiple concurrent caches managed with DashMap
+//!
+//! # Schema Compliance
+//!
+//! This implementation uses the exact Venice Avro schema:
+//! ```text
+//! Schema: /venice/internal/venice-common/src/main/resources/avro/MetadataResponseRecord/v2/MetadataResponseRecord.avsc
+//! Namespace: com.linkedin.venice.metadata.response
+//! ```
+//!
+//! # Java Implementation Reference
+//!
+//! Based on: `com.linkedin.venice.fastclient.meta.RequestBasedMetadata`
+//! Location: `/venice/clients/venice-client/src/main/java/com/linkedin/venice/fastclient/meta/RequestBasedMetadata.java`
+//!
+//! **Complete method mapping to Java implementation documented in each method's doc comment.**
+
+use crate::client::request_context::{GetRequestContext, MultiKeyRequestContext};
+use crate::compression::{CompressorFactory, VeniceCompressor};
+use crate::error::{VeniceError, VeniceResult};
+use crate::meta::d2_service_discovery::D2ServiceDiscovery;
+use crate::meta::helix_group_routing_strategy::{ClientRoutingStrategy, HelixGroupRoutingStrategy};
+use crate::meta::instance_health_monitor::InstanceHealthMonitor;
+use crate::meta::least_loaded_routing_strategy::LeastLoadedRoutingStrategy;
+use crate::meta::metadata_extension::MetadataExtension;
+use crate::meta::metadata_response::MetadataResponseRecord;
+use crate::meta::schema_data::{SchemaData, SchemaEntry};
+use crate::schema::{load_multi_get_request_schema, load_multi_get_response_schema};
+use crate::transport::{CompressionStrategy, TransportClient, TransportClientResponse};
+use apache_avro::Schema;
+use arc_swap::ArcSwap;
+use dashmap::DashMap;
+use log::{debug, error, info, warn};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::task::JoinHandle;
+
+/// Request ID generator for routing
+/// Java: `private static final AtomicLong REQUEST_ID_GENERATOR = new AtomicLong();` (line 35)
+static REQUEST_ID_GENERATOR: AtomicI64 = AtomicI64::new(0);
+
+/// Default batch get limit
+/// Java: `Store.DEFAULT_BATCH_GET_LIMIT = 500` (Store.java)
+const DEFAULT_BATCH_GET_LIMIT: i32 = 500;
+
+/// Query action path segment for compression dictionary fetches.
+/// Java: `QueryAction.DICTIONARY.toString().toLowerCase()` → `"dictionary"`
+pub(crate) const TYPE_DICTIONARY: &str = "dictionary";
+
+/// Java: `INITIAL_METADATA_FETCH_REFRESH_INTERVAL_IN_SECONDS = 5` (line 77)
+const INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS: u64 = 5;
+
+/// Java: `ZSTD_DICT_FETCH_TIMEOUT_IN_SECONDS = 10` (line 75)
+#[allow(dead_code)]
+const ZSTD_DICT_FETCH_TIMEOUT_SECS: u64 = 10;
+
+/// Java: `VERSION_PARTITION_SEPARATOR = "_"` (line 72)
+const VERSION_PARTITION_SEPARATOR: &str = "_";
+
+const DEFAULT_PARTITIONER_CLASS: &str = "com.linkedin.venice.partitioner.DefaultVenicePartitioner";
+
+/// Main RequestBasedMetadata implementation matching Java class structure
+///
+/// **Java class**: `com.linkedin.venice.fastclient.meta.RequestBasedMetadata`
+/// Location: `/venice/clients/venice-client/src/main/java/com/linkedin/venice/fastclient/meta/RequestBasedMetadata.java`
+///
+/// This Rust implementation maintains complete parity with all Java fields and methods.
+/// See individual method documentation for line number mappings.
+pub struct RequestBasedMetadata {
+    // Configuration
+    /// **Java**: `ClientConfig clientConfig` parameter (constructor line 120)
+    config: crate::config::ClientConfig,
+    pub(crate) store_name: String,
+
+    // HTTP client for cluster D2 service discovery.
+    // **Java**: `d2TransportClient` (lines 104-105, 142)
+    cluster_discovery_client: Arc<dyn TransportClient>,
+
+    // Atomic fields for lock-free reads
+    /// **Java**: `private final AtomicInteger currentVersion` (line 94)
+    pub(crate) current_version: Arc<AtomicI32>,
+
+    /// **Java**: `private final AtomicInteger latestSuperSetValueSchemaId` (line 95)
+    latest_super_set_value_schema_id: Arc<AtomicI32>,
+
+    /// **Java**: `private final AtomicInteger batchGetLimit` (line 110)
+    batch_get_limit: Arc<AtomicI32>,
+
+    /// **Java**: `private volatile boolean isReady` (line 113)
+    is_ready: Arc<AtomicBool>,
+
+    /// **Java**: `private AtomicReference<String> serverClusterName` (line 115)
+    ///
+    /// Published via atomic Arc swap so readers on the hot path never block
+    /// against background refresh / re-discovery.
+    server_cluster_name: Arc<ArcSwap<String>>,
+
+    // Concurrent caches matching Java's VeniceConcurrentHashMap
+    /// **Java**: `private final AtomicReference<SchemaData> schemas` (line 96)
+    ///
+    /// Published via atomic Arc swap. Refresh builds a new immutable
+    /// `SchemaData` snapshot (cloned + mutated) and swaps it in; readers
+    /// (`get_key_schema`, `get_value_schema`, ...) see a consistent snapshot
+    /// with zero synchronization. Writes are serialized by
+    /// `update_cache_mutex`, so no RCU loop is needed.
+    schemas: Arc<ArcSwap<SchemaData>>,
+
+    /// **Java**: `private final Map<String, List<String>> readyToServeInstancesMap` (line 97)
+    pub(crate) ready_to_serve_instances_map: Arc<DashMap<String, Vec<String>>>,
+
+    /// **Java**: `private final Map<Integer, VenicePartitioner> versionPartitionerMap` (line 99)
+    version_partitioner_map: Arc<DashMap<i32, Arc<dyn crate::partitioner::VenicePartitioner>>>,
+
+    /// **Java**: `private final Map<Integer, Integer> versionPartitionCountMap` (line 100)
+    pub(crate) version_partition_count_map: Arc<DashMap<i32, i32>>,
+
+    /// **Java**: `private final Map<Integer, ByteBuffer> versionZstdDictionaryMap` (line 101)
+    version_zstd_dictionary_map: Arc<DashMap<i32, Vec<u8>>>,
+
+    /// Compression strategy per version, populated by `update_cache()`.
+    /// Used to determine whether a dictionary should be expected for a given version.
+    version_compression_strategy_map: Arc<DashMap<i32, CompressionStrategy>>,
+
+    /// Factory for creating and caching compressor instances.
+    ///
+    /// **Java equivalent**: `CompressorFactory compressorFactory` (AbstractStoreMetadata.java)
+    compressor_factory: Arc<CompressorFactory>,
+
+    /// **Java**: `private final Map<String, Integer> helixGroupInfo` (line 102)
+    helix_group_info: Arc<DashMap<String, i32>>,
+
+    /// Retry counter for version switching failures
+    /// Used for better logging when partition resources aren't ready
+    version_switch_retry_count: Arc<AtomicI32>,
+
+    /// Cluster-level OTel metrics (version updates, metadata staleness).
+    /// **Java equivalent**: `ClusterStats clusterStats` (RequestBasedMetadata.java line 108)
+    cluster_metrics: crate::metrics::ClusterMetrics,
+
+    /// Active warmup entries for connection warmup tracking and cleanup
+    warmup_futures: Arc<DashMap<String, crate::meta::connection_warmup::WarmupEntry>>,
+
+    // Refresh task management
+    /// **Java**: `private ScheduledExecutorService scheduler` (line 83)
+    refresh_task: Arc<RwLock<Option<JoinHandle<()>>>>,
+
+    /// Sync handle onto the same task as `refresh_task`.
+    ///
+    /// `stop_refresh_loop` is the ordered path and takes the async lock, but a
+    /// caller being dropped cannot await. `AbortHandle::abort` is sync and
+    /// non-blocking, so a `Drop` can reach the loop through this without
+    /// blocking the thread it runs on.
+    refresh_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
+
+    /// **Java**: Notify equivalent to `CountDownLatch isReadyLatch` (line 114)
+    ready_notify: Arc<Notify>,
+
+    /// **Java**: updateCache synchronization
+    update_cache_mutex: Arc<Mutex<()>>,
+
+    /// Refresh interval in seconds
+    /// **Java**: `private long refreshIntervalInSeconds` (line 79)
+    refresh_interval_secs: Arc<AtomicI32>,
+
+    /// Routing strategy for replica selection
+    /// **Java**: `protected volatile AbstractClientRoutingStrategy routingStrategy` (line 37)
+    /// Initialized in constructor via `getRoutingStrategy(clientRoutingStrategyType)`.
+    routing_strategy: Arc<dyn ClientRoutingStrategy>,
+
+    /// Instance health monitor for tracking replica health
+    /// **Java**: `private final InstanceHealthMonitor instanceHealthMonitor` (line 36)
+    instance_health_monitor: Arc<InstanceHealthMonitor>,
+
+    /// Transport client for metadata fetches, targeting the discovered server D2 service.
+    /// Set once during `discover_d2_service()`. OnceCell enforces the set-once semantics
+    metadata_transport_client: Arc<tokio::sync::OnceCell<Arc<dyn TransportClient>>>,
+
+    /// Pre-parsed Avro schema for multi-get request serialization.
+    /// Initialized once during `update_cache`, reused for every batch-get call.
+    /// Wrapped in `Arc<Schema>` so callers clone a ref-count, not the schema tree.
+    ///
+    /// **Java**: `private static final RecordSerializer<MultiGetRouterRequestKeyV1> MULTI_GET_REQUEST_SERIALIZER`
+    multi_get_request_schema: Arc<std::sync::OnceLock<Arc<Schema>>>,
+
+    /// Pre-parsed Avro schema for multi-get response deserialization.
+    /// Initialized once during `update_cache`, reused for every batch-get call.
+    /// Wrapped in `Arc<Schema>` so callers clone a ref-count, not the schema tree.
+    ///
+    /// **Java**: `private static final RecordDeserializer<MultiGetResponseRecordV1>`
+    multi_get_response_schema: Arc<std::sync::OnceLock<Arc<Schema>>>,
+
+    /// Per-store extension created by `ClientConfig::metadata_extension_factory`,
+    /// notified after every refresh (step 13 of `update_cache`) and consulted
+    /// for a key transcoder when serializing keys.
+    extension: Option<Arc<dyn MetadataExtension>>,
+}
+
+impl RequestBasedMetadata {
+    /// Factory method to construct RequestBasedMetadata from ClientConfig
+    ///
+    /// This follows the Java factory pattern from `ClientFactory.constructStoreMetadataReader()`
+    ///
+    /// **Java equivalent**: `ClientFactory.constructStoreMetadataReader(ClientConfig clientConfig)`
+    /// (ClientFactory.java lines 47-56)
+    ///
+    /// # Arguments
+    /// * `config` - Client configuration containing store name, D2 client, and other settings
+    ///
+    /// # Returns
+    /// `RequestBasedMetadata` instance configured for server-based metadata fetching
+    ///
+    /// # Java Implementation
+    /// ```java
+    /// private static StoreMetadata constructStoreMetadataReader(ClientConfig clientConfig) {
+    ///     if (clientConfig.getStoreMetadataFetchMode() == SERVER_BASED_METADATA) {
+    ///       Objects.requireNonNull(clientConfig.getClusterDiscoveryD2Service());
+    ///       Objects.requireNonNull(clientConfig.getD2Client());  // ← From config!
+    ///       return new RequestBasedMetadata(
+    ///           clientConfig,
+    ///           new D2TransportClient(clientConfig.getClusterDiscoveryD2Service(), clientConfig.getD2Client()));
+    ///     }
+    ///     throw new VeniceUnsupportedOperationException(...);
+    /// }
+    /// ```
+    pub async fn from_config(config: impl Into<crate::config::ClientConfig>) -> VeniceResult<Self> {
+        use crate::config::client_config::StoreMetadataFetchMode;
+
+        let config = config.into();
+
+        // Check metadata fetch mode
+        // **Java**: Line 48
+        if config.store_metadata_fetch_mode != StoreMetadataFetchMode::ServerBased {
+            return Err(VeniceError::ConfigError(format!(
+                "Store metadata fetch mode {:?} is not supported. Only ServerBased mode is implemented.",
+                config.store_metadata_fetch_mode
+            )));
+        }
+
+        // Validate required fields
+        // **Java**: Lines 49-50 (Objects.requireNonNull)
+        if config.cluster_discovery_d2_service.is_empty() {
+            return Err(VeniceError::ConfigError(
+                "cluster_discovery_d2_service is required for ServerBased metadata fetch mode"
+                    .to_string(),
+            ));
+        }
+
+        let service_transport_factory =
+            config.service_transport_factory.as_ref().ok_or_else(|| {
+                VeniceError::ConfigError(
+                    "service_transport_factory is required for ServerBased metadata fetch mode. \
+                 Use ClientConfigBuilder::service_transport_factory() to provide it."
+                        .to_string(),
+                )
+            })?;
+
+        // Create the transport for cluster discovery
+        // **Java**: new D2TransportClient(clusterDiscoveryD2Service, d2Client) (line 52)
+        let cluster_discovery_client = service_transport_factory
+            .create(
+                &config.cluster_discovery_d2_service,
+                Arc::clone(&config.http_client) as Arc<dyn TransportClient>,
+            )
+            .await?;
+
+        Ok(Self::init(config, cluster_discovery_client))
+    }
+
+    /// Internal constructor that builds the struct from an already-created transport.
+    /// Used by `from_config()` and by the test-only `set_cluster_discovery_client()` helper.
+    fn init(
+        config: crate::config::ClientConfig,
+        cluster_discovery_client: Arc<dyn TransportClient>,
+    ) -> Self {
+        // Extract values from ClientConfig
+        // **Java**: Lines 121-133
+        let store_name = config.store_name.clone();
+        let refresh_interval_secs = config.metadata_refresh_interval.as_secs() as i32;
+
+        // Create instance health monitor
+        // **Java**: this.instanceHealthMonitor = clientConfig.getInstanceHealthMonitor(); (line 42)
+        let instance_health_monitor = config.get_instance_health_monitor();
+
+        // Initialize routing strategy based on config
+        // **Java**: this.storeName = clientConfig.getStoreName(); (line 43)
+        // **Java**: ClientRoutingStrategyType clientRoutingStrategyType = clientConfig.getClientRoutingStrategyType(); (line 44)
+        // **Java**: LOGGER.info("Chose the following routing strategy: {} for store: {}", clientRoutingStrategyType, storeName);
+
+        // **Java**: this.routingStrategy = getRoutingStrategy(clientRoutingStrategyType); (line 46)
+        // Note: In Java, getRoutingStrategy(clientRoutingStrategyType) accesses this.clientConfig and this.storeName
+        // In Rust, we pass them explicitly since we're calling during construction before self exists
+        let routing_strategy = Self::get_routing_strategy(
+            &config,
+            &store_name,
+            config.client_routing_strategy_type,
+            Arc::clone(&instance_health_monitor),
+        );
+
+        let extension = config
+            .metadata_extension_factory
+            .as_ref()
+            .map(|factory| factory.create(&store_name));
+        let cluster_metrics =
+            crate::metrics::ClusterMetrics::with_settings(&store_name, &config.metrics_settings());
+
+        Self {
+            store_name: store_name.clone(),
+            config,
+            cluster_discovery_client,
+            current_version: Arc::new(AtomicI32::new(-1)),
+            latest_super_set_value_schema_id: Arc::new(AtomicI32::new(-1)),
+            batch_get_limit: Arc::new(AtomicI32::new(0)),
+            is_ready: Arc::new(AtomicBool::new(false)),
+            server_cluster_name: Arc::new(ArcSwap::from_pointee(String::new())),
+            cluster_metrics,
+            schemas: Arc::new(ArcSwap::from_pointee(SchemaData::new(store_name))),
+            ready_to_serve_instances_map: Arc::new(DashMap::new()),
+            version_partitioner_map: Arc::new(DashMap::new()),
+            version_partition_count_map: Arc::new(DashMap::new()),
+            version_zstd_dictionary_map: Arc::new(DashMap::new()),
+            version_compression_strategy_map: Arc::new(DashMap::new()),
+            compressor_factory: Arc::new(CompressorFactory::new()),
+            helix_group_info: Arc::new(DashMap::new()),
+            version_switch_retry_count: Arc::new(AtomicI32::new(0)),
+            warmup_futures: Arc::new(DashMap::new()),
+            refresh_task: Arc::new(RwLock::new(None)),
+            refresh_abort: Arc::new(std::sync::Mutex::new(None)),
+            ready_notify: Arc::new(Notify::new()),
+            update_cache_mutex: Arc::new(Mutex::new(())),
+            refresh_interval_secs: Arc::new(AtomicI32::new(refresh_interval_secs)),
+            routing_strategy,
+            instance_health_monitor,
+            metadata_transport_client: Arc::new(tokio::sync::OnceCell::new()),
+            multi_get_request_schema: Arc::new(std::sync::OnceLock::new()),
+            multi_get_response_schema: Arc::new(std::sync::OnceLock::new()),
+            extension,
+        }
+    }
+
+    /// Create a routing strategy for the specified type.
+    ///
+    /// **Java method**: `private AbstractClientRoutingStrategy getRoutingStrategy(ClientRoutingStrategyType clientRoutingStrategyType)`
+    /// (AbstractStoreMetadata.java lines 49-63)
+    ///
+    /// This method accesses `self.config` and `self.store_name` directly, matching Java's access to
+    /// `this.clientConfig` and `this.storeName` (via `getStoreName()`).
+    ///
+    /// # Arguments
+    ///
+    /// * `client_routing_strategy_type` - The type of routing strategy to create
+    ///
+    /// # Returns
+    ///
+    /// Arc-wrapped routing strategy trait object
+    fn get_routing_strategy(
+        config: &crate::config::ClientConfig,
+        store_name: &str,
+        client_routing_strategy_type: crate::meta::ClientRoutingStrategyType,
+        instance_health_monitor: Arc<InstanceHealthMonitor>,
+    ) -> Arc<dyn ClientRoutingStrategy> {
+        use crate::meta::ClientRoutingStrategyType;
+
+        match client_routing_strategy_type {
+            ClientRoutingStrategyType::HelixAssisted => {
+                // Java case HELIX_ASSISTED: (line 51)
+                if config.is_least_loaded_routing_strategy_for_helix_group_routing() {
+                    // Java: new HelixLeastLoadedGroupRoutingStrategy(instanceHealthMonitor, metricsRepository, getStoreName())
+                    // TODO: Implement HelixLeastLoadedGroupRoutingStrategy
+                    panic!("HelixLeastLoadedGroupRoutingStrategy not yet implemented.")
+                } else {
+                    // Java: new HelixGroupRoutingStrategy(instanceHealthMonitor, metricsRepository, getStoreName())
+                    Arc::new(HelixGroupRoutingStrategy::with_metrics_settings(
+                        instance_health_monitor,
+                        store_name.to_string(),
+                        &config.metrics_settings(),
+                    )) as Arc<dyn ClientRoutingStrategy>
+                }
+            }
+            ClientRoutingStrategyType::LeastLoaded => {
+                // Java case LEAST_LOADED: (line 59)
+                // Java: return new LeastLoadedClientRoutingStrategy(this.instanceHealthMonitor);
+                Arc::new(LeastLoadedRoutingStrategy::new(instance_health_monitor))
+                    as Arc<dyn ClientRoutingStrategy>
+            }
+        }
+    }
+
+    /// Get the instance health monitor.
+    ///
+    /// **Java method**: `protected InstanceHealthMonitor getInstanceHealthMonitor()`
+    /// (AbstractStoreMetadata.java lines 120-122)
+    ///
+    /// # Returns
+    ///
+    /// Reference to the instance health monitor
+    pub fn get_instance_health_monitor(&self) -> Arc<InstanceHealthMonitor> {
+        Arc::clone(&self.instance_health_monitor)
+    }
+
+    /// Get the cluster-level metrics instance.
+    pub(crate) fn get_cluster_metrics(&self) -> &crate::metrics::ClusterMetrics {
+        &self.cluster_metrics
+    }
+
+    /// Get the cluster name
+    ///
+    /// **Java method**: `public String getClusterName()`
+    /// (RequestBasedMetadata.java lines 154-156)
+    ///
+    /// Lock-free: loads the current snapshot via atomic Arc swap.
+    pub fn get_cluster_name(&self) -> String {
+        (**self.server_cluster_name.load()).clone()
+    }
+
+    /// Get current store version
+    ///
+    /// **Java method**: `public int getCurrentStoreVersion()`
+    /// (RequestBasedMetadata.java lines 159-164)
+    ///
+    /// Throws error if metadata is not ready yet.
+    pub fn get_current_store_version(&self) -> VeniceResult<i32> {
+        if !self.is_ready() {
+            return Err(VeniceError::MetadataError(format!(
+                "{} metadata is not ready yet, retry in sometime",
+                self.store_name
+            )));
+        }
+        Ok(self.current_version.load(Ordering::Acquire))
+    }
+
+    /// Get partition ID for a given key
+    ///
+    /// **Java method**: `public int getPartitionId(int version, ByteBuffer key)`
+    /// (RequestBasedMetadata.java lines 167-173)
+    ///
+    /// Note: Partitioning logic requires VenicePartitioner implementation (not yet ported)
+    /// Get partition ID for a key in a specific version
+    ///
+    /// **Java method**: `public int getPartitionId(int version, ByteBuffer key)`
+    /// (RequestBasedMetadata.java lines 167-173)
+    ///
+    /// # Arguments
+    /// * `version` - The store version number
+    /// * `key` - The key bytes
+    ///
+    /// # Returns
+    /// Partition ID for the given key in the specified version
+    ///
+    /// # Errors
+    /// Returns error if version is unknown or partition count is missing
+    pub fn get_partition_id(&self, version: i32, key: &[u8]) -> VeniceResult<i32> {
+        // Java: VenicePartitioner partitioner = versionPartitionerMap.get(version);
+        let partitioner = self.version_partitioner_map.get(&version).ok_or_else(|| {
+            VeniceError::ClientException(format!(
+                "Unknown version number: {} for store: {}",
+                version, self.store_name
+            ))
+        })?;
+
+        // Java: return partitioner.getPartitionId(key, versionPartitionCountMap.get(version));
+        let partition_count = self
+            .version_partition_count_map
+            .get(&version)
+            .ok_or_else(|| {
+                VeniceError::ClientException(format!(
+                    "Partition count not found for version: {} in store: {}",
+                    version, self.store_name
+                ))
+            })?;
+
+        Ok(partitioner.get_partition_id(key, *partition_count))
+    }
+
+    /// Create a partitioner based on class name and parameters
+    ///
+    /// **Java equivalent**: `PartitionUtils.getVenicePartitioner()`
+    /// (PartitionUtils.java lines 128-137)
+    ///
+    /// # Arguments
+    /// * `partitioner_class` - Fully qualified class name (e.g., "com.linkedin.venice.partitioner.DefaultVenicePartitioner")
+    /// * `partitioner_params` - Parameters map for partitioner configuration
+    ///
+    /// # Returns
+    /// Arc-wrapped partitioner implementing VenicePartitioner trait
+    fn create_partitioner(
+        &self,
+        partitioner_class: &str,
+        partitioner_params: &HashMap<String, String>,
+    ) -> VeniceResult<Arc<dyn crate::partitioner::VenicePartitioner>> {
+        // Java: VenicePartitioner partitioner = ReflectUtils.callConstructor(...)
+        // In Rust, we don't have runtime reflection, so we use pattern matching on class name
+        if partitioner_class == DEFAULT_PARTITIONER_CLASS {
+            // Create with properties
+            let props = partitioner_params.clone();
+            let partitioner = crate::partitioner::DefaultVenicePartitioner::with_properties(props);
+            return Ok(Arc::new(partitioner));
+        }
+
+        // Unknown partitioner class - return error
+        Err(VeniceError::ClientException(format!(
+            "Unknown or unsupported partitioner class '{}' while creating metadata partitioner. \
+            Only '{}' is supported. Partitioner params: {:?}",
+            partitioner_class, DEFAULT_PARTITIONER_CLASS, partitioner_params
+        )))
+    }
+
+    /// Select a replica for a given partition with routing strategy
+    ///
+    /// **Java method**: `protected InstanceHealthMonitor.ReplicaHealthInfo getReplica(
+    ///     long requestId, Optional<String> groupId, int version, int partitionId,
+    ///     int requiredReplicaCount, Set<String> excludedInstances)`
+    /// (AbstractStoreMetadata.java lines 92-108)
+    ///
+    /// This method:
+    /// 1. Gets all replicas for the partition
+    /// 2. Applies group-based routing if groupId is provided
+    /// 3. Uses routing strategy to select best replica
+    /// 4. Excludes unhealthy or blacklisted instances
+    ///
+    /// # Arguments
+    /// * `request_id` - Unique request ID for routing decisions
+    /// * `group_id` - Optional Helix group ID for group-aware routing
+    /// * `version` - Store version number
+    /// * `partition_id` - Partition ID to route to
+    /// * `excluded_instances` - Set of instance URLs to exclude from selection
+    ///
+    /// # Returns
+    /// Selected replica instance or error if no healthy replicas available
+    ///
+    /// Implement replica selection logic with:
+    /// - RoutingStrategy integration (HelixGroupRoutingStrategy)
+    /// - InstanceHealthMonitor integration
+    /// - Group-aware routing support
+    pub fn get_replica(
+        &self,
+        request_id: u64,
+        group_id: Option<i32>,
+        version: i32,
+        partition_id: i32,
+        excluded_instances: &std::collections::HashSet<String>,
+    ) -> VeniceResult<String> {
+        // Java: List<String> replicas = getReplicas(version, partitionId);
+        // (AbstractStoreMetadata.java line 93)
+        let replicas = self.get_replicas(version, partition_id);
+
+        // Java: Filter out excluded instances
+        // (AbstractStoreMetadata.java lines 96-105)
+        let filtered_replicas: Vec<String> = if excluded_instances.is_empty() {
+            replicas
+        } else {
+            replicas
+                .into_iter()
+                .filter(|replica| !excluded_instances.contains(replica))
+                .collect()
+        };
+
+        if filtered_replicas.is_empty() {
+            return Err(VeniceError::ClientException(format!(
+                "No available replicas for store: {}, version: {}, partition: {} after filtering",
+                self.store_name, version, partition_id
+            )));
+        }
+
+        // Java: return routingStrategy.getReplicas(requestId, groupId, filteredReplicas);
+        // (AbstractStoreMetadata.java line 107)
+
+        // Get helix group ID for the request if not specified
+        // Java: int groupId = routingStrategy.getHelixGroupId(requestId, groupIdForOriginalRequest);
+        let routing_strategy = &self.routing_strategy;
+        let effective_group_id =
+            routing_strategy.get_helix_group_id(request_id as i64, group_id.unwrap_or(-1));
+
+        let selected_replica = routing_strategy.get_replicas(
+            request_id as i64,
+            effective_group_id,
+            &filtered_replicas,
+        );
+
+        match selected_replica {
+            Some(replica) => Ok(replica),
+            None => Err(VeniceError::ClientException(format!(
+                "No healthy replica found for store: {}, version: {}, partition: {}",
+                self.store_name, version, partition_id
+            ))),
+        }
+    }
+
+    /// Route a request to get partition ID and replica
+    ///
+    /// Route a request for a single GET operation.
+    ///
+    /// This method populates the GetRequestContext with all necessary routing information
+    /// including server cluster name, instance health monitor, current version, request ID,
+    /// helix group ID, partition ID, and replica route.
+    ///
+    /// **Java method**: `public <K> void routeRequest(RequestContext requestContext, RecordSerializer<K> keySerializer)`
+    /// (AbstractStoreMetadata.java lines 166-220)
+    ///
+    /// # Arguments
+    /// * `request_context` - Mutable reference to GetRequestContext to populate with routing info
+    ///
+    /// # Errors
+    /// Returns error if:
+    /// - Serialized key is not set
+    /// - Partition ID cannot be determined
+    /// - Invalid partition ID (< 0)
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use venice_client::meta::request_metadata::RequestBasedMetadata;
+    /// # use venice_client::client::request_context::GetRequestContext;
+    /// # use venice_client::client::VeniceKey;
+    /// # use venice_client::config::ClientConfig;
+    /// # use venice_client::transport::TransportClient;
+    /// # use std::sync::Arc;
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let config = ClientConfig::builder().store_name("test").build()?;
+    /// # let client: Arc<dyn TransportClient> = unimplemented!();
+    /// # let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+    /// let mut request_context: GetRequestContext<VeniceKey<String>> = GetRequestContext::new();
+    /// request_context.set_serialized_key(b"my_key".to_vec());
+    ///
+    /// metadata.route_request(&mut request_context).await?;
+    ///
+    /// assert!(request_context.get_partition_id() >= 0);
+    /// assert!(!request_context.get_route().is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn route_request<K: crate::client::VeniceKeyBound>(
+        &self,
+        request_context: &mut GetRequestContext<K>,
+    ) -> VeniceResult<()> {
+        // 1. Set server cluster name
+        // Java: requestContext.setServerClusterName(getClusterName()); (line 167)
+        let cluster_name = (**self.server_cluster_name.load()).clone();
+        request_context
+            .base_mut()
+            .set_server_cluster_name(cluster_name);
+
+        // 2. Note: Instance health monitor is available in RequestBasedMetadata,
+        // not stored in request context in Rust implementation
+
+        // 3. Determine current version
+        // Java: int currentVersion = requestContext.getCurrentVersion(); if (currentVersion <= 0) { currentVersion = getCurrentStoreVersion(); } (lines 170-177)
+        let mut current_version = request_context.base().get_current_version();
+        if current_version <= 0 {
+            // For retry request, the current version field should be setup by the caller already
+            current_version = self.get_current_store_version()?;
+            request_context
+                .base_mut()
+                .set_current_version(current_version);
+        }
+
+        // 4. Generate and set request ID
+        // Java: requestContext.setRequestId(REQUEST_ID_GENERATOR.getAndIncrement()); (line 178)
+        let request_id = REQUEST_ID_GENERATOR.fetch_add(1, Ordering::Relaxed);
+        request_context.base_mut().set_request_id(request_id);
+
+        // 5. Determine helix group ID using routing strategy
+        // Java: int groupId = routingStrategy.getHelixGroupId(requestContext.getRequestId(), requestContext.getHelixGroupId()); (line 179)
+        let routing_strategy = &self.routing_strategy;
+        let group_id = routing_strategy
+            .get_helix_group_id(request_id, request_context.base().get_helix_group_id());
+        request_context.base_mut().set_helix_group_id(group_id);
+
+        // 6. Track request for metrics and load balancing
+        // Java: routingStrategy.trackRequest(requestContext); (line 217)
+        routing_strategy.track_request(request_context.base());
+
+        // 7. Handle SINGLE_GET request type
+        // Java: if (requestType.equals(RequestType.SINGLE_GET)) { ... } (line 186)
+
+        // Serialize the key if not already done.
+        // Java: byte[] serializedKey = getRequestContext.getSerializedKey();
+        //       if (serializedKey == null) {
+        //           serializedKey = keySerializer.serialize(getRequestContext.getKey()); (lines 189-193)
+        //           getRequestContext.setSerializedKey(serializedKey);
+        //       }
+        if request_context.get_serialized_key().is_empty() {
+            let key_serializer = self.build_key_serializer().await?;
+            let serialized = {
+                let key = request_context.get_key().ok_or_else(|| {
+                    VeniceError::ClientException(
+                        "Neither serialized key nor key object is set on request context"
+                            .to_string(),
+                    )
+                })?;
+                key.serialize_for_routing(&key_serializer)?
+            };
+            request_context.set_serialized_key(serialized);
+        }
+        let serialized_key = request_context.get_serialized_key();
+
+        // 8. Get partition ID
+        // Java: int partitionId = getRequestContext.getPartitionId(); if (partitionId < 0) { ... } (lines 197-205)
+        let mut partition_id = request_context.get_partition_id();
+        if partition_id < 0 {
+            partition_id = self.get_partition_id(current_version, serialized_key)?;
+            if partition_id < 0 {
+                return Err(VeniceError::ClientException(format!(
+                    "Invalid partition id found: {} for single key lookup",
+                    partition_id
+                )));
+            }
+            request_context.set_partition_id(partition_id);
+        }
+
+        // 9. Get replica using getReplica with routing strategy
+        // Java: String route = getReplica(requestContext.getRequestId(), groupId, currentVersion, partitionId, getRequestContext.getRouteRequestMap().keySet()); (lines 207-212)
+        let excluded_instances: std::collections::HashSet<String> = request_context
+            .base()
+            .get_route_request_map()
+            .keys()
+            .cloned()
+            .collect();
+
+        match self.get_replica(
+            request_id as u64,
+            Some(group_id), // pass the group_id determined in step 5
+            current_version,
+            partition_id,
+            &excluded_instances,
+        ) {
+            Ok(route) => {
+                // Java: getRequestContext.setRoute(route); (line 216)
+                request_context.set_route(route);
+            }
+            Err(_) => {
+                // Java: if (route == null) { getRequestContext.addNonAvailableReplicaPartition(partitionId); } (lines 213-214)
+                request_context
+                    .base_mut()
+                    .add_non_available_replica_partition(partition_id);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Route a batch-get (multi-key) request: assign each key to a partition
+    /// and route, grouping keys by route for scatter-gather dispatch.
+    ///
+    /// Mirrors the `MULTI_GET_STREAMING` / `COMPUTE_STREAMING` branch of the
+    /// Java `routeRequest` method.
+    ///
+    /// Steps (matching Java lines 219-248 in AbstractStoreMetadata.java):
+    ///   1. Set server cluster name
+    ///   2. Determine current version (retry contexts carry their own)
+    ///   3. Generate request ID
+    ///   4. Determine helix group ID via routing strategy
+    ///   5. Track request for metrics / load balancing
+    ///   6. For each key:
+    ///      a. Compute partition ID via the version partitioner
+    ///      b. Find or cache a route for that partition (partition → route map)
+    ///      c. `add_key` on the context to group the key under its route
+    ///   7. Set fanout size
+    ///
+    /// **Java method**: `void routeRequest(RequestContext, RecordSerializer<K>)` —
+    /// `MULTI_GET_STREAMING` branch
+    /// (`AbstractStoreMetadata.java` lines 219–248)
+    pub async fn route_batch_request<K: crate::client::VeniceKeyBound>(
+        &self,
+        request_context: &mut MultiKeyRequestContext<K>,
+        key_serializer: &crate::client::KeySerializer<'_>,
+    ) -> VeniceResult<()> {
+        // 1. Set server cluster name
+        // Java: requestContext.setServerClusterName(getClusterName()); (line 167)
+        let cluster_name = (**self.server_cluster_name.load()).clone();
+        request_context
+            .base_mut()
+            .set_server_cluster_name(cluster_name);
+
+        // 2. Determine current version
+        // Java: int currentVersion = requestContext.getCurrentVersion();
+        //       if (currentVersion <= 0) { currentVersion = getCurrentStoreVersion(); } (lines 170-177)
+        let mut current_version = request_context.base().get_current_version();
+        if current_version <= 0 {
+            current_version = self.get_current_store_version()?;
+            request_context
+                .base_mut()
+                .set_current_version(current_version);
+        }
+
+        // 3. Generate and set request ID
+        // Java: requestContext.setRequestId(REQUEST_ID_GENERATOR.getAndIncrement()); (line 178)
+        let request_id = REQUEST_ID_GENERATOR.fetch_add(1, Ordering::Relaxed);
+        request_context.base_mut().set_request_id(request_id);
+
+        // 4. Determine helix group ID
+        // Java: int groupId = routingStrategy.getHelixGroupId(...); (line 179)
+        let routing_strategy = &self.routing_strategy;
+        let group_id = routing_strategy
+            .get_helix_group_id(request_id, request_context.base().get_helix_group_id());
+        request_context.base_mut().set_helix_group_id(group_id);
+
+        // 5. Track request for metrics and load balancing
+        // Java: routingStrategy.trackRequest(requestContext); (line 184)
+        routing_strategy.track_request(request_context.base());
+
+        // 6. Route each key: partition → route, group by route
+        // Java: Map<Integer, String> partitionRouteMap = new HashMap<>(); (line 223)
+        // Cache partition → route so keys on the same partition reuse the
+        // same route without a replica lookup.  `Arc<str>` avoids cloning the
+        // full String on every cache hit — only the ref-count is bumped.
+        let mut partition_route_map: HashMap<i32, Arc<str>> = HashMap::new();
+
+        // Java: Set<K> keys = multiKeyRequestContext.getKeys(); (line 221)
+        // Take keys out to avoid borrow conflict with add_key, then restore
+        // them after the loop so that get_keys() still returns the original
+        // key set (matching Java's reference-based iteration which leaves the
+        // Set<K> intact).
+        let keys = request_context.take_keys();
+        let keys_snapshot = keys.clone();
+
+        // Only time key transcoding when a key transcoder serializes the keys; skip
+        // it otherwise to avoid 2x Instant::now() syscalls per key in large batches.
+        let time_transcode = matches!(key_serializer, crate::client::KeySerializer::Transcoder(_));
+
+        for key in keys {
+            // Java: byte[] keyBytes = keySerializer.serialize(key); (line 226)
+            let transcode_start = if time_transcode {
+                Some(tokio::time::Instant::now())
+            } else {
+                None
+            };
+            let key_bytes = key.serialize_for_routing(key_serializer)?;
+            if let Some(start) = transcode_start {
+                request_context
+                    .base_mut()
+                    .add_transcode_time_ns(start.elapsed().as_nanos() as i64);
+            }
+            let partition_id = self.get_partition_id(current_version, &key_bytes)?;
+
+            // Java: String route = partitionRouteMap.computeIfAbsent(
+            //           partitionId,
+            //           (ignored) -> getReplica(...,
+            //               multiKeyRequestContext.getRoutesForPartitionMapping()
+            //                   .getOrDefault(partitionId, Collections.emptySet())));
+            //       (lines 230-238)
+            let route = if let Some(cached_route) = partition_route_map.get(&partition_id) {
+                Some(Arc::clone(cached_route))
+            } else {
+                let excluded = request_context
+                    .get_routes_for_partition_mapping()
+                    .get(&partition_id)
+                    .cloned()
+                    .unwrap_or_default();
+                match self.get_replica(
+                    request_id as u64,
+                    Some(group_id),
+                    current_version,
+                    partition_id,
+                    &excluded,
+                ) {
+                    Ok(route) => {
+                        let route: Arc<str> = Arc::from(route);
+                        partition_route_map.insert(partition_id, Arc::clone(&route));
+                        Some(route)
+                    }
+                    Err(_) => None,
+                }
+            };
+
+            match route {
+                Some(route) => {
+                    // Java: multiKeyRequestContext.addKey(route, key, keyBytes, partitionId);
+                    //       (line 245)
+                    request_context.add_key(route.to_string(), key, key_bytes, partition_id);
+                }
+                None => {
+                    // Java: multiKeyRequestContext.addNonAvailableReplicaPartition(partitionId);
+                    //       (line 242)
+                    request_context
+                        .base_mut()
+                        .add_non_available_replica_partition(partition_id);
+                }
+            }
+        }
+
+        // Restore the original key set so callers can still use get_keys().
+        request_context.set_keys(keys_snapshot);
+
+        // 7. Set fanout size
+        // Java: multiKeyRequestContext.setFanoutSize(multiKeyRequestContext.getRoutes().size());
+        //       (line 247)
+        let fanout = request_context.get_routes().count();
+        request_context.set_fanout_size(fanout);
+
+        Ok(())
+    }
+
+    /// Track health based on a request to an instance.
+    ///
+    /// Delegates to `InstanceHealthMonitor::track_health_based_on_request_to_instance`.
+    /// Returns a `RequestTracker` that must be completed with the HTTP status code
+    /// when the request finishes. If the tracker is dropped without being completed,
+    /// the request is treated as a 503 (Service Unavailable).
+    ///
+    /// **Java method**: `protected CompletableFuture<Integer> trackHealthBasedOnRequestToInstance(
+    ///     String instanceName)` (AbstractStoreMetadata.java lines 111-117)
+    ///
+    /// # Arguments
+    ///
+    /// * `instance_name` - The instance URL to track (e.g., "http://host1:8080")
+    ///
+    /// # Returns
+    ///
+    /// A `RequestTracker` that the caller must complete with the HTTP status code.
+    pub fn track_health_based_on_request_to_instance(
+        &self,
+        instance_name: &str,
+    ) -> crate::meta::instance_health_monitor::RequestTracker {
+        self.instance_health_monitor
+            .track_health_based_on_request_to_instance(instance_name)
+    }
+
+    /// Get replicas list for a specific version and partition
+    ///
+    /// Note: This is different from `get_replica()` which selects a single replica.
+    /// This method returns all replicas for diagnostics/routing purposes.
+    ///
+    /// **Java method**: `public List<String> getReplicas(int version, int partitionId)`
+    /// (RequestBasedMetadata.java lines 176-179)
+    pub fn get_replicas(&self, version: i32, partition_id: i32) -> Vec<String> {
+        let key = Self::get_version_partition_map_key(version, partition_id);
+        self.ready_to_serve_instances_map
+            .get(&key)
+            .map(|entry| entry.value().clone())
+            .unwrap_or_default()
+    }
+
+    /// Start metadata fetching and periodic refresh
+    ///
+    /// **Java method**: `public void start()`
+    /// (RequestBasedMetadata.java lines 196-219)
+    ///
+    /// This combines:
+    /// 1. Service discovery (discoverD2Service)
+    /// 2. Initial metadata fetch (refresh)
+    /// 3. Waiting for ready state (isReadyLatch.await)
+    pub async fn start(&self) -> VeniceResult<()> {
+        // 1. Discover D2 service (simplified - assuming cluster_url is already correct)
+        // Java: discoverD2Service() (line 198)
+        self.discover_d2_service().await?;
+
+        // 2. Initial metadata fetch
+        // Java: refresh() (line 202)
+        self.refresh_internal().await;
+
+        // 3. Start periodic refresh in background BEFORE waiting for ready.
+        // If the initial refresh_internal() failed (e.g. dictionary fetch 404),
+        // the background loop will keep retrying until is_ready becomes true.
+        self.start_refresh_loop().await;
+
+        // 4. Wait for ready
+        // Java: isReadyLatch.await() (line 211)
+        while !self.is_ready() {
+            self.ready_notify.notified().await;
+        }
+
+        Ok(())
+    }
+
+    /// Close and cleanup resources
+    ///
+    /// **Java method**: `public void close() throws IOException`
+    /// (RequestBasedMetadata.java lines 660-681)
+    pub async fn close(&self) {
+        // Stop scheduler
+        self.stop_refresh_loop().await;
+
+        // Clear caches
+        self.ready_to_serve_instances_map.clear();
+        self.version_partitioner_map.clear();
+        self.version_partition_count_map.clear();
+        self.version_zstd_dictionary_map.clear();
+        self.version_compression_strategy_map.clear();
+        self.helix_group_info.clear();
+    }
+
+    /// Get compressor for a given version and compression strategy
+    ///
+    /// **Java method**: `protected Compressor getCompressor(
+    ///     CompressionStrategy compressionStrategy, int version,
+    ///     CompressorFactory compressorFactory,
+    ///     Map<Integer, ByteBuffer> versionZstdDictionaryMap)`
+    /// (AbstractStoreMetadata.java lines 134-159)
+    ///
+    /// Also: `public VeniceCompressor getCompressor(CompressionStrategy compressionStrategy, int version)`
+    /// (RequestBasedMetadata.java lines 724-726)
+    ///
+    /// This method handles different compression strategies:
+    /// - NO_OP: No compression
+    /// - GZIP: Standard gzip compression
+    /// - ZSTD: not supported, returns an error
+    /// - ZSTD_WITH_DICT: Zstandard with dictionary (fetches from versionZstdDictionaryMap)
+    ///
+    /// # Arguments
+    /// * `compression_strategy` - The compression strategy to use
+    /// * `version` - Store version (needed for ZSTD_WITH_DICT)
+    ///
+    /// # Returns
+    /// Compressor instance, or an error if the strategy is unsupported or the
+    /// ZSTD dictionary for the requested version is not yet available.
+    pub fn get_compressor(
+        &self,
+        strategy: CompressionStrategy,
+        version: i32,
+    ) -> VeniceResult<Arc<dyn VeniceCompressor>> {
+        // **Java**: AbstractStoreMetadata.getCompressor(strategy, version, compressorFactory, versionZstdDictionaryMap)
+        // (AbstractStoreMetadata.java lines 134-159)
+        match strategy {
+            CompressionStrategy::ZstdWithDict => {
+                let resource_name = format!("{}_v{}", self.store_name, version);
+
+                // Dictionary must already be present (fetched during metadata refresh).
+                // **Java**: versionZstdDictionaryMap.get(version) (line 143)
+                let dict = self
+                    .version_zstd_dictionary_map
+                    .get(&version)
+                    .ok_or_else(|| {
+                        VeniceError::ClientException(format!(
+                            "No dictionary available for decompressing zstd payload \
+                             for store {} version {}",
+                            self.store_name, version
+                        ))
+                    })?;
+
+                // create_version_specific_compressor_if_not_exist uses DashMap::entry()
+                // internally, so it atomically returns the cached compressor or creates
+                // a new one — no separate get-then-create needed.
+                // **Java**: compressorFactory.createVersionSpecificCompressorIfNotExist(...) (line 151-155)
+                self.compressor_factory
+                    .create_version_specific_compressor_if_not_exist(
+                        strategy,
+                        &resource_name,
+                        dict.value(),
+                    )
+            }
+            // **Java**: compressorFactory.getCompressor(compressionStrategy) (line 157)
+            _ => self.compressor_factory.get_compressor(strategy),
+        }
+    }
+
+    /// Get key schema
+    ///
+    /// **Java method**: `public Schema getKeySchema()`
+    /// (RequestBasedMetadata.java lines 729-731)
+    ///
+    /// Lock-free: loads the current snapshot via atomic Arc swap.
+    pub fn get_key_schema(&self) -> Option<Arc<Schema>> {
+        self.schemas.load().key_schema_arc()
+    }
+
+    /// Get value schema for a specific ID
+    ///
+    /// **Java method**: `public Schema getValueSchema(int id)`
+    /// (RequestBasedMetadata.java lines 734-736)
+    ///
+    /// Lock-free: loads the current snapshot via atomic Arc swap.
+    pub fn get_value_schema(&self, id: i32) -> Option<Arc<Schema>> {
+        self.schemas.load().value_schema_arc(id)
+    }
+
+    /// Get value schema string for a specific ID.
+    ///
+    /// Lock-free: loads the current snapshot via atomic Arc swap.
+    pub fn get_value_schema_str(&self, id: i32) -> Option<Arc<String>> {
+        self.schemas.load().value_schema_str_arc(id)
+    }
+
+    /// Get schema ID for a given schema
+    ///
+    /// **Java method**: `public int getValueSchemaId(Schema schema)`
+    /// (RequestBasedMetadata.java lines 739-742)
+    ///
+    /// Lock-free: loads the current snapshot via atomic Arc swap.
+    pub fn get_value_schema_id(&self, schema: &Schema) -> Option<i32> {
+        self.schemas.load().get_schema_id(schema)
+    }
+
+    /// Get latest value schema
+    ///
+    /// **Java method**: `public Schema getLatestValueSchema()`
+    /// (RequestBasedMetadata.java lines 745-747)
+    pub fn get_latest_value_schema(&self) -> Option<Arc<Schema>> {
+        let latest_id = self.get_latest_value_schema_id();
+        self.get_value_schema(latest_id)
+    }
+
+    /// Get latest value schema ID.
+    ///
+    /// Returns `latestSuperSetValueSchemaId` if set, otherwise falls back to
+    /// the max value schema ID from the schemas map. Returns -1 only if no
+    /// value schemas have been loaded.
+    ///
+    /// **Java method**: `public Integer getLatestValueSchemaId()`
+    /// (RequestBasedMetadata.java lines 750-756)
+    ///
+    /// Lock-free: atomic load, plus (fallback only) a snapshot load.
+    pub fn get_latest_value_schema_id(&self) -> i32 {
+        let latest = self
+            .latest_super_set_value_schema_id
+            .load(Ordering::Acquire);
+        if latest != -1 {
+            return latest;
+        }
+        // Fallback: some stores don't set latestSuperSetValueSchemaId.
+        // Use the max schema ID from the value schemas map.
+        self.schemas.load().get_max_value_schema_id()
+    }
+
+    /// Get update schema (not supported)
+    ///
+    /// **Java method**: `public Schema getUpdateSchema(int valueSchemaId)`
+    /// (RequestBasedMetadata.java lines 759-762)
+    /// Throws VeniceUnsupportedOperationException in Java
+    pub fn get_update_schema(&self, _value_schema_id: i32) -> VeniceResult<Schema> {
+        Err(VeniceError::ClientException(
+            "getUpdateSchema is not supported".to_string(),
+        ))
+    }
+
+    /// Get latest update schema (not supported)
+    ///
+    /// **Java method**: `public DerivedSchemaEntry getLatestUpdateSchema()`
+    /// (RequestBasedMetadata.java lines 765-768)
+    /// Throws VeniceUnsupportedOperationException in Java
+    pub fn get_latest_update_schema(&self) -> VeniceResult<()> {
+        Err(VeniceError::ClientException(
+            "getLatestUpdateSchema is not supported".to_string(),
+        ))
+    }
+
+    /// Check if metadata is ready
+    ///
+    /// **Java method**: `public boolean isReady()`
+    /// (RequestBasedMetadata.java lines 771-773)
+    pub fn is_ready(&self) -> bool {
+        self.is_ready.load(Ordering::Acquire)
+    }
+
+    /// Get batch get limit for the current version
+    ///
+    /// **Java method**: `protected int getBatchGetLimit()`
+    /// (AbstractStoreMetadata.java lines 125-127)
+    ///
+    /// Also: `public int getBatchGetLimit()`
+    /// (RequestBasedMetadata.java lines 776-778)
+    ///
+    /// Returns the maximum number of keys allowed in a batch get request.
+    ///
+    /// # Returns
+    /// Batch get limit from server, or DEFAULT_BATCH_GET_LIMIT (500) if not set
+    pub fn get_batch_get_limit(&self) -> i32 {
+        let limit = self.batch_get_limit.load(Ordering::Acquire);
+        if limit == 0 {
+            DEFAULT_BATCH_GET_LIMIT
+        } else {
+            limit
+        }
+    }
+
+    /// Return the multi-get request schema, or `None` if `update_cache()` hasn't run yet.
+    pub fn get_multi_get_request_schema(&self) -> Option<Arc<Schema>> {
+        self.multi_get_request_schema.get().cloned()
+    }
+
+    /// Return the multi-get response schema, or `None` if `update_cache()` hasn't run yet.
+    pub fn get_multi_get_response_schema(&self) -> Option<Arc<Schema>> {
+        self.multi_get_response_schema.get().cloned()
+    }
+
+    /// Return the compression strategy recorded for `version`, or `None` if
+    /// `update_cache()` has not yet processed that version.
+    pub fn get_compression_strategy(&self, version: i32) -> Option<CompressionStrategy> {
+        self.version_compression_strategy_map
+            .get(&version)
+            .map(|r| *r)
+    }
+
+    /// Return `true` if a ZstdWithDict dictionary has been fetched and cached
+    /// for `version` by `fetch_compression_dictionary`.
+    pub fn has_compression_dictionary(&self, version: i32) -> bool {
+        self.version_zstd_dictionary_map.contains_key(&version)
+    }
+
+    /// Return the raw dictionary bytes stored in `version_zstd_dictionary_map`
+    /// for `version`, or `None` if no dictionary has been fetched yet.
+    pub fn get_compression_dictionary(&self, version: i32) -> Option<Vec<u8>> {
+        self.version_zstd_dictionary_map
+            .get(&version)
+            .map(|r| r.clone())
+    }
+
+    /// Return the version-specific compressor that has been created and cached
+    /// in `compressor_factory` for `version`, or `None` if it has not been
+    /// created yet.
+    ///
+    /// The compressor is cached the first time [`Self::get_compressor`] is
+    /// called for a `ZstdWithDict` version (which happens inside
+    /// `decompress_record` on the first successful `get()` for that version).
+    pub fn get_version_specific_compressor(
+        &self,
+        version: i32,
+    ) -> Option<Arc<dyn VeniceCompressor>> {
+        let resource_name = format!("{}_v{}", self.store_name, version);
+        self.compressor_factory
+            .get_version_specific_compressor(&resource_name)
+    }
+
+    /// Wait for metadata to become ready
+    ///
+    /// This is a convenience method that waits asynchronously until the initial
+    /// metadata fetch completes. Equivalent to Java's `isReadyLatch.await()`.
+    ///
+    /// **Java equivalent**: `isReadyLatch.await()` (RequestBasedMetadata.java line 211)
+    pub async fn wait_until_ready(&self) {
+        if !self.is_ready() {
+            self.ready_notify.notified().await;
+        }
+    }
+
+    // ========== Private/Package Methods ==========
+
+    /// Discover D2 service
+    ///
+    /// **Java method**: `void discoverD2Service()`
+    /// (RequestBasedMetadata.java lines 221-242)
+    ///
+    /// Makes an HTTP request to the Venice discovery service to determine the actual
+    /// cluster name for the store: `GET /discover_cluster/{store_name}` on the
+    /// cluster discovery service's transport.
+    ///
+    /// # Discovery Flow
+    ///
+    /// 1. Construct discovery URL from cluster_discovery_d2_service and store_name
+    /// 2. Make HTTP GET request via TransportClient
+    /// 3. Parse JSON response to extract cluster name
+    /// 4. Validate cluster name is non-empty
+    /// 5. Store discovered cluster name atomically
+    /// 6. Log discovery result
+    ///
+    /// # Error Handling
+    ///
+    /// - Returns `MetadataError` if HTTP request fails
+    /// - Returns `MetadataError` if response parsing fails
+    /// - Returns `ServiceDiscovery` if cluster name is empty
+    ///
+    /// # Java Differences
+    ///
+    /// - Java throws `MetadataServiceException` on error
+    /// - Java uses SLF4J logger for INFO/ERROR level logging
+    /// - Rust uses the `log` facade for logging (via the `log` crate)
+    async fn discover_d2_service(&self) -> VeniceResult<()> {
+        // Use D2ServiceDiscovery to find the server D2 service
+        // **Java**: String serverD2ServiceName = d2ServiceDiscovery.find(d2TransportClient, storeName, true).getServerD2Service();
+        // (RequestBasedMetadata.java line 230)
+        let discovery = D2ServiceDiscovery::new();
+        let discovery_response = discovery
+            .find(self.cluster_discovery_client.clone(), &self.store_name)
+            .await?;
+
+        // Extract and validate server D2 service name
+        // **Java**: String serverD2ServiceName = ...getServerD2Service();
+        // **Java**: serverClusterName.set(serverD2ServiceName);
+        // (RequestBasedMetadata.java lines 230-232)
+        let server_d2_service_name =
+            discovery_response.get_server_d2_service().ok_or_else(|| {
+                VeniceError::ServiceDiscovery(format!(
+                    "D2 service discovery response missing 'serverD2Service' field for store '{}'. \
+                 Discovery service '{}' may be misconfigured.",
+                    self.store_name, self.config.cluster_discovery_d2_service
+                ))
+            })?;
+
+        if server_d2_service_name.is_empty() {
+            return Err(VeniceError::ServiceDiscovery(format!(
+                "D2 service discovery returned empty serverD2Service for store '{}'. \
+                 Discovery service '{}' may be misconfigured.",
+                self.store_name, self.config.cluster_discovery_d2_service
+            )));
+        }
+
+        // Store the discovered server D2 service name
+        // **Java**: serverClusterName.set(serverD2ServiceName);
+        // (RequestBasedMetadata.java line 232)
+        //
+        // Atomic publish: readers (`get_cluster_name`, `route_request`,
+        // `route_batch_request`) see a consistent snapshot with zero
+        // synchronization.
+        let old_cluster_name = (**self.server_cluster_name.load()).clone();
+        self.server_cluster_name
+            .store(Arc::new(server_d2_service_name.to_string()));
+
+        // Log successful discovery (Java: logger.info)
+        if old_cluster_name.is_empty() {
+            info!(
+                "[D2 Discovery] Successfully discovered server D2 service '{}' for store '{}' (initial discovery)",
+                server_d2_service_name, self.store_name
+            );
+        } else if old_cluster_name != server_d2_service_name {
+            warn!(
+                "[D2 Discovery] Server D2 service changed for store '{}': '{}' -> '{}' (re-discovery)",
+                self.store_name, old_cluster_name, server_d2_service_name
+            );
+        } else {
+            info!(
+                "[D2 Discovery] Confirmed server D2 service '{}' for store '{}' (refresh)",
+                server_d2_service_name, self.store_name
+            );
+        }
+
+        // Log cluster name for debugging (Java doesn't use this, but good to have)
+        if let Ok(cluster) = discovery_response.get_cluster() {
+            info!("[D2 Discovery]  Cluster: {}", cluster);
+        }
+
+        // Create and store a transport targeting the discovered server D2 service,
+        // unless one has already been set (e.g. by tests injecting a mock).
+        // get_or_try_init ensures only one caller creates the client even under concurrent calls.
+        // **Java**: d2TransportClient.setServiceName(serverD2ServiceName) (line 231)
+        let factory = self.config.service_transport_factory.clone();
+        let http_client = Arc::clone(&self.config.http_client) as Arc<dyn TransportClient>;
+        let service_name = server_d2_service_name.to_string();
+        self.metadata_transport_client
+            .get_or_try_init(|| async {
+                let factory = factory.ok_or_else(|| {
+                    VeniceError::ConfigError(
+                        "service_transport_factory is required to create the transport \
+                         for metadata fetches"
+                            .to_string(),
+                    )
+                })?;
+                // A configuration error (e.g. a factory missing its settings)
+                // surfaces as is; any other failure to build the transport is
+                // reported as a client exception.
+                factory
+                    .create(&service_name, http_client)
+                    .await
+                    .map_err(|e| match e {
+                        VeniceError::ConfigError(_) => e,
+                        other => VeniceError::ClientException(other.to_string()),
+                    })
+            })
+            .await?;
+
+        Ok(())
+    }
+
+    /// Warmup connections to instances
+    ///
+    /// **Java method**: `private void warmupConnectionToInstances(int currentFetchedVersion, int partitionCount)`
+    /// (RequestBasedMetadata.java lines 256-376)
+    async fn warmup_connection_to_instances(
+        &self,
+        version: i32,
+        partition_count: i32,
+    ) -> VeniceResult<()> {
+        // Reuse the HTTP client from config (shared with InstanceHealthMonitor)
+        // instead of creating a separate one. Java: r2TransportClient.get(url).get()
+        // (RequestBasedMetadata.java line 330)
+        let transport_client: Arc<dyn TransportClient> =
+            Arc::clone(&self.config.http_client) as Arc<dyn TransportClient>;
+
+        crate::meta::connection_warmup::warmup_connection_to_instances(
+            &self.store_name,
+            version,
+            partition_count,
+            &self.warmup_futures,
+            &transport_client,
+            self.config.metadata_conn_warmup_timeout,
+            &|v, p| self.get_replicas(v, p),
+        )
+        .await
+    }
+
+    /// Update local cache with fetched metadata
+    ///
+    /// **Java method**: `synchronized void updateCache(boolean onDemandRefresh)`
+    /// (RequestBasedMetadata.java lines 384-545)
+    ///
+    /// This is the core metadata update logic. It:
+    /// 1. Fetches metadata from server
+    /// 2. Updates all caches (partitioners, routing, schemas, helix info)
+    /// 3. Fetches compression dictionaries if needed
+    /// 4. Warms up connections
+    /// 5. Evicts inactive versions
+    /// 6. Switches current version if appropriate
+    pub(crate) async fn update_cache(&self, on_demand_refresh: bool) -> VeniceResult<()> {
+        // Synchronized update - only one update at a time
+        let _lock = self.update_cache_mutex.lock().await;
+
+        // 1. Fetch metadata from server
+        // Java: fetchMetadata().get() (line 389)
+        let transport_response = match self.fetch_metadata().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                if !on_demand_refresh {
+                    // Retry with service rediscovery on failure.
+                    // Java: lines 531-536
+                    //
+                    // Drop the mutex guard BEFORE the recursive call.  Holding it
+                    // across the recursive `update_cache(true)` would cause a
+                    // self-deadlock because `tokio::sync::Mutex` is not re-entrant.
+                    drop(_lock);
+                    self.discover_d2_service().await?;
+                    return Box::pin(self.update_cache(true)).await;
+                } else {
+                    // **Java**: clusterStats.recordVersionUpdateFailure(); (line 539)
+                    self.cluster_metrics.record_version_update_failure();
+                    return Err(e);
+                }
+            }
+        };
+
+        // 1b. Deserialize metadata response
+        // Java: lines 390-398
+        // - Get schema ID from transport response
+        // - Deserialize body (Use the Avro schema to deserialization)
+        let response = self
+            .deserialize_metadata_response(&transport_response)
+            .await?;
+
+        // 2. Extract version metadata
+        let version_properties = response.version_properties.ok_or_else(|| {
+            VeniceError::InvalidMetadataResponse("Missing versionMetadata".to_string())
+        })?;
+
+        let fetched_current_version = version_properties.current_version;
+        let partition_count = version_properties.partition_count;
+
+        // 3. Update batch get limit
+        // Java: batchGetLimit.set(metadataResponse.getBatchGetLimit()) (line 398)
+        self.batch_get_limit
+            .store(response.batch_get_limit, Ordering::Release);
+
+        // 4. Record the compression strategy for this version, then fetch the
+        // compression dictionary if the strategy is ZstdWithDict and not yet cached.
+        // Java: lines 402-406, 459-468
+        let compression_strategy =
+            CompressionStrategy::from_i32(version_properties.compression_strategy)
+                .unwrap_or(CompressionStrategy::NoOp);
+        self.version_compression_strategy_map
+            .insert(fetched_current_version, compression_strategy);
+        if compression_strategy == CompressionStrategy::ZstdWithDict
+            && !self
+                .version_zstd_dictionary_map
+                .contains_key(&fetched_current_version)
+        {
+            self.fetch_compression_dictionary_with_timeout(fetched_current_version)
+                .await?;
+        }
+
+        // 5. Update partition count map
+        // Java: versionPartitionCountMap.put(fetchedCurrentVersion, partitionCount) (line 415)
+        self.version_partition_count_map
+            .insert(fetched_current_version, partition_count);
+
+        // 5a. Update partitioner map
+        // Java: versionPartitionerMap.put(fetchedCurrentVersion, partitioner) (lines 408-414)
+        // Create partitioner based on class name and params
+        let partitioner = self.create_partitioner(
+            &version_properties.partitioner_class,
+            &version_properties.partitioner_params,
+        )?;
+        self.version_partitioner_map
+            .insert(fetched_current_version, partitioner);
+
+        // 6. Update readyToServeInstancesMap
+        // Java: lines 418-432
+        if let Some(ref routing_info) = response.routing_info {
+            let route_count: usize = routing_info.values().map(Vec::len).sum();
+            let sample_routes: Vec<&str> = routing_info
+                .values()
+                .flat_map(|replicas| replicas.iter().map(String::as_str))
+                .take(5)
+                .collect();
+            info!(
+                "[Metadata] Store '{}' version {} has {} partitions, {} route entries; sample routes: {:?}",
+                self.store_name,
+                fetched_current_version,
+                partition_count,
+                route_count,
+                sample_routes
+            );
+            for partition_id in 0..partition_count {
+                let key =
+                    Self::get_version_partition_map_key(fetched_current_version, partition_id);
+                if let Some(replicas) = routing_info.get(&partition_id.to_string())
+                    && !replicas.is_empty()
+                {
+                    self.ready_to_serve_instances_map
+                        .insert(key, replicas.clone());
+                }
+            }
+        }
+
+        // 7. Update schemas
+        // Java: lines 435-447
+        //
+        // Build a new immutable `SchemaData` snapshot by cloning the current
+        // one, applying updates, and atomically publishing it. This means
+        // hot-path readers (`get_key_schema` / `get_value_schema`) never
+        // block against this refresh. Writes to `schemas` are already
+        // serialized by `update_cache_mutex`, so a plain clone+store is
+        // sufficient (no RCU loop needed).
+        let mut schemas: SchemaData = (**self.schemas.load()).clone();
+
+        // Parse key schema
+        // Venice stores only have ONE key schema, so this map will always have exactly one entry
+        if let Some(key_schema_map) = response.key_schema
+            && let Some((id_str, schema_str)) = key_schema_map.iter().last()
+            && let Ok(id) = id_str.parse::<i32>()
+            && schemas.get_key_schema_str() != Some(schema_str.as_str())
+            && let Ok(schema) = Schema::parse_str(schema_str)
+        {
+            schemas.set_key_schema(SchemaEntry::new(id, schema_str.clone(), schema));
+        }
+
+        // Parse value schemas
+        //
+        // Reuse the existing `SchemaEntry` when a definition is unchanged, so its
+        // `Arc<Schema>` — and therefore the address of the `Schema` it hands out —
+        // survives the refresh. Transcoders downstream key their decode-plan caches
+        // on that address, so reallocating an identical schema frees the old one and
+        // lets a later schema inherit its address along with its cached plan.
+        if let Some(value_schemas_map) = response.value_schemas {
+            for (id_str, schema_str) in value_schemas_map {
+                let Ok(id) = id_str.parse::<i32>() else {
+                    continue;
+                };
+                if schemas.get_value_schema_str(id) == Some(schema_str.as_str()) {
+                    continue;
+                }
+                if let Ok(schema) = Schema::parse_str(&schema_str) {
+                    schemas.add_value_schema(SchemaEntry::new(id, schema_str, schema));
+                }
+            }
+        }
+        let max_value_schema_id = schemas.max_value_schema_id;
+        // Atomic publish: readers on other tasks now see the new snapshot.
+        self.schemas.store(Arc::new(schemas));
+
+        // 7a. Initialize multi-get request/response schemas (once).
+        // Parsed on first update_cache call, reused for every batch-get thereafter.
+        if self.multi_get_request_schema.get().is_none() {
+            let schema = Arc::new(load_multi_get_request_schema()?);
+            let _ = self.multi_get_request_schema.set(schema);
+        }
+        if self.multi_get_response_schema.get().is_none() {
+            let schema = Arc::new(load_multi_get_response_schema()?);
+            let _ = self.multi_get_response_schema.set(schema);
+        }
+
+        // Compute protocol schemas (ComputeRouterRequestKeyV1,
+        // ComputeResponseRecordV1, StreamingFooterRecordV1) are embedded in
+        // the crate and parsed once per process (`compute_protocol_schemas()`)
+        // — no per-store cache needed here.
+
+        // 8. Update helix group info
+        // Java: lines 449-452
+        if let Some(helix_info) = response.helix_group_info {
+            // Convert DashMap to HashMap for routing strategy
+            let mut instance_to_group_map = HashMap::new();
+            for (instance, group_id) in helix_info {
+                self.helix_group_info.insert(instance.clone(), group_id);
+                instance_to_group_map.insert(instance, group_id);
+            }
+            // Update routing strategy with new helix group info
+            // Java: routingStrategy.updateHelixGroupInfo(helixGroupInfo) (implied in AbstractStoreMetadata)
+            self.routing_strategy
+                .update_helix_group_info(instance_to_group_map);
+        }
+
+        // 9. Update latest superset value schema ID
+        // Java: latestSuperSetValueSchemaId.set(...) (line 456)
+        self.latest_super_set_value_schema_id
+            .store(response.latest_super_set_value_schema_id, Ordering::Release);
+
+        // 10. Warmup connections if enabled
+        // Java: lines 472-475
+        if self.config.is_metadata_conn_warmup_enabled {
+            let _ = self
+                .warmup_connection_to_instances(fetched_current_version, partition_count)
+                .await;
+        }
+
+        // 11. Evict inactive versions
+        // Java: lines 478-483
+        let active_versions: std::collections::HashSet<i32> =
+            response.versions.into_iter().collect();
+        self.ready_to_serve_instances_map
+            .retain(|key, _| active_versions.contains(&Self::get_version_from_key(key)));
+        self.version_partitioner_map
+            .retain(|&version, _| active_versions.contains(&version));
+        self.version_partition_count_map
+            .retain(|&version, _| active_versions.contains(&version));
+        self.version_zstd_dictionary_map
+            .retain(|&version, _| active_versions.contains(&version));
+
+        // Reconcile instance-health tracking with the live serving set (all active versions'
+        // replicas) so departed hosts stop being tracked and heartbeated.
+        // **Java**: `getInstanceHealthMonitor().updateLiveInstanceSet(liveInstances)`
+        // (RequestBasedMetadata.java)
+        let live_instances: std::collections::HashSet<String> = self
+            .ready_to_serve_instances_map
+            .iter()
+            .flat_map(|entry| entry.value().clone())
+            .collect();
+        self.instance_health_monitor
+            .update_live_instance_set(live_instances);
+
+        // 12. Check whether to switch to fetched version
+        // Java: whetherToSwitchToFetchedCurrentVersion(...) (lines 484-490)
+        let routing_info_map: HashMap<i32, Vec<String>> = response
+            .routing_info
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<i32>().ok().map(|id| (id, v)))
+            .collect();
+
+        if Self::whether_to_switch_to_fetched_current_version(
+            &self.store_name,
+            &active_versions,
+            self.current_version.load(Ordering::Acquire),
+            fetched_current_version,
+            partition_count,
+            &routing_info_map,
+        ) {
+            self.current_version
+                .store(fetched_current_version, Ordering::Release);
+            // **Java**: clusterStats.updateCurrentVersion(fetchedCurrentVersion); (line 499)
+            self.cluster_metrics
+                .record_current_version(fetched_current_version);
+            // Reset retry counter on successful switch
+            self.version_switch_retry_count.store(0, Ordering::Release);
+        } else if self.current_version.load(Ordering::Acquire) != fetched_current_version {
+            // Version not switched - increment retry counter and log
+            let retries = self
+                .version_switch_retry_count
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            if retries > 5 {
+                warn!(
+                    "Current version for store: {} not updated to fetched version: {} after {} retries. \
+                     Current version: {}. Partition resources may not be ready.",
+                    self.store_name,
+                    fetched_current_version,
+                    retries,
+                    self.current_version.load(Ordering::Acquire)
+                );
+            } else {
+                info!(
+                    "Current version for store: {} not updated to fetched version: {}. \
+                     Current version: {}. Will retry in next metadata fetch.",
+                    self.store_name,
+                    fetched_current_version,
+                    self.current_version.load(Ordering::Acquire)
+                );
+            }
+        }
+
+        // 13. Notify the metadata extension (if any) so it can refresh state
+        // derived from the value schemas, e.g. when the max value schema ID changed.
+        if let Some(extension) = &self.extension {
+            extension.on_metadata_refreshed(max_value_schema_id).await;
+        }
+
+        // **Java**: clientStats.updateCacheTimestamp(currentTimeMs); (line 524)
+        // Update after all metadata updates succeed.
+        self.cluster_metrics.update_cache_timestamp();
+
+        Ok(())
+    }
+
+    /// Determine whether to switch to the fetched current version
+    ///
+    /// **Java method**: `public static boolean whetherToSwitchToFetchedCurrentVersion(...)`
+    /// (RequestBasedMetadata.java lines 547-586)
+    pub fn whether_to_switch_to_fetched_current_version(
+        _store_name: &str,
+        active_versions: &std::collections::HashSet<i32>,
+        current_version: i32,
+        fetched_current_version: i32,
+        partition_count: i32,
+        routing_info: &HashMap<i32, Vec<String>>,
+    ) -> bool {
+        // Already same
+        if fetched_current_version == current_version {
+            return false;
+        }
+
+        let is_partition_ready = Self::is_partition_resources_ready(
+            fetched_current_version,
+            partition_count,
+            routing_info,
+        );
+        let is_current_active = active_versions.contains(&current_version);
+
+        // Switch if current is not active OR partition resources are ready
+        !is_current_active || is_partition_ready
+    }
+
+    /// Check if partition resources are ready for a version
+    ///
+    /// **Java method**: `public static boolean isPartitionResourcesReady(...)`
+    /// (RequestBasedMetadata.java lines 588-622)
+    pub fn is_partition_resources_ready(
+        _version: i32,
+        partition_count: i32,
+        routing_info: &HashMap<i32, Vec<String>>,
+    ) -> bool {
+        if partition_count <= 0 {
+            return false;
+        }
+        if routing_info.is_empty() {
+            return false;
+        }
+        if routing_info.len() != partition_count as usize {
+            return false;
+        }
+
+        // Check all partitions have at least one replica
+        for partition_id in 0..partition_count {
+            if let Some(replicas) = routing_info.get(&partition_id) {
+                if replicas.is_empty() {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// Internal refresh implementation
+    ///
+    /// **Java method**: `private void refresh()`
+    /// (RequestBasedMetadata.java lines 624-649)
+    async fn refresh_internal(&self) {
+        match self.update_cache(false).await {
+            Ok(_) => {
+                if !self.is_ready() {
+                    self.is_ready.store(true, Ordering::Release);
+                    self.ready_notify.notify_waiters();
+                }
+            }
+            Err(e) => {
+                error!(
+                    "Metadata refresh for store {} failed: {}. Will retry in {} seconds",
+                    self.store_name,
+                    e,
+                    if self.is_ready() {
+                        self.refresh_interval_secs.load(Ordering::Acquire)
+                    } else {
+                        INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS as i32
+                    }
+                );
+            }
+        }
+    }
+
+    /// Get the transport client for metadata/dictionary fetches.
+    ///
+    /// Returns the transport that `discover_d2_service()` created (through the
+    /// configured `ServiceTransportFactory`) for the discovered server service.
+    fn get_metadata_client(&self) -> VeniceResult<Arc<dyn TransportClient>> {
+        self.metadata_transport_client
+            .get()
+            .cloned()
+            .ok_or_else(|| {
+                VeniceError::MetadataError(
+                    "Cannot fetch metadata: D2 service discovery has not been completed yet"
+                        .to_string(),
+                )
+            })
+    }
+
+    /// Fetch metadata from server
+    ///
+    /// **Java method**: `private CompletableFuture<TransportClientResponse> fetchMetadata()`
+    /// (RequestBasedMetadata.java lines 683-698)
+    async fn fetch_metadata(&self) -> VeniceResult<TransportClientResponse> {
+        // Get the metadata transport client created during discover_d2_service()
+        // **Java**: d2TransportClient.get("metadata/" + storeName)
+        // (RequestBasedMetadata.java lines 684-698)
+        let transport_client = self.get_metadata_client()?;
+
+        let path = format!("/metadata/{}", self.store_name);
+
+        info!(
+            "Fetching metadata for store {} path {}",
+            self.store_name, path
+        );
+
+        transport_client
+            .get(&path)
+            .await
+            .map_err(|e| match e {
+                VeniceError::KeyNotFound => VeniceError::MetadataError(format!(
+                    "Metadata not found for store '{}' at path '{}'",
+                    self.store_name, path
+                )),
+                other => VeniceError::MetadataError(format!(
+                    "Failed to fetch metadata for store '{}' at path '{}': {}",
+                    self.store_name, path, other
+                )),
+            })
+            .inspect(|_| {
+                info!(
+                    "Successfully fetched metadata for store {}",
+                    self.store_name
+                );
+            })
+    }
+
+    /// Fetch the ZstdWithDict compression dictionary for `version` with a
+    /// `ZSTD_DICT_FETCH_TIMEOUT_SECS` deadline.
+    ///
+    /// On success the bytes are stored in `version_zstd_dictionary_map` and
+    /// can be retrieved with [`Self::get_compression_dictionary`].
+    ///
+    /// **Java equivalent**: `dictionaryFetchFuture.get(ZSTD_DICT_FETCH_TIMEOUT_IN_SECONDS, TimeUnit.SECONDS)`
+    /// (RequestBasedMetadata.java lines 459-468)
+    pub async fn fetch_compression_dictionary_with_timeout(
+        &self,
+        version: i32,
+    ) -> VeniceResult<()> {
+        info!(
+            "Fetching compression dictionary for store {}, version {}",
+            self.store_name, version
+        );
+
+        // Java: dictionaryFetchFuture.get(ZSTD_DICT_FETCH_TIMEOUT_IN_SECONDS, TimeUnit.SECONDS)
+        // Propagate the error so start() fails fast on timeout; the refresh loop
+        // logs and retries on the next cycle (mirrors Java's VeniceException throw).
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(ZSTD_DICT_FETCH_TIMEOUT_SECS),
+            self.fetch_compression_dictionary(version),
+        )
+        .await;
+
+        if let Err(e) = &result {
+            warn!(
+                "Dictionary fetch timed out after {}s for store {}, version {}. \
+                Will be retried on next refresh. Error: {}",
+                ZSTD_DICT_FETCH_TIMEOUT_SECS, self.store_name, version, e
+            );
+        } else if let Ok(Ok(())) = &result {
+            info!(
+                "Successfully fetched compression dictionary for store {}, version {}",
+                self.store_name, version
+            );
+        }
+        // fetch_compression_dictionary() already logs on failure
+
+        result.map_err(|e| {
+            // throw exception to make the start() blocking till the dictionary is fetched in case
+            // of initial fetch. For other cases: returning an exception doesn't make any difference.
+            VeniceError::ClientException(format!(
+                "Dictionary fetch timed out after {}s for store {}, version {}: {}",
+                ZSTD_DICT_FETCH_TIMEOUT_SECS, self.store_name, version, e
+            ))
+        })?
+    }
+
+    /// Fetch compression dictionary for a version
+    /// DICTIONARY use the same transport client as metadata
+    /// (`GET /dictionary/{store_name}/{version}` on the server service).
+    ///
+    /// **Java method**: `private CompletableFuture<TransportClientResponse> fetchCompressionDictionary(int version)`
+    /// (RequestBasedMetadata.java lines 700-721)
+    async fn fetch_compression_dictionary(&self, version: i32) -> VeniceResult<()> {
+        let transport_client = self.get_metadata_client()?;
+
+        // Java: String url = QueryAction.DICTIONARY.toString().toLowerCase() + "/" + storeName + "/" + version;
+        let path = format!("/{}/{}/{}", TYPE_DICTIONARY, self.store_name, version);
+
+        // Java: LOGGER.debug("Fetching compression dictionary for version {} from URL {} ", version, url);
+        debug!(
+            "Fetching compression dictionary for version {} from URL {}",
+            version, path
+        );
+
+        match transport_client.get(&path).await {
+            Ok(response) => {
+                // Java: versionZstdDictionaryMap.put(version, ByteBuffer.wrap(dictionary));
+                // Cold-path conversion: dictionary is fetched once per zstd version
+                // and stored as Vec<u8> for the compressor cache. Not on the hot
+                // request path, so the to_vec copy here has no perf impact.
+                self.version_zstd_dictionary_map
+                    .insert(version, response.body.to_vec());
+                Ok(())
+            }
+            Err(e) => {
+                // Java: LOGGER.warn("Problem fetching zstd compression dictionary from URL:{} for store:{} , version:{}", url, storeName, version, throwable);
+                warn!(
+                    "Problem fetching zstd compression dictionary from URL:{} for store:{}, version:{}: {}",
+                    path, self.store_name, version, e
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Deserialize MetadataResponseRecord from transport response
+    ///
+    /// **Java code**: Lines 386-398 in updateCache()
+    ///
+    /// This method supports both Avro and JSON deserialization:
+    /// - If response has a valid schema ID, uses Avro deserialization
+    /// - Otherwise, falls back to JSON deserialization
+    async fn deserialize_metadata_response(
+        &self,
+        response: &TransportClientResponse,
+    ) -> VeniceResult<MetadataResponseRecord> {
+        // **Java**: lines 394-395 `FastSerializerDeserializerFactory.getFastAvroSpecificDeserializer(...)`
+
+        // Try Avro deserialization first if we have a valid schema ID
+        let avro_error = if response.is_schema_id_valid() {
+            // Load the MetadataResponseRecord schema
+            let schema = crate::schema::load_metadata_response_schema_for_id(response.schema_id)?;
+
+            // Try to deserialize as Avro
+            match crate::schema::deserialize_metadata_response(&response.body, &schema) {
+                Ok(metadata) => return Ok(metadata),
+                Err(e) => {
+                    warn!(
+                        "[Metadata] Avro deserialization failed (schema ID: {}), falling back to JSON: {}",
+                        response.schema_id, e
+                    );
+                    Some(e)
+                }
+            }
+        } else {
+            None
+        };
+
+        // Fall back to JSON deserialization for backwards compatibility
+        serde_json::from_slice(&response.body).map_err(|json_err| {
+            if let Some(avro_err) = avro_error {
+                VeniceError::InvalidMetadataResponse(format!(
+                    "Avro deserialization failed: {}; JSON fallback also failed: {}",
+                    avro_err, json_err
+                ))
+            } else {
+                VeniceError::InvalidMetadataResponse(json_err.to_string())
+            }
+        })
+    }
+
+    /// Start background refresh loop
+    ///
+    /// **Java**: Scheduled via `scheduler.schedule(this::refresh, ...)` (line 644)
+    pub async fn start_refresh_loop(&self) {
+        let metadata_clone = Self::clone_for_task(self);
+
+        let task = tokio::spawn(async move {
+            loop {
+                // Determine interval based on ready status
+                let interval_secs = if metadata_clone.is_ready() {
+                    metadata_clone.refresh_interval_secs.load(Ordering::Acquire) as u64
+                } else {
+                    INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
+                };
+
+                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+                metadata_clone.refresh_internal().await;
+            }
+        });
+
+        *self.refresh_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
+        let mut refresh_task = self.refresh_task.write().await;
+        *refresh_task = Some(task);
+    }
+
+    /// Stop the background refresh loop without awaiting.
+    ///
+    /// For callers that cannot await, such as a `Drop`. `stop_refresh_loop` is
+    /// the ordered equivalent and additionally clears the stored handle.
+    pub fn abort_refresh_loop(&self) {
+        if let Some(handle) = self
+            .refresh_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    /// Stop background refresh loop
+    pub async fn stop_refresh_loop(&self) {
+        let _ = self
+            .refresh_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let mut refresh_task = self.refresh_task.write().await;
+        if let Some(task) = refresh_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Get version-partition map key
+    ///
+    /// **Java method**: `private String getVersionPartitionMapKey(int version, int partition)`
+    /// (RequestBasedMetadata.java lines 181-183)
+    pub(crate) fn get_version_partition_map_key(version: i32, partition: i32) -> String {
+        format!("{}{}{}", version, VERSION_PARTITION_SEPARATOR, partition)
+    }
+
+    /// Get version from version-partition key
+    ///
+    /// **Java method**: `private int getVersionFromKey(String key)`
+    /// (RequestBasedMetadata.java lines 191-193)
+    fn get_version_from_key(key: &str) -> i32 {
+        key.split(VERSION_PARTITION_SEPARATOR)
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(-1)
+    }
+
+    /// Clone for background task
+    fn clone_for_task(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            store_name: self.store_name.clone(),
+            cluster_discovery_client: Arc::clone(&self.cluster_discovery_client),
+            current_version: Arc::clone(&self.current_version),
+            latest_super_set_value_schema_id: Arc::clone(&self.latest_super_set_value_schema_id),
+            batch_get_limit: Arc::clone(&self.batch_get_limit),
+            is_ready: Arc::clone(&self.is_ready),
+            server_cluster_name: Arc::clone(&self.server_cluster_name),
+            schemas: Arc::clone(&self.schemas),
+            ready_to_serve_instances_map: Arc::clone(&self.ready_to_serve_instances_map),
+            version_partitioner_map: Arc::clone(&self.version_partitioner_map),
+            version_partition_count_map: Arc::clone(&self.version_partition_count_map),
+            version_zstd_dictionary_map: Arc::clone(&self.version_zstd_dictionary_map),
+            version_compression_strategy_map: Arc::clone(&self.version_compression_strategy_map),
+            compressor_factory: Arc::clone(&self.compressor_factory),
+            helix_group_info: Arc::clone(&self.helix_group_info),
+            version_switch_retry_count: Arc::clone(&self.version_switch_retry_count),
+            cluster_metrics: self.cluster_metrics.clone(),
+            warmup_futures: Arc::clone(&self.warmup_futures),
+            refresh_task: Arc::clone(&self.refresh_task),
+            refresh_abort: Arc::clone(&self.refresh_abort),
+            ready_notify: Arc::clone(&self.ready_notify),
+            update_cache_mutex: Arc::clone(&self.update_cache_mutex),
+            refresh_interval_secs: Arc::clone(&self.refresh_interval_secs),
+            routing_strategy: Arc::clone(&self.routing_strategy),
+            instance_health_monitor: Arc::clone(&self.instance_health_monitor),
+            metadata_transport_client: Arc::clone(&self.metadata_transport_client),
+            multi_get_request_schema: Arc::clone(&self.multi_get_request_schema),
+            multi_get_response_schema: Arc::clone(&self.multi_get_response_schema),
+            extension: self.extension.clone(),
+        }
+    }
+
+    /// Build the appropriate [`KeySerializer`] for the current store.
+    ///
+    /// Returns [`KeySerializer::Transcoder`] if the metadata extension provides
+    /// a key transcoder, otherwise falls back to [`KeySerializer::Schema`]
+    /// using the key Avro schema.
+    ///
+    /// [`KeySerializer`]: crate::client::KeySerializer
+    /// [`KeySerializer::Transcoder`]: crate::client::KeySerializer::Transcoder
+    /// [`KeySerializer::Schema`]: crate::client::KeySerializer::Schema
+    pub(crate) async fn build_key_serializer(
+        &self,
+    ) -> VeniceResult<crate::client::KeySerializer<'_>> {
+        if let Some(key_transcoder) = self
+            .extension
+            .as_ref()
+            .and_then(|extension| extension.key_transcoder())
+        {
+            return Ok(crate::client::KeySerializer::Transcoder(key_transcoder));
+        }
+        let schema = self.get_key_schema().ok_or_else(|| {
+            VeniceError::SchemaError("Key schema not available for serialization".to_string())
+        })?;
+        Ok(crate::client::KeySerializer::Schema(schema))
+    }
+
+    /// The extension created by `ClientConfig::metadata_extension_factory`
+    /// for this instance, if one was configured.
+    pub fn extension(&self) -> Option<&Arc<dyn MetadataExtension>> {
+        self.extension.as_ref()
+    }
+
+    // ========== Test-only methods ==========
+
+    /// Set refresh interval (for testing)
+    ///
+    /// **Java method**: `public void setRefreshIntervalInSeconds(long refreshIntervalInSeconds)`
+    /// (RequestBasedMetadata.java lines 804-806)
+    #[cfg(test)]
+    pub fn set_refresh_interval_secs(&self, secs: i32) {
+        self.refresh_interval_secs.store(secs, Ordering::Release);
+    }
+
+    /// Get refresh interval (for testing)
+    ///
+    /// **Java method**: `public long getRefreshIntervalInSeconds()`
+    /// (RequestBasedMetadata.java lines 808-810)
+    #[cfg(test)]
+    pub fn get_refresh_interval_secs(&self) -> i32 {
+        self.refresh_interval_secs.load(Ordering::Acquire)
+    }
+
+    /// Inject a metadata transport client after construction.
+    ///
+    /// **Test-only.** Production code should rely on the transport client resolved
+    /// during cluster discovery. No-op if already set (first writer wins).
+    pub fn set_metadata_transport_client(&self, client: Arc<dyn TransportClient>) {
+        let _ = self.metadata_transport_client.set(client);
+    }
+
+    /// Create a `RequestBasedMetadata` with a caller-supplied cluster discovery transport client.
+    ///
+    /// **Test-only.** Production code should use `from_config()` which builds the
+    /// transport client from configuration automatically.
+    pub fn set_cluster_discovery_client(
+        config: impl Into<crate::config::ClientConfig>,
+        cluster_discovery_client: Arc<dyn TransportClient>,
+    ) -> Self {
+        Self::init(config.into(), cluster_discovery_client)
+    }
+}
+
+impl Drop for RequestBasedMetadata {
+    fn drop(&mut self) {
+        // Stop refresh task on drop
+        if let Some(task) = self
+            .refresh_task
+            .try_write()
+            .ok()
+            .and_then(|mut t| t.take())
+        {
+            task.abort();
+        }
+
+        // Cancel all warmup futures
+        for entry in self.warmup_futures.iter() {
+            entry.value().handle.abort();
+        }
+    }
+}
+
+/// Test-only helpers for setting up routing state without going through the full
+/// metadata-fetch lifecycle. This lets unit tests in other modules (e.g.
+/// `avro_generic_store_client`) drive `RequestBasedMetadata` without spawning
+/// background tasks or making network calls.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+impl RequestBasedMetadata {
+    /// Mark the metadata as ready and set the current store version.
+    pub fn set_ready_with_version(&self, version: i32) {
+        self.current_version.store(version, Ordering::Release);
+        self.is_ready.store(true, Ordering::Release);
+    }
+
+    /// Register a partitioner and partition count for the given version.
+    pub fn insert_version_partitioner(
+        &self,
+        version: i32,
+        partition_count: i32,
+        partitioner: Arc<dyn crate::partitioner::VenicePartitioner>,
+    ) {
+        self.version_partitioner_map.insert(version, partitioner);
+        self.version_partition_count_map
+            .insert(version, partition_count);
+    }
+
+    /// Register replicas for a specific version/partition pair.
+    pub fn insert_replicas_for_test(&self, version: i32, partition_id: i32, replicas: Vec<String>) {
+        let key = Self::get_version_partition_map_key(version, partition_id);
+        self.ready_to_serve_instances_map.insert(key, replicas);
+    }
+
+    /// Update the helix group info on the routing strategy.
+    pub fn update_helix_group_info_for_test(&self, info: HashMap<String, i32>) {
+        self.routing_strategy.update_helix_group_info(info);
+    }
+
+    /// Insert a value schema string for testing (parses and stores it).
+    ///
+    /// Clones the current `SchemaData` snapshot, mutates it, and atomically
+    /// publishes the new snapshot — same pattern as `update_cache`.
+    pub fn insert_value_schema_str_for_test(&self, id: i32, schema_str: String) {
+        let schema = Schema::parse_str(&schema_str).expect("invalid value schema");
+        let mut schemas: SchemaData = (**self.schemas.load()).clone();
+        schemas.add_value_schema(SchemaEntry::new(id, schema_str, schema));
+        self.schemas.store(Arc::new(schemas));
+    }
+
+    /// Set the latest superset value schema id for testing.
+    pub fn set_latest_value_schema_id_for_test(&self, id: i32) {
+        self.latest_super_set_value_schema_id
+            .store(id, Ordering::Release);
+    }
+
+    /// Set key schema for testing.
+    pub fn set_key_schema_for_test(&self, schema_str: &str) {
+        let schema = Schema::parse_str(schema_str).expect("invalid key schema");
+        let mut schemas: SchemaData = (**self.schemas.load()).clone();
+        schemas.set_key_schema(SchemaEntry::new(1, schema_str.to_string(), schema));
+        self.schemas.store(Arc::new(schemas));
+    }
+
+    /// Insert a raw ZSTD dictionary for `version` so that `get_compressor` can
+    /// build a `ZstdWithDictCompressor` without performing a network fetch.
+    pub fn insert_zstd_dictionary_for_test(&self, version: i32, dictionary: Vec<u8>) {
+        self.version_zstd_dictionary_map.insert(version, dictionary);
+    }
+
+    /// Initialize the multi-get request/response Avro schemas for testing.
+    pub fn init_multi_get_schemas_for_test(&self) {
+        self.multi_get_request_schema.get_or_init(|| {
+            Arc::new(
+                load_multi_get_request_schema()
+                    .expect("MultiGetRouterRequestKeyV1 schema must be valid"),
+            )
+        });
+        self.multi_get_response_schema.get_or_init(|| {
+            Arc::new(
+                load_multi_get_response_schema()
+                    .expect("MultiGetResponseRecordV1 schema must be valid"),
+            )
+        });
+    }
+
+    /// Initialize multi-get schemas with a deliberately wrong request schema
+    /// so that `serialize_multi_get_request` fails. The response schema is valid.
+    pub fn init_multi_get_schemas_with_bad_request_schema_for_test(&self) {
+        self.multi_get_request_schema.get_or_init(|| {
+            // A primitive "string" schema will cause to_avro_datum to fail
+            // when given a Record value.
+            Arc::new(Schema::parse_str("\"string\"").unwrap())
+        });
+        self.multi_get_response_schema.get_or_init(|| {
+            Arc::new(
+                load_multi_get_response_schema()
+                    .expect("MultiGetResponseRecordV1 schema must be valid"),
+            )
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "request_metadata_tests.rs"]
+mod tests;

@@ -1,0 +1,2012 @@
+//! Schema handling for Venice metadata and data records
+//!
+//! This module provides Avro schema parsing and deserialization for Venice protocol records.
+
+use crate::error::{VeniceError, VeniceResult};
+use crate::meta::metadata_response::MetadataResponseRecord;
+use apache_avro::{Schema, from_avro_datum, to_avro_datum, to_value, types::Value as AvroValue};
+use serde::Serialize;
+use std::io::Cursor;
+
+#[cfg(test)]
+pub(crate) mod test_schemas {
+    //! Minimal Avro schemas and payloads shared by `#[cfg(test)]` call sites
+    //! across the crate. Kept in one place so the constants don't drift
+    //! between modules. The schemas omit the annotations a server-side schema
+    //! registry may attach: enough for a direct Avro roundtrip in tests, not
+    //! wire-compatible with Venice.
+    use apache_avro::Schema;
+    use apache_avro::types::Value;
+    use std::collections::HashMap;
+
+    pub(crate) const COMPUTE_RESPONSE_RECORD_V1: &str = r#"{
+        "type":"record","name":"ComputeResponseRecordV1",
+        "fields":[
+            {"name":"keyIndex","type":"int"},
+            {"name":"value","type":"bytes"}
+        ]
+    }"#;
+
+    pub(crate) const STREAMING_FOOTER_RECORD_V1: &str = r#"{
+        "type":"record","name":"StreamingFooterRecordV1",
+        "fields":[
+            {"name":"status","type":"int"},
+            {"name":"detail","type":"bytes"},
+            {"name":"trailerHeaders","type":{"type":"map","values":"string"}}
+        ]
+    }"#;
+
+    /// A store whose metadata response is built from synthetic values, so
+    /// tests can exercise the metadata decoding path without captured data.
+    pub(crate) struct SyntheticStore {
+        pub(crate) current_version: i32,
+        pub(crate) compression_strategy: i32,
+        pub(crate) value_schema_count: usize,
+        pub(crate) host_count: usize,
+        pub(crate) helix_group_count: usize,
+        pub(crate) partitioner_params: &'static [(&'static str, &'static str)],
+    }
+
+    impl SyntheticStore {
+        pub(crate) const PARTITION_COUNT: i32 = 4;
+        const REPLICAS_PER_PARTITION: usize = 3;
+        const PARTITIONER_CLASS: &'static str =
+            "com.linkedin.venice.partitioner.DefaultVenicePartitioner";
+
+        /// A store with two value schemas and one host per helix group.
+        pub(crate) fn small() -> Self {
+            Self {
+                current_version: 1,
+                compression_strategy: 0,
+                value_schema_count: 2,
+                host_count: 5,
+                helix_group_count: 5,
+                partitioner_params: &[],
+            }
+        }
+
+        /// A ZSTD_WITH_DICT store with eight value schemas and several hosts
+        /// per helix group.
+        pub(crate) fn large() -> Self {
+            Self {
+                current_version: 78,
+                compression_strategy: 3,
+                value_schema_count: 8,
+                host_count: 21,
+                helix_group_count: 9,
+                partitioner_params: &[("seed", "17")],
+            }
+        }
+
+        fn host(index: usize) -> String {
+            format!("https://venice-server-{index}.example.com:1690")
+        }
+
+        fn key_schema() -> String {
+            r#"{"type":"record","name":"Key","namespace":"com.example.synthetic","fields":[{"name":"id","type":"string"}]}"#.to_string()
+        }
+
+        /// Value schema `id`: each later schema appends one nullable field,
+        /// the way a store's schema evolves.
+        fn value_schema(id: usize) -> String {
+            let mut fields = vec![r#"{"name":"f1","type":"long"}"#.to_string()];
+            fields.extend(
+                (2..=id).map(|n| {
+                    format!(r#"{{"name":"f{n}","type":["null","string"],"default":null}}"#)
+                }),
+            );
+            format!(
+                r#"{{"type":"record","name":"Value","namespace":"com.example.synthetic","fields":[{}]}}"#,
+                fields.join(",")
+            )
+        }
+
+        fn routing_info(&self) -> Vec<(String, Vec<String>)> {
+            (0..Self::PARTITION_COUNT as usize)
+                .map(|partition| {
+                    let replicas = (0..Self::REPLICAS_PER_PARTITION)
+                        .map(|r| {
+                            Self::host(
+                                (partition * Self::REPLICAS_PER_PARTITION + r) % self.host_count,
+                            )
+                        })
+                        .collect();
+                    (partition.to_string(), replicas)
+                })
+                .collect()
+        }
+
+        fn helix_group_info(&self) -> Vec<(String, i32)> {
+            (0..self.host_count)
+                .map(|i| (Self::host(i), (i % self.helix_group_count) as i32))
+                .collect()
+        }
+
+        fn value_schemas(&self) -> Vec<(String, String)> {
+            (1..=self.value_schema_count)
+                .map(|id| (id.to_string(), Self::value_schema(id)))
+                .collect()
+        }
+
+        /// Encode this store's `MetadataResponseRecord` with `schema`, one
+        /// of the embedded writer schemas, and return it with the JSON that
+        /// the decoded `MetadataResponseRecord` serializes back to.
+        ///
+        /// Fields are filled by name, so the same store encodes with the v2,
+        /// v3 and v4 schemas.
+        pub(crate) fn encode(&self, schema: &Schema) -> (Vec<u8>, serde_json::Value) {
+            fn map<V>(
+                entries: impl IntoIterator<Item = (String, V)>,
+                f: impl Fn(V) -> Value,
+            ) -> Value {
+                Value::Map(entries.into_iter().map(|(k, v)| (k, f(v))).collect())
+            }
+            fn present(value: Value) -> Value {
+                Value::Union(1, Box::new(value))
+            }
+
+            let Schema::Record(record) = schema else {
+                panic!("MetadataResponseRecord schema must be a record");
+            };
+            let fields = record
+                .fields
+                .iter()
+                .map(|field| {
+                    let value = match field.name.as_str() {
+                        "versionMetadata" => present(self.version_properties(&field.schema)),
+                        "versions" => Value::Array(vec![Value::Int(self.current_version)]),
+                        "keySchema" => {
+                            present(map([("1".to_string(), Self::key_schema())], Value::String))
+                        }
+                        "valueSchemas" => present(map(self.value_schemas(), Value::String)),
+                        "latestSuperSetValueSchemaId" => present(Value::Int(-1)),
+                        "routingInfo" => present(map(self.routing_info(), |replicas| {
+                            Value::Array(replicas.into_iter().map(Value::String).collect())
+                        })),
+                        "helixGroupInfo" => present(map(self.helix_group_info(), Value::Int)),
+                        "batchGetLimit" => Value::Int(500),
+                        "externalStorageReadMode" => Value::Int(0),
+                        other => panic!("unexpected MetadataResponseRecord field {other}"),
+                    };
+                    (field.name.clone(), value)
+                })
+                .collect();
+            let bytes = apache_avro::to_avro_datum(schema, Value::Record(fields))
+                .expect("synthetic metadata response must encode");
+
+            let expected = serde_json::json!({
+                "versionMetadata": {
+                    "currentVersion": self.current_version,
+                    "compressionStrategy": self.compression_strategy,
+                    "partitionCount": Self::PARTITION_COUNT,
+                    "partitionerClass": Self::PARTITIONER_CLASS,
+                    "partitionerParams": self.partitioner_params.iter()
+                        .map(|(k, v)| (k.to_string(), serde_json::Value::from(*v)))
+                        .collect::<serde_json::Map<_, _>>(),
+                    "amplificationFactor": 1,
+                    "storageMode": 0,
+                },
+                "versions": [self.current_version],
+                "keySchema": { "1": Self::key_schema() },
+                "valueSchemas": self.value_schemas().into_iter().collect::<HashMap<_, _>>(),
+                "routingInfo": self.routing_info().into_iter().collect::<HashMap<_, _>>(),
+                "helixGroupInfo": self.helix_group_info().into_iter().collect::<HashMap<_, _>>(),
+                "batchGetLimit": 500,
+                "latestSuperSetValueSchemaId": -1,
+                "externalStorageReadMode": 0,
+            });
+            (bytes, expected)
+        }
+
+        /// The `VersionProperties` record, filled by name from the union
+        /// schema of the `versionMetadata` field.
+        fn version_properties(&self, union_schema: &Schema) -> Value {
+            let Schema::Union(union) = union_schema else {
+                panic!("versionMetadata must be a union");
+            };
+            let Some(Schema::Record(record)) = union.variants().get(1) else {
+                panic!("versionMetadata's second branch must be a record");
+            };
+            Value::Record(
+                record
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        let value = match field.name.as_str() {
+                            "currentVersion" => Value::Int(self.current_version),
+                            "compressionStrategy" => Value::Int(self.compression_strategy),
+                            "partitionCount" => Value::Int(Self::PARTITION_COUNT),
+                            "partitionerClass" => {
+                                Value::String(Self::PARTITIONER_CLASS.to_string())
+                            }
+                            "partitionerParams" => Value::Map(
+                                self.partitioner_params
+                                    .iter()
+                                    .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+                                    .collect(),
+                            ),
+                            "amplificationFactor" => Value::Int(1),
+                            "storageMode" => Value::Int(0),
+                            other => panic!("unexpected VersionProperties field {other}"),
+                        };
+                        (field.name.clone(), value)
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Serialize a key to Avro binary format using the given key schema.
+///
+/// # Arguments
+/// * `schema` - The Avro schema to use for serialization
+/// * `key` - The key to serialize
+///
+/// # Errors
+/// Returns error if the key cannot be converted to an Avro value or serialized.
+pub fn serialize_key<K: Serialize>(schema: &Schema, key: &K) -> VeniceResult<Vec<u8>> {
+    let value = to_value(key).map_err(|e| {
+        VeniceError::SerializationError(format!("Failed to convert key to Avro value: {}", e))
+    })?;
+    // A composite key arrives from serde as a map, but Avro records are
+    // positional on the wire, so it has to be resolved against the schema to
+    // pick up declaration order. Resolution is deliberately restricted to the
+    // map case: `resolve` also performs numeric promotion, and applying it to
+    // scalars would turn an out-of-range key into a silently truncated one --
+    // `Long(9_000_000_000)` against an `"int"` schema resolves to
+    // `Int(410065408)`, i.e. a successful read of the wrong row.
+    //
+    // Restricting the call is not enough on its own, because `resolve` recurses
+    // into record fields and performs the same promotion one level down. The
+    // range check therefore runs first, against the declared field types, since
+    // after resolution the original width is no longer recoverable.
+    let value = match value {
+        AvroValue::Map(_) => {
+            reject_out_of_range_int_fields(schema, &value)?;
+            value.resolve(schema).map_err(|e| {
+                VeniceError::SerializationError(format!(
+                    "Failed to resolve composite key against schema: {}",
+                    e
+                ))
+            })?
+        }
+        other => other,
+    };
+    to_avro_datum(schema, value).map_err(|e| {
+        VeniceError::SerializationError(format!("Failed to serialize key to Avro binary: {}", e))
+    })
+}
+
+/// Reject a composite-key field whose value does not fit its declared Avro type.
+///
+/// `Value::resolve` promotes numerics rather than failing, so a `Long` against
+/// an `"int"` field becomes `n as i32` — a silent truncation that produces a
+/// successful read of a different row. The top-level scalar case is handled by
+/// not calling `resolve` at all; a record field has to be checked explicitly,
+/// before resolution, because afterwards the original value is gone.
+///
+/// Only the narrowing direction is checked. Widening (`Int` into a `"long"`
+/// field) is lossless and is left to `resolve`, as is every non-numeric
+/// mismatch, which `resolve` already rejects.
+fn reject_out_of_range_int_fields(schema: &Schema, value: &AvroValue) -> VeniceResult<()> {
+    let (Schema::Record(record), AvroValue::Map(fields)) = (schema, value) else {
+        return Ok(());
+    };
+
+    for field in &record.fields {
+        let Some(supplied) = fields.get(&field.name) else {
+            continue; // a missing field is `resolve`'s to reject
+        };
+        // Unwrap one union level: a nullable field declares ["null", "int"].
+        let declared = match &field.schema {
+            Schema::Union(u) => u.variants().iter().find(|v| !matches!(v, Schema::Null)),
+            other => Some(other),
+        };
+        if !matches!(declared, Some(Schema::Int)) {
+            continue;
+        }
+        if let AvroValue::Long(n) = supplied
+            && i32::try_from(*n).is_err()
+        {
+            return Err(VeniceError::SerializationError(format!(
+                "Key field '{}' is declared int but {} does not fit in 32 bits; \
+                 resolving it would silently truncate the key and read a different row",
+                field.name, n
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Deserialize an Avro-encoded store value using a schema string fetched from the
+/// Venice schema registry.
+///
+/// This is the generic entry point for decoding Venice GET responses once the
+/// caller has resolved the schema string for the record's schema ID (e.g. from
+/// `RequestBasedMetadata::get_value_schema` or the `valueSchemas` map in a
+/// metadata response).
+///
+/// # Arguments
+/// * `avro_bytes` — raw Avro binary payload (e.g. the decompressed body from a
+///   Venice GET response after stripping the schema-ID header)
+/// * `schema_str` — Avro schema as a JSON string, exactly as stored in the
+///   Venice schema registry (the string values of the `valueSchemas` map in a
+///   metadata response)
+///
+/// # Returns
+/// The decoded [`apache_avro::types::Value`] preserving full Avro type information.
+/// Callers can convert it to JSON with the private `avro_value_to_json` helper or
+/// deserialize it into a concrete Rust type via `apache_avro::from_value`.
+///
+/// # Errors
+/// * [`VeniceError::SchemaError`] — the schema string is not valid Avro JSON
+/// * [`VeniceError::DeserializationError`] — the bytes do not match the schema
+pub fn deserialize_avro_response(avro_bytes: &[u8], schema_str: &str) -> VeniceResult<AvroValue> {
+    let schema = Schema::parse_str(schema_str)
+        .map_err(|e| VeniceError::SchemaError(format!("Failed to parse schema: {}", e)))?;
+
+    let mut reader = Cursor::new(avro_bytes);
+    from_avro_datum(&schema, &mut reader, None)
+        .map_err(|e| VeniceError::DeserializationError(format!("Avro decode failed: {}", e)))
+}
+
+/// A reader that remembers whether the decoder ever read past the end.
+///
+/// apache-avro 0.17 treats a short read at the end of a datum as an absent
+/// optional rather than an error, so a record whose trailing
+/// `["null", "string"]` selector is missing decodes to a *valid*
+/// `Union(0, Null)` -- byte-for-byte the same value an explicit null produces.
+/// Neither a length check nor `validate()` can tell them apart, because at the
+/// value level they are identical. The only place the difference exists is the
+/// read itself, so it has to be recorded there.
+struct EofTrackingReader<'a> {
+    inner: Cursor<&'a [u8]>,
+    hit_eof: bool,
+}
+
+impl<'a> EofTrackingReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            inner: Cursor::new(bytes),
+            hit_eof: false,
+        }
+    }
+}
+
+impl std::io::Read for EofTrackingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n < buf.len() {
+            self.hit_eof = true;
+        }
+        Ok(n)
+    }
+}
+
+/// Decode exactly one datum, rejecting anything the decoder would wave through.
+///
+/// Takes an already-parsed [`Schema`], unlike [`deserialize_avro_response`]
+/// which re-parses a schema string per call — a 200-key batch turns that into
+/// hundreds of JSON parses per request.
+///
+/// Three failure modes, all reproduced against apache-avro 0.17 rather than
+/// assumed, each of which otherwise turns a damaged Venice value into a
+/// successful read:
+///
+/// | payload | schema | decoder yields |
+/// | --- | --- | --- |
+/// | `[]` | `boolean` | `Ok(Null)` |
+/// | `[0x02, 0x04]` | `int` | `1`, one byte unread |
+/// | record missing its final union selector | record | a valid `Union(0, Null)` |
+///
+/// For a client whose job is to measure correctness, silently accepting these
+/// is the worst direction to be wrong in.
+///
+/// # Errors
+/// [`VeniceError::DeserializationError`] if the datum fails to decode, is
+/// truncated mid-value, or leaves trailing bytes unread.
+pub fn decode_avro_checked(writer_schema: &Schema, bytes: &[u8]) -> VeniceResult<AvroValue> {
+    let mut reader = EofTrackingReader::new(bytes);
+    let value = from_avro_datum(writer_schema, &mut reader, None)
+        .map_err(|e| VeniceError::DeserializationError(format!("Avro decode failed: {e:#}")))?;
+
+    // The decoder ran out of input mid-datum. A healthy value never does this,
+    // so it means the payload was truncated even though what came back parses.
+    if reader.hit_eof {
+        return Err(VeniceError::DeserializationError(
+            "Avro decode hit end of input mid-value; the payload is truncated".to_string(),
+        ));
+    }
+    // Trailing bytes mean the value did not match the schema it was read with.
+    let consumed = reader.inner.position() as usize;
+    if consumed != bytes.len() {
+        return Err(VeniceError::DeserializationError(format!(
+            "Avro decode consumed {consumed} of {} bytes; the value does not match its schema",
+            bytes.len(),
+        )));
+    }
+    // No `value.validate()` here. It was tried and removed: every payload it
+    // rejected was already caught by one of the two checks above, so it was
+    // dead code that looked like a safety net. If a case is ever found that
+    // only it catches, add it back together with that case as a test.
+    Ok(value)
+}
+
+/// Load the `MetadataResponseRecord` writer schema for a schema id, from the
+/// copies of the protocol schemas embedded in the client.
+///
+/// Avro is untagged: the writer's schema decides the byte layout, so a record
+/// written by a v4 server cannot be read with the v2 schema. Reading it that
+/// way misaligns every field after the first added one, which surfaces as a
+/// union index out of bounds rather than as a version error. The server tells
+/// us which one it used, so select on that.
+///
+/// Schemas are the ones published in `venice-common`, under
+/// `avro/MetadataResponseRecord/v{2,3,4}/MetadataResponseRecord.avsc`.
+pub fn load_metadata_response_schema_for_id(schema_id: i32) -> VeniceResult<Schema> {
+    const V2: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/resources/schema/MetadataResponseRecordV2.avsc"
+    ));
+    const V3: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/resources/schema/MetadataResponseRecordV3.avsc"
+    ));
+    const V4: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/resources/schema/MetadataResponseRecordV4.avsc"
+    ));
+
+    let schema_str = match schema_id {
+        ..=2 => V2,
+        3 => V3,
+        // A server newer than this client still writes a superset of v4, and
+        // reading it as v4 recovers every field this client knows about.
+        _ => V4,
+    };
+    Schema::parse_str(schema_str)
+        .map_err(|e| VeniceError::SchemaError(format!("Failed to parse schema: {}", e)))
+}
+
+/// The v2 schema, kept for callers that have no schema id to hand.
+/// Prefer [`load_metadata_response_schema_for_id`], which reads what the
+/// server actually wrote.
+pub fn load_metadata_response_schema() -> VeniceResult<Schema> {
+    load_metadata_response_schema_for_id(2)
+}
+
+/// Deserialize MetadataResponseRecord from Avro-encoded bytes
+///
+/// # Arguments
+/// * `data` - Avro-encoded bytes containing a MetadataResponseRecord
+/// * `schema` - The Avro schema to use for deserialization
+///
+/// # Returns
+/// Deserialized MetadataResponseRecord
+///
+/// # Errors
+/// Returns error if deserialization fails
+pub fn deserialize_metadata_response(
+    data: &[u8],
+    schema: &Schema,
+) -> VeniceResult<MetadataResponseRecord> {
+    let mut reader = Cursor::new(data);
+
+    // Deserialize from Avro using apache_avro
+    let avro_value = from_avro_datum(schema, &mut reader, None)
+        .map_err(|e| VeniceError::DeserializationError(format!("Avro decode failed: {}", e)))?;
+
+    // Bytes left unread here are expected, so do not add the trailing-bytes
+    // check `decode_avro_checked` makes. A server newer than this client
+    // writes a later schema version (an open-source Venice server reports
+    // schema id 6), and `load_metadata_response_schema_for_id` reads it with
+    // v4. That works because versions 5 and 6 only append fields at the end
+    // of the top-level record: v4 decodes their prefix and their appended
+    // fields remain in the buffer. Rejecting trailing bytes would make every
+    // such server unreadable.
+
+    // Convert Avro Value to serde_json::Value for easier struct conversion
+    let json_value = avro_value_to_json(&avro_value)?;
+
+    // Deserialize from JSON Value to our struct
+    let metadata: MetadataResponseRecord = serde_json::from_value(json_value)
+        .map_err(|e| VeniceError::DeserializationError(format!("JSON decode failed: {}", e)))?;
+
+    Ok(metadata)
+}
+
+/// Convert Avro Value to serde_json::Value
+fn avro_value_to_json(avro: &AvroValue) -> VeniceResult<serde_json::Value> {
+    match avro {
+        AvroValue::Null => Ok(serde_json::Value::Null),
+        AvroValue::Boolean(b) => Ok(serde_json::Value::Bool(*b)),
+        AvroValue::Int(i) => Ok(serde_json::Value::Number((*i).into())),
+        AvroValue::Long(l) => Ok(serde_json::Value::Number((*l).into())),
+        AvroValue::Float(f) => serde_json::Number::from_f64(*f as f64)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| VeniceError::DeserializationError("Invalid float".to_string())),
+        AvroValue::Double(d) => serde_json::Number::from_f64(*d)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| VeniceError::DeserializationError("Invalid double".to_string())),
+        AvroValue::String(s) => Ok(serde_json::Value::String(s.clone())),
+        AvroValue::Bytes(b) | AvroValue::Fixed(_, b) => {
+            // Convert bytes to hex string for JSON representation
+            let hex_string = b
+                .iter()
+                .map(|byte| format!("{:02x}", byte))
+                .collect::<String>();
+            Ok(serde_json::Value::String(hex_string))
+        }
+        AvroValue::Array(arr) => {
+            let json_arr: Result<Vec<_>, _> = arr.iter().map(avro_value_to_json).collect();
+            Ok(serde_json::Value::Array(json_arr?))
+        }
+        AvroValue::Map(map) => {
+            let json_map: Result<serde_json::Map<String, serde_json::Value>, _> = map
+                .iter()
+                .map(|(k, v)| avro_value_to_json(v).map(|json_v| (k.clone(), json_v)))
+                .collect();
+            Ok(serde_json::Value::Object(json_map?))
+        }
+        AvroValue::Record(fields) => {
+            let mut json_map = serde_json::Map::new();
+            for (name, value) in fields {
+                json_map.insert(name.clone(), avro_value_to_json(value)?);
+            }
+            Ok(serde_json::Value::Object(json_map))
+        }
+        AvroValue::Union(_idx, boxed_value) => avro_value_to_json(boxed_value),
+        AvroValue::Enum(_idx, symbol) => Ok(serde_json::Value::String(symbol.clone())),
+        _ => Err(VeniceError::DeserializationError(
+            "Unsupported Avro type".to_string(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Get protocol: request serialization and response deserialization
+// ---------------------------------------------------------------------------
+
+/// A single record parsed from a Venice multi-get response body.
+///
+/// **Java equivalent**: `MultiGetResponseRecordV1` schema
+/// (`MultiGetResponseRecordV1.avsc`)
+#[derive(Debug)]
+pub struct MultiGetResponseRecord {
+    /// Index of the key within the route-local request key list
+    pub key_index: i32,
+    /// Avro-serialized value bytes (potentially compressed)
+    pub value: Vec<u8>,
+    /// Schema ID used to encode this record's value
+    pub schema_id: i32,
+}
+
+/// Parse the `MultiGetRouterRequestKeyV1` Avro schema from the embedded `.avsc` file.
+/// (TODO: Add dependency to venice avro schema resources artifact instead of storing in source code)
+///
+/// The caller should invoke this once (e.g. during client construction) and
+/// store the result, mirroring Java's `private static final` field:
+/// ```java
+/// private static final RecordSerializer<MultiGetRouterRequestKeyV1> MULTI_GET_REQUEST_SERIALIZER =
+///     FastSerializerDeserializerFactory.getAvroGenericSerializer(MultiGetRouterRequestKeyV1.SCHEMA$);
+/// ```
+///
+/// **Java equivalent**: `MultiGetRouterRequestKeyV1.SCHEMA$`
+pub fn load_multi_get_request_schema() -> VeniceResult<Schema> {
+    Schema::parse_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/resources/schema/MultiGetRouterRequestKeyV1.avsc"
+    )))
+    .map_err(|e| {
+        VeniceError::SchemaError(format!(
+            "Failed to parse MultiGetRouterRequestKeyV1 schema: {}",
+            e
+        ))
+    })
+}
+
+/// Parse the `MultiGetResponseRecordV1` Avro schema from the embedded `.avsc` file.
+///
+/// The caller should invoke this once (e.g. during client construction) and
+/// store the result, mirroring Java's static deserializer field:
+/// ```java
+/// private static final RecordDeserializer<MultiGetResponseRecordV1> =
+///     FastSerializerDeserializerFactory.getFastAvroSpecificDeserializer(MultiGetResponseRecordV1.SCHEMA$, ...);
+/// ```
+///
+/// **Java equivalent**: `MultiGetResponseRecordV1.SCHEMA$`
+pub fn load_multi_get_response_schema() -> VeniceResult<Schema> {
+    Schema::parse_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/resources/schema/MultiGetResponseRecordV1.avsc"
+    )))
+    .map_err(|e| {
+        VeniceError::SchemaError(format!(
+            "Failed to parse MultiGetResponseRecordV1 schema: {}",
+            e
+        ))
+    })
+}
+
+/// Deserialize a multi-get response body into a list of `MultiGetResponseRecord`s.
+/// (TODO: Add dependency to venice avro schema resources artifact instead of storing in source code)
+///
+/// Reads concatenated `MultiGetResponseRecordV1` Avro binary datums from `data`
+/// until the buffer is exhausted — matching Venice's wire format.
+///
+/// **Java equivalent**: `deserializer.deserializeObjects(new ByteBufferOptimizedBinaryDecoder(body))`
+/// (`DispatchingAvroGenericStoreClient.java` lines 473–477)
+pub fn deserialize_multi_get_response(
+    schema: &Schema,
+    data: &[u8],
+) -> VeniceResult<Vec<MultiGetResponseRecord>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cursor = Cursor::new(data);
+    let mut records = Vec::new();
+
+    while (cursor.position() as usize) < data.len() {
+        let start_offset = cursor.position();
+        let value = from_avro_datum(schema, &mut cursor, None).map_err(|e| {
+            VeniceError::DeserializationError(format!(
+                "Failed to decode MultiGetResponseRecordV1 at offset {}: {}",
+                start_offset, e
+            ))
+        })?;
+        match value {
+            AvroValue::Record(fields) => {
+                let find_field = |name: &str| {
+                    fields
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| {
+                            VeniceError::DeserializationError(format!(
+                                "Missing field '{}' in MultiGetResponseRecordV1",
+                                name
+                            ))
+                        })
+                };
+                let key_index = match find_field("keyIndex")? {
+                    AvroValue::Int(i) => *i,
+                    other => {
+                        return Err(VeniceError::DeserializationError(format!(
+                            "Expected Int for keyIndex, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                let value_bytes = match find_field("value")? {
+                    AvroValue::Bytes(b) => b.clone(),
+                    other => {
+                        return Err(VeniceError::DeserializationError(format!(
+                            "Expected Bytes for value, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                let schema_id = match find_field("schemaId")? {
+                    AvroValue::Int(i) => *i,
+                    other => {
+                        return Err(VeniceError::DeserializationError(format!(
+                            "Expected Int for schemaId, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                records.push(MultiGetResponseRecord {
+                    key_index,
+                    value: value_bytes,
+                    schema_id,
+                });
+            }
+            other => {
+                return Err(VeniceError::DeserializationError(format!(
+                    "Expected Record, got {:?}",
+                    other
+                )));
+            }
+        }
+    }
+    Ok(records)
+}
+
+// ---------------------------------------------------------------------------
+// Compute protocol: request serialization and response deserialization
+// ---------------------------------------------------------------------------
+
+/// A single record parsed from a Venice compute response body.
+///
+/// **Java equivalent**: `ComputeResponseRecordV1` schema
+/// (`ComputeResponseRecordV1.avsc`)
+#[derive(Debug)]
+pub struct ComputeResponseRecord {
+    /// Index of the key within the route-local request key list
+    pub key_index: i32,
+    /// Avro-serialized value bytes (potentially compressed)
+    pub value: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Streaming protocol constants and footer handling
+// ---------------------------------------------------------------------------
+
+/// Special keyIndex value used by Venice to signal a streaming footer record.
+/// When the server encounters an error after starting to stream results, it
+/// sends a final record with this keyIndex whose value bytes are a serialized
+/// `StreamingFooterRecordV1` containing the HTTP status code and error detail.
+///
+/// **Java**: `StreamingConstants.KEY_ID_FOR_STREAMING_FOOTER = -1000000`
+pub const KEY_ID_FOR_STREAMING_FOOTER: i32 = -1_000_000;
+
+// `ComputeRouterRequestKeyV1`, `ComputeResponseRecordV1`, and
+// `StreamingFooterRecordV1` are embedded `.avsc` copies of the Venice protocol
+// schemas (`internal/venice-client-common/src/main/resources/avro/` in the
+// Venice repository). Callers pass the parsed schema to the helpers below.
+
+/// Parse an embedded protocol schema.
+fn parse_protocol_schema(name: &str, schema_json: &str) -> VeniceResult<Schema> {
+    Schema::parse_str(schema_json)
+        .map_err(|e| VeniceError::SchemaError(format!("Failed to parse {} schema: {}", name, e)))
+}
+
+/// Parse the `ComputeRouterRequestKeyV1` Avro schema from the embedded `.avsc` file.
+///
+/// **Java equivalent**: `ComputeRouterRequestKeyV1.SCHEMA$`
+pub fn load_compute_router_request_key_schema() -> VeniceResult<Schema> {
+    parse_protocol_schema(
+        "ComputeRouterRequestKeyV1",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/schema/ComputeRouterRequestKeyV1.avsc"
+        )),
+    )
+}
+
+/// Parse the `ComputeResponseRecordV1` Avro schema from the embedded `.avsc` file.
+///
+/// **Java equivalent**: `ComputeResponseRecordV1.SCHEMA$`
+pub fn load_compute_response_schema() -> VeniceResult<Schema> {
+    parse_protocol_schema(
+        "ComputeResponseRecordV1",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/schema/ComputeResponseRecordV1.avsc"
+        )),
+    )
+}
+
+/// Parse the `StreamingFooterRecordV1` Avro schema from the embedded `.avsc` file.
+///
+/// **Java equivalent**: `StreamingFooterRecordV1.SCHEMA$`
+pub fn load_streaming_footer_schema() -> VeniceResult<Schema> {
+    parse_protocol_schema(
+        "StreamingFooterRecordV1",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/schema/StreamingFooterRecordV1.avsc"
+        )),
+    )
+}
+
+/// The parsed compute protocol schemas, shared by every compute request.
+///
+/// **Java equivalent**: the static `COMPUTE_REQUEST_SERIALIZER` and the
+/// compute response / streaming footer deserializers in
+/// `DispatchingAvroGenericStoreClient`.
+#[derive(Debug)]
+pub(crate) struct ComputeProtocolSchemas {
+    /// `ComputeRouterRequestKeyV1`, one datum per key in the request body.
+    pub(crate) router_key: Schema,
+    /// `ComputeResponseRecordV1`, one datum per key in the response body.
+    pub(crate) response_record: Schema,
+    /// `StreamingFooterRecordV1`, carried by the footer record of a streaming response.
+    pub(crate) streaming_footer: Schema,
+}
+
+/// Parse the compute protocol schemas once per process.
+pub(crate) fn compute_protocol_schemas() -> VeniceResult<std::sync::Arc<ComputeProtocolSchemas>> {
+    static SCHEMAS: std::sync::OnceLock<std::sync::Arc<ComputeProtocolSchemas>> =
+        std::sync::OnceLock::new();
+    if let Some(schemas) = SCHEMAS.get() {
+        return Ok(std::sync::Arc::clone(schemas));
+    }
+    let parsed = std::sync::Arc::new(ComputeProtocolSchemas {
+        router_key: load_compute_router_request_key_schema()?,
+        response_record: load_compute_response_schema()?,
+        streaming_footer: load_streaming_footer_schema()?,
+    });
+    Ok(std::sync::Arc::clone(SCHEMAS.get_or_init(|| parsed)))
+}
+
+/// Deserialize a `StreamingFooterRecordV1` from Avro bytes, returning the
+/// HTTP status code and the error detail string.
+///
+/// **Java equivalent**: `AbstractRecordStreamDecoder.getStreamingFooterRecord()`
+/// → `new VeniceClientHttpException(detail, status)` in `onCompletion()`
+pub fn deserialize_streaming_footer(schema: &Schema, data: &[u8]) -> VeniceResult<(i32, String)> {
+    let mut cursor = Cursor::new(data);
+    let value = from_avro_datum(schema, &mut cursor, None).map_err(|e| {
+        VeniceError::DeserializationError(format!(
+            "Failed to decode StreamingFooterRecordV1: {}",
+            e
+        ))
+    })?;
+    match value {
+        AvroValue::Record(fields) => {
+            let find_field = |name: &str| {
+                fields
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| {
+                        VeniceError::DeserializationError(format!(
+                            "Missing field '{}' in StreamingFooterRecordV1",
+                            name
+                        ))
+                    })
+            };
+            let status = match find_field("status")? {
+                AvroValue::Int(i) => *i,
+                other => {
+                    return Err(VeniceError::DeserializationError(format!(
+                        "Expected Int for status, got {:?}",
+                        other
+                    )));
+                }
+            };
+            // Java: new String(ByteUtils.extractByteArray(footer.detail))
+            // NOTE: detail is unbounded — Venice server applies no size limit.
+            // Matching Java behavior which also forwards the full bytes.
+            // TODO: Should we cap detail size here? A pathological server could
+            // send arbitrarily large error payloads. Java doesn't limit it either.
+            let detail = match find_field("detail")? {
+                AvroValue::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                other => {
+                    return Err(VeniceError::DeserializationError(format!(
+                        "Expected Bytes for detail, got {:?}",
+                        other
+                    )));
+                }
+            };
+            Ok((status, detail))
+        }
+        other => Err(VeniceError::DeserializationError(format!(
+            "Expected Record for StreamingFooterRecordV1, got {:?}",
+            other
+        ))),
+    }
+}
+
+/// Deserialize a compute response body into a list of `ComputeResponseRecord`s.
+///
+/// Reads concatenated `ComputeResponseRecordV1` Avro binary datums from `data`
+/// until the buffer is exhausted — matching Venice's wire format.
+///
+/// **Java equivalent**: `deserializer.deserializeObjects(new ByteBufferOptimizedBinaryDecoder(body))`
+pub fn deserialize_compute_response(
+    schema: &Schema,
+    data: &[u8],
+) -> VeniceResult<Vec<ComputeResponseRecord>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cursor = Cursor::new(data);
+    let mut records = Vec::new();
+
+    while (cursor.position() as usize) < data.len() {
+        let start_offset = cursor.position();
+        let value = from_avro_datum(schema, &mut cursor, None).map_err(|e| {
+            VeniceError::DeserializationError(format!(
+                "Failed to decode ComputeResponseRecordV1 at offset {}: {}",
+                start_offset, e
+            ))
+        })?;
+        match value {
+            AvroValue::Record(fields) => {
+                let find_field = |name: &str| {
+                    fields
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| {
+                            VeniceError::DeserializationError(format!(
+                                "Missing field '{}' in ComputeResponseRecordV1",
+                                name
+                            ))
+                        })
+                };
+                let key_index = match find_field("keyIndex")? {
+                    AvroValue::Int(i) => *i,
+                    other => {
+                        return Err(VeniceError::DeserializationError(format!(
+                            "Expected Int for keyIndex, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                let value_bytes = match find_field("value")? {
+                    AvroValue::Bytes(b) => b.clone(),
+                    other => {
+                        return Err(VeniceError::DeserializationError(format!(
+                            "Expected Bytes for value, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                records.push(ComputeResponseRecord {
+                    key_index,
+                    value: value_bytes,
+                });
+            }
+            other => {
+                return Err(VeniceError::DeserializationError(format!(
+                    "Expected Record, got {:?}",
+                    other
+                )));
+            }
+        }
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_multi_get_request_schema() {
+        let s = load_multi_get_request_schema();
+        assert!(s.is_ok());
+        assert!(matches!(s.unwrap(), Schema::Record { .. }));
+    }
+
+    #[test]
+    fn test_serialize_key_string() {
+        let schema = Schema::parse_str("\"string\"").unwrap();
+        let key = "hello";
+        let bytes = serialize_key(&schema, &key).unwrap();
+        // Avro-encode "hello": length-prefixed (zigzag 5 = 0x0a), then UTF-8 bytes
+        assert!(!bytes.is_empty());
+        // Round-trip: deserialize and verify
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let value = apache_avro::from_avro_datum(&schema, &mut cursor, None).unwrap();
+        assert_eq!(
+            value,
+            apache_avro::types::Value::String("hello".to_string())
+        );
+    }
+
+    #[test]
+    fn test_serialize_key_int() {
+        let schema = Schema::parse_str("\"int\"").unwrap();
+        let key = 42i32;
+        let bytes = serialize_key(&schema, &key).unwrap();
+        assert!(!bytes.is_empty());
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let value = apache_avro::from_avro_datum(&schema, &mut cursor, None).unwrap();
+        assert_eq!(value, apache_avro::types::Value::Int(42));
+    }
+
+    #[test]
+    fn test_serialize_key_long() {
+        let schema = Schema::parse_str("\"long\"").unwrap();
+        let key = 9876543210i64;
+        let bytes = serialize_key(&schema, &key).unwrap();
+        assert!(!bytes.is_empty());
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let value = apache_avro::from_avro_datum(&schema, &mut cursor, None).unwrap();
+        assert_eq!(value, apache_avro::types::Value::Long(9876543210));
+    }
+
+    /// A composite key serializes as an Avro record, resolved by field name.
+    #[test]
+    fn test_serialize_key_record() {
+        use std::collections::BTreeMap;
+
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"AdvertiserKey",
+                "namespace":"com.example.venice",
+                "fields":[{"name":"advertiserId","type":"long"}]}"#,
+        )
+        .unwrap();
+
+        let mut key: BTreeMap<String, i64> = BTreeMap::new();
+        key.insert("advertiserId".to_string(), 123456);
+
+        let bytes = serialize_key(&schema, &key).unwrap();
+        let expected = to_avro_datum(
+            &schema,
+            AvroValue::Record(vec![("advertiserId".to_string(), AvroValue::Long(123456))]),
+        )
+        .unwrap();
+        assert_eq!(
+            bytes, expected,
+            "a composite key must encode identically to an explicit Value::Record"
+        );
+    }
+
+    /// Field order in the caller's map must not matter.
+    ///
+    /// Avro records are **positional** on the wire, while a `BTreeMap` iterates
+    /// alphabetically. If resolution were positional rather than by name, a
+    /// schema whose declaration order differs from alphabetical order would
+    /// silently write each value into the wrong slot -- a successful read of
+    /// the wrong row. The schema here declares `version` before `memberId`,
+    /// which is the reverse of alphabetical.
+    #[test]
+    fn test_serialize_key_record_resolves_by_name_not_position() {
+        use std::collections::BTreeMap;
+
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"K","namespace":"n","fields":[
+                 {"name":"version","type":"int"},
+                 {"name":"memberId","type":"long"}]}"#,
+        )
+        .unwrap();
+
+        // Serialized alphabetically by BTreeMap: memberId, then version.
+        let mut key: BTreeMap<String, i64> = BTreeMap::new();
+        key.insert("memberId".to_string(), 999);
+        key.insert("version".to_string(), 2);
+
+        let bytes = serialize_key(&schema, &key).unwrap();
+        // Declaration order: version, then memberId.
+        let expected = to_avro_datum(
+            &schema,
+            AvroValue::Record(vec![
+                ("version".to_string(), AvroValue::Int(2)),
+                ("memberId".to_string(), AvroValue::Long(999)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(bytes, expected, "fields must resolve by name, not position");
+    }
+
+    /// A nullable field selects the matching union branch.
+    ///
+    /// A key field declared as `["null","long"]`: union branch selection is
+    /// the one place Avro encoding is not fully determined by the schema, so
+    /// it is pinned explicitly.
+    #[test]
+    fn test_serialize_key_record_with_union_field() {
+        use std::collections::BTreeMap;
+
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"K","namespace":"n","fields":[
+                 {"name":"advertiserId","type":["null","long"]}]}"#,
+        )
+        .unwrap();
+
+        let mut key: BTreeMap<String, i64> = BTreeMap::new();
+        key.insert("advertiserId".to_string(), 123456);
+
+        let bytes = serialize_key(&schema, &key).unwrap();
+        let expected = to_avro_datum(
+            &schema,
+            AvroValue::Record(vec![(
+                "advertiserId".to_string(),
+                AvroValue::Union(1, Box::new(AvroValue::Long(123456))),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(bytes, expected, "must select the non-null union branch");
+    }
+
+    /// A `None` field selects the union's null branch.
+    ///
+    /// Found by a live read: four records were written to a real store with a
+    /// `["null","string"]` key field, and only the two non-null ones could be
+    /// read back until `PyKeyScalar` gained a null variant.
+    #[test]
+    fn test_serialize_key_record_with_null_union_field() {
+        use std::collections::BTreeMap;
+
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"K","namespace":"n","fields":[
+                 {"name":"modelId","type":["null","string"]}]}"#,
+        )
+        .unwrap();
+
+        let mut key: BTreeMap<String, Option<String>> = BTreeMap::new();
+        key.insert("modelId".to_string(), None);
+
+        let bytes = serialize_key(&schema, &key).unwrap();
+        let expected = to_avro_datum(
+            &schema,
+            AvroValue::Record(vec![(
+                "modelId".to_string(),
+                AvroValue::Union(0, Box::new(AvroValue::Null)),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(bytes, expected, "must select the null union branch");
+    }
+
+    /// An out-of-range value on an `"int"` field is rejected, not truncated.
+    ///
+    /// `Value::resolve` recurses into record fields and promotes numerics
+    /// there too, so restricting the call to the top-level map is not enough on
+    /// its own: `{"version": 9_000_000_000}` against `{version: int}` would
+    /// otherwise serialize byte-identically to `Int(410065408)` — a successful
+    /// read of a different row. Key records shaped like
+    /// `{ memberId: long, version: int }` exist in practice, and a caller
+    /// whose integer type does not match the field (for example a binding
+    /// that tries `i32` before `i64`) can hand an out-of-range value to
+    /// serialization as a `Long`.
+    #[test]
+    fn test_serialize_key_record_rejects_out_of_range_int_field() {
+        use std::collections::BTreeMap;
+
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"K","namespace":"n","fields":[
+                 {"name":"memberId","type":"long"},{"name":"version","type":"int"}]}"#,
+        )
+        .unwrap();
+
+        let mut key: BTreeMap<String, i64> = BTreeMap::new();
+        key.insert("memberId".to_string(), 42);
+        key.insert("version".to_string(), 9_000_000_000);
+
+        let err = serialize_key(&schema, &key).unwrap_err().to_string();
+        assert!(
+            err.contains("version") && err.contains("truncate"),
+            "error should name the field and the hazard, got: {err}"
+        );
+
+        // The control: a value that fits is unaffected.
+        key.insert("version".to_string(), 7);
+        assert!(serialize_key(&schema, &key).is_ok());
+    }
+
+    /// The same check applies through a nullable union, and widening is allowed.
+    #[test]
+    fn test_serialize_key_record_int_range_check_handles_unions_and_widening() {
+        use std::collections::BTreeMap;
+
+        // ["null","int"] must be checked through the union.
+        let nullable = Schema::parse_str(
+            r#"{"type":"record","name":"K","namespace":"n","fields":[
+                 {"name":"version","type":["null","int"]}]}"#,
+        )
+        .unwrap();
+        let mut key: BTreeMap<String, i64> = BTreeMap::new();
+        key.insert("version".to_string(), 9_000_000_000);
+        assert!(serialize_key(&nullable, &key).is_err());
+
+        // Widening an i32-sized value into a "long" field is lossless.
+        let widening = Schema::parse_str(
+            r#"{"type":"record","name":"K","namespace":"n","fields":[
+                 {"name":"memberId","type":"long"}]}"#,
+        )
+        .unwrap();
+        let mut ok: BTreeMap<String, i64> = BTreeMap::new();
+        ok.insert("memberId".to_string(), 7);
+        assert!(serialize_key(&widening, &ok).is_ok());
+    }
+
+    /// A field the schema does not declare is rejected rather than dropped.
+    #[test]
+    fn test_serialize_key_record_rejects_unknown_field() {
+        use std::collections::BTreeMap;
+
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"K","namespace":"n","fields":[
+                 {"name":"memberId","type":"long"}]}"#,
+        )
+        .unwrap();
+
+        let mut key: BTreeMap<String, i64> = BTreeMap::new();
+        key.insert("wrongName".to_string(), 1);
+
+        assert!(serialize_key(&schema, &key).is_err());
+    }
+
+    /// Resolution must not silently coerce an out-of-range scalar key.
+    ///
+    /// `Value::resolve` also performs numeric promotion:
+    /// `Long(9_000_000_000).resolve("int")` yields `Int(410065408)`, i.e. a
+    /// successful read of the wrong row. Resolution is therefore applied only
+    /// to the map case, and this pins that a scalar still errors.
+    #[test]
+    fn test_serialize_key_scalar_is_not_coerced_by_resolution() {
+        let schema = Schema::parse_str("\"int\"").unwrap();
+        let key = 9_000_000_000i64;
+        assert!(
+            serialize_key(&schema, &key).is_err(),
+            "a long key must not be silently truncated into an int schema"
+        );
+    }
+
+    /// A record written by a v4 server must not be read with the v2 schema.
+    ///
+    /// Avro is untagged, so nothing in the bytes says which version wrote them.
+    /// `VersionProperties.storageMode` was added *inside* a nested record, so
+    /// its bytes land mid-record and shift every field after it. Depending on
+    /// the values, that shift either fails outright -- the `Union index 2 out
+    /// of bounds` a 0.16.x Venice server produces for a client pinned at v2 --
+    /// or, worse, decodes into silently wrong values. The test asserts the
+    /// property that covers both: the two schemas disagree.
+    #[test]
+    fn test_v4_payload_is_not_readable_as_v2() {
+        let v4 = load_metadata_response_schema_for_id(4).expect("v4 schema");
+        let v2 = load_metadata_response_schema_for_id(2).expect("v2 schema");
+
+        let encoded = encode_metadata_response(&v4);
+
+        let mut cursor = Cursor::new(encoded.as_slice());
+        let as_v4 = apache_avro::from_avro_datum(&v4, &mut cursor, None)
+            .expect("reading a v4 record with the v4 schema must succeed");
+
+        let mut cursor = Cursor::new(encoded.as_slice());
+        match apache_avro::from_avro_datum(&v2, &mut cursor, None) {
+            // The mis-parse errored, which is the observed production failure.
+            Err(_) => {}
+            // Or it "succeeded" and produced something else, which is worse.
+            Ok(as_v2) => assert_ne!(
+                as_v2, as_v4,
+                "reading v4 bytes as v2 must not agree with reading them as v4"
+            ),
+        }
+    }
+
+    /// The schema id the server reports is what selects the writer schema.
+    #[test]
+    fn test_schema_id_selects_the_writer_schema() {
+        for id in [1, 2, 3, 4, 5] {
+            let schema = load_metadata_response_schema_for_id(id)
+                .unwrap_or_else(|e| panic!("schema id {id} must resolve: {e}"));
+            assert!(matches!(schema, Schema::Record { .. }));
+        }
+
+        let fields = |id: i32| match load_metadata_response_schema_for_id(id).unwrap() {
+            Schema::Record(record) => record
+                .fields
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>(),
+            other => panic!("expected a record, got {other:?}"),
+        };
+
+        // externalStorageReadMode is the field v3 added, so its presence
+        // distinguishes the selected schemas rather than merely asserting
+        // that each id parses.
+        assert!(!fields(2).contains(&"externalStorageReadMode".to_string()));
+        assert!(fields(3).contains(&"externalStorageReadMode".to_string()));
+        assert!(fields(4).contains(&"externalStorageReadMode".to_string()));
+    }
+
+    /// Encode a MetadataResponseRecord, taking the non-null branch of every
+    /// union so the nested `VersionProperties` is actually present. That
+    /// nesting is what makes the versions incompatible: `storageMode` was
+    /// added *inside* it, so its bytes land in the middle of the record and
+    /// shift every field after it. The field v3 and v4 appended at the top
+    /// level would simply go unread.
+    fn encode_metadata_response(schema: &Schema) -> Vec<u8> {
+        use apache_avro::types::Value;
+
+        // Distinct values per field, so a one-field shift is observable
+        // rather than being absorbed by everything being zero.
+        fn value_for(schema: &Schema, next: &mut i32) -> Value {
+            *next += 1;
+            let n = *next;
+            match schema {
+                Schema::Null => Value::Null,
+                Schema::Int => Value::Int(n),
+                Schema::Long => Value::Long(i64::from(n)),
+                Schema::String => Value::String(format!("s{n}")),
+                Schema::Bytes => Value::Bytes(vec![n as u8]),
+                Schema::Array(_) => Value::Array(Vec::new()),
+                Schema::Map(_) => Value::Map(std::collections::HashMap::new()),
+                Schema::Union(union) => {
+                    // Prefer a concrete branch over null.
+                    let variants = union.variants();
+                    let idx = variants
+                        .iter()
+                        .position(|v| !matches!(v, Schema::Null))
+                        .unwrap_or(0);
+                    Value::Union(idx as u32, Box::new(value_for(&variants[idx], next)))
+                }
+                Schema::Record(record) => Value::Record(
+                    record
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.clone(), value_for(&f.schema, next)))
+                        .collect(),
+                ),
+                other => panic!("unhandled schema {other:?}"),
+            }
+        }
+
+        let mut next = 0;
+        apache_avro::to_avro_datum(schema, value_for(schema, &mut next)).expect("encode")
+    }
+
+    #[test]
+    fn test_load_metadata_response_schema() {
+        let schema = load_metadata_response_schema();
+        assert!(schema.is_ok());
+
+        let schema = schema.unwrap();
+        // Check that it's a record schema
+        assert!(matches!(schema, Schema::Record { .. }));
+    }
+
+    #[test]
+    fn test_deserialize_metadata_response_with_synthetic_store() {
+        let schema = load_metadata_response_schema().expect("Failed to load schema");
+        let (payload, expected_json) = test_schemas::SyntheticStore::small().encode(&schema);
+
+        let metadata = deserialize_metadata_response(&payload, &schema)
+            .expect("Deserialization of the synthetic metadata response failed");
+
+        let actual_json: serde_json::Value =
+            serde_json::to_value(&metadata).expect("Failed to serialize to JSON");
+        assert_eq!(
+            actual_json, expected_json,
+            "Deserialized metadata does not match the values it was encoded from"
+        );
+    }
+
+    #[test]
+    fn test_avro_value_to_json_basic_types() {
+        // Test basic type conversions
+        assert_eq!(
+            avro_value_to_json(&AvroValue::Null).unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            avro_value_to_json(&AvroValue::Boolean(true)).unwrap(),
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            avro_value_to_json(&AvroValue::Int(42)).unwrap(),
+            serde_json::json!(42)
+        );
+        assert_eq!(
+            avro_value_to_json(&AvroValue::String("test".to_string())).unwrap(),
+            serde_json::Value::String("test".to_string())
+        );
+    }
+
+    #[test]
+    fn test_avro_value_to_json_array() {
+        let avro_array = AvroValue::Array(vec![AvroValue::Int(1), AvroValue::Int(2)]);
+        let json_result = avro_value_to_json(&avro_array).unwrap();
+        assert_eq!(json_result, serde_json::json!([1, 2]));
+    }
+
+    #[test]
+    fn test_avro_value_to_json_map() {
+        let mut avro_map = std::collections::HashMap::new();
+        avro_map.insert("key1".to_string(), AvroValue::String("value1".to_string()));
+        let avro_value = AvroValue::Map(avro_map);
+        let json_result = avro_value_to_json(&avro_value).unwrap();
+        assert_eq!(json_result, serde_json::json!({"key1": "value1"}));
+    }
+
+    #[test]
+    fn test_avro_value_to_json_union() {
+        let avro_union = AvroValue::Union(0, Box::new(AvroValue::Int(42)));
+        let json_result = avro_value_to_json(&avro_union).unwrap();
+        assert_eq!(json_result, serde_json::json!(42));
+    }
+
+    #[test]
+    fn test_avro_value_to_json_long() {
+        let avro_long = AvroValue::Long(123456789);
+        let json_result = avro_value_to_json(&avro_long).unwrap();
+        assert_eq!(json_result, serde_json::json!(123456789));
+    }
+
+    #[test]
+    fn test_avro_value_to_json_float() {
+        let avro_float = AvroValue::Float(1.23);
+        let json_result = avro_value_to_json(&avro_float).unwrap();
+        assert!(json_result.is_number());
+    }
+
+    #[test]
+    fn test_avro_value_to_json_double() {
+        let avro_double = AvroValue::Double(4.56789);
+        let json_result = avro_value_to_json(&avro_double).unwrap();
+        assert!(json_result.is_number());
+    }
+
+    #[test]
+    fn test_avro_value_to_json_invalid_float() {
+        let avro_float = AvroValue::Float(f32::NAN);
+        let result = avro_value_to_json(&avro_float);
+        assert!(result.is_err());
+        match result {
+            Err(VeniceError::DeserializationError(msg)) => {
+                assert_eq!(msg, "Invalid float");
+            }
+            _ => panic!("Expected DeserializationError"),
+        }
+    }
+
+    #[test]
+    fn test_avro_value_to_json_invalid_double() {
+        let avro_double = AvroValue::Double(f64::NAN);
+        let result = avro_value_to_json(&avro_double);
+        assert!(result.is_err());
+        match result {
+            Err(VeniceError::DeserializationError(msg)) => {
+                assert_eq!(msg, "Invalid double");
+            }
+            _ => panic!("Expected DeserializationError"),
+        }
+    }
+
+    #[test]
+    fn test_avro_value_to_json_bytes() {
+        let bytes = vec![0x01, 0x02, 0xff, 0xab];
+        let avro_bytes = AvroValue::Bytes(bytes);
+        let json_result = avro_value_to_json(&avro_bytes).unwrap();
+        assert_eq!(
+            json_result,
+            serde_json::Value::String("0102ffab".to_string())
+        );
+    }
+
+    #[test]
+    fn test_avro_value_to_json_fixed() {
+        let bytes = vec![0xde, 0xad, 0xbe, 0xef];
+        let avro_fixed = AvroValue::Fixed(4, bytes);
+        let json_result = avro_value_to_json(&avro_fixed).unwrap();
+        assert_eq!(
+            json_result,
+            serde_json::Value::String("deadbeef".to_string())
+        );
+    }
+
+    #[test]
+    fn test_avro_value_to_json_empty_array() {
+        let avro_array = AvroValue::Array(vec![]);
+        let json_result = avro_value_to_json(&avro_array).unwrap();
+        assert_eq!(json_result, serde_json::json!([]));
+    }
+
+    #[test]
+    fn test_avro_value_to_json_empty_map() {
+        let avro_map = AvroValue::Map(std::collections::HashMap::new());
+        let json_result = avro_value_to_json(&avro_map).unwrap();
+        assert_eq!(json_result, serde_json::json!({}));
+    }
+
+    #[test]
+    fn test_avro_value_to_json_record() {
+        let fields = vec![
+            ("field1".to_string(), AvroValue::Int(100)),
+            ("field2".to_string(), AvroValue::String("test".to_string())),
+        ];
+        let avro_record = AvroValue::Record(fields);
+        let json_result = avro_value_to_json(&avro_record).unwrap();
+        assert_eq!(
+            json_result,
+            serde_json::json!({
+                "field1": 100,
+                "field2": "test"
+            })
+        );
+    }
+
+    #[test]
+    fn test_avro_value_to_json_empty_record() {
+        let avro_record = AvroValue::Record(vec![]);
+        let json_result = avro_value_to_json(&avro_record).unwrap();
+        assert_eq!(json_result, serde_json::json!({}));
+    }
+
+    #[test]
+    fn test_avro_value_to_json_enum() {
+        let avro_enum = AvroValue::Enum(1, "RED".to_string());
+        let json_result = avro_value_to_json(&avro_enum).unwrap();
+        assert_eq!(json_result, serde_json::Value::String("RED".to_string()));
+    }
+
+    #[test]
+    fn test_avro_value_to_json_nested_structures() {
+        // Create a nested structure: map containing array of records
+        let record1 = AvroValue::Record(vec![
+            ("id".to_string(), AvroValue::Int(1)),
+            ("name".to_string(), AvroValue::String("Alice".to_string())),
+        ]);
+        let record2 = AvroValue::Record(vec![
+            ("id".to_string(), AvroValue::Int(2)),
+            ("name".to_string(), AvroValue::String("Bob".to_string())),
+        ]);
+        let array = AvroValue::Array(vec![record1, record2]);
+
+        let mut map = std::collections::HashMap::new();
+        map.insert("users".to_string(), array);
+        let avro_map = AvroValue::Map(map);
+
+        let json_result = avro_value_to_json(&avro_map).unwrap();
+        assert_eq!(
+            json_result,
+            serde_json::json!({
+                "users": [
+                    {"id": 1, "name": "Alice"},
+                    {"id": 2, "name": "Bob"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn test_deserialize_metadata_response_invalid_avro_data() {
+        let schema = load_metadata_response_schema().expect("Failed to load schema");
+        let invalid_data = b"not valid avro data";
+
+        let result = deserialize_metadata_response(invalid_data, &schema);
+        assert!(result.is_err());
+        match result {
+            Err(VeniceError::DeserializationError(msg)) => {
+                assert!(msg.contains("Avro decode failed"));
+            }
+            _ => panic!("Expected DeserializationError"),
+        }
+    }
+
+    #[test]
+    fn test_deserialize_metadata_response_empty_data() {
+        let schema = load_metadata_response_schema().expect("Failed to load schema");
+        let empty_data = b"";
+
+        let result = deserialize_metadata_response(empty_data, &schema);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_boolean_false() {
+        let avro_bool = AvroValue::Boolean(false);
+        let json_result = avro_value_to_json(&avro_bool).unwrap();
+        assert_eq!(json_result, serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn test_map_with_multiple_entries() {
+        let mut avro_map = std::collections::HashMap::new();
+        avro_map.insert("key1".to_string(), AvroValue::Int(100));
+        avro_map.insert("key2".to_string(), AvroValue::Int(200));
+        avro_map.insert("key3".to_string(), AvroValue::String("value".to_string()));
+        let avro_value = AvroValue::Map(avro_map);
+        let json_result = avro_value_to_json(&avro_value).unwrap();
+
+        // Verify it's an object with 3 keys
+        assert!(json_result.is_object());
+        let obj = json_result.as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj.get("key1").unwrap(), &serde_json::json!(100));
+        assert_eq!(obj.get("key2").unwrap(), &serde_json::json!(200));
+        assert_eq!(obj.get("key3").unwrap(), &serde_json::json!("value"));
+    }
+
+    #[test]
+    fn test_array_with_mixed_types() {
+        let avro_array = AvroValue::Array(vec![
+            AvroValue::Int(1),
+            AvroValue::String("test".to_string()),
+            AvroValue::Boolean(true),
+        ]);
+        let json_result = avro_value_to_json(&avro_array).unwrap();
+        assert_eq!(json_result, serde_json::json!([1, "test", true]));
+    }
+
+    #[test]
+    fn test_union_with_null() {
+        let avro_union = AvroValue::Union(0, Box::new(AvroValue::Null));
+        let json_result = avro_value_to_json(&avro_union).unwrap();
+        assert_eq!(json_result, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn test_union_with_string() {
+        let avro_union = AvroValue::Union(1, Box::new(AvroValue::String("test".to_string())));
+        let json_result = avro_value_to_json(&avro_union).unwrap();
+        assert_eq!(json_result, serde_json::Value::String("test".to_string()));
+    }
+
+    // -------------------------------------------------------------------------
+    // deserialize_avro_response tests
+    // -------------------------------------------------------------------------
+
+    /// Round-trip: encode a string with a primitive schema, decode with
+    /// `deserialize_avro_response`, and verify the result.
+    #[test]
+    fn test_deserialize_avro_response_string_roundtrip() {
+        let schema_str = r#""string""#;
+        let schema = Schema::parse_str(schema_str).unwrap();
+
+        let bytes = to_avro_datum(&schema, AvroValue::String("hello venice".to_string())).unwrap();
+        let result = deserialize_avro_response(&bytes, schema_str).unwrap();
+
+        assert_eq!(result, AvroValue::String("hello venice".to_string()));
+    }
+
+    /// Round-trip: encode an int, decode with `deserialize_avro_response`.
+    #[test]
+    fn test_deserialize_avro_response_int_roundtrip() {
+        let schema_str = r#""int""#;
+        let schema = Schema::parse_str(schema_str).unwrap();
+
+        let bytes = to_avro_datum(&schema, AvroValue::Int(42)).unwrap();
+        let result = deserialize_avro_response(&bytes, schema_str).unwrap();
+
+        assert_eq!(result, AvroValue::Int(42));
+    }
+
+    /// Round-trip through a value schema whose two fields are each a union
+    /// of null and a nested record, the shape of a store value whose
+    /// optional parts are all absent. All nullable fields are set to null,
+    /// which is the minimal valid instance of this record.
+    #[test]
+    fn test_deserialize_avro_response_nested_nullable_records_schema() {
+        let schema_str = r#"{
+            "type":"record","name":"Annotations","namespace":"com.example.synthetic",
+            "fields":[
+                {"name":"primary","type":["null",{
+                    "type":"record","name":"Primary",
+                    "fields":[{"name":"tags","type":{"type":"array","items":"string"}}]
+                }],"default":null},
+                {"name":"secondary","type":["null",{
+                    "type":"record","name":"Secondary",
+                    "fields":[{"name":"labels","type":{"type":"map","values":"string"}}]
+                }],"default":null}
+            ]
+        }"#;
+
+        let schema = Schema::parse_str(schema_str).unwrap();
+
+        // Build the minimal valid record: both fields are union
+        // [null, <record>] so index 0 (null branch) is always valid.
+        let record = AvroValue::Record(vec![
+            (
+                "primary".to_string(),
+                AvroValue::Union(0, Box::new(AvroValue::Null)),
+            ),
+            (
+                "secondary".to_string(),
+                AvroValue::Union(0, Box::new(AvroValue::Null)),
+            ),
+        ]);
+        let bytes = to_avro_datum(&schema, record).unwrap();
+
+        let result = deserialize_avro_response(&bytes, schema_str).unwrap();
+
+        // The decoded value must be a Record with the two expected field names.
+        match result {
+            AvroValue::Record(fields) => {
+                let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+                assert!(names.contains(&"primary"));
+                assert!(names.contains(&"secondary"));
+            }
+            other => panic!("expected AvroValue::Record, got {:?}", other),
+        }
+    }
+
+    /// Invalid schema string → `SchemaError`.
+    #[test]
+    fn test_deserialize_avro_response_invalid_schema() {
+        let result = deserialize_avro_response(b"anything", "not valid json schema");
+        assert!(matches!(result, Err(VeniceError::SchemaError(_))));
+    }
+
+    /// Valid schema but bytes that do not conform → `DeserializationError`.
+    #[test]
+    fn test_deserialize_avro_response_bad_bytes() {
+        let result = deserialize_avro_response(b"\xff\xff\xff", r#""string""#);
+        assert!(matches!(result, Err(VeniceError::DeserializationError(_))));
+    }
+
+    // -------------------------------------------------------------------------
+    // deserialize_multi_get_response tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_load_multi_get_response_schema() {
+        let schema = load_multi_get_response_schema();
+        assert!(schema.is_ok());
+        assert!(matches!(schema.unwrap(), Schema::Record { .. }));
+    }
+
+    #[test]
+    fn test_deserialize_multi_get_response_empty() {
+        let schema = load_multi_get_response_schema().unwrap();
+        let result = deserialize_multi_get_response(&schema, b"").unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_deserialize_multi_get_response_single_record() {
+        let schema = load_multi_get_response_schema().unwrap();
+
+        let record = AvroValue::Record(vec![
+            ("keyIndex".to_string(), AvroValue::Int(0)),
+            (
+                "value".to_string(),
+                AvroValue::Bytes(vec![0x01, 0x02, 0x03]),
+            ),
+            ("schemaId".to_string(), AvroValue::Int(5)),
+        ]);
+        let bytes = to_avro_datum(&schema, record).unwrap();
+
+        let records = deserialize_multi_get_response(&schema, &bytes).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].key_index, 0);
+        assert_eq!(records[0].value, vec![0x01, 0x02, 0x03]);
+        assert_eq!(records[0].schema_id, 5);
+    }
+
+    #[test]
+    fn test_deserialize_multi_get_response_multiple_records() {
+        let schema = load_multi_get_response_schema().unwrap();
+
+        let mut bytes = Vec::new();
+        for i in 0i32..3 {
+            let record = AvroValue::Record(vec![
+                ("keyIndex".to_string(), AvroValue::Int(i)),
+                ("value".to_string(), AvroValue::Bytes(vec![i as u8])),
+                ("schemaId".to_string(), AvroValue::Int(1)),
+            ]);
+            bytes.extend(to_avro_datum(&schema, record).unwrap());
+        }
+
+        let records = deserialize_multi_get_response(&schema, &bytes).unwrap();
+        assert_eq!(records.len(), 3);
+        for (i, record) in records.iter().enumerate() {
+            assert_eq!(record.key_index, i as i32);
+            assert_eq!(record.value, vec![i as u8]);
+            assert_eq!(record.schema_id, 1);
+        }
+    }
+
+    #[test]
+    fn test_deserialize_multi_get_response_invalid_data() {
+        let schema = load_multi_get_response_schema().unwrap();
+        let result = deserialize_multi_get_response(&schema, b"\xff\xff\xff");
+        assert!(matches!(result, Err(VeniceError::DeserializationError(_))));
+    }
+
+    // -------------------------------------------------------------------------
+    // Compute schema and deserialization tests
+    // -------------------------------------------------------------------------
+
+    fn compute_response_record_test_schema() -> Schema {
+        Schema::parse_str(super::test_schemas::COMPUTE_RESPONSE_RECORD_V1).unwrap()
+    }
+
+    fn streaming_footer_test_schema() -> Schema {
+        Schema::parse_str(super::test_schemas::STREAMING_FOOTER_RECORD_V1).unwrap()
+    }
+
+    #[test]
+    fn test_deserialize_compute_response_empty() {
+        let schema = compute_response_record_test_schema();
+        let result = deserialize_compute_response(&schema, b"").unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_deserialize_compute_response_single_record() {
+        let schema = compute_response_record_test_schema();
+        let record = AvroValue::Record(vec![
+            ("keyIndex".to_string(), AvroValue::Int(0)),
+            (
+                "value".to_string(),
+                AvroValue::Bytes(vec![0x01, 0x02, 0x03]),
+            ),
+        ]);
+        let bytes = to_avro_datum(&schema, record).unwrap();
+        let records = deserialize_compute_response(&schema, &bytes).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].key_index, 0);
+        assert_eq!(records[0].value, vec![0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn test_deserialize_compute_response_multiple_records() {
+        let schema = compute_response_record_test_schema();
+        let mut bytes = Vec::new();
+        for i in 0i32..3 {
+            let record = AvroValue::Record(vec![
+                ("keyIndex".to_string(), AvroValue::Int(i)),
+                ("value".to_string(), AvroValue::Bytes(vec![i as u8])),
+            ]);
+            bytes.extend(to_avro_datum(&schema, record).unwrap());
+        }
+        let records = deserialize_compute_response(&schema, &bytes).unwrap();
+        assert_eq!(records.len(), 3);
+        for (i, record) in records.iter().enumerate() {
+            assert_eq!(record.key_index, i as i32);
+            assert_eq!(record.value, vec![i as u8]);
+        }
+    }
+
+    #[test]
+    fn test_deserialize_compute_response_invalid_data() {
+        let schema = compute_response_record_test_schema();
+        let result = deserialize_compute_response(&schema, b"\xff\xff\xff");
+        assert!(matches!(result, Err(VeniceError::DeserializationError(_))));
+    }
+
+    // -------------------------------------------------------------------------
+    // Streaming footer tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_key_id_for_streaming_footer_value() {
+        assert_eq!(KEY_ID_FOR_STREAMING_FOOTER, -1_000_000);
+    }
+
+    #[test]
+    fn test_deserialize_streaming_footer_roundtrip() {
+        let schema = streaming_footer_test_schema();
+        let record = AvroValue::Record(vec![
+            ("status".to_string(), AvroValue::Int(503)),
+            (
+                "detail".to_string(),
+                AvroValue::Bytes(b"server overloaded".to_vec()),
+            ),
+            (
+                "trailerHeaders".to_string(),
+                AvroValue::Map(std::collections::HashMap::new()),
+            ),
+        ]);
+        let bytes = to_avro_datum(&schema, record).unwrap();
+        let (status, detail) = deserialize_streaming_footer(&schema, &bytes).unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(detail, "server overloaded");
+    }
+
+    #[test]
+    fn test_deserialize_streaming_footer_invalid_data() {
+        let schema = streaming_footer_test_schema();
+        let result = deserialize_streaming_footer(&schema, b"\xff\xff");
+        assert!(matches!(result, Err(VeniceError::DeserializationError(_))));
+    }
+
+    /// End-to-end: a ComputeResponseRecordV1 with keyIndex=-1000000 and
+    /// value=serialized StreamingFooterRecordV1 round-trips correctly through
+    /// deserialize_compute_response → deserialize_streaming_footer.
+    #[test]
+    fn test_footer_record_roundtrip_through_compute_response() {
+        let resp_schema = compute_response_record_test_schema();
+        let footer_schema = streaming_footer_test_schema();
+
+        // Serialize a StreamingFooterRecordV1
+        let footer = AvroValue::Record(vec![
+            ("status".to_string(), AvroValue::Int(503)),
+            (
+                "detail".to_string(),
+                AvroValue::Bytes(b"backend overloaded".to_vec()),
+            ),
+            (
+                "trailerHeaders".to_string(),
+                AvroValue::Map(std::collections::HashMap::new()),
+            ),
+        ]);
+        let footer_bytes = to_avro_datum(&footer_schema, footer).unwrap();
+
+        // Wrap in a ComputeResponseRecordV1 with the footer sentinel keyIndex
+        let envelope = AvroValue::Record(vec![
+            (
+                "keyIndex".to_string(),
+                AvroValue::Int(KEY_ID_FOR_STREAMING_FOOTER),
+            ),
+            ("value".to_string(), AvroValue::Bytes(footer_bytes.clone())),
+        ]);
+        let response_bytes = to_avro_datum(&resp_schema, envelope).unwrap();
+
+        // Deserialize through the compute response path
+        let records = deserialize_compute_response(&resp_schema, &response_bytes).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].key_index, KEY_ID_FOR_STREAMING_FOOTER);
+
+        // Then through the footer deserializer
+        let (status, detail) =
+            deserialize_streaming_footer(&footer_schema, &records[0].value).unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(detail, "backend overloaded");
+    }
+
+    // -------------------------------------------------------------------------
+    // Metadata response tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_deserialize_metadata_response_with_many_value_schemas() {
+        let schema = load_metadata_response_schema().expect("Failed to load schema");
+        let (payload, expected_json) = test_schemas::SyntheticStore::large().encode(&schema);
+
+        let metadata = deserialize_metadata_response(&payload, &schema)
+            .expect("Failed to deserialize the synthetic metadata response");
+
+        let actual_json: serde_json::Value =
+            serde_json::to_value(&metadata).expect("Failed to serialize to JSON");
+        assert_eq!(
+            actual_json, expected_json,
+            "Deserialized metadata does not match the values it was encoded from"
+        );
+    }
+
+    // -- decode hardening
+    //
+    // Each of these is a payload apache-avro 0.17 accepts on its own. They are
+    // what a truncated or concatenated Venice response looks like, and without
+    // the checks in `decode_avro_checked` each becomes a successful read.
+
+    fn hardening_schema(json: &str) -> Schema {
+        Schema::parse_str(json).expect("schema parses")
+    }
+
+    #[test]
+    fn an_empty_payload_is_rejected_rather_than_decoding_to_null() {
+        // Reproduced: `from_avro_datum` returns Ok(Null) for this.
+        let err = decode_avro_checked(&hardening_schema(r#""boolean""#), &[])
+            .expect_err("an empty payload must not decode");
+        // Caught by the EOF tracker rather than by validation: the decoder
+        // reads zero bytes where it needed one.
+        assert!(err.to_string().contains("truncated"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        // Reproduced: decodes to Int(1) with one byte left unread, which is
+        // what a concatenated or misaligned response looks like.
+        let err = decode_avro_checked(&hardening_schema(r#""int""#), &[0x02, 0x04])
+            .expect_err("trailing bytes must not be ignored");
+        assert!(
+            err.to_string().contains("consumed 1 of 2 bytes"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn a_truncated_record_is_rejected() {
+        // A record whose final union selector is missing. The decoder resolves
+        // it to a valid-looking `None` rather than failing.
+        let record = hardening_schema(
+            r#"{"type":"record","name":"e","fields":[
+                 {"name":"content","type":"bytes"},
+                 {"name":"tail","type":["null","string"]}]}"#,
+        );
+        // `content` = 1 byte, then nothing where the union selector belongs.
+        //
+        // This decodes to a *valid* `Union(0, Null)` -- byte-identical to what
+        // an explicit null produces -- so neither the length check nor
+        // `validate()` can see it. Only the EOF tracker can, which is why it
+        // exists.
+        let err =
+            decode_avro_checked(&record, &[0x02, 0x2a]).expect_err("truncation must be caught");
+        assert!(err.to_string().contains("truncated"), "unexpected: {err}");
+
+        // The control that gives that assertion meaning: the same value with
+        // its selector present must still decode.
+        decode_avro_checked(&record, &[0x02, 0x2a, 0x00]).expect("an explicit null decodes");
+    }
+
+    #[test]
+    fn a_well_formed_payload_still_decodes() {
+        // The control: the checks must not reject what a healthy store returns.
+        let record = hardening_schema(
+            r#"{"type":"record","name":"entity","fields":[
+                 {"name":"content","type":"bytes"},
+                 {"name":"version","type":"int"}]}"#,
+        );
+        // content = [0x2a], version = 13
+        let value =
+            decode_avro_checked(&record, &[0x02, 0x2a, 0x1a]).expect("valid payload decodes");
+        match value {
+            AvroValue::Record(fields) => {
+                assert_eq!(fields.len(), 2);
+                assert_eq!(fields[1].0, "version");
+            }
+            other => panic!("expected a record, got {other:?}"),
+        }
+    }
+}

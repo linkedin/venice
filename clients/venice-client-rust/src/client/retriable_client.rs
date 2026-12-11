@@ -1,0 +1,1732 @@
+//! Retry layer for Venice Fast Client.
+//!
+//! `RetriableAvroGenericStoreClient` wraps [`AvroGenericStoreClient`] and triggers retries in
+//! two scenarios:
+//! 1. **Long-tail retry**: the original request latency exceeds a configurable threshold.
+//! 2. **Error retry**: the original request fails (except for HTTP 429 rate-exceeded errors).
+//!
+//! The retry budget is enforced by a `RetryManager` (token-bucket based) to prevent retry
+//! storms from causing cascading failures.
+//!
+//! **Java equivalent**: `com.linkedin.venice.fastclient.RetriableAvroGenericStoreClient`
+
+use crate::client::internal::AvroGenericStoreClient;
+use crate::client::internal::avro_generic_store_client::{SelectedRoute, SpeculativeAttempt};
+use crate::client::request_context::{BatchGetRequestContext, GetRequestContext, RequestType};
+use crate::client::types::VeniceKeyBound;
+use crate::client::{EntityResponse, StreamingHandle, VeniceResponseMap};
+use crate::config::ClientConfig;
+use crate::error::{VeniceError, VeniceResult};
+use crate::meta::retry_manager::{RequestRetryType, RetryManager};
+use crate::metrics::{AbandonSignal, ClientMetrics};
+use crate::transport::{CallContext, RequestExtension};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::time::sleep;
+use tracing::{debug, warn};
+
+/// Parsed range-based retry thresholds for multi-key operations.
+///
+/// Maps key-count ranges to retry delay durations. Config format:
+/// `"1-10:20,11-50:50,51-200:80,201-:1000"` where each segment is
+/// `<lower>-<upper>:<threshold_ms>`. The last segment must have an open upper bound
+/// (`<lower>-:`), meaning "this lower bound and above".
+///
+/// Ranges must be contiguous (no gaps) and start from 1.
+///
+/// **Java equivalent**: `BatchGetConfigUtils.parseRetryThresholdForBatchGet(String)`
+/// (`BatchGetConfigUtils.java` lines 14-73)
+#[derive(Debug, Clone)]
+struct RangeBasedRetryThreshold {
+    /// Maps lower_bound → threshold Duration.
+    /// Lookup via `BTreeMap::range(..=n).next_back()` to find the entry whose
+    /// lower bound is ≤ the requested key count.
+    ///
+    /// **Java field**: `TreeMap<Integer, Integer> batchGetLongTailRetryThresholdMap`
+    /// (`RetriableAvroGenericStoreClient.java` line 61)
+    thresholds: BTreeMap<usize, Duration>,
+}
+
+/// Reject a malformed range-based retry threshold at config time. Java's
+/// `BatchGetConfigUtils.parseRetryThresholdForBatchGet` throws, failing client construction;
+/// parsing it lazily and logging would leave long-tail retry silently switched off.
+pub(crate) fn validate_range_based_retry_threshold(spec: &str) -> VeniceResult<()> {
+    // An empty spec parses to an empty map, which the constructor turns into "no range-based
+    // retry" -- silently disabling long-tail retry for a client that asked for it. Java's
+    // `BatchGetConfigUtils.parseRetryThresholdForBatchGet` throws on it, so reject it here
+    // rather than at parse time, where the empty map is the legitimate no-config default.
+    if spec.trim().is_empty() {
+        return Err(VeniceError::ConfigError(
+            "range-based retry threshold is empty; long-tail retry would be silently disabled"
+                .to_string(),
+        ));
+    }
+    RangeBasedRetryThreshold::parse(spec).map(|_| ())
+}
+
+impl RangeBasedRetryThreshold {
+    /// Parse a range-based retry threshold config string.
+    ///
+    /// Format: `"1-10:20,11-50:50,51-200:80,201-:1000"`
+    /// - Segments separated by `,`
+    /// - Each segment: `<lower>-<upper>:<threshold_ms>` or `<lower>-:<threshold_ms>`
+    /// - Ranges must be contiguous starting from 1
+    /// - Last range must be unbounded (e.g. `201-:`)
+    ///
+    /// Returns an empty map if `spec` is empty.
+    ///
+    /// **Java equivalent**: `BatchGetConfigUtils.parseRetryThresholdForBatchGet(String)`
+    /// (`BatchGetConfigUtils.java` lines 14-73)
+    fn parse(spec: &str) -> VeniceResult<Self> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Ok(Self {
+                thresholds: BTreeMap::new(),
+            });
+        }
+
+        // Parse all segments into (lower, upper_option, threshold_ms) tuples.
+        // **Java**: split on `,\s*`, then each on `:\s*`, then range on `-\s*`
+        // (BatchGetConfigUtils.java lines 15-17)
+        let mut entries: Vec<(usize, Option<usize>, u64)> = Vec::new();
+        for segment in spec.split(',') {
+            let segment = segment.trim();
+            // Split on `:` to get [range, threshold]
+            // **Java**: singleRetryThresholdParts = singleRetryThreshold.split(":\\s*")
+            // (BatchGetConfigUtils.java line 43)
+            let parts: Vec<&str> = segment.splitn(2, ':').collect();
+            if parts.len() != 2 {
+                return Err(VeniceError::ConfigError(format!(
+                    "Invalid retry threshold segment (expected '<range>:<ms>'): '{segment}'"
+                )));
+            }
+            let threshold_ms: u64 = parts[1].trim().parse().map_err(|_| {
+                VeniceError::ConfigError(format!(
+                    "Invalid threshold value in retry config: '{}'",
+                    parts[1].trim()
+                ))
+            })?;
+
+            // Split range on `-` to get [lower, upper]
+            // **Java**: keyRange = parts[0].split("-\\s*")
+            // (BatchGetConfigUtils.java line 49)
+            let range_str = parts[0].trim();
+            let range_parts: Vec<&str> = range_str.splitn(2, '-').collect();
+            if range_parts.len() != 2 {
+                return Err(VeniceError::ConfigError(format!(
+                    "Invalid range in retry config (expected '<lo>-<hi>' or '<lo>-'): '{range_str}'"
+                )));
+            }
+            let lower: usize = range_parts[0].trim().parse().map_err(|_| {
+                VeniceError::ConfigError(format!(
+                    "Invalid lower bound in retry config: '{}'",
+                    range_parts[0].trim()
+                ))
+            })?;
+            let upper_str = range_parts[1].trim();
+            let upper: Option<usize> = if upper_str.is_empty() {
+                // Unbounded: `"201-:"` → upper is None (represents MAX)
+                // **Java**: `upperBound = MAX_KEY_COUNT` when second part is empty
+                // (BatchGetConfigUtils.java line 58)
+                None
+            } else {
+                Some(upper_str.parse().map_err(|_| {
+                    VeniceError::ConfigError(format!(
+                        "Invalid upper bound in retry config: '{upper_str}'"
+                    ))
+                })?)
+            };
+            // Java: `lowerBoundKeyCount > upperBoundKeyCount` is rejected outright. A reversed
+            // range otherwise slips through and its duplicate lower bound shadows another entry.
+            if let Some(upper) = upper
+                && lower > upper
+            {
+                return Err(VeniceError::ConfigError(format!(
+                    "Invalid range in retry config: lower bound {lower} exceeds upper bound {upper}"
+                )));
+            }
+            entries.push((lower, upper, threshold_ms));
+        }
+
+        // Sort by lower bound.
+        // **Java**: retryThresholdList.sort(...) (BatchGetConfigUtils.java lines 21-36)
+        entries.sort_by_key(|&(lower, _, _)| lower);
+
+        // Validate contiguous ranges starting from 1.
+        // **Java**: previousUpperBound starts at 0, each lower must == previousUpperBound + 1
+        // (BatchGetConfigUtils.java lines 39-68)
+        let mut previous_upper: usize = 0;
+        let mut thresholds = BTreeMap::new();
+        for (i, &(lower, upper, threshold_ms)) in entries.iter().enumerate() {
+            if lower != previous_upper + 1 {
+                return Err(VeniceError::ConfigError(format!(
+                    "Non-contiguous range in retry config: expected lower bound {}, got {lower}",
+                    previous_upper + 1
+                )));
+            }
+            thresholds.insert(lower, Duration::from_millis(threshold_ms));
+            let is_last = i == entries.len() - 1;
+            match upper {
+                None => {
+                    // Unbounded — must be the last entry.
+                    // **Java**: `upperBound == MAX_KEY_COUNT` must be last
+                    // (BatchGetConfigUtils.java line 65)
+                    if !is_last {
+                        return Err(VeniceError::ConfigError(
+                            "Unbounded range must be the last entry in retry config".to_string(),
+                        ));
+                    }
+                }
+                Some(u) => {
+                    if is_last {
+                        // **Java**: last entry must have upperBound == MAX_KEY_COUNT
+                        // (BatchGetConfigUtils.java lines 65-68)
+                        return Err(VeniceError::ConfigError(
+                            "Last range in retry config must be unbounded (e.g. '201-:1000')"
+                                .to_string(),
+                        ));
+                    }
+                    previous_upper = u;
+                }
+            }
+        }
+
+        Ok(Self { thresholds })
+    }
+
+    /// Look up the retry threshold for a given key count.
+    ///
+    /// Returns the threshold for the range containing `key_count`, or `None` if
+    /// the map is empty or `key_count` is below the smallest lower bound.
+    ///
+    /// **Java equivalent**: `batchGetLongTailRetryThresholdMap.floorEntry(numKeys).getValue()`
+    /// (`RetriableAvroGenericStoreClient.java` line 306)
+    fn threshold_for_key_count(&self, key_count: usize) -> Option<Duration> {
+        self.thresholds
+            .range(..=key_count)
+            .next_back()
+            .map(|(_, &dur)| dur)
+    }
+
+    /// Returns true if no thresholds are configured.
+    fn is_empty(&self) -> bool {
+        self.thresholds.is_empty()
+    }
+}
+
+/// Retriable wrapper around [`AvroGenericStoreClient`].
+///
+/// For single-key `get()` operations, this client races the original request against a
+/// delayed retry. The first successful response wins. If the original request fails with
+/// a non-429 error, an immediate error-retry is triggered without waiting for the
+/// long-tail threshold.
+///
+/// **Java equivalent**: `com.linkedin.venice.fastclient.RetriableAvroGenericStoreClient<K, V>`
+#[derive(Clone)]
+pub struct RetriableAvroGenericStoreClient {
+    /// The underlying dispatching client.
+    delegate: Arc<AvroGenericStoreClient>,
+
+    // --- Single-key (Phase 1) ---
+    /// Threshold for triggering long-tail retry on single-get operations.
+    ///
+    /// **Java field**: `longTailRetryThresholdForSingleGetInMicroSeconds`
+    /// (`RetriableAvroGenericStoreClient.java` line 55)
+    long_tail_retry_threshold_for_single_get: Duration,
+
+    /// Token-bucket retry manager for single-key long-tail retries.
+    /// `None` if long-tail retry is disabled.
+    ///
+    /// **Java field**: `singleKeyLongTailRetryManager`
+    /// (`RetriableAvroGenericStoreClient.java` line 59)
+    single_key_long_tail_retry_manager: Option<Arc<RetryManager>>,
+
+    // --- Multi-key (Phase 2) ---
+    /// Flat threshold for batch-get long-tail retry (priority 1 over range-based).
+    /// If > 0, this takes precedence and `batch_get_retry_threshold_map` is unused.
+    ///
+    /// **Java field**: `longTailRetryThresholdForBatchGetInMicroSeconds`
+    /// (`RetriableAvroGenericStoreClient.java` line 56)
+    long_tail_retry_threshold_for_batch_get: Duration,
+
+    /// Parsed range-based thresholds for batch-get (priority 2).
+    /// Used when `long_tail_retry_threshold_for_batch_get` is zero.
+    /// `None` if batch-get retry is disabled.
+    ///
+    /// **Java field**: `batchGetLongTailRetryThresholdMap`
+    /// (`RetriableAvroGenericStoreClient.java` line 61)
+    batch_get_retry_threshold_map: Option<RangeBasedRetryThreshold>,
+
+    /// Token-bucket retry manager for multi-key long-tail retries.
+    /// Shared between batch-get and compute operations.
+    /// `None` if multi-key retry is disabled.
+    ///
+    /// **Java field**: `multiKeyLongTailRetryManager`
+    /// (`RetriableAvroGenericStoreClient.java` line 60)
+    multi_key_long_tail_retry_manager: Option<Arc<RetryManager>>,
+
+    /// Parsed range-based thresholds for compute.
+    /// `None` if compute retry is disabled.
+    ///
+    /// **Java field**: `computeLongTailRetryThresholdMap`
+    /// (`RetriableAvroGenericStoreClient.java` line 62)
+    compute_retry_threshold_map: Option<RangeBasedRetryThreshold>,
+}
+
+/// Which type of retry was triggered.
+///
+/// **Java equivalent**: `RetriableAvroGenericStoreClient.RetryType`
+#[derive(Debug, Clone, Copy)]
+enum RetryType {
+    LongTailRetry,
+    ErrorRetry,
+}
+
+struct MultiKeyRetryResult<K, V> {
+    answered: HashMap<K, V>,
+    non_existing: HashSet<K>,
+    original_drained: bool,
+    /// Whether a retry was actually dispatched. `original_drained == false` alone does not
+    /// imply the retry answered the caller: the original can answer every key between the
+    /// timer firing and its stream closing, in which case no retry runs and the original's
+    /// metrics must still be recorded.
+    retry_dispatched: bool,
+    /// Whether the retry was the discarded side. The loop also ends when the original answers
+    /// every key without its stream closing, so `original_drained == false` does not by itself
+    /// mean the retry won — marking the original in that case would discard both attempts and
+    /// leave the request with no metrics at all.
+    retry_abandoned: bool,
+    /// Keys the retry actually resolved. Java increments `numKeysCompleted` only when the retry
+    /// removes a still-pending key, so keys the original had already answered do not count.
+    retry_resolved_keys: u64,
+}
+
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn new(abort_handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(abort_handle))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(abort_handle) = &self.0 {
+            abort_handle.abort();
+        }
+    }
+}
+
+impl RetriableAvroGenericStoreClient {
+    /// Create a new `RetriableAvroGenericStoreClient`.
+    ///
+    /// **Java constructor**: `RetriableAvroGenericStoreClient(InternalAvroStoreClient, ClientConfig, TimeoutProcessor)`
+    /// (`RetriableAvroGenericStoreClient.java` lines 64-113)
+    pub fn new(delegate: Arc<AvroGenericStoreClient>, config: &ClientConfig) -> Self {
+        // --- Single-key retry manager ---
+        // **Java**: lines 69-78
+        let metrics_settings = config.metrics_settings();
+        let single_key_retry_manager = if config.long_tail_retry_enabled_for_single_get {
+            Some(RetryManager::new(
+                config.store_name(),
+                RequestType::SingleGet,
+                RequestRetryType::LongTailRetry,
+                config.long_tail_retry_budget_enforcement_window_ms,
+                config.retry_budget_percentage,
+                &metrics_settings,
+            ))
+        } else {
+            None
+        };
+
+        // --- Multi-key retry manager ---
+        // **Java**: lines 80-89 — always created with RequestType.MULTI_GET
+        let multi_key_retry_manager = if config.long_tail_retry_enabled_for_batch_get
+            || config.long_tail_retry_enabled_for_compute
+        {
+            Some(RetryManager::new(
+                config.store_name(),
+                RequestType::MultiGet,
+                RequestRetryType::LongTailRetry,
+                config.long_tail_retry_budget_enforcement_window_ms,
+                config.retry_budget_percentage,
+                &metrics_settings,
+            ))
+        } else {
+            None
+        };
+
+        // --- Batch-get thresholds ---
+        // Priority 1: flat threshold > 0 → use it, skip range-based parse.
+        // Priority 2: parse range-based config string.
+        // **Java**: lines 91-106
+        let batch_get_retry_threshold_map =
+            if config.long_tail_retry_threshold_for_batch_get > Duration::ZERO {
+                // Flat threshold set — range-based map left empty (Java: new TreeMap<>())
+                None
+            } else if config.long_tail_retry_enabled_for_batch_get {
+                match RangeBasedRetryThreshold::parse(
+                    &config.long_tail_range_based_retry_threshold_for_batch_get,
+                ) {
+                    Ok(t) if !t.is_empty() => Some(t),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to parse batch-get range-based retry threshold: {e}. \
+                             Batch-get retry will be disabled."
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+        // --- Compute thresholds ---
+        // **Java**: lines 108-112 — always range-based, no flat threshold option
+        let compute_retry_threshold_map = if config.long_tail_retry_enabled_for_compute {
+            match RangeBasedRetryThreshold::parse(
+                &config.long_tail_range_based_retry_threshold_for_compute,
+            ) {
+                Ok(t) if !t.is_empty() => Some(t),
+                Ok(_) => None,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to parse compute range-based retry threshold: {e}. \
+                         Compute retry will be disabled."
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Self {
+            delegate,
+            // Phase 1
+            long_tail_retry_threshold_for_single_get: config
+                .long_tail_retry_threshold_for_single_get,
+            single_key_long_tail_retry_manager: single_key_retry_manager,
+            // Phase 2
+            long_tail_retry_threshold_for_batch_get: config.long_tail_retry_threshold_for_batch_get,
+            batch_get_retry_threshold_map,
+            multi_key_long_tail_retry_manager: multi_key_retry_manager,
+            compute_retry_threshold_map,
+        }
+    }
+
+    /// Look up the retry threshold for a batch-get with the given key count.
+    ///
+    /// Priority 1: flat threshold (`long_tail_retry_threshold_for_batch_get > 0`).
+    /// Priority 2: range-based lookup from `batch_get_retry_threshold_map`.
+    /// Returns `None` if batch-get retry is disabled.
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.getLongTailRetryThresholdForBatchGetInMicroSeconds(int)`
+    /// (`RetriableAvroGenericStoreClient.java` lines 297-310)
+    fn get_batch_get_retry_threshold(&self, num_keys: usize) -> Option<Duration> {
+        if self.long_tail_retry_threshold_for_batch_get > Duration::ZERO {
+            // **Java**: if (longTailRetryThresholdForBatchGetInMicroSeconds > 0) return it
+            // (RetriableAvroGenericStoreClient.java line 299)
+            return Some(self.long_tail_retry_threshold_for_batch_get);
+        }
+        self.batch_get_retry_threshold_map
+            .as_ref()
+            .and_then(|m| m.threshold_for_key_count(num_keys))
+    }
+
+    /// Look up the retry threshold for a compute operation with the given key count.
+    ///
+    /// Always range-based (no flat threshold option for compute).
+    /// Returns `None` if compute retry is disabled.
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.getLongTailRetryThresholdForComputeInMicroSeconds(int)`
+    /// (`RetriableAvroGenericStoreClient.java` lines 312-319)
+    fn get_compute_retry_threshold(&self, num_keys: usize) -> Option<Duration> {
+        self.compute_retry_threshold_map
+            .as_ref()
+            .and_then(|m| m.threshold_for_key_count(num_keys))
+    }
+
+    /// Get a single value by key, with long-tail and error retry.
+    ///
+    /// Races the original request against a delayed retry. The first successful response
+    /// wins. If the original request fails with a non-429 error before the long-tail
+    /// threshold, an immediate error-retry is triggered.
+    ///
+    /// The caller-provided `request_context` is updated with retry state:
+    /// - `retryContext.longTailRetryRequestTriggered` if the long-tail timer fired
+    /// - `retryContext.errorRetryRequestTriggered` if an error retry was triggered
+    /// - `retryContext.retryWin` if the retry response won over the original
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.get(GetRequestContext, K)`
+    pub async fn get<K: VeniceKeyBound>(
+        &self,
+        key: &K,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<Option<EntityResponse>> {
+        let call_context = &CallContext::new(ctx);
+        debug!(
+            "Retriable single-get: threshold={:?}, retry_manager={}",
+            self.long_tail_retry_threshold_for_single_get,
+            self.single_key_long_tail_retry_manager.is_some()
+        );
+        let mut request_context = GetRequestContext::<K>::new();
+        // Record request for retry budget tracking.
+        // **Java**: singleKeyLongTailRetryManager.recordRequest(); (line 164)
+        if let Some(ref mgr) = self.single_key_long_tail_retry_manager {
+            mgr.record_request();
+        }
+
+        let threshold = self.long_tail_retry_threshold_for_single_get;
+
+        // Each attempt carries its own `AbandonSignal`: whichever one this layer discards
+        // records no app-level metrics, so a request the race decides by a clean success
+        // yields one `CallCount`.
+        let original_abandon_signal = AbandonSignal::new();
+        let orig_delegate = Arc::clone(&self.delegate);
+        let orig_key = key.clone();
+        let orig_li = call_context.clone();
+        let orig_abandon_signal = original_abandon_signal.clone();
+        // The original publishes the replica it picked so the retry can avoid it.
+        let original_route = SelectedRoute::new();
+        let orig_route_slot = original_route.clone();
+        let original_handle = tokio::spawn(async move {
+            orig_delegate
+                .get_speculative(
+                    &orig_key,
+                    &orig_li,
+                    SpeculativeAttempt {
+                        abandon_signal: Some(&orig_abandon_signal),
+                        publish_route: Some(&orig_route_slot),
+                        exclude_route: None,
+                    },
+                )
+                .await
+        });
+
+        tokio::pin!(original_handle);
+
+        // Race original request against the long-tail timer.
+        // `biased` prefers the original: if it answered in the same wakeup the timer fired,
+        // there is no reason to dispatch a retry.
+        let original_completed_early = tokio::select! {
+            biased;
+            orig_result = &mut original_handle => {
+                Some(orig_result)
+            }
+            _ = sleep(threshold) => {
+                None
+            }
+        };
+
+        // --- Path 1: Original completed before the long-tail threshold ---
+        if let Some(join_result) = original_completed_early {
+            let result = match join_result {
+                Ok(r) => r,
+                Err(join_err) => {
+                    return Err(VeniceError::ClientException(format!(
+                        "Original get task failed: {join_err}"
+                    )));
+                }
+            };
+            return match result {
+                Ok(value) => Ok(value),
+                Err(VeniceError::RateExceeded) => {
+                    // 429: do not retry.
+                    // **Java**: if (isExceptionCausedByTooManyRequests(throwable)) abort retry
+                    result
+                }
+                Err(_) => {
+                    // Non-429 error: trigger an immediate error retry.
+                    // **Java**: requestContext.retryContext = new RetryContext();
+                    // **Java**: requestContext.retryContext.errorRetryRequestTriggered = true;
+                    self.init_retry_context(&mut request_context, RetryType::ErrorRetry);
+
+                    // The retry budget gates long-tail retries only: Java short-circuits on
+                    // `savedException != null` before consulting `isRetryAllowed`, so a request
+                    // that already failed always gets its second attempt. Gating it here would
+                    // strand exactly the requests this retry exists to rescue, since a routing
+                    // timeout arrives on this path.
+                    debug!("Original single-get failed, triggering error retry");
+                    // **Java**: the error retry runs through the same `retryTask`, which builds
+                    // `createRetryRequestContext()` and so excludes the replica the original
+                    // used — the one that just failed.
+                    let error_retry_result = match self
+                        .delegate
+                        .get_speculative(
+                            key,
+                            call_context,
+                            SpeculativeAttempt {
+                                abandon_signal: None,
+                                publish_route: None,
+                                exclude_route: Some(&original_route),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(value) => {
+                            request_context
+                                .get_retry_context_mut()
+                                .unwrap()
+                                .set_retry_win(true);
+                            Ok(value)
+                        }
+                        Err(_) => result, // Retry also failed, return original error
+                    };
+                    self.record_single_get_retry_metrics(&request_context);
+                    error_retry_result
+                }
+            };
+        }
+
+        // --- Path 2: Long-tail threshold exceeded, original still running ---
+        // **Java**: requestContext.retryContext = new RetryContext();
+        // **Java**: requestContext.retryContext.longTailRetryRequestTriggered = true;
+        self.init_retry_context(&mut request_context, RetryType::LongTailRetry);
+        debug!("Long-tail threshold exceeded for single-get, attempting retry");
+
+        let retry_allowed = self
+            .single_key_long_tail_retry_manager
+            .as_ref()
+            .is_none_or(|mgr| mgr.is_retry_allowed());
+
+        if !retry_allowed {
+            // Budget exhausted — just wait for the original to complete.
+            // **Java**: originalRequestFuture.whenComplete -> retryFuture.complete/completeExceptionally
+            self.record_single_get_retry_metrics(&request_context);
+            return match original_handle.await {
+                Ok(result) => result,
+                Err(join_err) => Err(VeniceError::ClientException(format!(
+                    "Original get task failed: {join_err}"
+                ))),
+            };
+        }
+
+        let retry_abandon_signal = AbandonSignal::new();
+        let retry_delegate = Arc::clone(&self.delegate);
+        let retry_key = key.clone();
+        let retry_li = call_context.clone();
+        let retry_abandon_signal_inner = retry_abandon_signal.clone();
+        // **Java**: `retryRequestContext` inherits the original's route map, so replica
+        // selection skips the replica the original is still waiting on. The slot is passed rather
+        // than read here, so the retry sees a replica the original publishes after this point.
+        let excluded = original_route.clone();
+        let retry_handle = tokio::spawn(async move {
+            retry_delegate
+                .get_speculative(
+                    &retry_key,
+                    &retry_li,
+                    SpeculativeAttempt {
+                        abandon_signal: Some(&retry_abandon_signal_inner),
+                        publish_route: None,
+                        exclude_route: Some(&excluded),
+                    },
+                )
+                .await
+        });
+        tokio::pin!(retry_handle);
+
+        // Race the original (still running) and the retry.
+        // First successful result wins. If both fail, return the original error.
+        // Both attempts run to completion: the loser's RequestTracker feeds the routing
+        // timeout and the instance's pending-request counter.
+        // **Java**: CompletableFuture.allOf(originalRequestFuture, retryFuture).whenComplete(...)
+        let result = {
+            let retry_ctx = request_context.get_retry_context_mut().unwrap();
+            tokio::select! {
+                biased;
+                orig_result = &mut original_handle => {
+                    match orig_result {
+                        Ok(Ok(value)) => {
+                            // **Java**: requestContext.retryContext.retryWin = false;
+                            retry_abandon_signal.mark();
+                            retry_ctx.set_retry_win(false);
+                            Ok(value)
+                        }
+                        Ok(Err(orig_err)) => {
+                            // Original failed — wait for retry.
+                            match retry_handle.await {
+                                Ok(Ok(value)) => {
+                                    retry_ctx.set_retry_win(true);
+                                    Ok(value)
+                                }
+                                Ok(Err(_retry_err)) => Err(orig_err),
+                                Err(join_err) => Err(VeniceError::ClientException(
+                                    format!("Retry get task failed: {join_err}")
+                                )),
+                            }
+                        }
+                        Err(join_err) => {
+                            retry_abandon_signal.mark();
+                            Err(VeniceError::ClientException(
+                                format!("Original get task failed: {join_err}")
+                            ))
+                        }
+                    }
+                }
+                retry_result = &mut retry_handle => {
+                    match retry_result {
+                        Ok(Ok(value)) => {
+                            // **Java**: requestContext.retryContext.retryWin = true;
+                            original_abandon_signal.mark();
+                            retry_ctx.set_retry_win(true);
+                            Ok(value)
+                        }
+                        Ok(Err(_retry_err)) => {
+                            // Retry failed — wait for original.
+                            match original_handle.await {
+                                Ok(Ok(value)) => {
+                                    retry_ctx.set_retry_win(false);
+                                    Ok(value)
+                                }
+                                Ok(Err(orig_err)) => Err(orig_err),
+                                Err(join_err) => Err(VeniceError::ClientException(
+                                    format!("Original get task failed: {join_err}")
+                                )),
+                            }
+                        }
+                        Err(join_err) => {
+                            // Retry task panicked — wait for original.
+                            match original_handle.await {
+                                Ok(orig_result) => orig_result,
+                                Err(join_err2) => Err(VeniceError::ClientException(
+                                    format!("Both tasks failed: original={join_err2}, retry={join_err}")
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        self.record_single_get_retry_metrics(&request_context);
+        result
+    }
+
+    /// Multi-key streaming retry for both batch-get and compute operations.
+    ///
+    /// This is the Rust equivalent of Java's `retryStreamingMultiKeyRequest`. It handles:
+    /// 1. Firing the original streaming request and collecting per-key results
+    /// 2. Scheduling a long-tail retry after the threshold delay
+    /// 3. Retrying only pending (unanswered) keys
+    /// 4. Merging results (first response per key wins)
+    ///
+    /// Unlike single-key `get()`, there is no error-retry path — only long-tail retry
+    /// on a timer. 429 (rate-exceeded) from any route suppresses retry entirely.
+    ///
+    /// The caller provides:
+    /// - `original_rx`: a receiver from the original streaming request
+    /// - `retry_fn`: an async function that retries the given pending keys
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.retryStreamingMultiKeyRequest`
+    /// (`RetriableAvroGenericStoreClient.java` lines 306-418)
+    ///
+    /// ## Line-by-line Java mapping
+    ///
+    /// | Rust                                       | Java (RetriableAvroGenericStoreClient.java)             |
+    /// |--------------------------------------------|---------------------------------------------------------|
+    /// | `retry_manager.record_requests(n)`         | `multiKeyLongTailRetryManager.recordRequests(n)` (391)  |
+    /// | `pendingKeysFuture` → `pending_keys`       | `VeniceConcurrentHashMap<K, CF> pendingKeysFuture` (325)|
+    /// | `tokio::select! { rx.recv(), sleep() }`    | `timeoutProcessor.schedule(retryTask, threshold)` (369) |
+    /// | `answered.insert(key, value)`              | `pendingKeysFuture.remove(key); removed.complete()` (430-432) |
+    /// | `saw_rate_exceeded` flag                   | `isExceptionCausedByTooManyRequests(savedException)` (337) |
+    /// | `pending_keys = all - answered`            | `pendingKeysFuture.keySet()` (345)                      |
+    /// | `is_retry_allowed_n(pending.len())`        | `multiKeyLongTailRetryManager.isRetryAllowed(size)` (344) |
+    /// | `retry_fn(pending_keys)`                   | `streamingRequestExecutor.trigger(retryCtx, ...)` (352) |
+    /// | `answered.entry(k).or_insert(v)` (merge)   | `pendingKeysFuture.remove(key)` first-wins (430)       |
+    /// | 429 → skip retry                           | `finalRequestCompletionFuture.completeExceptionally` (340) |
+    /// | drain `rx` after retry fires               | original callback continues populating pending map      |
+    /// | `retry_handle.await` merge                  | `getStreamingCallback` for retry populates same map (355) |
+    ///
+    /// ## Differences from Java
+    ///
+    /// - Java fires original + schedules retry concurrently via callbacks; Rust uses
+    ///   `tokio::select!` to race the streaming receiver against a sleep timer.
+    /// - Java tracks pending keys in a `VeniceConcurrentHashMap` shared between original
+    ///   and retry callbacks; Rust computes pending keys as `all_keys - answered` when
+    ///   the timer fires, since we have sequential access to the receiver.
+    /// - Java's `getStreamingCallback` (lines 420-475) handles `onRecordReceived` and
+    ///   `onCompletion`; Rust handles these inline in the `rx.recv()` loop.
+    async fn retry_streaming_multi_key_request<K, V, RetryFut>(
+        &self,
+        all_keys: HashSet<K>,
+        threshold: Duration,
+        mut rx: tokio::sync::mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
+        retry_fn: impl FnOnce(HashSet<K>) -> RetryFut,
+        retry_abandon_signal: &AbandonSignal,
+        is_partial_success_allowed: bool,
+    ) -> VeniceResult<MultiKeyRetryResult<K, V>>
+    where
+        K: VeniceKeyBound,
+        V: Send + 'static,
+        RetryFut: Future<Output = VeniceResult<(HashMap<K, V>, HashSet<K>)>> + Send + 'static,
+    {
+        let total_key_count = all_keys.len();
+        let mut answered: HashMap<K, V> = HashMap::new();
+        let mut non_existing: HashSet<K> = HashSet::new();
+        let mut saw_rate_exceeded = false;
+        let mut original_error: Option<VeniceError> = None;
+
+        // Phase A: Collect results from original request until timer fires or channel closes.
+        //
+        // **Java**: The original request is fired via `streamingRequestExecutor.trigger()`
+        // (line 381) and the timer is scheduled via `timeoutProcessor.schedule(retryTask, threshold)`
+        // (line 369). The `getStreamingCallback` (lines 420-475) processes each key:
+        // - `onRecordReceived`: removes key from `pendingKeysFuture`, completes its future (lines 428-438)
+        // - `onCompletion`: handles errors, 429 detection, and final completion (lines 441-473)
+        //
+        // In Rust, we use `tokio::select!` to race `rx.recv()` against `sleep(threshold)`.
+        let timer = sleep(threshold);
+        tokio::pin!(timer);
+        let mut timer_fired = false;
+
+        loop {
+            tokio::select! {
+                item = rx.recv() => {
+                    match item {
+                        // **Java**: `onRecordReceived(key, value)` → `pendingKeysFuture.remove(key); removed.complete(value)`
+                        // (lines 428-434)
+                        Some(Ok((key, Some(value)))) => { answered.insert(key, value); }
+                        // **Java**: `onRecordReceived(key, null)` — key exists but no value
+                        Some(Ok((key, None))) => { non_existing.insert(key); }
+                        // **Java**: `isExceptionCausedByTooManyRequests(throwable)` check in
+                        // `onCompletion` (line 460), saves to `savedException` (line 459)
+                        Some(Err(VeniceError::RateExceeded)) => { saw_rate_exceeded = true; }
+                        // **Java**: `savedException.compareAndSet(null, exception)` — keeps first error
+                        Some(Err(e)) => { original_error.get_or_insert(e); }
+                        // **Java**: channel closed = `onCompletion` called (line 442)
+                        None => break,
+                    }
+                }
+                // **Java**: `timeoutProcessor.schedule(retryTask, longTailRetryThresholdInMicroSeconds)`
+                // (line 369-370) — the retryTask Runnable fires after the delay
+                _ = &mut timer, if !timer_fired => {
+                    timer_fired = true;
+                    break;
+                }
+            }
+        }
+
+        // The original's stream can close early while keys are still unresolved, which is what a
+        // fast route failure looks like: a failed route emits nothing for its keys. Java
+        // schedules the retry for the threshold regardless of when the original finished, and
+        // runs it whenever keys remain, so wait out the remaining threshold rather than giving up
+        // on keys a second attempt could still answer.
+        if !timer_fired
+            && answered.len() + non_existing.len() < total_key_count
+            && !saw_rate_exceeded
+        {
+            timer.as_mut().await;
+            timer_fired = true;
+        }
+
+        // If original completed before threshold, no retry needed.
+        // **Java**: if `pendingKeysFuture.isEmpty()` at retry time → "no incomplete keys. Ignoring."
+        // (line 365)
+        if !timer_fired {
+            // Propagate 429 as error even on the pre-timer path.
+            // **Java**: savedException captures the 429 and completeExceptionally propagates it
+            // regardless of timer state (getStreamingCallback.onCompletion lines 459-469).
+            if saw_rate_exceeded {
+                return Err(VeniceError::RateExceeded);
+            }
+            if let Some(e) = original_error {
+                return Err(e);
+            }
+            return Ok(MultiKeyRetryResult {
+                answered,
+                non_existing,
+                original_drained: true,
+                retry_dispatched: false,
+                retry_abandoned: false,
+                retry_resolved_keys: 0,
+            });
+        }
+
+        // The timer and an already-delivered response can become ready in the same poll, and the
+        // select is unbiased, so a response sitting in the channel can lose the race and its key
+        // be retried needlessly, adding load to servers that are already slow. Take everything
+        // buffered before deciding what is still pending.
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                Ok((key, Some(value))) => {
+                    answered.entry(key).or_insert(value);
+                }
+                Ok((key, None)) => {
+                    if !answered.contains_key(&key) {
+                        non_existing.insert(key);
+                    }
+                }
+                Err(VeniceError::RateExceeded) => {
+                    saw_rate_exceeded = true;
+                }
+                Err(e) => {
+                    original_error.get_or_insert(e);
+                }
+            }
+        }
+
+        // Phase B: Timer fired — compute pending keys.
+        // **Java**: `Set<K> pendingKeys = Collections.unmodifiableSet(pendingKeysFuture.keySet())`
+        // (line 345)
+        let pending_keys: HashSet<K> = all_keys
+            .into_iter()
+            .filter(|k| !answered.contains_key(k) && !non_existing.contains(k))
+            .collect();
+
+        // **Java**: `if (!pendingKeysFuture.isEmpty()) { ... } else { LOGGER.debug("no incomplete keys") }`
+        // (lines 335, 362-366)
+        if pending_keys.is_empty() {
+            debug!("All keys answered before retry threshold, no retry needed");
+            return Ok(MultiKeyRetryResult {
+                answered,
+                non_existing,
+                original_drained: false,
+                retry_dispatched: false,
+                retry_abandoned: false,
+                retry_resolved_keys: 0,
+            });
+        }
+
+        // 429 check: if any route returned rate-exceeded, skip retry entirely.
+        // **Java**: `if (isExceptionCausedByTooManyRequests(throwable)) { finalRequestCompletionFuture.completeExceptionally(throwable); return; }`
+        // (lines 337-341)
+        // 429 check: always propagate as error, matching Java's
+        // `finalRequestCompletionFuture.completeExceptionally(throwable)` (line 340).
+        if saw_rate_exceeded {
+            debug!("RateExceeded error 429 detected, skipping multi-key retry");
+            // Prefer the 429 over any generic error that arrived alongside it. Store-level
+            // shedding matches on the error variant, and the orchestrator's "At least one route
+            // did not complete" carries the quota rejection only as text, so returning that
+            // instead is recorded as an accept and shedding never engages on the batch path.
+            // Java instead completes with whichever exception the attempt itself ended on, so a
+            // 429 that arrives alongside another failure can be lost there; this is a deliberate
+            // divergence in favour of the shedding signal, not a port of that behaviour.
+            return Err(VeniceError::RateExceeded);
+        }
+
+        // Budget check.
+        // **Java**: `if (throwable != null || multiKeyLongTailRetryManager == null || multiKeyLongTailRetryManager.isRetryAllowed(pendingKeysFuture.keySet().size()))`
+        // (lines 343-344)
+        // Java allows retry unconditionally when `throwable != null` (original had an error),
+        // even if the retry budget is exhausted. This ensures error recovery is always attempted.
+        let retry_allowed = original_error.is_some()
+            || self
+                .multi_key_long_tail_retry_manager
+                .as_ref()
+                .is_none_or(|mgr| mgr.is_retry_allowed_n(pending_keys.len() as i64));
+
+        if !retry_allowed {
+            debug!("Multi-key retry budget exhausted, waiting for original");
+            Self::drain_receiver(
+                &mut rx,
+                &mut answered,
+                &mut non_existing,
+                &mut original_error,
+            )
+            .await;
+            if let Some(e) = original_error {
+                return Err(e);
+            }
+            return Ok(MultiKeyRetryResult {
+                answered,
+                non_existing,
+                original_drained: true,
+                retry_dispatched: false,
+                retry_abandoned: false,
+                retry_resolved_keys: 0,
+            });
+        }
+
+        // Fire retry for pending keys only.
+        // **Java**: `R retryRequestContext = requestContextConstructor.construct(pendingKeys.size())`
+        // (line 347)
+        // **Java**: `requestContext.retryContext.retryRequestContext = retryRequestContext`
+        // (line 349)
+        // **Java**: `streamingRequestExecutor.trigger(retryRequestContext, pendingKeys, retryCallback)`
+        // (lines 352-360)
+        debug!(
+            "Long-tail threshold exceeded, retrying {} pending keys",
+            pending_keys.len()
+        );
+        let retry_handle = tokio::spawn(retry_fn(pending_keys));
+        let mut retry_guard = AbortOnDrop::new(retry_handle.abort_handle());
+        tokio::pin!(retry_handle);
+        let mut original_drained = false;
+        let mut retry_finished = false;
+        let mut retry_resolved_keys: u64 = 0;
+        let mut retry_error: Option<VeniceError> = None;
+
+        while answered.len() + non_existing.len() < total_key_count
+            && (!original_drained || !retry_finished)
+        {
+            tokio::select! {
+                item = rx.recv(), if !original_drained => {
+                    match item {
+                        Some(Ok((key, Some(value)))) => {
+                            // First answer wins, across both collections: Java resolves a key by
+                            // removing it from `pendingKeysFuture`, so whichever attempt gets
+                            // there first settles it and the other is dropped. Counting a key in
+                            // both would let the completion check reach the total while another
+                            // key is still outstanding.
+                            if !non_existing.contains(&key) {
+                                answered.entry(key).or_insert(value);
+                            }
+                        }
+                        Some(Ok((key, None))) => {
+                            if !answered.contains_key(&key) {
+                                non_existing.insert(key);
+                            }
+                        }
+                        Some(Err(VeniceError::RateExceeded)) => {
+                            // Java cancels the retry only while it is still scheduled
+                            // (`!scheduledRetryTask.isDone()`). Once dispatched, the 429 is saved
+                            // but the final future is left pending so the retry can still answer.
+                            // Keep draining: `onRecordReceived` completes keys regardless of the
+                            // saved exception, so one route's 429 must not discard results the
+                            // fan-out's healthy routes have already delivered.
+                            saw_rate_exceeded = true;
+                            original_error.get_or_insert(VeniceError::RateExceeded);
+                        }
+                        Some(Err(e)) => {
+                            original_error.get_or_insert(e);
+                        }
+                        None => {
+                            original_drained = true;
+                        }
+                    }
+                }
+                retry_result = &mut retry_handle, if !retry_finished => {
+                    retry_finished = true;
+                    match retry_result {
+                        Ok(Ok((retry_map, retry_non_existing))) => {
+                            for (key, value) in retry_map {
+                                if !non_existing.contains(&key)
+                                    && !answered.contains_key(&key)
+                                {
+                                    answered.insert(key, value);
+                                    retry_resolved_keys += 1;
+                                }
+                            }
+                            // A key the retry confirms absent is resolved just as much as one it
+                            // returns a value for. Dropping it leaves the key pending, which a
+                            // non-partial batch-get reports as a route that never completed.
+                            for key in retry_non_existing {
+                                if !answered.contains_key(&key) && non_existing.insert(key) {
+                                    retry_resolved_keys += 1;
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            retry_error = Some(e);
+                        }
+                        Err(join_err) => {
+                            warn!("Multi-key retry task panicked: {join_err}");
+                        }
+                    }
+                }
+            }
+        }
+
+        let retry_abandoned = !retry_finished;
+        if retry_abandoned {
+            retry_abandon_signal.mark();
+        }
+
+        // A 429 that the retry outran is not the caller's outcome: Java completes normally once
+        // no keys are pending, whichever attempt supplied them. When keys do remain, the quota
+        // rejection outranks any aggregate error captured alongside it, so this is checked before
+        // the two branches below: store-level shedding keys off `RateExceeded`, and an aggregate
+        // error carries the rejection only as text, so returning that is recorded as an accept.
+        if saw_rate_exceeded && answered.len() + non_existing.len() < total_key_count {
+            retry_guard.disarm();
+            return Err(VeniceError::RateExceeded);
+        }
+
+        // **Java**: `finalRequestCompletionFuture.whenComplete` → if both original and retry
+        // had exceptions → `completeExceptionally(savedException)` (lines 459-469).
+        // If we have no results at all and an error occurred, propagate the error
+        // instead of returning a silent empty success.
+        if answered.is_empty()
+            && non_existing.is_empty()
+            && let Some(e) = original_error.take().or(retry_error.take())
+        {
+            retry_guard.disarm();
+            return Err(e);
+        }
+
+        // A caller that disallows partial success must not receive a short map. Java completes
+        // exceptionally whenever a route did not complete and `isPartialSuccessAllowed` is false,
+        // regardless of how many keys the other routes managed to return — so a single resolved
+        // key must not mask the failure of the rest.
+        if !is_partial_success_allowed
+            && answered.len() + non_existing.len() < total_key_count
+            && let Some(e) = original_error.take().or(retry_error.take())
+        {
+            retry_guard.disarm();
+            return Err(e);
+        }
+
+        retry_guard.disarm();
+        Ok(MultiKeyRetryResult {
+            answered,
+            non_existing,
+            original_drained,
+            retry_dispatched: true,
+            retry_abandoned,
+            retry_resolved_keys,
+        })
+    }
+
+    /// Shared batch-get retry logic: records requests, fires original via streaming
+    /// receiver, and calls [`retry_streaming_multi_key_request`].
+    ///
+    /// The caller is responsible for checking the threshold before calling this method
+    /// (to avoid cloning keys when retry is not configured).
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
+    /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
+    async fn batch_get_with_retry<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        threshold: Duration,
+        call_context: &CallContext,
+        is_partial_success_allowed: bool,
+    ) -> VeniceResult<(HashMap<K, EntityResponse>, HashSet<K>)> {
+        debug!(
+            "Retriable batch-get: num_keys={}, threshold={:?}, retry_manager={}",
+            keys.len(),
+            threshold,
+            self.multi_key_long_tail_retry_manager.is_some()
+        );
+
+        // Empty keys: delegate directly, skip retry overhead.
+        if keys.is_empty() {
+            return Ok((HashMap::new(), HashSet::new()));
+        }
+
+        // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
+        // (RetriableAvroGenericStoreClient.java line 391)
+        if let Some(ref mgr) = self.multi_key_long_tail_retry_manager {
+            mgr.record_requests(keys.len() as i64);
+        }
+
+        // Create original context and fire original request.
+        // **Java**: `new BatchGetRequestContext<>(keys.size(), true)` +
+        // `streamingRequestExecutor.trigger(requestContext, keys, originalCallback)`
+        // (RetriableAvroGenericStoreClient.java lines 65, 381)
+        let num_keys = keys.len();
+        let mut original_ctx =
+            BatchGetRequestContext::<K>::new(num_keys, is_partial_success_allowed);
+        // Signal retry is configured — multi_key_streaming_request will create
+        // the retry context only when this is set.
+        // **Java**: `requestContext.retryContext = new RetryContext<>()` (line 313)
+        let retry_metadata = original_ctx.inner_mut().init_retry_context();
+        let original_abandon_signal = AbandonSignal::new();
+        let (rx, initial_task, retry_ctx) = {
+            let (rx, task, ctx) = self
+                .delegate
+                .stream_batch_get_internal(
+                    keys.clone(),
+                    original_ctx,
+                    RequestType::MultiGetStreaming,
+                    call_context,
+                    Some(&original_abandon_signal),
+                )
+                .await?;
+            // Retry context should be Some because we called init_retry_context.
+            // Fall back to a fresh context (loses replica exclusion) if the
+            // invariant is broken by a future refactor.
+            let retry_ctx = ctx.unwrap_or_else(|| {
+                BatchGetRequestContext::<K>::new(num_keys, is_partial_success_allowed)
+            });
+            (rx, task, retry_ctx)
+        };
+        let mut initial_guard = AbortOnDrop::new(initial_task.abort_handle());
+
+        let delegate = Arc::clone(&self.delegate);
+        let li = call_context.clone();
+        let retry_metadata_for_metrics = Arc::clone(&retry_metadata);
+        // Shared counter for the retry's key count. Relaxed ordering is sufficient because the
+        // `.await` on `retry_streaming_multi_key_request` establishes a happens-before
+        // relationship — the store inside the spawned closure completes before the load below.
+        let retry_key_count = Arc::new(AtomicU64::new(0));
+        let retry_key_count_clone = Arc::clone(&retry_key_count);
+        let retry_abandon_signal = AbandonSignal::new();
+        let retry_abandon_signal_inner = retry_abandon_signal.clone();
+
+        let result = self
+            .retry_streaming_multi_key_request(
+                keys,
+                threshold,
+                rx,
+                move |pending_keys| {
+                    let delegate = delegate;
+                    let li = li;
+                    let retry_metadata = retry_metadata;
+                    let num_pending = pending_keys.len();
+                    let retry_key_count = retry_key_count_clone;
+                    async move {
+                        // **Java**: `requestContext.retryContext.retryRequestContext = retryRequestContext`
+                        retry_metadata.set_retry_request_triggered();
+                        // **Java**: `retryRequestContext.numKeysInRequest`
+                        retry_key_count.store(num_pending as u64, Ordering::Relaxed);
+                        let (mut rx, task, _) = delegate
+                            .stream_batch_get_internal(
+                                pending_keys,
+                                retry_ctx,
+                                RequestType::MultiGetStreaming,
+                                &li,
+                                Some(&retry_abandon_signal_inner),
+                            )
+                            .await?;
+                        let _retry_orchestrator_guard = AbortOnDrop::new(task.abort_handle());
+                        let mut results = HashMap::new();
+                        let mut retry_non_existing = HashSet::new();
+
+                        let mut loop_error: Option<VeniceError> = None;
+
+                        while let Some(item) = rx.recv().await {
+                            match item {
+                                Ok((key, maybe_response)) => match maybe_response {
+                                    Some(response) => {
+                                        results.insert(key, response);
+                                    }
+                                    None => {
+                                        retry_non_existing.insert(key);
+                                    }
+                                },
+                                Err(e) => {
+                                    // Keep draining rather than abandoning the fan-out: this
+                                    // attempt's other routes may still deliver keys, and Java's
+                                    // `onRecordReceived` completes them regardless of a saved
+                                    // exception. First error wins, matching
+                                    // `savedException.compareAndSet`.
+                                    loop_error.get_or_insert(e);
+                                }
+                            }
+                        }
+
+                        AvroGenericStoreClient::surface_orchestrator_panic(
+                            task.await,
+                            "batch_get_with_retry retry",
+                        )?;
+                        // Java's retry callback completes each key into the original request as
+                        // the record arrives, so a route failure later in the drain cannot take
+                        // back keys already answered. Discarding the error is safe because a key
+                        // neither attempt settled is still caught by the completion check.
+                        match loop_error {
+                            Some(e) if results.is_empty() && retry_non_existing.is_empty() => {
+                                Err(e)
+                            }
+                            _ => Ok((results, retry_non_existing)),
+                        }
+                    }
+                },
+                &retry_abandon_signal,
+                is_partial_success_allowed,
+            )
+            .await;
+
+        let initial_panic = match result.as_ref() {
+            Ok(result)
+                if result.retry_dispatched
+                    && !result.original_drained
+                    && !result.retry_abandoned =>
+            {
+                // The retry answered the caller. Detach the original instead of cancelling it:
+                // it keeps its RequestTracker, so the routing timeout and the instance's
+                // pending-request counter still see the slow route.
+                original_abandon_signal.mark();
+                initial_guard.disarm();
+                Ok(())
+            }
+            _ => AvroGenericStoreClient::surface_orchestrator_panic(
+                initial_task.await,
+                "batch_get_with_retry initial",
+            ),
+        };
+
+        // Record retry metrics.
+        // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics() lines 216-228
+        self.record_multi_key_retry_metrics(
+            RequestType::MultiGetStreaming,
+            retry_metadata_for_metrics.is_retry_request_triggered(),
+            retry_key_count.load(Ordering::Relaxed),
+            // Only the keys the retry actually resolved: a key the original had already answered
+            // is not a retry success, matching Java's `pendingKeysFuture.remove(key) != null`
+            // guard around `numKeysCompleted`.
+            result.as_ref().map_or(0, |r| r.retry_resolved_keys),
+            result.is_err() || initial_panic.is_err(),
+        );
+
+        initial_panic?;
+        result.map(|result| (result.answered, result.non_existing))
+    }
+
+    /// Batch-get multiple values by key, with long-tail retry for pending keys.
+    ///
+    /// Returns only found keys. Non-existing keys (server returned null) are discarded —
+    /// callers cannot distinguish "key not found" from "key not returned due to partial
+    /// failure". This matches Java's `batchGet` which returns `Map<K, V>` with the same
+    /// information loss (`InternalAvroStoreClient.java` line 43). Callers who need the
+    /// distinction should use [`stream_batch_get`](Self::stream_batch_get) which returns `VeniceResponseMap`
+    /// with a separate `non_existing_keys` field.
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
+    /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
+    pub async fn batch_get<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<HashMap<K, EntityResponse>> {
+        let call_context = &CallContext::new(ctx);
+        // **Java**: `getLongTailRetryThresholdForBatchGetInMicroSeconds(keys.size())`
+        // (RetriableAvroGenericStoreClient.java line 262-263)
+        match self.get_batch_get_retry_threshold(keys.len()) {
+            Some(threshold) => {
+                let (found, _non_existing) = self
+                    .batch_get_with_retry(keys, threshold, call_context, false)
+                    .await?;
+                Ok(found)
+            }
+            None => self.delegate.batch_get(keys, call_context).await,
+        }
+    }
+
+    /// Streaming batch-get with long-tail retry, returning a `VeniceResponseMap`.
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
+    /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
+    pub async fn stream_batch_get<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<VeniceResponseMap<K>> {
+        let call_context = &CallContext::new(ctx);
+        let threshold = match self.get_batch_get_retry_threshold(keys.len()) {
+            Some(t) => t,
+            None => return self.delegate.stream_batch_get(keys, call_context).await,
+        };
+        let total_keys = keys.len();
+        let (found, non_existing) = self
+            .batch_get_with_retry(keys, threshold, call_context, true)
+            .await?;
+        let non_existing_keys: Vec<K> = non_existing.into_iter().collect();
+        let is_full = found.len() + non_existing_keys.len() == total_keys;
+        Ok(VeniceResponseMap {
+            value_map: found,
+            non_existing_keys,
+            is_full_response: is_full,
+        })
+    }
+
+    /// Streaming batch-get with long-tail retry, returning a receiver for per-key results.
+    ///
+    /// When retry is configured, this method returns a channel immediately and runs
+    /// `batch_get_with_retry` in the returned producer task. Results are still
+    /// materialized from both original and retry before being re-emitted, but receiver
+    /// creation never waits for the retry flow to complete.
+    ///
+    /// This is consistent with Java's behavior: Java's `retryStreamingMultiKeyRequest`
+    /// fires `onRecordReceived` as keys complete from either original or retry, but
+    /// each route returns all its keys in bulk. During the retry window, the caller
+    /// doesn't receive keys incrementally either — they arrive in bursts per-route.
+    ///
+    /// When retry is NOT configured, delegates directly to the underlying
+    /// `stream_batch_get_with_receiver` which provides true per-route streaming.
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
+    /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
+    pub async fn stream_batch_get_with_receiver<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<StreamingHandle<K, EntityResponse>> {
+        let call_context = &CallContext::new(ctx);
+        let threshold = match self.get_batch_get_retry_threshold(keys.len()) {
+            Some(t) => t,
+            None => {
+                return self
+                    .delegate
+                    .stream_batch_get_with_receiver(keys, call_context)
+                    .await;
+            }
+        };
+        let chan_size = keys.len().max(1) + 1;
+        let (tx, rx) = tokio::sync::mpsc::channel(chan_size);
+        let retry_client = self.clone();
+        let call_context = call_context.clone();
+        let task = tokio::spawn(async move {
+            let result = retry_client
+                .batch_get_with_retry(keys, threshold, &call_context, true)
+                .await;
+            match result {
+                Ok((found, non_existing)) => {
+                    for (k, v) in found {
+                        let _ = tx.send(Ok((k, Some(v)))).await;
+                    }
+                    for k in non_existing {
+                        let _ = tx.send(Ok((k, None))).await;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                }
+            }
+        });
+        Ok(StreamingHandle::new(rx, task))
+    }
+
+    /// Compute operation with long-tail retry.
+    ///
+    /// Uses `retry_streaming_multi_key_request` by adapting the delegate's `compute()`
+    /// (which returns `HashMap`) into a channel of per-key results. This matches Java
+    /// where `compute()` also goes through the same `retryStreamingMultiKeyRequest` —
+    /// Java's compute IS streaming internally via `StreamingCallback<K, ComputeGenericRecord>`.
+    ///
+    /// Since the Rust delegate's `compute()` returns all-or-nothing (no per-key streaming
+    /// receiver), we spawn it as a task, convert the result `HashMap` into channel items,
+    /// and feed that channel into `retry_streaming_multi_key_request`. This means the
+    /// timer cannot observe per-key completions — when it fires, all keys are still
+    /// "pending", so the retry retries all keys (not just unanswered ones).
+    ///
+    /// **Behavioral difference from Java**: Java's compute goes through a real streaming
+    /// callback (`StreamingCallback<K, ComputeGenericRecord>`) that reports per-key
+    /// completions, so the retry only retries truly unanswered keys. In Rust, the
+    /// delegate's `compute()` is all-or-nothing, so the retry always retries the full
+    /// key set. This is acceptable because partial compute results are not exposed by
+    /// the current delegate API — it either succeeds with all keys or fails entirely.
+    ///
+    /// **Java method**: `RetriableAvroGenericStoreClient.compute(...)`
+    /// (`RetriableAvroGenericStoreClient.java` lines 273-298)
+    /// which delegates to `retryStreamingMultiKeyRequest` (lines 306-418)
+    #[doc(hidden)]
+    pub async fn compute<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<HashMap<K, Vec<u8>>> {
+        let call_context = &CallContext::new(ctx);
+        // **Java**: `getLongTailRetryThresholdForComputeInMicroSeconds(keys.size())`
+        // (RetriableAvroGenericStoreClient.java line 281)
+        let threshold = match self.get_compute_retry_threshold(keys.len()) {
+            Some(t) => t,
+            None => {
+                return self
+                    .delegate
+                    .compute(
+                        keys,
+                        compute_request_bytes,
+                        value_schema_id,
+                        body_transcode_time_ns,
+                        call_context,
+                    )
+                    .await;
+            }
+        };
+
+        // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
+        // (RetriableAvroGenericStoreClient.java line 391)
+        if let Some(ref mgr) = self.multi_key_long_tail_retry_manager {
+            mgr.record_requests(keys.len() as i64);
+        }
+
+        // Clone compute_request_bytes for the original spawn; move the original
+        // into the retry closure (1 clone total, not 2).
+        let orig_compute = compute_request_bytes.clone();
+
+        // Create original context and spawn compute_internal.
+        // compute_internal returns (Receiver, Option<ComputeRequestContext>) —
+        // retry_ctx is sent via oneshot immediately after routing (before
+        // draining), allowing the retry to race the original.
+        // **Java**: `streamingRequestExecutor.trigger(requestContext, keys, originalCallback)`
+        // (RetriableAvroGenericStoreClient.java line 381)
+        let mut original_ctx =
+            crate::client::request_context::ComputeRequestContext::<K>::new(keys.len(), false);
+        if body_transcode_time_ns > 0 {
+            original_ctx
+                .inner_mut()
+                .base_mut()
+                .add_transcode_time_ns(body_transcode_time_ns);
+        }
+        let compute_retry_metadata = original_ctx.inner_mut().init_retry_context();
+        // Call compute_internal which returns (Receiver, retry_ctx) immediately
+        // after routing — retry_ctx is available before draining, allowing the
+        // retry to race the original (matching Java's concurrent execution).
+        let orig_delegate = Arc::clone(&self.delegate);
+        let orig_keys = keys.clone();
+        let orig_li = call_context.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(keys.len().max(1) + 1);
+        let (retry_ctx_tx, retry_ctx_rx) = tokio::sync::oneshot::channel();
+        let (initial_task_tx, initial_task_rx) =
+            tokio::sync::oneshot::channel::<Option<tokio::task::JoinHandle<()>>>();
+        let original_abandon_signal = AbandonSignal::new();
+        let original_abandon_signal_inner = original_abandon_signal.clone();
+
+        tokio::spawn(async move {
+            match orig_delegate
+                .compute_internal(
+                    orig_keys,
+                    original_ctx,
+                    orig_compute,
+                    value_schema_id,
+                    &orig_li,
+                    Some(&original_abandon_signal_inner),
+                )
+                .await
+            {
+                Ok((mut compute_rx, task, retry_ctx)) => {
+                    // Send retry context immediately — before draining results.
+                    // This allows the retry to start while the original is still
+                    // collecting results.
+                    let _ = retry_ctx_tx.send(retry_ctx);
+                    let _ = initial_task_tx.send(Some(task));
+
+                    while let Some(item) = compute_rx.recv().await {
+                        match item {
+                            Ok((k, v)) => {
+                                let _ = tx.send(Ok((k, Some(v)))).await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = retry_ctx_tx.send(None);
+                    let _ = tx.send(Err(e)).await;
+                    let _ = initial_task_tx.send(None);
+                }
+            }
+        });
+
+        // Build retry closure with replica exclusion.
+        // **Java**: `requestContextConstructor.construct(pendingKeys.size())`
+        // (RetriableAvroGenericStoreClient.java line 347)
+        let retry_delegate = Arc::clone(&self.delegate);
+        let retry_li = call_context.clone();
+        let compute_retry_metadata_for_metrics = Arc::clone(&compute_retry_metadata);
+        // Shared counters for metrics (Relaxed safe — .await establishes happens-before).
+        let retry_key_count = Arc::new(AtomicU64::new(0));
+        let retry_key_count_clone = Arc::clone(&retry_key_count);
+        let retry_abandon_signal = AbandonSignal::new();
+        let retry_abandon_signal_inner = retry_abandon_signal.clone();
+
+        let result = self
+            .retry_streaming_multi_key_request(
+                keys,
+                threshold,
+                rx,
+                move |pending_keys| {
+                    let delegate = retry_delegate;
+                    let li = retry_li;
+                    let compute_retry_metadata = compute_retry_metadata;
+                    let num_pending = pending_keys.len();
+                    let retry_key_count = retry_key_count_clone;
+                    async move {
+                        compute_retry_metadata.set_retry_request_triggered();
+                        retry_key_count.store(num_pending as u64, Ordering::Relaxed);
+                        // Use retry context from original for replica exclusion.
+                        let retry_ctx = retry_ctx_rx.await.ok().flatten().unwrap_or_else(|| {
+                            crate::client::request_context::ComputeRequestContext::<K>::new(
+                                pending_keys.len(),
+                                false,
+                            )
+                        });
+                        let (rx, task, _) = delegate
+                            .compute_internal(
+                                pending_keys,
+                                retry_ctx,
+                                compute_request_bytes,
+                                value_schema_id,
+                                &li,
+                                Some(&retry_abandon_signal_inner),
+                            )
+                            .await?;
+                        let (results, drain_error) =
+                            AvroGenericStoreClient::drain_compute_receiver_partial(rx).await;
+                        AvroGenericStoreClient::surface_orchestrator_panic(
+                            task.await,
+                            "compute_with_retry retry",
+                        )?;
+                        // Java's retry callback completes each key as the record arrives, so a
+                        // route failure later in the drain cannot take back keys already answered.
+                        // Discarding the error is safe because a key neither attempt settled is
+                        // still caught by the completion check.
+                        match drain_error {
+                            Some(e) if results.is_empty() => Err(e),
+                            // Compute always yields a value per key, so it has no non-existing set.
+                            _ => Ok((results, HashSet::new())),
+                        }
+                    }
+                },
+                &retry_abandon_signal,
+                // Compute exposes only a full-result API, so a short map is never acceptable.
+                false,
+            )
+            .await;
+
+        let initial_panic = if matches!(result.as_ref(), Ok(r) if r.retry_dispatched && !r.original_drained && !r.retry_abandoned)
+        {
+            // The retry answered the caller. Detach the original instead of waiting on it: it
+            // keeps its RequestTracker, so the routing timeout and the instance's
+            // pending-request counter still see the slow route.
+            // **Java**: completes as soon as no keys are pending, without joining the original.
+            original_abandon_signal.mark();
+            Ok(())
+        } else {
+            match initial_task_rx.await {
+                Ok(Some(handle)) => AvroGenericStoreClient::surface_orchestrator_panic(
+                    handle.await,
+                    "compute_with_retry initial",
+                ),
+                _ => Ok(()),
+            }
+        };
+
+        // Record retry metrics.
+        self.record_multi_key_retry_metrics(
+            RequestType::ComputeStreaming,
+            compute_retry_metadata_for_metrics.is_retry_request_triggered(),
+            retry_key_count.load(Ordering::Relaxed),
+            // Only the keys the retry actually resolved: a key the original had already answered
+            // is not a retry success, matching Java's `pendingKeysFuture.remove(key) != null`
+            // guard around `numKeysCompleted`.
+            result.as_ref().map_or(0, |r| r.retry_resolved_keys),
+            result.is_err() || initial_panic.is_err(),
+        );
+
+        initial_panic?;
+        Ok(result?.answered)
+    }
+
+    /// Drain remaining items from a streaming receiver, collecting found values,
+    /// non-existing keys, and the last error encountered.
+    ///
+    /// **Java equivalent**: The original `getStreamingCallback.onRecordReceived` continues
+    /// to populate `pendingKeysFuture` concurrently; errors are captured via
+    /// `savedException` in `onCompletion` (line 459).
+    /// (`RetriableAvroGenericStoreClient.java` lines 428-438)
+    async fn drain_receiver<K, V>(
+        rx: &mut tokio::sync::mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
+        answered: &mut HashMap<K, V>,
+        non_existing: &mut HashSet<K>,
+        original_error: &mut Option<VeniceError>,
+    ) where
+        K: VeniceKeyBound,
+    {
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok((key, Some(value))) => {
+                    answered.entry(key).or_insert(value);
+                }
+                Ok((key, None)) => {
+                    non_existing.insert(key);
+                }
+                Err(e) => {
+                    original_error.get_or_insert(e);
+                }
+            }
+        }
+    }
+
+    /// Initialize the retry context on the request context with the given retry type.
+    ///
+    /// **Java equivalent**: `RetryRunnable.run()` which creates a new `RetryContext` and sets
+    /// the appropriate trigger flag before executing the retry task.
+    fn init_retry_context<K>(
+        &self,
+        request_context: &mut GetRequestContext<K>,
+        retry_type: RetryType,
+    ) {
+        let retry_ctx = request_context.get_or_create_retry_context();
+        match retry_type {
+            RetryType::LongTailRetry => retry_ctx.set_long_tail_retry_request_triggered(true),
+            RetryType::ErrorRetry => retry_ctx.set_error_retry_request_triggered(true),
+        }
+    }
+
+    /// Get a reference to the underlying delegate client.
+    pub fn delegate(&self) -> &AvroGenericStoreClient {
+        &self.delegate
+    }
+
+    /// Convenience accessor for the delegate's client-level metrics.
+    fn client_metrics(&self) -> &ClientMetrics {
+        self.delegate.client_metrics()
+    }
+
+    /// Record retry metrics for a completed single-get request.
+    ///
+    /// **Java equivalent**: `StatsAvroGenericStoreClient.recordRequestMetrics()`
+    /// lines 196-211 — checks `retryContext.longTailRetryRequestTriggered`,
+    /// `errorRetryRequestTriggered`, and `retryWin`.
+    fn record_single_get_retry_metrics<K>(&self, request_context: &GetRequestContext<K>) {
+        let retry_ctx = match request_context.get_retry_context() {
+            Some(ctx) => ctx,
+            None => return,
+        };
+        let metrics = self.client_metrics();
+        if retry_ctx.is_long_tail_retry_request_triggered() {
+            metrics
+                .record_retry_call_count(RequestType::SingleGet, RequestRetryType::LongTailRetry);
+            metrics.record_retry_request_key_count(RequestType::SingleGet, 1);
+        }
+        if retry_ctx.is_error_retry_request_triggered() {
+            metrics.record_retry_call_count(RequestType::SingleGet, RequestRetryType::ErrorRetry);
+            metrics.record_retry_request_key_count(RequestType::SingleGet, 1);
+        }
+        if retry_ctx.is_retry_win() {
+            metrics.record_retry_response_key_count(RequestType::SingleGet, 1);
+            // **Java**: `clientStats.recordRetryRequestWin()` (line 207)
+            metrics.record_retry_request_win(RequestType::SingleGet);
+        }
+    }
+
+    /// Record retry metrics for a completed multi-key request.
+    ///
+    /// **Java equivalent**: `StatsAvroGenericStoreClient.recordRequestMetrics()`
+    /// lines 216-228 — checks `retryContext.retryRequestContext != null`,
+    /// records `numKeysInRequest` and `numKeysCompleted`.
+    fn record_multi_key_retry_metrics(
+        &self,
+        request_type: RequestType,
+        retry_triggered: bool,
+        retry_key_count: u64,
+        retry_success_key_count: u64,
+        had_error: bool,
+    ) {
+        if !retry_triggered {
+            return;
+        }
+        let metrics = self.client_metrics();
+        // Multi-key retry is always long-tail (no error retry variant).
+        // **Java**: `clientStats.recordLongTailRetryRequest()` (line 220)
+        metrics.record_retry_call_count(request_type, RequestRetryType::LongTailRetry);
+        // **Java**: `clientStats.recordRetryRequestKeyCount(retryRequestContext.numKeysInRequest)` (line 221)
+        metrics.record_retry_request_key_count(request_type, retry_key_count);
+        if !had_error {
+            // **Java**: `clientStats.recordRetryRequestSuccessKeyCount(retryRequestContext.numKeysCompleted.get())` (line 224)
+            metrics.record_retry_response_key_count(request_type, retry_success_key_count);
+            // **Java**: `if (retryRequestContext.numKeysCompleted.get() > 0) { clientStats.recordRetryRequestWin(); }` (line 225-226)
+            if retry_success_key_count > 0 {
+                metrics.record_retry_request_win(request_type);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "retriable_client_tests.rs"]
+mod tests;

@@ -1,0 +1,87 @@
+name: Publish Rust Fast Client
+
+# Publishes the Rust Fast Client crate (clients/venice-client-rust, see VIP-7) to crates.io.
+#
+# Run by hand from the Actions tab. This workflow is deliberately not triggered by tags: every tag pushed to this
+# repository starts the Java release build (build-and-upload-archives-upon-pushing-tags.yml).
+#
+# Publishing uses crates.io trusted publishing, so no crates.io token is stored in this repository. The crate's
+# trusted publisher on crates.io must name this repository, this workflow file and the `crates-io` environment. The
+# very first release of a new crate cannot use trusted publishing and is published once by a crate owner with their
+# own token; every later release goes through this workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Package and verify only, without publishing'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-rust-fast-client
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: clients/venice-client-rust
+
+jobs:
+  publish:
+    name: Publish venice-client
+    if: github.repository == 'linkedin/venice'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Check that this version is not on crates.io yet
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "venice-client") | .version')
+          echo "Version in Cargo.toml: ${version}"
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A 'venice-ci (https://github.com/linkedin/venice)' \
+            "https://crates.io/api/v1/crates/venice-client/${version}")
+          if [ "${status}" = "200" ]; then
+            echo "venice-client ${version} is already published; bump the version in Cargo.toml first."
+            exit 1
+          elif [ "${status}" != "404" ]; then
+            echo "Unexpected response ${status} from crates.io; not publishing."
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+
+      - name: Test
+        run: cargo test --locked --all-features
+
+      - name: Package and verify
+        run: cargo publish --locked --dry-run
+
+      - name: Get a crates.io token
+        if: ${{ !inputs.dry_run }}
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          cargo publish --locked
+          echo "Published venice-client ${VERSION} from ${GITHUB_SHA}" >> "${GITHUB_STEP_SUMMARY}"

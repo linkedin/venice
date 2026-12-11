@@ -1,0 +1,720 @@
+//! [`ServiceTransportFactory`] backed by the D2 registry in ZooKeeper.
+
+use super::d2::{D2Service, D2Uris};
+use super::{ServiceTransportFactory, validate_service_name};
+use crate::discovery::{EndpointSet, ServiceTransportClient};
+use crate::error::{VeniceError, VeniceResult};
+use crate::transport::TransportClient;
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use std::fmt;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use zookeeper_client as zk;
+
+/// Settings for [`ZkD2ServiceTransportFactory`].
+#[derive(Debug, Clone)]
+pub struct ZkD2Config {
+    /// ZooKeeper connection string, e.g. `zk-1:2181,zk-2:2181`. This is the ZooKeeper that Venice
+    /// routers and servers announce into (their `zookeeper.address`).
+    pub zk_address: String,
+    /// Root of the D2 registry. Venice announces under `/d2`.
+    pub base_path: String,
+    /// ZooKeeper session timeout.
+    pub session_timeout: Duration,
+    /// How long to wait for a connection to a ZooKeeper server.
+    pub connection_timeout: Duration,
+}
+
+impl ZkD2Config {
+    /// Settings for the registry under `/d2` at `zk_address`.
+    pub fn new(zk_address: impl Into<String>) -> Self {
+        Self {
+            zk_address: zk_address.into(),
+            base_path: "/d2".to_string(),
+            session_timeout: Duration::from_secs(30),
+            connection_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Sets the root of the D2 registry.
+    pub fn with_base_path(mut self, base_path: impl Into<String>) -> Self {
+        self.base_path = base_path.into();
+        self
+    }
+
+    /// Sets the ZooKeeper session timeout.
+    pub fn with_session_timeout(mut self, timeout: Duration) -> Self {
+        self.session_timeout = timeout;
+        self
+    }
+
+    /// Sets how long to wait for a connection to a ZooKeeper server.
+    pub fn with_connection_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_timeout = timeout;
+        self
+    }
+}
+
+/// [`ServiceTransportFactory`] that finds hosts in the D2 registry that Venice routers and servers
+/// announce into ZooKeeper.
+///
+/// All transports created by one factory share a single ZooKeeper session. Each transport watches
+/// its service record and its cluster's host list, and switches to new hosts as soon as either
+/// changes. If ZooKeeper cannot be read, transports keep using the last hosts they saw; if the
+/// session expires, the factory opens a new one.
+///
+/// ```no_run
+/// # async fn example() -> venice_client::VeniceResult<()> {
+/// use venice_client::discovery::{ZkD2Config, ZkD2ServiceTransportFactory};
+/// let discovery = ZkD2ServiceTransportFactory::connect(ZkD2Config::new("zookeeper:2181")).await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone)]
+pub struct ZkD2ServiceTransportFactory {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: ZkD2Config,
+    base_path: String,
+    session: tokio::sync::Mutex<Option<zk::Client>>,
+}
+
+/// One read of a service: its hosts, plus watches that fire when the service record or the host
+/// list changes, or when the session ends.
+struct Snapshot {
+    endpoints: EndpointSet,
+    service: Option<D2Service>,
+    announced: usize,
+    watches: Watches,
+}
+
+/// The service-record watch, and the host-list watch once the service record names a cluster.
+struct Watches(zk::OneshotWatcher, Option<zk::OneshotWatcher>);
+
+impl Watches {
+    async fn changed(self) -> zk::WatchedEvent {
+        match self {
+            Watches(service, None) => service.changed().await,
+            Watches(service, Some(hosts)) => tokio::select! {
+                event = service.changed() => event,
+                event = hosts.changed() => event,
+            },
+        }
+    }
+}
+
+/// Reads of one service start over at most this many times when nodes appear while being read.
+const READ_ATTEMPTS: usize = 5;
+/// Longest time between two reads of a service, even when no watch fires.
+const RESYNC_INTERVAL: Duration = Duration::from_secs(300);
+const MIN_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+impl ZkD2ServiceTransportFactory {
+    /// Connects to ZooKeeper. Fails if no session can be established.
+    pub async fn connect(config: ZkD2Config) -> VeniceResult<Self> {
+        let base_path = normalize_base_path(&config.base_path)?;
+        let client = open_session(&config).await?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config,
+                base_path,
+                session: tokio::sync::Mutex::new(Some(client)),
+            }),
+        })
+    }
+
+    /// Like [`ServiceTransportFactory::create`], returning the concrete transport type.
+    ///
+    /// Fails if the service is not registered. A registered service whose cluster has no hosts yet
+    /// is not an error: requests fail until hosts are announced.
+    pub async fn create_transport(
+        &self,
+        service_name: &str,
+        http_client: Arc<dyn TransportClient>,
+    ) -> VeniceResult<Arc<ServiceTransportClient>> {
+        validate_service_name(service_name)?;
+        let client = self.client().await?;
+        let snapshot = self.read(&client, service_name).await?;
+        let Some(service) = &snapshot.service else {
+            return Err(VeniceError::ServiceDiscovery(format!(
+                "service '{service_name}' is not registered under {}/services",
+                self.inner.base_path
+            )));
+        };
+        if snapshot.endpoints.is_empty() {
+            log::warn!(
+                "D2 service '{service_name}' has no usable hosts yet ({} announced; {}); requests \
+                 fail until hosts appear",
+                snapshot.announced,
+                service.describe()
+            );
+        }
+        let shared = Arc::new(ArcSwap::from_pointee(snapshot.endpoints));
+        let task = tokio::spawn(self.clone().keep_current(
+            service_name.to_string(),
+            Arc::downgrade(&shared),
+            snapshot.watches,
+        ));
+        Ok(Arc::new(
+            ServiceTransportClient::new(service_name, shared, http_client)
+                .with_background_task(task),
+        ))
+    }
+
+    /// Re-reads the service whenever one of its watches fires, until the transport is dropped
+    /// (which aborts this task) or nothing holds the host list any more.
+    async fn keep_current(
+        self,
+        service_name: String,
+        target: Weak<ArcSwap<EndpointSet>>,
+        watches: Watches,
+    ) {
+        let mut pending = Some(watches);
+        let mut backoff = MIN_BACKOFF;
+        loop {
+            match pending.take() {
+                Some(watches) => {
+                    tokio::select! {
+                        event = watches.changed() => {
+                            log::debug!("D2 service '{service_name}': {event:?}");
+                            if event.event_type == zk::EventType::Session {
+                                log::info!(
+                                    "ZooKeeper session {:?} while watching D2 service \
+                                     '{service_name}'",
+                                    event.session_state
+                                );
+                            }
+                        }
+                        // Safety net: re-read even if no watch fires, so a missed event cannot
+                        // leave the hosts stale for longer than this.
+                        _ = tokio::time::sleep(RESYNC_INTERVAL) => {}
+                    }
+                }
+                None => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+            let read = match self.client().await {
+                Ok(client) => self.read(&client, &service_name).await,
+                Err(e) => Err(e),
+            };
+            let Some(shared) = target.upgrade() else {
+                return;
+            };
+            match read {
+                Ok(snapshot) => {
+                    log::debug!(
+                        "D2 service '{service_name}': {} hosts",
+                        snapshot.endpoints.len()
+                    );
+                    if snapshot.service.is_none() {
+                        log::warn!("D2 service '{service_name}' is no longer registered");
+                    }
+                    shared.store(Arc::new(snapshot.endpoints));
+                    pending = Some(snapshot.watches);
+                    backoff = MIN_BACKOFF;
+                }
+                Err(e) => log::warn!(
+                    "failed to refresh hosts of D2 service '{service_name}', keeping the last \
+                     known hosts: {e}"
+                ),
+            }
+        }
+    }
+
+    /// The live ZooKeeper session, opening a new one if the previous session ended.
+    async fn client(&self) -> VeniceResult<zk::Client> {
+        let mut session = self.inner.session.lock().await;
+        if let Some(client) = session.as_ref() {
+            if !client.state().is_terminated() {
+                return Ok(client.clone());
+            }
+            log::info!(
+                "ZooKeeper session {:?} ended ({:?}); opening a new one",
+                client.session_id(),
+                client.state()
+            );
+        }
+        let client = open_session(&self.inner.config).await?;
+        *session = Some(client.clone());
+        Ok(client)
+    }
+
+    /// Reads the service record and its cluster's host list, and sets watches on both.
+    ///
+    /// A missing service record or host list is not an error here: it yields no hosts and a watch
+    /// that fires when the node is created.
+    async fn read(&self, client: &zk::Client, service_name: &str) -> VeniceResult<Snapshot> {
+        for _ in 0..READ_ATTEMPTS {
+            if let Some(snapshot) = self.try_read(client, service_name).await? {
+                return Ok(snapshot);
+            }
+        }
+        Err(VeniceError::ServiceDiscovery(format!(
+            "D2 registry entries of service '{service_name}' kept appearing and disappearing \
+             while being read"
+        )))
+    }
+
+    /// One attempt of [`Self::read`]. Returns `None` when a node that was missing appeared before
+    /// its watch was set; the read must then start over to see it.
+    async fn try_read(
+        &self,
+        client: &zk::Client,
+        service_name: &str,
+    ) -> VeniceResult<Option<Snapshot>> {
+        let service_path = format!("{}/services/{service_name}", self.inner.base_path);
+        let (bytes, service_watch) = match client.get_and_watch_data(&service_path).await {
+            Ok((bytes, _, watch)) => (bytes, watch),
+            Err(zk::Error::NoNode) => {
+                let watch = watch_creation(client, &service_path).await?;
+                return Ok(watch.map(|watch| Snapshot {
+                    endpoints: EndpointSet::default(),
+                    service: None,
+                    announced: 0,
+                    watches: Watches(watch, None),
+                }));
+            }
+            Err(e) => return Err(zk_error("read", &service_path, e)),
+        };
+        let service = D2Service::parse(service_name, &bytes)?;
+
+        let hosts_path = format!("{}/uris/{}", self.inner.base_path, service.cluster_name);
+        let (children, hosts_watch) = match client.get_and_watch_children(&hosts_path).await {
+            Ok((children, _, watch)) => (children, watch),
+            Err(zk::Error::NoNode) => match watch_creation(client, &hosts_path).await? {
+                Some(watch) => (Vec::new(), watch),
+                None => return Ok(None),
+            },
+            Err(e) => return Err(zk_error("list", &hosts_path, e)),
+        };
+        let mut records = Vec::with_capacity(children.len());
+        for child in &children {
+            let child_path = format!("{hosts_path}/{child}");
+            match client.get_data(&child_path).await {
+                Ok((bytes, _)) => match D2Uris::parse(&child_path, &bytes) {
+                    Ok(record) => records.push(record),
+                    Err(e) => log::warn!("skipping unreadable D2 host record: {e}"),
+                },
+                // The host went away between listing and reading; the host-list watch fires for it.
+                Err(zk::Error::NoNode) => {}
+                Err(e) => return Err(zk_error("read", &child_path, e)),
+            }
+        }
+        Ok(Some(Snapshot {
+            endpoints: service.endpoints(&records),
+            announced: records.len(),
+            service: Some(service),
+            watches: Watches(service_watch, Some(hosts_watch)),
+        }))
+    }
+}
+
+/// For a node just found missing: a watch that fires when it is created. Returns `None` if the
+/// node exists by now, in which case the caller must read it again.
+async fn watch_creation(
+    client: &zk::Client,
+    path: &str,
+) -> VeniceResult<Option<zk::OneshotWatcher>> {
+    match client.check_and_watch_stat(path).await {
+        Ok((None, watch)) => Ok(Some(watch)),
+        Ok((Some(_), _)) => Ok(None),
+        Err(e) => Err(zk_error("watch", path, e)),
+    }
+}
+
+async fn open_session(config: &ZkD2Config) -> VeniceResult<zk::Client> {
+    zk::Client::connector()
+        .with_session_timeout(config.session_timeout)
+        .with_connection_timeout(config.connection_timeout)
+        .connect(&config.zk_address)
+        .await
+        .map_err(|e| {
+            VeniceError::ServiceDiscovery(format!(
+                "cannot connect to ZooKeeper at '{}': {e}",
+                config.zk_address
+            ))
+        })
+}
+
+fn normalize_base_path(base_path: &str) -> VeniceResult<String> {
+    let trimmed = base_path.trim_matches('/');
+    if trimmed.is_empty() || trimmed.split('/').any(str::is_empty) {
+        return Err(VeniceError::ConfigError(format!(
+            "invalid D2 base path '{base_path}'"
+        )));
+    }
+    Ok(format!("/{trimmed}"))
+}
+
+fn zk_error(operation: &str, path: &str, error: zk::Error) -> VeniceError {
+    VeniceError::ServiceDiscovery(format!("ZooKeeper {operation} of {path} failed: {error}"))
+}
+
+impl fmt::Debug for ZkD2ServiceTransportFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZkD2ServiceTransportFactory")
+            .field("zk_address", &self.inner.config.zk_address)
+            .field("base_path", &self.inner.base_path)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl ServiceTransportFactory for ZkD2ServiceTransportFactory {
+    async fn create(
+        &self,
+        service_name: &str,
+        http_client: Arc<dyn TransportClient>,
+    ) -> VeniceResult<Arc<dyn TransportClient>> {
+        let transport: Arc<dyn TransportClient> =
+            self.create_transport(service_name, http_client).await?;
+        Ok(transport)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::endpoints::tests::RecordingHttp;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    /// Tests that need a ZooKeeper server read its address from `VENICE_TEST_ZOOKEEPER` and are
+    /// skipped when it is unset.
+    fn zk_address() -> Option<String> {
+        let _ = env_logger::builder().is_test(true).try_init();
+        let address = std::env::var("VENICE_TEST_ZOOKEEPER").ok();
+        if address.is_none() {
+            eprintln!("VENICE_TEST_ZOOKEEPER is not set; skipping");
+        }
+        address
+    }
+
+    /// A private D2 registry under a unique root, written the way rest.li writes it.
+    struct Registry {
+        client: zk::Client,
+        root: String,
+    }
+
+    impl Registry {
+        async fn new(address: &str) -> Self {
+            // Tests run in parallel and the wall clock may tick only every microsecond, so a
+            // per-process counter keeps roots distinct.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let client = zk::Client::connect(address).await.unwrap();
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let root = format!(
+                "/venice-d2-test-{}-{millis}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            for dir in ["services", "uris"] {
+                client
+                    .mkdir(&format!("{root}/{dir}"), &persistent())
+                    .await
+                    .unwrap();
+            }
+            Self { client, root }
+        }
+
+        async fn factory(&self, address: &str) -> ZkD2ServiceTransportFactory {
+            let config = ZkD2Config::new(address).with_base_path(&self.root);
+            ZkD2ServiceTransportFactory::connect(config).await.unwrap()
+        }
+
+        /// Same fields and values as a service record written by Venice's D2ConfigUtils.
+        async fn register_service(&self, service: &str, cluster: &str) {
+            let record = json!({
+                "canaryConfigs": null, "canaryDistributionStrategy": null, "path": "/",
+                "degraderProperties": {"degrader.minCallCount": "10"}, "backupRequests": [],
+                "prioritizedSchemes": ["http"], "serviceName": service, "banned": [],
+                "clusterName": cluster, "loadBalancerStrategyList": ["degraderV3", "degraderV2"],
+                "transportClientProperties": {"http.requestTimeout": "10000"},
+                "relativeStrategyProperties": {}, "serviceMetadataProperties": {},
+                "enableClusterSubsetting": false, "minClusterSubsetSize": -1
+            });
+            let path = format!("{}/services/{service}", self.root);
+            let bytes = serde_json::to_vec(&record).unwrap();
+            self.client
+                .create(&path, &bytes, &persistent())
+                .await
+                .unwrap();
+        }
+
+        async fn unregister_service(&self, service: &str) {
+            let path = format!("{}/services/{service}", self.root);
+            self.client.delete(&path, None).await.unwrap();
+        }
+
+        /// Announces a host the way rest.li's ZooKeeperAnnouncer does: an ephemeral sequential
+        /// child holding both `weights` and `partitionDesc`. Returns the child's path.
+        async fn announce(&self, cluster: &str, uri: &str, weight: f64) -> String {
+            let dir = format!("{}/uris/{cluster}", self.root);
+            self.client.mkdir(&dir, &persistent()).await.unwrap();
+            let record = json!({
+                "weights": {uri: weight},
+                "partitionDesc": {uri: {"0": {"weight": weight}}},
+                "clusterName": cluster,
+                "uriSpecificProperties": {}
+            });
+            let bytes = serde_json::to_vec(&record).unwrap();
+            let options = zk::CreateMode::EphemeralSequential.with_acls(zk::Acls::anyone_all());
+            let prefix = format!("{dir}/ephemoral-");
+            let (_, sequence) = self.client.create(&prefix, &bytes, &options).await.unwrap();
+            format!("{prefix}{sequence}")
+        }
+
+        async fn withdraw(&self, child_path: &str) {
+            self.client.delete(child_path, None).await.unwrap();
+        }
+
+        async fn remove(self) {
+            delete_tree(&self.client, &self.root).await;
+        }
+    }
+
+    fn persistent() -> zk::CreateOptions<'static> {
+        zk::CreateMode::Persistent.with_acls(zk::Acls::anyone_all())
+    }
+
+    async fn delete_tree(client: &zk::Client, path: &str) {
+        let mut stack = vec![(path.to_string(), false)];
+        while let Some((node, expanded)) = stack.pop() {
+            if expanded {
+                let _ = client.delete(&node, None).await;
+                continue;
+            }
+            stack.push((node.clone(), true));
+            if let Ok(children) = client.list_children(&node).await {
+                stack.extend(children.into_iter().map(|c| (format!("{node}/{c}"), false)));
+            }
+        }
+    }
+
+    fn hosts(transport: &ServiceTransportClient) -> Vec<(String, f64)> {
+        transport
+            .endpoints()
+            .endpoints()
+            .iter()
+            .map(|e| (e.base_url().to_string(), e.weight()))
+            .collect()
+    }
+
+    fn host(uri: &str, weight: f64) -> (String, f64) {
+        (uri.to_string(), weight)
+    }
+
+    /// Waits until the transport's hosts equal `expected`, failing after 10 seconds.
+    async fn wait_for_hosts(transport: &ServiceTransportClient, expected: &[(String, f64)]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while hosts(transport) != expected {
+            assert!(
+                Instant::now() < deadline,
+                "hosts {:?}, expected {expected:?}",
+                hosts(transport)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_follows_hosts_as_they_are_announced_and_withdrawn() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        registry.register_service("svc", "svc_d2_cluster").await;
+        let first = registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17001", 1.0)
+            .await;
+        registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17002", 2.5)
+            .await;
+
+        let factory = registry.factory(&address).await;
+        let http = Arc::new(RecordingHttp::default());
+        let transport = factory.create_transport("svc", http.clone()).await.unwrap();
+        assert_eq!(
+            hosts(&transport),
+            [
+                host("http://127.0.0.1:17001", 1.0),
+                host("http://127.0.0.1:17002", 2.5)
+            ]
+        );
+        transport.get("/metadata/my_store").await.unwrap();
+        let url = &http.urls()[0];
+        assert!(
+            url.starts_with("http://127.0.0.1:1700") && url.ends_with("/metadata/my_store"),
+            "{url}"
+        );
+
+        registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17003", 1.0)
+            .await;
+        wait_for_hosts(
+            &transport,
+            &[
+                host("http://127.0.0.1:17001", 1.0),
+                host("http://127.0.0.1:17002", 2.5),
+                host("http://127.0.0.1:17003", 1.0),
+            ],
+        )
+        .await;
+
+        registry.withdraw(&first).await;
+        wait_for_hosts(
+            &transport,
+            &[
+                host("http://127.0.0.1:17002", 2.5),
+                host("http://127.0.0.1:17003", 1.0),
+            ],
+        )
+        .await;
+        registry.remove().await;
+    }
+
+    #[tokio::test]
+    async fn hosts_announced_after_the_transport_is_created_are_picked_up() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        // Registered, but the cluster's host list does not exist yet.
+        registry.register_service("svc", "svc_d2_cluster").await;
+        let factory = registry.factory(&address).await;
+        let transport = factory
+            .create_transport("svc", Arc::new(RecordingHttp::default()))
+            .await
+            .unwrap();
+        assert!(hosts(&transport).is_empty());
+        assert!(matches!(
+            transport.get("/x").await,
+            Err(VeniceError::ServiceDiscovery(_))
+        ));
+
+        registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17001", 1.0)
+            .await;
+        wait_for_hosts(&transport, &[host("http://127.0.0.1:17001", 1.0)]).await;
+        assert!(transport.get("/x").await.is_ok());
+        registry.remove().await;
+    }
+
+    #[tokio::test]
+    async fn unregistered_service_is_an_error() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        let factory = registry.factory(&address).await;
+        let error = factory
+            .create_transport("missing", Arc::new(RecordingHttp::default()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, VeniceError::ServiceDiscovery(m) if m.contains("'missing' is not registered")),
+            "{error}"
+        );
+        registry.remove().await;
+    }
+
+    #[tokio::test]
+    async fn unregistered_then_re_registered_service_recovers() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        registry.register_service("svc", "svc_d2_cluster").await;
+        registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17001", 1.0)
+            .await;
+        let factory = registry.factory(&address).await;
+        let transport = factory
+            .create_transport("svc", Arc::new(RecordingHttp::default()))
+            .await
+            .unwrap();
+        wait_for_hosts(&transport, &[host("http://127.0.0.1:17001", 1.0)]).await;
+
+        registry.unregister_service("svc").await;
+        wait_for_hosts(&transport, &[]).await;
+
+        registry.register_service("svc", "svc_d2_cluster").await;
+        wait_for_hosts(&transport, &[host("http://127.0.0.1:17001", 1.0)]).await;
+        registry.remove().await;
+    }
+
+    #[tokio::test]
+    async fn expired_session_is_replaced_and_watching_continues() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        registry.register_service("svc", "svc_d2_cluster").await;
+        registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17001", 1.0)
+            .await;
+        let factory = registry.factory(&address).await;
+        let transport = factory
+            .create_transport("svc", Arc::new(RecordingHttp::default()))
+            .await
+            .unwrap();
+        let old_session = factory.client().await.unwrap();
+
+        // Expire the factory's session: resume it from another client, then close that client.
+        // The factory's client reconnects to its session right away and can take it back before
+        // the other client's connect completes, so try again until the session has ended.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !old_session.state().is_terminated() {
+            assert!(Instant::now() < deadline, "session did not end");
+            if let Ok(twin) = zk::Client::connector()
+                .with_session(old_session.session().clone())
+                .connect(&address)
+                .await
+            {
+                drop(twin);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17002", 1.0)
+            .await;
+        wait_for_hosts(
+            &transport,
+            &[
+                host("http://127.0.0.1:17001", 1.0),
+                host("http://127.0.0.1:17002", 1.0),
+            ],
+        )
+        .await;
+        let new_session = factory.client().await.unwrap();
+        assert_ne!(new_session.session_id(), old_session.session_id());
+        registry.remove().await;
+    }
+
+    #[tokio::test]
+    async fn unreachable_zookeeper_fails_to_connect() {
+        // Port 9 (discard) on loopback has no ZooKeeper server.
+        let config = ZkD2Config::new("127.0.0.1:9")
+            .with_session_timeout(Duration::from_secs(2))
+            .with_connection_timeout(Duration::from_millis(500));
+        let started = Instant::now();
+        let error = ZkD2ServiceTransportFactory::connect(config)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, VeniceError::ServiceDiscovery(m) if m.contains("127.0.0.1:9")),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn base_path_is_normalized_and_validated() {
+        assert_eq!(normalize_base_path("/d2").unwrap(), "/d2");
+        assert_eq!(normalize_base_path("d2/").unwrap(), "/d2");
+        assert_eq!(normalize_base_path("/a/b/").unwrap(), "/a/b");
+        for bad in ["", "/", "//", "/a//b"] {
+            assert!(normalize_base_path(bad).is_err(), "{bad:?}");
+        }
+    }
+}
