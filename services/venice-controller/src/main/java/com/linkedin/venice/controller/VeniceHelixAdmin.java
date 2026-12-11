@@ -4747,6 +4747,15 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     return true;
   }
 
+  /**
+   * Conservatively reports no orphan real-time topics, so
+   * {@link com.linkedin.venice.controller.kafka.OrphanTopicMarkerService} marks nothing.
+   */
+  @Override
+  public boolean isOrphanRealTimeTopic(String rtTopicName) {
+    return false;
+  }
+
   private void deleteRTTopicFromAllFabrics(String topic, String clusterName) {
     Map<String, ControllerClient> controllerClientMap = getControllerClientMap(clusterName);
     truncateKafkaTopic(topic);

@@ -4078,6 +4078,11 @@ public class VeniceParentHelixAdmin implements Admin {
     return getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName);
   }
 
+  @Override
+  public boolean isOrphanRealTimeTopic(String rtTopicName) {
+    return getVeniceHelixAdmin().isOrphanRealTimeTopic(rtTopicName);
+  }
+
   /**
    * @see VeniceHelixAdmin#isLeaderControllerFor(String)
    */

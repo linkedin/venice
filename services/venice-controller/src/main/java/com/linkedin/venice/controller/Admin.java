@@ -576,6 +576,12 @@ public interface Admin extends AutoCloseable, Closeable {
   boolean isRTTopicDeletionPermittedByAllControllers(String clusterName, String rtTopicName);
 
   /**
+   * Whether a real-time topic in this region is left behind by a deleted store and has no remaining local owner or
+   * reference, so it can be marked with deprecated retention for later cleanup.
+   */
+  boolean isOrphanRealTimeTopic(String rtTopicName);
+
+  /**
    * Check if this controller itself is the leader controller for a given cluster or not. Note that the controller can be
    * either a parent controller or a child controller since a cluster must have a leader child controller and a leader
    * parent controller. The point is not to be confused the concept of leader-standby with parent-child controller
