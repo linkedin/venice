@@ -2,11 +2,11 @@ package com.linkedin.davinci.stats;
 
 import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.stats.StatsSupplier;
+import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import io.tehuti.metrics.MetricsRepository;
-import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
-import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
+import java.util.concurrent.ConcurrentMap;
 import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -16,7 +16,7 @@ public class VeniceVersionedStats<STATS, STATS_REPORTER extends AbstractVeniceSt
   private static final Logger LOGGER = LogManager.getLogger(VeniceVersionedStats.class);
 
   private final String storeName;
-  private final Int2ObjectMap<STATS> versionedStats;
+  private final ConcurrentMap<Integer, STATS> versionedStats = new VeniceConcurrentHashMap<>();
   private final VeniceVersionedStatsReporter<STATS, STATS_REPORTER> reporters;
 
   private final Supplier<STATS> statsInitiator;
@@ -39,9 +39,22 @@ public class VeniceVersionedStats<STATS, STATS_REPORTER extends AbstractVeniceSt
       Supplier<STATS> statsInitiator,
       StatsSupplier<STATS_REPORTER> reporterSupplier,
       boolean roleScopedStatsEnabled) {
+    this(metricsRepository, storeName, statsInitiator, reporterSupplier, roleScopedStatsEnabled, false);
+  }
+
+  public VeniceVersionedStats(
+      MetricsRepository metricsRepository,
+      String storeName,
+      Supplier<STATS> statsInitiator,
+      StatsSupplier<STATS_REPORTER> reporterSupplier,
+      boolean roleScopedStatsEnabled,
+      boolean unregisterMetricForAbsentFutureVersion) {
     this.storeName = storeName;
-    this.versionedStats = new Int2ObjectOpenHashMap<>();
-    this.reporters = new VeniceVersionedStatsReporter<>(metricsRepository, storeName, reporterSupplier);
+    this.reporters = new VeniceVersionedStatsReporter<>(
+        metricsRepository,
+        storeName,
+        reporterSupplier,
+        unregisterMetricForAbsentFutureVersion);
     this.statsInitiator = statsInitiator;
 
     this.totalStats = statsInitiator.get();

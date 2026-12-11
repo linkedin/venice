@@ -18,11 +18,13 @@ Please read existing GitHub issues or development work that is in progress or in
 you are interested in those existing ones, you can leave a comment in the GitHub issues and the community will try to
 involve you. If you are not sure if it's duplicated, just create a GitHub issue and ask!
 
-For any PR, a GitHub issue is required.
+If your PR relates to an existing GitHub issue, link it in the PR description.
 
-If you want to contribute something new, and it's not tracked in existing GitHub issues, please create a new GitHub
-issue and the community will help review the idea. Please state `why` in your GitHub issue. If you already have a short
-design in mind or change is not small please check the [Venice Improvement Proposal](documentation/design-docs.md)
+You do not need to create an issue just to open a PR.
+
+For new ideas, consider opening a GitHub issue to discuss the problem and proposed approach.
+
+For substantial changes, see the [Venice Improvement Proposal](documentation/design-docs.md).
 
 If you have any feature request, please create a new GitHub issue and the community will collect your feature request
 and work on it.
@@ -39,8 +41,7 @@ Please follow [Venice Workspace Setup](development/workspace-setup.md) and
 
 1. Make sure all new features are tested and the tests pass.
 2. Bug fixes must include a test case demonstrating the error that it fixes.
-3. Open an issue first and seek advice for your change before submitting a pull request. Large features which have never
-   been discussed are unlikely to be accepted.
+3. Discuss significant changes with the community before submitting a PR. An issue or design document can help.
 
 ## Community Syncup Meeting
 

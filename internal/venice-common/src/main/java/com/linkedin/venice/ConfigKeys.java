@@ -2481,6 +2481,14 @@ public class ConfigKeys {
   public static final String SERVER_BLOB_TRANSFER_CLIENT_CAPACITY_PERCENT =
       "server.blob.transfer.client.capacity.percent";
 
+  /**
+   * Whether to register the per-store Tehuti blob transfer metrics ({@code <store>_current}, {@code <store>_future}
+   * and {@code <store>_total}). When false, none of them is registered; the blob transfer OpenTelemetry metrics are
+   * not affected. Default is true.
+   */
+  public static final String SERVER_BLOB_TRANSFER_TEHUTI_METRICS_ENABLED =
+      "server.blob.transfer.tehuti.metrics.enabled";
+
   // Port used by peer-to-peer transfer service. It should be used by both server and client
   public static final String DAVINCI_P2P_BLOB_TRANSFER_SERVER_PORT = "davinci.p2p.blob.transfer.server.port";
   // Ideally this config should NOT be used but for testing purpose on a single host, we need to separate the ports.
@@ -2845,6 +2853,15 @@ public class ConfigKeys {
    */
   public static final String UNREGISTER_METRIC_FOR_DELETED_STORE_ENABLED =
       "unregister.metric.for.deleted.store.enabled";
+
+  /**
+   * Whether the server unregisters a store's {@code <store>_future} Tehuti metrics while the store has no future
+   * version, and registers them again when it gets one. The OTel {@code store.version} gauge also skips its future
+   * role while there is no future version. When false, both keep reporting placeholder values between pushes.
+   * Default is false.
+   */
+  public static final String SERVER_UNREGISTER_METRIC_FOR_ABSENT_FUTURE_VERSION_ENABLED =
+      "server.unregister.metric.for.absent.future.version.enabled";
 
   /**
    * Config to enable single leader replica disabling.

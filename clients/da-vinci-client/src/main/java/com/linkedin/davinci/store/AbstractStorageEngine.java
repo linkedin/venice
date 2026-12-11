@@ -256,7 +256,13 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
     readWriteLock.writeLock().lock();
     try {
       closePartition(partitionId);
-      addStoragePartition(partitionConfig);
+      // These non-deferred reopens preserve the database and its checkpoint files.
+      boolean preserveSnapshot = !partitionConfig.isBlobTransferInProgress() && !partitionConfig.isDeferredWrite()
+          && (mode == StoragePartitionAdjustmentTrigger.PROMOTE_TO_LEADER
+              || mode == StoragePartitionAdjustmentTrigger.DEMOTE_TO_FOLLOWER
+              || mode == StoragePartitionAdjustmentTrigger.PREPARE_FOR_READ || mode == CHECK_DATABASE_INTEGRITY
+              || mode == StoragePartitionAdjustmentTrigger.REOPEN_WITH_DEFAULTS);
+      addStoragePartition(partitionConfig, preserveSnapshot ? partition.getSnapshotIdentity() : null);
     } finally {
       readWriteLock.writeLock().unlock();
     }
@@ -272,6 +278,10 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
 
   @Override
   public synchronized void addStoragePartition(StoragePartitionConfig storagePartitionConfig) {
+    addStoragePartition(storagePartitionConfig, null);
+  }
+
+  private void addStoragePartition(StoragePartitionConfig storagePartitionConfig, Object snapshotIdentity) {
     validateStoreName(storagePartitionConfig);
     int partitionId = storagePartitionConfig.getPartitionId();
 
@@ -289,6 +299,9 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
     }
 
     Partition partition = createStoragePartition(storagePartitionConfig);
+    if (snapshotIdentity != null) {
+      partition.inheritSnapshotIdentity(snapshotIdentity);
+    }
     this.partitionList.set(partitionId, partition);
     if (this.rwLockForStoragePartitionAdjustmentList.get(partitionId) == null) {
       /**

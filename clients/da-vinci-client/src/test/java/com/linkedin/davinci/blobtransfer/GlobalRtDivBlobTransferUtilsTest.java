@@ -4,7 +4,6 @@ import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTa
 import static com.linkedin.venice.utils.TestUtils.DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -23,7 +22,9 @@ import com.linkedin.davinci.kafka.consumer.LeaderFollowerStoreIngestionTask;
 import com.linkedin.davinci.storage.StorageEngineMetadataService;
 import com.linkedin.davinci.storage.StorageEngineRepository;
 import com.linkedin.davinci.storage.chunking.ChunkingUtils;
+import com.linkedin.davinci.store.StoragePartitionConfig;
 import com.linkedin.davinci.store.memory.InMemoryStorageEngine;
+import com.linkedin.davinci.store.memory.InMemoryStoragePartition;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.kafka.protocol.GUID;
 import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
@@ -255,7 +256,16 @@ public class GlobalRtDivBlobTransferUtilsTest {
   }
 
   private static InMemoryStorageEngine newDonor() {
-    InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC);
+    InMemoryStorageEngine donor = new InMemoryStorageEngine(TOPIC) {
+      @Override
+      public InMemoryStoragePartition createStoragePartition(StoragePartitionConfig storagePartitionConfig) {
+        return new InMemoryStoragePartition(storagePartitionConfig.getPartitionId()) {
+          @Override
+          public void createSnapshot() {
+          }
+        };
+      }
+    };
     donor.addStoragePartitionIfAbsent(PARTITION);
     return donor;
   }
@@ -275,24 +285,20 @@ public class GlobalRtDivBlobTransferUtilsTest {
     StorageEngineRepository repository = mock(StorageEngineRepository.class);
     doReturn(donor).when(repository).getLocalStorageEngine(TOPIC);
     doReturn(new StoreVersionState()).when(metadataService).getStoreVersionState(any());
-    doReturn(
-        new OffsetRecord(
-            AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
-            DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING))
-        .when(metadataService)
-        .getLastOffset(any(), anyInt(), any());
-    BlobSnapshotManager snapshotManager = spy(
-        new BlobSnapshotManager(
-            repository,
-            metadataService,
-            60,
-            BLOCK_BASED_TABLE,
-            60,
-            null,
-            Thread.NORM_PRIORITY,
-            topic -> globalRtDivEnabled));
-    doNothing().when(snapshotManager).createSnapshot(TOPIC, PARTITION);
-    return snapshotManager;
+    OffsetRecord offsetRecord = new OffsetRecord(
+        AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
+        DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+    offsetRecord.endOfPushReceived();
+    doReturn(offsetRecord).when(metadataService).getLastOffset(any(), anyInt(), any());
+    return new BlobSnapshotManager(
+        repository,
+        metadataService,
+        60,
+        BLOCK_BASED_TABLE,
+        60,
+        null,
+        Thread.NORM_PRIORITY,
+        topic -> globalRtDivEnabled);
   }
 
   private static BlobTransferPayload newPayload() {
