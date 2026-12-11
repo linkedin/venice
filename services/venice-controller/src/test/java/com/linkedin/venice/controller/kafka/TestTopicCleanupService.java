@@ -4,6 +4,7 @@ import static com.linkedin.venice.controller.TestVeniceControllerClusterConfig.g
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
@@ -40,9 +41,11 @@ import com.linkedin.venice.pubsub.PubSubClientsFactory;
 import com.linkedin.venice.pubsub.PubSubTopicRepository;
 import com.linkedin.venice.pubsub.adapter.kafka.admin.ApacheKafkaAdminAdapter;
 import com.linkedin.venice.pubsub.adapter.kafka.admin.ApacheKafkaAdminAdapterFactory;
+import com.linkedin.venice.pubsub.api.PubSubAdminAdapter;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.api.PubSubTopicType;
 import com.linkedin.venice.pubsub.manager.TopicManager;
+import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.VeniceProperties;
@@ -83,11 +86,13 @@ public class TestTopicCleanupService {
     doReturn(storeConfigRepository).when(admin).getStoreConfigRepo();
     StoreConfig mockExistentStoreConfig = mock(StoreConfig.class);
     doReturn(Optional.of(mockExistentStoreConfig)).when(storeConfigRepository).getStoreConfig("existent_store");
+    doReturn("cluster0").when(admin).discoverCluster(anyString());
     topicManager = mock(TopicManager.class);
     doReturn(topicManager).when(admin).getTopicManager();
     veniceControllerMultiClusterConfig = mock(VeniceControllerMultiClusterConfig.class);
     doReturn(0L).when(veniceControllerMultiClusterConfig).getTopicCleanupSleepIntervalBetweenTopicListFetchMs();
     doReturn(1).when(veniceControllerMultiClusterConfig).getMinNumberOfUnusedKafkaTopicsToPreserve();
+    doReturn(10).when(veniceControllerMultiClusterConfig).getTopicCleanupMaxOrphanRTTopicsPerCycle();
     doReturn(new ApacheKafkaAdminAdapterFactory()).when(veniceControllerMultiClusterConfig)
         .getSourceOfTruthAdminAdapterFactory();
     doReturn(1).when(admin).getMinNumberOfUnusedKafkaTopicsToPreserve();
@@ -137,12 +142,16 @@ public class TestTopicCleanupService {
     storeTopics.put(getPubSubTopic("store1_rt", ""), Long.MAX_VALUE);
     storeTopics.put(getPubSubTopic("store2_v10", ""), 5000L);
     storeTopics.put(getPubSubTopic("store2_v11", ""), Long.MAX_VALUE);
+    storeTopics.put(getPubSubTopic("venice_admin_orders_rt", ""), Long.MAX_VALUE);
+    storeTopics.put(getPubSubTopic("venice_admin_orders_rt_v1", ""), 1000L);
+    storeTopics.put(getPubSubTopic("venice_admin_orders_v1", ""), 1000L);
 
     Map<String, Map<PubSubTopic, Long>> filteredStoreTopics =
         TopicCleanupService.getAllVeniceStoreTopicsRetentions(storeTopics);
-    Assert.assertEquals(filteredStoreTopics.size(), 2);
+    Assert.assertEquals(filteredStoreTopics.size(), 3);
     Assert.assertEquals(filteredStoreTopics.get("store1").size(), 4);
     Assert.assertEquals(filteredStoreTopics.get("store2").size(), 2);
+    Assert.assertEquals(filteredStoreTopics.get("venice_admin_orders").size(), 3);
   }
 
   @Test
@@ -259,7 +268,7 @@ public class TestTopicCleanupService {
     doReturn(false).when(admin).isTopicTruncatedBasedOnRetention(any(), eq(Long.MAX_VALUE));
     doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(any(), eq(1000L));
     doReturn(clusterName).when(admin).discoverCluster(anyString());
-    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(anyString(), any());
+    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(argThat(Optional::isPresent), any());
     doReturn(Optional.of(new StoreConfig(storeName1))).when(storeConfigRepository).getStoreConfig(storeName1);
 
     Set<PubSubTopic> pubSubTopicSet = new HashSet<>();
@@ -312,17 +321,29 @@ public class TestTopicCleanupService {
     doReturn(Collections.singletonList(batchVersion)).when(store6).getVersions();
     // simulating blocked delete
     doReturn(false).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(anyString(), argThat(arg -> arg.startsWith(storeName1)));
+        .isRTTopicDeletionPermittedByAllControllers(
+            argThat(Optional::isPresent),
+            argThat(arg -> arg.startsWith(storeName1)));
     doReturn(false).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(anyString(), argThat(arg -> arg.startsWith(storeName2)));
+        .isRTTopicDeletionPermittedByAllControllers(
+            argThat(Optional::isPresent),
+            argThat(arg -> arg.startsWith(storeName2)));
     doReturn(false).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(anyString(), argThat(arg -> arg.startsWith(storeName3)));
+        .isRTTopicDeletionPermittedByAllControllers(
+            argThat(Optional::isPresent),
+            argThat(arg -> arg.startsWith(storeName3)));
     doReturn(true).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(anyString(), argThat(arg -> arg.startsWith(storeName4)));
+        .isRTTopicDeletionPermittedByAllControllers(
+            argThat(Optional::isPresent),
+            argThat(arg -> arg.startsWith(storeName4)));
     doReturn(true).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(anyString(), argThat(arg -> arg.startsWith(storeName5)));
+        .isRTTopicDeletionPermittedByAllControllers(
+            argThat(Optional::isPresent),
+            argThat(arg -> arg.startsWith(storeName5)));
     doReturn(true).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(anyString(), argThat(arg -> arg.startsWith(storeName6)));
+        .isRTTopicDeletionPermittedByAllControllers(
+            argThat(Optional::isPresent),
+            argThat(arg -> arg.startsWith(storeName6)));
 
     topicCleanupService.cleanupVeniceTopics();
 
@@ -348,9 +369,13 @@ public class TestTopicCleanupService {
     verify(topicManager, atLeastOnce()).ensureTopicIsDeletedAndBlockWithRetry(getPubSubTopic(storeName5, "_v1"));
 
     doReturn(true).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(anyString(), argThat(arg -> arg.startsWith(storeName2)));
+        .isRTTopicDeletionPermittedByAllControllers(
+            argThat(Optional::isPresent),
+            argThat(arg -> arg.startsWith(storeName2)));
     doReturn(true).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(anyString(), argThat(arg -> arg.startsWith(storeName3)));
+        .isRTTopicDeletionPermittedByAllControllers(
+            argThat(Optional::isPresent),
+            argThat(arg -> arg.startsWith(storeName3)));
     topicCleanupService.cleanupVeniceTopics();
 
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(getPubSubTopic(storeName1, "_v3"));
@@ -557,7 +582,7 @@ public class TestTopicCleanupService {
         new VeniceControllerClusterConfig(new VeniceProperties(getBaseSingleRegionProperties(false)));
     long marker = config.getDeprecatedRealTimeTopicRetentionMs();
     long retention = legacy ? config.getDeprecatedJobTopicRetentionMs() : marker;
-    String storeName = Utils.getUniqueString("testStore");
+    String storeName = Utils.getUniqueString("venice_admin_testStore");
     PubSubTopic rt = getPubSubTopic(storeName, "_rt");
     PubSubTopic healthyRT = getPubSubTopic(storeName, "_rt_v2");
     PubSubTopic healthyVT = getPubSubTopic(storeName, "_v1");
@@ -568,7 +593,7 @@ public class TestTopicCleanupService {
     doReturn("cluster0").when(admin).discoverCluster(any());
     doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(rt.getName(), retention);
     doReturn(storeTopics).when(topicManager).getAllTopicRetentions();
-    doReturn(false).when(admin).isRTTopicDeletionPermittedByAllControllers(anyString(), any());
+    doReturn(false).when(admin).isRTTopicDeletionPermittedByAllControllers(argThat(Optional::isPresent), any());
     doReturn(Optional.of(new StoreConfig(storeName))).when(storeConfigRepository).getStoreConfig(storeName);
     List<TopicManager> managers = Collections.singletonList(topicManager);
     if (parent) {
@@ -587,7 +612,8 @@ public class TestTopicCleanupService {
     }
     verify(topicCleanupServiceStats, atLeastOnce()).recordDeletableTopicsCount(1);
 
-    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(anyString(), eq(rt.getName()));
+    doReturn(true).when(admin)
+        .isRTTopicDeletionPermittedByAllControllers(argThat(Optional::isPresent), eq(rt.getName()));
     topicCleanupService.cleanupVeniceTopics();
 
     for (TopicManager manager: managers) {
@@ -619,12 +645,13 @@ public class TestTopicCleanupService {
     doReturn(eligibleCluster).when(admin).discoverCluster(eligibleStoreName);
     mockTruncationByRetention();
     doThrow(new VeniceException("Controller is not leader for " + nonLeaderCluster)).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(nonLeaderCluster, nonLeaderRt.getName());
-    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(eligibleCluster, eligibleRt.getName());
+        .isRTTopicDeletionPermittedByAllControllers(Optional.of(nonLeaderCluster), nonLeaderRt.getName());
+    doReturn(true).when(admin)
+        .isRTTopicDeletionPermittedByAllControllers(Optional.of(eligibleCluster), eligibleRt.getName());
 
     topicCleanupService.cleanupVeniceTopics();
 
-    verify(admin).isRTTopicDeletionPermittedByAllControllers(nonLeaderCluster, nonLeaderRt.getName());
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.of(nonLeaderCluster), nonLeaderRt.getName());
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(nonLeaderRt);
     verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(eligibleVt);
     verify(remoteTopicManager).ensureTopicIsDeletedAndBlockWithRetry(eligibleRt);
@@ -643,11 +670,122 @@ public class TestTopicCleanupService {
     doReturn(clusterName).when(admin).discoverCluster(storeName);
     mockTruncationByRetention();
     doThrow(new VeniceException("D2 client startup failed.", new InterruptedException())).when(admin)
-        .isRTTopicDeletionPermittedByAllControllers(clusterName, rt.getName());
+        .isRTTopicDeletionPermittedByAllControllers(Optional.of(clusterName), rt.getName());
 
     Assert.expectThrows(VeniceException.class, () -> topicCleanupService.cleanupVeniceTopics());
 
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(any());
+  }
+
+  @Test
+  public void testMarkedRealTimeTopicIsPreservedWhenStoreMetadataRemains() {
+    String storeName = Utils.getUniqueString("missing_config");
+    PubSubTopic realTimeTopic = getPubSubTopic(storeName, "_rt");
+    doReturn(Collections.singletonMap(realTimeTopic, 1000L)).when(topicManager).getAllTopicRetentions();
+    doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(realTimeTopic.getName(), 1000L);
+    doThrow(new VeniceNoStoreException(storeName)).when(admin).discoverCluster(storeName);
+
+    topicCleanupService.cleanupVeniceTopics();
+
+    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(realTimeTopic);
+  }
+
+  @Test
+  public void testOrphanDeletionLookupFailureDoesNotStarveOtherTopics() {
+    String storeName = "failed_orphan_deletion";
+    PubSubTopic failedTopic = getPubSubTopic(storeName, "_rt");
+    PubSubTopic healthyTopic = configureHealthyMarkedTopicAlongside(failedTopic, 1000L);
+    doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(failedTopic.getName(), 1000L);
+    doThrow(new VeniceNoStoreException(storeName)).when(admin).discoverCluster(storeName);
+    doThrow(new VeniceException("Cannot verify orphan deletion")).when(admin)
+        .isRTTopicDeletionPermittedByAllControllers(Optional.empty(), failedTopic.getName(), true);
+
+    topicCleanupService.cleanupVeniceTopics();
+
+    verify(topicManager, never()).updateTopicRetention(any(), anyLong());
+    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(failedTopic);
+    verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(healthyTopic);
+  }
+
+  private PubSubTopic configureHealthyMarkedTopicAlongside(PubSubTopic failedTopic, long failedRetention) {
+    PubSubTopic healthyTopic = getPubSubTopic("healthy_store", "_rt");
+    Map<PubSubTopic, Long> retentions = new HashMap<>();
+    retentions.put(failedTopic, failedRetention);
+    retentions.put(healthyTopic, 1000L);
+    doReturn(retentions).when(topicManager).getAllTopicRetentions();
+    doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(healthyTopic.getName(), 1000L);
+    doReturn(true).when(admin)
+        .isRTTopicDeletionPermittedByAllControllers(Optional.of("cluster0"), healthyTopic.getName());
+    PubSubAdminAdapter sourceOfTruth = mock(PubSubAdminAdapter.class);
+    doReturn(Collections.singleton(healthyTopic)).when(sourceOfTruth).listAllTopics();
+    topicCleanupService.setSourceOfTruthPubSubAdminAdapter(sourceOfTruth);
+    return healthyTopic;
+  }
+
+  @Test
+  public void testDanglingNormalRetentionOrphanIsNotDeleted() {
+    String storeName = "dangling_orphan";
+    PubSubTopic rt = getPubSubTopic(storeName, "_rt");
+    doReturn(Collections.singletonMap(rt, Long.MAX_VALUE)).when(topicManager).getAllTopicRetentions();
+    doThrow(new VeniceNoStoreException(storeName)).when(admin).discoverCluster(storeName);
+    PubSubAdminAdapter sourceOfTruth = mock(PubSubAdminAdapter.class);
+    doReturn(Collections.emptySet()).when(sourceOfTruth).listAllTopics();
+    topicCleanupService.setSourceOfTruthPubSubAdminAdapter(sourceOfTruth);
+
+    topicCleanupService.cleanupVeniceTopics();
+
+    verify(admin, never()).isRTTopicDeletionPermittedByAllControllers(any(), anyString(), eq(true));
+    verify(topicManager, never()).updateTopicRetention(any(), anyLong());
+    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(rt);
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testParentBackendFailureDoesNotStarveOtherBackends(boolean initializationFailure) {
+    PubSubTopic rt = getPubSubTopic("healthy_remote_store", "_rt");
+    doReturn(true).when(admin).isParent();
+    doReturn(Utils.setOf("local", "remote")).when(veniceControllerMultiClusterConfig).getParentFabrics();
+    doReturn(topicManager).when(admin).getTopicManager("local");
+    if (initializationFailure) {
+      doThrow(new VeniceException("Local broker initialization failed")).when(admin).getTopicManager("local");
+    } else {
+      doThrow(new VeniceException("Local broker unavailable")).when(topicManager).getAllTopicRetentions();
+    }
+    doReturn(Collections.singletonMap(rt, 1000L)).when(remoteTopicManager).getAllTopicRetentions();
+    doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(rt.getName(), 1000L);
+    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(Optional.of("cluster0"), rt.getName());
+
+    topicCleanupService.cleanupVeniceTopics();
+
+    verify(remoteTopicManager).ensureTopicIsDeletedAndBlockWithRetry(rt);
+    verify(topicCleanupServiceStats).recordTopicDeletionError();
+  }
+
+  @Test
+  public void testOrphanDeletionCheckBudgetIsFairAndDoesNotStarveOtherCleanup() {
+    PubSubTopic first = getPubSubTopic("first_orphan", "_rt");
+    PubSubTopic second = getPubSubTopic("second_orphan", "_rt");
+    PubSubTopic healthy = configureHealthyMarkedTopicAlongside(first, 1000L);
+    doReturn(Optional.of(new StoreConfig(healthy.getStoreName()))).when(storeConfigRepository)
+        .getStoreConfig(healthy.getStoreName());
+    Map<PubSubTopic, Long> retentions = new HashMap<>();
+    retentions.put(first, 1000L);
+    retentions.put(second, 1000L);
+    retentions.put(healthy, 1000L);
+    doReturn(retentions).when(topicManager).getAllTopicRetentions();
+    doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(anyString(), eq(1000L));
+    doThrow(new VeniceNoStoreException(first.getStoreName())).when(admin).discoverCluster(first.getStoreName());
+    doThrow(new VeniceNoStoreException(second.getStoreName())).when(admin).discoverCluster(second.getStoreName());
+    doReturn(1).when(veniceControllerMultiClusterConfig).getTopicCleanupMaxOrphanRTTopicsPerCycle();
+
+    topicCleanupService.cleanupVeniceTopics();
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(eq(Optional.empty()), anyString(), eq(true));
+    verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(healthy);
+
+    topicCleanupService.cleanupVeniceTopics();
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), first.getName(), true);
+    verify(admin).isRTTopicDeletionPermittedByAllControllers(Optional.empty(), second.getName(), true);
+    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(first);
+    verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(second);
   }
 
   @Test
@@ -669,8 +807,9 @@ public class TestTopicCleanupService {
     doReturn(internalAdmin).when(parent).getVeniceHelixAdmin();
     doReturn(clusterName).when(parent).discoverCluster(storeName);
     doReturn(true).when(parent).isTopicTruncatedBasedOnRetention(rt.getName(), 1000L);
-    doReturn(true).when(internalAdmin).isRTTopicDeletionPermittedByAllControllers(clusterName, rt.getName());
-    doCallRealMethod().when(parent).isRTTopicDeletionPermittedByAllControllers(clusterName, rt.getName());
+    doReturn(true).when(internalAdmin)
+        .isRTTopicDeletionPermittedByAllControllers(Optional.of(clusterName), rt.getName());
+    doCallRealMethod().when(parent).isRTTopicDeletionPermittedByAllControllers(Optional.of(clusterName), rt.getName());
     TopicCleanupService parentCleanup = new TopicCleanupService(
         parent,
         veniceControllerMultiClusterConfig,
@@ -681,7 +820,7 @@ public class TestTopicCleanupService {
     parentCleanup.cleanupVeniceTopics();
 
     verify(topicManager).ensureTopicIsDeletedAndBlockWithRetry(rt);
-    verify(internalAdmin).isRTTopicDeletionPermittedByAllControllers(clusterName, rt.getName());
+    verify(internalAdmin).isRTTopicDeletionPermittedByAllControllers(Optional.of(clusterName), rt.getName());
     assertTrue(storeConfigRepository.getStoreConfig(storeName).isPresent());
   }
 
@@ -700,7 +839,7 @@ public class TestTopicCleanupService {
     doReturn(false).when(admin).isTopicTruncatedBasedOnRetention(any(), eq(Long.MAX_VALUE));
     doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(any(), eq(1000L));
     doReturn("cluster0").when(admin).discoverCluster(any());
-    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(anyString(), any());
+    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(argThat(Optional::isPresent), any());
     when(topicManager.getAllTopicRetentions()).thenReturn(storeTopics1).thenReturn(storeTopics2);
     doReturn(storeTopics2).when(remoteTopicManager).getAllTopicRetentions();
 
@@ -813,7 +952,8 @@ public class TestTopicCleanupService {
     versionTopics.forEach(topic -> topicRetentions.put(topic, 1000L));
     doReturn(topicRetentions).when(topicManager).getAllTopicRetentions();
     doReturn(clusterName).when(admin).discoverCluster(storeName);
-    doReturn(true).when(admin).isRTTopicDeletionPermittedByAllControllers(clusterName, realTimeTopic.getName());
+    doReturn(true).when(admin)
+        .isRTTopicDeletionPermittedByAllControllers(Optional.of(clusterName), realTimeTopic.getName());
     mockTruncationByRetention();
     // The RT deletion fails and the VT deletions silently return; every topic stays listed.
     doThrow(new VeniceException("delete failed")).when(topicManager)

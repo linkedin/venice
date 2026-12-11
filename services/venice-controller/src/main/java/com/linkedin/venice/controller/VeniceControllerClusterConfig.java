@@ -78,6 +78,8 @@ import static com.linkedin.venice.ConfigKeys.CONTROLLER_INSTANCE_TAG_LIST;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_JETTY_CONFIG_OVERRIDE_PREFIX;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_MIN_SCHEMA_COUNT_TO_KEEP;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_NAME;
+import static com.linkedin.venice.ConfigKeys.CONTROLLER_ORPHAN_TOPIC_MARKER_ENABLED;
+import static com.linkedin.venice.ConfigKeys.CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PARENT_EXTERNAL_SUPERSET_SCHEMA_GENERATION_ENABLED;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PARENT_MODE;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PARENT_REGION_STATE;
@@ -234,6 +236,7 @@ import static com.linkedin.venice.ConfigKeys.SYSTEM_SCHEMA_INITIALIZATION_AT_STA
 import static com.linkedin.venice.ConfigKeys.SYSTEM_STORE_VERSION_RETENTION_COUNT;
 import static com.linkedin.venice.ConfigKeys.TERMINAL_STATE_TOPIC_CHECK_DELAY_MS;
 import static com.linkedin.venice.ConfigKeys.TOPIC_CLEANUP_DELAY_FACTOR;
+import static com.linkedin.venice.ConfigKeys.TOPIC_CLEANUP_MAX_ORPHAN_RT_TOPICS_PER_CYCLE;
 import static com.linkedin.venice.ConfigKeys.TOPIC_CLEANUP_SLEEP_INTERVAL_BETWEEN_TOPIC_LIST_FETCH_MS;
 import static com.linkedin.venice.ConfigKeys.UNREGISTER_METRIC_FOR_DELETED_STORE_ENABLED;
 import static com.linkedin.venice.ConfigKeys.USER_STORE_VERSION_RETENTION_COUNT;
@@ -355,6 +358,9 @@ public class VeniceControllerClusterConfig {
   private final long disabledReplicaEnablerServiceIntervalMs;
 
   private final int topicCleanupDelayFactor;
+  private final int topicCleanupMaxOrphanRTTopicsPerCycle;
+  private final boolean orphanTopicMarkerEnabled;
+  private final long orphanTopicMarkerIntervalMs;
   private final int topicManagerMetadataFetcherConsumerPoolSize;
   private final int topicManagerMetadataFetcherThreadPoolSize;
   private final int minNumberOfUnusedKafkaTopicsToPreserve;
@@ -1079,6 +1085,13 @@ public class VeniceControllerClusterConfig {
     this.topicCleanupDelayFactor = props.getInt(TOPIC_CLEANUP_DELAY_FACTOR, 20); // thisFactor *
                                                                                  // topicCleanupSleepIntervalBetweenTopicListFetchMs
                                                                                  // = delayBeforeTopicDeletion
+    this.topicCleanupMaxOrphanRTTopicsPerCycle = props.getInt(TOPIC_CLEANUP_MAX_ORPHAN_RT_TOPICS_PER_CYCLE, 10);
+    if (topicCleanupMaxOrphanRTTopicsPerCycle <= 0) {
+      throw new VeniceException(TOPIC_CLEANUP_MAX_ORPHAN_RT_TOPICS_PER_CYCLE + " must be positive");
+    }
+    this.orphanTopicMarkerEnabled = props.getBoolean(CONTROLLER_ORPHAN_TOPIC_MARKER_ENABLED, false);
+    this.orphanTopicMarkerIntervalMs =
+        props.getLong(CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS, TimeUnit.MINUTES.toMillis(5));
 
     this.disabledReplicaEnablerServiceIntervalMs =
         props.getLong(CONTROLLER_DISABLED_REPLICA_ENABLER_INTERVAL_MS, TimeUnit.HOURS.toMillis(16));
@@ -1886,6 +1899,18 @@ public class VeniceControllerClusterConfig {
 
   public int getTopicCleanupDelayFactor() {
     return topicCleanupDelayFactor;
+  }
+
+  public int getTopicCleanupMaxOrphanRTTopicsPerCycle() {
+    return topicCleanupMaxOrphanRTTopicsPerCycle;
+  }
+
+  public boolean isOrphanTopicMarkerEnabled() {
+    return orphanTopicMarkerEnabled;
+  }
+
+  public long getOrphanTopicMarkerIntervalMs() {
+    return orphanTopicMarkerIntervalMs;
   }
 
   /**
