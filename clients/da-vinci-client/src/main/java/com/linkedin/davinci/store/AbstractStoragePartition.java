@@ -16,6 +16,8 @@ import java.util.function.Supplier;
  */
 public abstract class AbstractStoragePartition {
   protected final Integer partitionId;
+  // Set only before the partition is published; a compaction-only reopen can inherit it.
+  private Object snapshotIdentity = new Object();
 
   public AbstractStoragePartition(Integer partitionId) {
     this.partitionId = partitionId;
@@ -26,6 +28,14 @@ public abstract class AbstractStoragePartition {
    */
   public Integer getPartitionId() {
     return this.partitionId;
+  }
+
+  public final Object getSnapshotIdentity() {
+    return snapshotIdentity;
+  }
+
+  final void inheritSnapshotIdentity(Object identity) {
+    snapshotIdentity = identity;
   }
 
   /**
