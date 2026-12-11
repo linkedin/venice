@@ -10,10 +10,17 @@ import java.util.Map;
 
 
 public class RepushJobRequest {
+  public static final int UNKNOWN_LARGEST_USED_VERSION_NUMBER = -1;
+
   private final String clusterName;
   private final String storeName;
   private final String sourceRegion;
   private final StoreRepushTriggerSource triggerSource;
+  /**
+   * The parent store's largest used version number when the repush is requested. Orchestrators can use it to build an
+   * idempotency key: it changes once a repush creates a new version, including a failed one.
+   */
+  private int largestUsedVersionNumber = UNKNOWN_LARGEST_USED_VERSION_NUMBER;
 
   public RepushJobRequest(String clusterName, String storeName, StoreRepushTriggerSource triggerSource) {
     this.clusterName = clusterName;
@@ -49,6 +56,14 @@ public class RepushJobRequest {
     return triggerSource;
   }
 
+  public int getLargestUsedVersionNumber() {
+    return largestUsedVersionNumber;
+  }
+
+  public void setLargestUsedVersionNumber(int largestUsedVersionNumber) {
+    this.largestUsedVersionNumber = largestUsedVersionNumber;
+  }
+
   public Map<String, Object> toParams() {
     Map<String, Object> params = new HashMap<>();
     params.put(CLUSTER, clusterName);
@@ -60,6 +75,7 @@ public class RepushJobRequest {
   @Override
   public String toString() {
     return "RepushJobRequest {" + "clusterName='" + this.clusterName + '\'' + "storeName='" + this.storeName + '\''
-        + ", sourceRegion='" + this.sourceRegion + '\'' + ", triggerSource='" + this.triggerSource + '\'' + '}';
+        + ", sourceRegion='" + this.sourceRegion + '\'' + ", triggerSource='" + this.triggerSource + '\''
+        + ", largestUsedVersionNumber=" + this.largestUsedVersionNumber + '}';
   }
 }

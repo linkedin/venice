@@ -1,5 +1,6 @@
 package com.linkedin.venice.controller.logcompaction;
 
+import com.linkedin.venice.annotation.VisibleForTesting;
 import com.linkedin.venice.controller.Admin;
 import com.linkedin.venice.controller.VeniceControllerClusterConfig;
 import com.linkedin.venice.controller.VeniceHelixAdmin;
@@ -39,7 +40,6 @@ public class LogCompactionService extends AbstractVeniceService {
   private static final Logger LOGGER = LogManager.getLogger(LogCompactionService.class + " [log-compaction]");
 
   private static final int SCHEDULED_EXECUTOR_TIMEOUT_S = 60;
-  public static final int PRE_EXECUTION_DELAY_MS = 0;
 
   private final Admin admin;
   private final String clusterName;
@@ -47,6 +47,12 @@ public class LogCompactionService extends AbstractVeniceService {
 
   private final ScheduledExecutorService scheduler;
   private final ThreadPoolExecutor executor;
+
+  /**
+   * Set when the service starts stopping (e.g. on loss of leadership). The in-flight cycle checks it before each store,
+   * so a former leader does not keep triggering repushes while the new leader runs its own cycle.
+   */
+  private volatile boolean stopRequested = false;
 
   public LogCompactionService(Admin admin, String clusterName, VeniceControllerClusterConfig clusterConfigs) {
     this.admin = admin;
@@ -70,18 +76,20 @@ public class LogCompactionService extends AbstractVeniceService {
   public boolean startInner() throws Exception {
     scheduler.scheduleWithFixedDelay(
         () -> executor.execute(new LogCompactionTask(clusterName)),
-        PRE_EXECUTION_DELAY_MS,
+        clusterConfigs.getLogCompactionInitialDelayMS(),
         clusterConfigs.getLogCompactionIntervalMS(),
         TimeUnit.MILLISECONDS);
     LOGGER.info(
-        "Log compaction service is started in cluster: {} with interval: {} ms",
+        "Log compaction service is started in cluster: {} with initial delay: {} ms and interval: {} ms",
         clusterName,
+        clusterConfigs.getLogCompactionInitialDelayMS(),
         clusterConfigs.getLogCompactionIntervalMS());
     return true;
   }
 
   @Override
   public void stopInner() throws Exception {
+    stopRequested = true;
     scheduler.shutdown();
     try {
       if (!scheduler.awaitTermination(SCHEDULED_EXECUTOR_TIMEOUT_S, TimeUnit.SECONDS)) {
@@ -107,6 +115,11 @@ public class LogCompactionService extends AbstractVeniceService {
       executor.shutdownNow();
       LOGGER.info("Log compaction executor interrupted in cluster: {}", clusterName, e);
     }
+  }
+
+  @VisibleForTesting
+  boolean isStopRequested() {
+    return stopRequested;
   }
 
   static RejectedExecutionHandler createDropAndLogPolicy(Logger logger) {
@@ -149,6 +162,12 @@ public class LogCompactionService extends AbstractVeniceService {
 
     private void compactStoresInClusters() {
       for (StoreInfo storeInfo: admin.getStoresForCompaction(clusterName)) {
+        if (stopRequested) {
+          LOGGER.info(
+              "Log compaction service is stopping in cluster: {}, skipping remaining stores in this cycle",
+              clusterName);
+          return;
+        }
         try {
           RepushJobResponse response = admin.repushStore(
               new RepushJobRequest(

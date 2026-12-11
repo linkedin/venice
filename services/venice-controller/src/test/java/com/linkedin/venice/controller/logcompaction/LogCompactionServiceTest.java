@@ -6,8 +6,10 @@ import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertTrue;
 
 import com.linkedin.venice.controller.Admin;
 import com.linkedin.venice.controller.VeniceControllerClusterConfig;
@@ -18,6 +20,7 @@ import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.TestUtils;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -68,6 +71,42 @@ public class LogCompactionServiceTest {
       verify(mockAdmin, atLeastOnce()).repushStore(any());
     });
     logCompactionService.stopInner();
+  }
+
+  @Test
+  public void testStopSkipsRemainingStoresInCycle() throws Exception {
+    List<StoreInfo> mockStoresForCompaction = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      StoreInfo storeInfo = new StoreInfo();
+      storeInfo.setName(TEST_STORE_NAME + i);
+      mockStoresForCompaction.add(storeInfo);
+    }
+    when(mockAdmin.getStoresForCompaction(anyString())).thenReturn(mockStoresForCompaction);
+
+    // Leadership is lost while the first store is being triggered
+    CompletableFuture<Void> stopFuture = new CompletableFuture<>();
+    when(mockAdmin.repushStore(any())).thenAnswer(invocation -> {
+      CompletableFuture.runAsync(() -> {
+        try {
+          logCompactionService.stopInner();
+          stopFuture.complete(null);
+        } catch (Exception e) {
+          stopFuture.completeExceptionally(e);
+        }
+      });
+      TestUtils.waitForNonDeterministicAssertion(
+          10,
+          TimeUnit.SECONDS,
+          () -> assertTrue(logCompactionService.isStopRequested()));
+      RepushJobResponse response = new RepushJobResponse();
+      response.setName(((RepushJobRequest) invocation.getArgument(0)).getStoreName());
+      return response;
+    });
+
+    logCompactionService.startInner();
+    stopFuture.get(30, TimeUnit.SECONDS);
+
+    verify(mockAdmin, times(1)).repushStore(any());
   }
 
   @Test

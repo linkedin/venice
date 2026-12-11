@@ -1810,6 +1810,10 @@ public class TestVeniceHelixAdmin {
         manualRepush ? StoreRepushTriggerSource.MANUAL : StoreRepushTriggerSource.SCHEDULED_FOR_LOG_COMPACTION;
     when(mockRequest.getTriggerSource()).thenReturn(storeRepushTriggerSource);
 
+    Store mockStore = mock(Store.class);
+    when(mockStore.getLargestUsedVersionNumber()).thenReturn(7);
+    when(mockVeniceHelixAdmin.getStore(clusterName, storeName)).thenReturn(mockStore);
+
     RepushJobResponse mockRepushJobResponse = mock(RepushJobResponse.class);
     when(mockRepushJobResponse.isError()).thenReturn(responseFailure);
 
@@ -1832,6 +1836,8 @@ public class TestVeniceHelixAdmin {
     } catch (TestException e) {
       assertTrue(responseException);
     }
+
+    verify(mockRequest).setLargestUsedVersionNumber(7);
 
     // Verify metrics are emitted
     VeniceResponseStatusCategory expectedResponseCategory = (responseFailure || responseException)
