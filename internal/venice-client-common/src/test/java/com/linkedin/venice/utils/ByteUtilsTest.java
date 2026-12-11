@@ -3,6 +3,7 @@ package com.linkedin.venice.utils;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -87,5 +88,51 @@ public class ByteUtilsTest {
 
     // Empty array produces a consistent hash (the FNV-1a offset basis)
     Assert.assertEquals(ByteUtils.hash64(new byte[0]), ByteUtils.hash64(new byte[0]));
+  }
+
+  @DataProvider(name = "bufferViews")
+  public Object[][] bufferViews() {
+    byte[] data = { 9, 8, 1, 2, 3, 7 };
+    ByteBuffer slice = ByteBuffer.wrap(data, 2, 3).slice();
+    ByteBuffer nested = ByteBuffer.wrap(new byte[] { 10, 9, 8, 1, 2, 3, 7, 6 }, 1, 6).slice();
+    nested.position(2);
+    nested.limit(5);
+
+    ByteBuffer direct = ByteBuffer.allocateDirect(data.length);
+    direct.put(data);
+    direct.flip();
+    direct.position(2);
+    direct.limit(5);
+
+    ByteBuffer empty = ByteBuffer.wrap(data);
+    empty.position(3);
+    empty.limit(3);
+
+    return new Object[][] { { "heap-window", ByteBuffer.wrap(data, 2, 3), new byte[] { 1, 2, 3 } },
+        { "heap-slice", slice, new byte[] { 1, 2, 3 } },
+        { "nested-heap-slice", nested.slice(), new byte[] { 1, 2, 3 } },
+        { "read-only-heap", ByteBuffer.wrap(data, 2, 3).asReadOnlyBuffer(), new byte[] { 1, 2, 3 } },
+        { "read-only-heap-slice", slice.asReadOnlyBuffer(), new byte[] { 1, 2, 3 } },
+        { "direct-window", direct.duplicate(), new byte[] { 1, 2, 3 } },
+        { "direct-slice", direct.slice(), new byte[] { 1, 2, 3 } },
+        { "read-only-direct", direct.asReadOnlyBuffer(), new byte[] { 1, 2, 3 } },
+        { "empty-heap-slice", empty.slice(), new byte[0] },
+        { "empty-read-only", ByteBuffer.wrap(new byte[0]).asReadOnlyBuffer(), new byte[0] } };
+  }
+
+  @Test(dataProvider = "bufferViews")
+  public void testCopyByteArrayViews(String viewName, ByteBuffer source, byte[] expected) {
+    int position = source.position();
+    int limit = source.limit();
+
+    byte[] actual = ByteUtils.copyByteArray(source);
+
+    Assert.assertEquals(actual, expected, viewName);
+    Assert.assertEquals(source.position(), position, viewName);
+    Assert.assertEquals(source.limit(), limit, viewName);
+    if (actual.length > 0) {
+      actual[0] ^= 0x7f;
+      Assert.assertEquals(ByteUtils.copyByteArray(source), expected, viewName);
+    }
   }
 }
