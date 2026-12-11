@@ -54,6 +54,7 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -505,6 +506,59 @@ public class TestP2PFileTransferServerHandler {
     // make the ch inactive
     ch.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
     Assert.assertEquals(blobSnapshotManager.getConcurrentSnapshotUsers("myStore_v1", 10), 0);
+  }
+
+  @DataProvider
+  public Object[][] requestOrigins() {
+    return new Object[][] { { BlobTransferRequestOrigin.SERVER }, { BlobTransferRequestOrigin.CLIENT }, { null } };
+  }
+
+  /** Client-origin receivers (Stateful CDC, Da Vinci) never restore Global RT DIV state, so none is sent to them. */
+  @Test(dataProvider = "requestOrigins")
+  public void testGlobalRtDivStateAttachedOnlyForServerOrigin(BlobTransferRequestOrigin origin) throws IOException {
+    OffsetRecord offsetRecord = new OffsetRecord(
+        AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
+        DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
+    BlobTransferPartitionMetadata metadata = new BlobTransferPartitionMetadata(
+        "myStore_v1",
+        10,
+        ByteBuffer.wrap(offsetRecord.toBytes()),
+        ByteBuffer.wrap(new byte[0]));
+    metadata.setGlobalRtDivState(
+        Collections.singletonList(
+            new BlobTransferMetadataEntry(ByteBuffer.wrap(new byte[] { 1 }), ByteBuffer.wrap(new byte[] { 2 }))));
+    Mockito.doReturn(metadata).when(blobSnapshotManager).getTransferMetadata(any(), any());
+    Mockito.doNothing().when(blobSnapshotManager).validateSnapshotSelection(any(), any());
+    Path snapshotDir = Paths.get(RocksDBUtils.composeSnapshotDir(baseDir.toString(), "myStore_v1", 10));
+    Files.createDirectories(snapshotDir);
+    Files.write(snapshotDir.resolve("file1").toAbsolutePath(), "hello".getBytes());
+    ch.attr(BLOB_TRANSFER_REQUEST_ORIGIN).set(origin);
+
+    ch.writeInbound(
+        new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/myStore/1/10/BLOCK_BASED_TABLE"));
+
+    BlobTransferPartitionMetadata sentMetadata = null;
+    Object outbound;
+    while ((outbound = ch.readOutbound()) != null) {
+      if (outbound instanceof FullHttpResponse) {
+        FullHttpResponse response = (FullHttpResponse) outbound;
+        if (BlobTransferType.METADATA.toString().equals(response.headers().get(BLOB_TRANSFER_TYPE))) {
+          ByteBuf content = response.content();
+          byte[] bytes = new byte[content.readableBytes()];
+          content.readBytes(bytes);
+          sentMetadata = new ObjectMapper().readValue(bytes, BlobTransferPartitionMetadata.class);
+        }
+        response.release();
+      }
+    }
+    Assert.assertNotNull(sentMetadata);
+    if (origin == BlobTransferRequestOrigin.CLIENT) {
+      Assert.assertNull(sentMetadata.getGlobalRtDivState());
+    } else {
+      Assert.assertEquals(sentMetadata.getGlobalRtDivState().size(), 1);
+    }
+    // The cached metadata returned by BlobSnapshotManager must not be mutated for subsequent server transfers.
+    Assert.assertEquals(metadata.getGlobalRtDivState().size(), 1);
   }
 
   @Test

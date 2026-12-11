@@ -102,7 +102,8 @@ public class TestP2PFileTransferClientHandler {
             TEST_VERSION,
             TEST_PARTITION,
             BlobTransferUtils.BlobTransferTableFormat.BLOCK_BASED_TABLE,
-            () -> veniceNotifier));
+            () -> veniceNotifier,
+            false));
     Mockito.doNothing()
         .when(veniceNotifier)
         .startOfIncrementalPushReceived(Mockito.anyString(), Mockito.anyInt(), Mockito.any(), Mockito.anyString());
@@ -385,6 +386,72 @@ public class TestP2PFileTransferClientHandler {
     Assert.assertEquals(actualMetadata.getPartitionId(), expectedMetadata.getPartitionId());
     Assert.assertEquals(actualMetadata.getOffsetRecord(), expectedMetadata.getOffsetRecord());
     Assert.assertTrue(inputStreamFuture.toCompletableFuture().isDone());
+  }
+
+  @Test
+  public void testMetadataUpdateDeferredUntilSnapshotInstalledAndFailureFailsTransfer() throws JsonProcessingException {
+    VeniceException metadataFailure = new VeniceException("metadata update failed");
+    Mockito.doThrow(metadataFailure)
+        .when(clientMetadataHandler)
+        .updateStorePartitionMetadata(Mockito.any(), Mockito.any());
+
+    ch.writeInbound(metadataResponse(TEST_PARTITION));
+    // Metadata must not be published before END_OF_TRANSFER validates checksums and installs the snapshot directory.
+    Mockito.verify(clientMetadataHandler, Mockito.never()).updateStorePartitionMetadata(Mockito.any(), Mockito.any());
+
+    DefaultHttpResponse endOfTransfer = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+    endOfTransfer.headers().add(BLOB_TRANSFER_STATUS, BLOB_TRANSFER_COMPLETED);
+    ch.writeInbound(endOfTransfer);
+
+    CompletableFuture<InputStream> future = inputStreamFuture.toCompletableFuture();
+    Assert.assertTrue(future.isCompletedExceptionally(), "a metadata failure must fail the transfer");
+    ExecutionException e = Assert.expectThrows(ExecutionException.class, future::get);
+    Assert.assertSame(e.getCause(), metadataFailure);
+    Assert.assertFalse(ch.isOpen(), "channel must close after finalizing fails");
+  }
+
+  @Test
+  public void testMetadataNotAppliedWhenChecksumValidationFails() throws JsonProcessingException {
+    DefaultHttpResponse fileResponse = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+    fileResponse.headers().add("Content-Disposition", "filename=\"bad_file.txt\"");
+    fileResponse.headers().add("Content-Length", "5");
+    fileResponse.headers().add(BLOB_TRANSFER_TYPE, BlobTransferType.FILE);
+    fileResponse.headers().add("Content-MD5", "wrong_checksum");
+    ch.writeInbound(fileResponse);
+    ch.writeInbound(new DefaultLastHttpContent(Unpooled.copiedBuffer("12345", CharsetUtil.UTF_8)));
+    ch.writeInbound(metadataResponse(TEST_PARTITION));
+
+    DefaultHttpResponse endOfTransfer = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
+    endOfTransfer.headers().add(BLOB_TRANSFER_STATUS, BLOB_TRANSFER_COMPLETED);
+    ch.writeInbound(endOfTransfer);
+
+    Assert.assertTrue(inputStreamFuture.toCompletableFuture().isCompletedExceptionally());
+    Mockito.verify(clientMetadataHandler, Mockito.never()).updateStorePartitionMetadata(Mockito.any(), Mockito.any());
+  }
+
+  @Test
+  public void testMetadataForAnotherReplicaIsRejectedBeforeAnyUpdate() throws JsonProcessingException {
+    ch.writeInbound(metadataResponse(TEST_PARTITION + 1));
+
+    Assert.assertTrue(inputStreamFuture.toCompletableFuture().isCompletedExceptionally());
+    Mockito.verify(clientMetadataHandler, Mockito.never()).updateStorePartitionMetadata(Mockito.any(), Mockito.any());
+  }
+
+  private FullHttpResponse metadataResponse(int partitionId) throws JsonProcessingException {
+    BlobTransferPartitionMetadata metadata = new BlobTransferPartitionMetadata();
+    metadata.setTopicName(TEST_STORE + "_v" + TEST_VERSION);
+    metadata.setPartitionId(partitionId);
+    metadata.setOffsetRecord(
+        ByteBuffer.wrap(
+            new OffsetRecord(
+                AvroProtocolDefinition.PARTITION_STATE.getSerializer(),
+                DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).toBytes()));
+    byte[] metadataBytes = new ObjectMapper().writeValueAsBytes(metadata);
+    FullHttpResponse response =
+        new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(metadataBytes));
+    response.headers().set(HttpHeaderNames.CONTENT_LENGTH, metadataBytes.length);
+    response.headers().set(BLOB_TRANSFER_TYPE, BlobTransferType.METADATA);
+    return response;
   }
 
   @Test

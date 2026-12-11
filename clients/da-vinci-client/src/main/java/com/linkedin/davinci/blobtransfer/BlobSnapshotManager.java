@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -63,6 +64,12 @@ public class BlobSnapshotManager {
 
   private final StorageEngineRepository storageEngineRepository;
   private final StorageMetadataService storageMetadataService;
+  /**
+   * Whether a version topic's Global RT DIV state, which lives in the metadata partition outside the snapshotted data
+   * partition, is shipped with each transfer. False for versions where Global RT DIV is not active (batch-only, not
+   * enabled, or Da Vinci).
+   */
+  private final Predicate<String> isGlobalRtDivEnabledForTopic;
   private final long snapshotRetentionTimeInMillis;
   private final int snapshotCleanupIntervalInMins;
   private final BlobTransferUtils.BlobTransferTableFormat blobTransferTableFormat;
@@ -85,7 +92,8 @@ public class BlobSnapshotManager {
         transferTableFormat,
         snapshotCleanupIntervalInMins,
         logContext,
-        VeniceServerConfig.DEFAULT_WRITE_PATH_THREAD_PRIORITY);
+        VeniceServerConfig.DEFAULT_WRITE_PATH_THREAD_PRIORITY,
+        topic -> false);
   }
 
   public BlobSnapshotManager(
@@ -95,9 +103,11 @@ public class BlobSnapshotManager {
       BlobTransferUtils.BlobTransferTableFormat transferTableFormat,
       int snapshotCleanupIntervalInMins,
       LogContext logContext,
-      int writePathThreadPriority) {
+      int writePathThreadPriority,
+      Predicate<String> isGlobalRtDivEnabledForTopic) {
     this.storageEngineRepository = storageEngineRepository;
     this.storageMetadataService = storageMetadataService;
+    this.isGlobalRtDivEnabledForTopic = Objects.requireNonNull(isGlobalRtDivEnabledForTopic);
     this.snapshotRetentionTimeInMillis = TimeUnit.MINUTES.toMillis(snapshotRetentionTimeInMin);
     this.blobTransferTableFormat = transferTableFormat;
     this.snapshotCleanupIntervalInMins = snapshotCleanupIntervalInMins;
@@ -127,7 +137,8 @@ public class BlobSnapshotManager {
         BlobTransferUtils.BlobTransferTableFormat.BLOCK_BASED_TABLE,
         DEFAULT_SNAPSHOT_CLEANUP_INTERVAL_IN_MINS,
         LogContext.forTests("BlobSnapshotManager"),
-        VeniceServerConfig.DEFAULT_WRITE_PATH_THREAD_PRIORITY);
+        VeniceServerConfig.DEFAULT_WRITE_PATH_THREAD_PRIORITY,
+        topic -> false);
   }
 
   /**
@@ -221,6 +232,14 @@ public class BlobSnapshotManager {
     String topicName = blobTransferRequest.getTopicName();
     int partitionId = blobTransferRequest.getPartition();
     BlobTransferPartitionMetadata metadata = prepareMetadata(blobTransferRequest);
+    // The drainer persists each Global RT DIV state only after the version-topic records preceding it, so the
+    // snapshot's
+    // data is at least as new as the state captured here, and caching it on this metadata pins files, offset, and DIV
+    // to one snapshot.
+    if (isGlobalRtDivEnabledForTopic.test(topicName)) {
+      metadata.setGlobalRtDivState(
+          GlobalRtDivBlobTransferUtils.readEntries(storageMetadataService, topicName, partitionId));
+    }
     // Do not snapshot a replacement partition using the checkpoint just read for the old partition.
     ensureCurrentPartition(topicName, partitionId, partition);
     try {

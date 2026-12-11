@@ -15,12 +15,15 @@ import com.linkedin.venice.blobtransfer.ServerBlobFinder;
 import com.linkedin.venice.client.store.ClientConfig;
 import com.linkedin.venice.helix.HelixCustomizedViewOfflinePushRepository;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
+import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.security.SSLFactory;
 import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.SslUtils;
 import io.netty.handler.traffic.GlobalChannelTrafficShapingHandler;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -137,8 +140,9 @@ public class BlobTransferManagerBuilder {
     try {
       validateFields();
       // initialize the P2P blob transfer manager
+      boolean isServer = customizedViewFuture != null && clientConfig == null;
       BlobFinder blobFinder;
-      if (customizedViewFuture != null && clientConfig == null) {
+      if (isServer) {
         blobFinder = new ServerBlobFinder(customizedViewFuture);
       } else if (customizedViewFuture == null && clientConfig != null) {
         if (serverFallbackEnabled) {
@@ -162,6 +166,9 @@ public class BlobTransferManagerBuilder {
         adaptiveBlobTransferReadTrafficThrottler.setGlobalChannelTrafficShapingHandler(globalTrafficHandler);
       }
 
+      // Global RT DIV applies only to Venice servers, never Da Vinci clients.
+      Predicate<String> isGlobalRtDivEnabledForTopic =
+          isServer ? this::isGlobalRtDivEnabledForTopic : versionTopic -> false;
       BlobSnapshotManager blobSnapshotManager = new BlobSnapshotManager(
           storageEngineRepository,
           storageMetadataService,
@@ -169,7 +176,8 @@ public class BlobTransferManagerBuilder {
           blobTransferConfig.getTransferSnapshotTableFormat(),
           blobTransferConfig.getSnapshotCleanupIntervalInMins(),
           logContext,
-          blobTransferConfig.getWritePathThreadPriority());
+          blobTransferConfig.getWritePathThreadPriority(),
+          isGlobalRtDivEnabledForTopic);
 
       BlobTransferManager<Void> blobTransferManager = new NettyP2PBlobTransferManager(
           new P2PBlobTransferService(
@@ -201,7 +209,8 @@ public class BlobTransferManagerBuilder {
               veniceNotifier,
               logContext,
               blobTransferConfig.isDedicatedAllocatorEnabled(),
-              blobTransferConfig.getWritePathThreadPriority()),
+              blobTransferConfig.getWritePathThreadPriority(),
+              isGlobalRtDivEnabledForTopic),
           blobFinder,
           blobTransferConfig.getBaseDir(),
           getAggBlobTransferStats().getAggVersionedBlobTransferStats(),
@@ -218,6 +227,15 @@ public class BlobTransferManagerBuilder {
       LOGGER.warn("Failed to start up the blob transfer manager", e);
       return null;
     }
+  }
+
+  /**
+   * Mirrors the ingestion-side activation: Global RT DIV state only exists for hybrid versions that enable it.
+   */
+  private boolean isGlobalRtDivEnabledForTopic(String versionTopic) {
+    Store store = readOnlyStoreRepository.getStore(Version.parseStoreFromKafkaTopicName(versionTopic));
+    Version version = store == null ? null : store.getVersion(Version.parseVersionFromKafkaTopicName(versionTopic));
+    return version != null && version.isGlobalRtDivEnabled() && version.isHybrid();
   }
 
   private void validateFields() {

@@ -291,6 +291,11 @@ public class P2PFileTransferServerHandler extends SimpleChannelInboundHandler<Fu
       sendFile(file, ctx, blobTransferRequest, replicaInfo);
     }
 
+    // Client-origin receivers (Stateful CDC, Da Vinci) never restore Global RT DIV state, so only server-origin
+    // transfers carry it.
+    if (ctx.channel().attr(BLOB_TRANSFER_REQUEST_ORIGIN).get() == BlobTransferRequestOrigin.CLIENT) {
+      transferPartitionMetadata = transferPartitionMetadata.withoutGlobalRtDivState();
+    }
     sendMetadata(ctx, transferPartitionMetadata);
 
     // end of transfer
