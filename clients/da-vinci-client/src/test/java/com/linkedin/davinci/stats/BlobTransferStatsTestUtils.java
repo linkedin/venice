@@ -50,6 +50,7 @@ class BlobTransferStatsTestUtils {
     VeniceServerConfig mockConfig = mock(VeniceServerConfig.class);
     doReturn(Int2ObjectMaps.emptyMap()).when(mockConfig).getKafkaClusterIdToAliasMap();
     doReturn(true).when(mockConfig).isUnregisterMetricForDeletedStoreEnabled();
+    doReturn(true).when(mockConfig).isBlobTransferTehutiMetricsEnabled();
     doReturn(CLUSTER_NAME).when(mockConfig).getClusterName();
     return mockConfig;
   }
