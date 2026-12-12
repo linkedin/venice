@@ -11,7 +11,9 @@ import static com.linkedin.davinci.stats.BlobTransferStatsTestUtils.createStore;
 import static com.linkedin.davinci.stats.ServerMetricEntity.SERVER_METRIC_ENTITIES;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricsRepository.DEFAULT_METRIC_PREFIX;
 import static java.lang.Double.NaN;
+import static org.mockito.Mockito.doReturn;
 
+import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.server.VersionRole;
@@ -21,6 +23,7 @@ import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.stats.dimensions.VeniceBlobTransferSource;
 import com.linkedin.venice.stats.dimensions.VeniceResponseStatusCategory;
 import com.linkedin.venice.tehuti.MockTehutiReporter;
+import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.OpenTelemetryDataTestUtils;
 import com.linkedin.venice.utils.TestMockTime;
 import com.linkedin.venice.utils.Time;
@@ -318,6 +321,36 @@ public class AggVersionedBlobTransferStatsTest {
       String fullName = DEFAULT_METRIC_PREFIX + METRIC_PREFIX + "." + responseCountMetric;
       MetricData data = metricsData.stream().filter(md -> md.getName().equals(fullName)).findFirst().orElse(null);
       Assert.assertNotNull(data, "OTel RESPONSE_COUNT should be present after dual-recording method call");
+    }
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testTehutiMetricsToggleKeepsOtelMetrics(boolean tehutiMetricsEnabled) {
+    InMemoryMetricReader inMemoryMetricReader = InMemoryMetricReader.create();
+    try (VeniceMetricsRepository otelRepo = new VeniceMetricsRepository(
+        new VeniceMetricsConfig.Builder().setMetricPrefix(METRIC_PREFIX)
+            .setMetricEntities(SERVER_METRIC_ENTITIES)
+            .setEmitOtelMetrics(true)
+            .setOtelAdditionalMetricsReader(inMemoryMetricReader)
+            .setTehutiMetricConfig(new MetricConfig(asyncGaugeExecutor))
+            .build())) {
+      String storeName = Utils.getUniqueString("store_foo");
+      VeniceServerConfig serverConfig = createMockServerConfig();
+      doReturn(tehutiMetricsEnabled).when(serverConfig).isBlobTransferTehutiMetricsEnabled();
+      AggVersionedBlobTransferStats stats =
+          new AggVersionedBlobTransferStats(otelRepo, createMockMetaRepository(createStore(storeName)), serverConfig);
+
+      stats.recordBlobTransferBytesReceived(storeName, 1, 1024);
+
+      // 13 sensors for each of the _current, _future and _total reporters
+      long tehutiMetricCount = otelRepo.metrics().keySet().stream().filter(n -> n.contains("blob_transfer")).count();
+      Assert.assertEquals(tehutiMetricCount, tehutiMetricsEnabled ? 39 : 0);
+      OpenTelemetryDataTestUtils.validateLongPointDataFromCounter(
+          inMemoryMetricReader,
+          1024,
+          buildVersionRoleAttributes(storeName, CLUSTER_NAME, VersionRole.BACKUP),
+          BlobTransferOtelMetricEntity.BYTES_RECEIVED.getMetricEntity().getMetricName(),
+          METRIC_PREFIX);
     }
   }
 }

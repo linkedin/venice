@@ -93,6 +93,7 @@ import static com.linkedin.venice.ConfigKeys.SERVER_BLOB_TRANSFER_ACCEPT_CLIENT_
 import static com.linkedin.venice.ConfigKeys.SERVER_BLOB_TRANSFER_ADAPTIVE_THROTTLER_ENABLED;
 import static com.linkedin.venice.ConfigKeys.SERVER_BLOB_TRANSFER_ADAPTIVE_THROTTLER_UPDATE_PERCENTAGE;
 import static com.linkedin.venice.ConfigKeys.SERVER_BLOB_TRANSFER_CLIENT_CAPACITY_PERCENT;
+import static com.linkedin.venice.ConfigKeys.SERVER_BLOB_TRANSFER_TEHUTI_METRICS_ENABLED;
 import static com.linkedin.venice.ConfigKeys.SERVER_BLOCKED_DRAINER_THRESHOLD_MS;
 import static com.linkedin.venice.ConfigKeys.SERVER_BLOCKING_QUEUE_TYPE;
 import static com.linkedin.venice.ConfigKeys.SERVER_CHANNEL_OPTION_WRITE_BUFFER_WATERMARK_HIGH_BYTES;
@@ -705,6 +706,7 @@ public class VeniceServerConfig extends VeniceClusterConfig {
   private final boolean serverAcceptClientBlobRequestEnabled;
   private final boolean davinciBlobTransferServerFallbackEnabled;
   private final int blobTransferClientCapacityPercent;
+  private final boolean blobTransferTehutiMetricsEnabled;
   private final int snapshotRetentionTimeInMin;
   private final int maxConcurrentSnapshotUser;
   private final long blobTransferMaxChunkSizeBytes;
@@ -866,6 +868,7 @@ public class VeniceServerConfig extends VeniceClusterConfig {
     davinciBlobTransferServerFallbackEnabled =
         serverProperties.getBoolean(DAVINCI_BLOB_TRANSFER_SERVER_FALLBACK_ENABLED, false);
     blobTransferClientCapacityPercent = serverProperties.getInt(SERVER_BLOB_TRANSFER_CLIENT_CAPACITY_PERCENT, 25);
+    blobTransferTehutiMetricsEnabled = serverProperties.getBoolean(SERVER_BLOB_TRANSFER_TEHUTI_METRICS_ENABLED, true);
 
     snapshotRetentionTimeInMin = serverProperties.getInt(BLOB_TRANSFER_SNAPSHOT_RETENTION_TIME_IN_MIN, 60);
     maxConcurrentSnapshotUser = serverProperties.getInt(BLOB_TRANSFER_MAX_CONCURRENT_SNAPSHOT_USER, 30);
@@ -1518,6 +1521,10 @@ public class VeniceServerConfig extends VeniceClusterConfig {
 
   public int getBlobTransferClientCapacityPercent() {
     return blobTransferClientCapacityPercent;
+  }
+
+  public boolean isBlobTransferTehutiMetricsEnabled() {
+    return blobTransferTehutiMetricsEnabled;
   }
 
   public int getSnapshotRetentionTimeInMin() {
