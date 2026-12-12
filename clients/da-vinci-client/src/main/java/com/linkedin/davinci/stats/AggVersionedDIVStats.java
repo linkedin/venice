@@ -75,12 +75,23 @@ public class AggVersionedDIVStats extends AbstractVeniceAggVersionedStats<DIVSta
       ReadOnlyStoreRepository metadataRepository,
       boolean unregisterMetricForDeletedStoreEnabled,
       String clusterName) {
+    this(metricsRepository, metadataRepository, unregisterMetricForDeletedStoreEnabled, false, clusterName);
+  }
+
+  public AggVersionedDIVStats(
+      MetricsRepository metricsRepository,
+      ReadOnlyStoreRepository metadataRepository,
+      boolean unregisterMetricForDeletedStoreEnabled,
+      boolean unregisterMetricForAbsentFutureVersionEnabled,
+      String clusterName) {
     super(
         metricsRepository,
         metadataRepository,
         DIVStats::new,
         DIVStatsReporter::new,
-        unregisterMetricForDeletedStoreEnabled);
+        unregisterMetricForDeletedStoreEnabled,
+        false,
+        unregisterMetricForAbsentFutureVersionEnabled);
 
     OpenTelemetryMetricsSetup.OpenTelemetryMetricsSetupInfo otelData =
         OpenTelemetryMetricsSetup.builder(metricsRepository).setClusterName(clusterName).build();

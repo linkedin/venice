@@ -2840,6 +2840,15 @@ public class ConfigKeys {
       "unregister.metric.for.deleted.store.enabled";
 
   /**
+   * Whether the server unregisters a store's {@code <store>_future} Tehuti metrics while the store has no future
+   * version, and registers them again when it gets one. The OTel {@code store.version} gauge also skips its future
+   * role while there is no future version. When false, both keep reporting placeholder values between pushes.
+   * Default is false.
+   */
+  public static final String SERVER_UNREGISTER_METRIC_FOR_ABSENT_FUTURE_VERSION_ENABLED =
+      "server.unregister.metric.for.absent.future.version.enabled";
+
+  /**
    * Config to enable single leader replica disabling.
    */
   public static final String FORCE_LEADER_ERROR_REPLICA_FAIL_OVER_ENABLED =

@@ -52,7 +52,9 @@ public class AggVersionedDaVinciRecordTransformerStats
         metadataRepository,
         DaVinciRecordTransformerStats::new,
         DaVinciRecordTransformerStatsReporter::new,
-        serverConfig.isUnregisterMetricForDeletedStoreEnabled());
+        serverConfig.isUnregisterMetricForDeletedStoreEnabled(),
+        false,
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled());
 
     OpenTelemetryMetricsSetup.OpenTelemetryMetricsSetupInfo otelData =
         OpenTelemetryMetricsSetup.builder(metricsRepository).setClusterName(serverConfig.getClusterName()).build();
