@@ -638,6 +638,7 @@ public class ZKStore extends AbstractStore implements DataModelBackedStructure<S
   /**
    * @deprecated The store level accessControlled flag is no longer valid to be used to skip ACL checks.
    */
+  @Deprecated
   @Override
   public boolean isAccessControlled() {
     return this.storeProperties.accessControlled;
@@ -646,6 +647,7 @@ public class ZKStore extends AbstractStore implements DataModelBackedStructure<S
   /**
    * @deprecated The store level accessControlled flag is no longer valid to be used to skip ACL checks.
    */
+  @Deprecated
   @Override
   public void setAccessControlled(boolean accessControlled) {
     this.storeProperties.accessControlled = accessControlled;
