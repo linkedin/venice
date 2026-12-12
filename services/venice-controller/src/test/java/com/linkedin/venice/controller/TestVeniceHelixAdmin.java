@@ -25,7 +25,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -709,43 +708,13 @@ public class TestVeniceHelixAdmin {
     }
   }
 
-  @org.testng.annotations.DataProvider(name = "metadataResumeStates")
-  public Object[][] metadataResumeStates() {
-    return new Object[][] { { false, false }, { false, true }, { true, false }, { true, true } };
-  }
-
-  @Test(dataProvider = "metadataResumeStates")
-  public void testInterruptedMetadataRecoveryResumesResourcesWithoutAllocatingAnotherVersion(
-      boolean monitorAlreadyExists,
-      boolean recoveryPush) {
+  @Test
+  public void testDisabledMetadataVersionReplayIsRejectedBeforeIdempotentReturn() {
     MetaStoreFixture fixture = new MetaStoreFixture();
     String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
     Store metadata = fixture.admin.getStore(clusterName, metaName);
-    String pushId = recoveryPush ? MetaStoreRecovery.PUSH_ID_PREFIX + "1" : "initial-bootstrap";
+    String pushId = "initial-bootstrap";
     metadata.addVersion(new VersionImpl(metaName, 1, pushId));
-    AtomicBoolean versionTopic = new AtomicBoolean();
-    AtomicBoolean helixResource = new AtomicBoolean();
-    AtomicInteger versionTopicsCreated = new AtomicInteger();
-    doAnswer(invocation -> {
-      if (versionTopic.compareAndSet(false, true)) {
-        versionTopicsCreated.incrementAndGet();
-      }
-      return null;
-    }).when(fixture.admin).createSpecificVersionTopic(eq(clusterName), eq(metaName), any());
-    HelixAdminClient helix = mock(HelixAdminClient.class);
-    doReturn(helix).when(fixture.admin).getHelixAdminClient();
-    doAnswer(invocation -> {
-      helixResource.set(true);
-      return null;
-    }).when(helix).createVeniceStorageClusterResources(anyString(), anyString(), anyInt(), anyInt());
-    HelixVeniceClusterResources resources = fixture.admin.getHelixVeniceClusterResources(clusterName);
-    PushMonitorDelegator monitor = mock(PushMonitorDelegator.class);
-    com.linkedin.venice.pushmonitor.ExecutionStatusWithDetails status =
-        mock(com.linkedin.venice.pushmonitor.ExecutionStatusWithDetails.class);
-    doReturn(monitorAlreadyExists ? ExecutionStatus.STARTED : ExecutionStatus.NOT_CREATED).when(status).getStatus();
-    doReturn(status).when(monitor).getPushStatusAndDetails(anyString());
-    doReturn(monitor).when(resources).getPushMonitor();
-    doAnswer(invocation -> helixResource.get()).when(fixture.admin).containsHelixResource(eq(clusterName), anyString());
     doCallRealMethod().when(fixture.admin)
         .addVersionAndStartIngestion(
             anyString(),
@@ -780,26 +749,10 @@ public class TestVeniceHelixAdmin {
         Version.DEFAULT_RT_VERSION_NUMBER,
         -1);
 
-    retry.run();
-    retry.run();
-
-    assertEquals(metadata.getLargestUsedVersionNumber(), 1);
-    assertEquals(metadata.getVersions().size(), 1);
-    assertEquals(versionTopicsCreated.get(), recoveryPush ? 1 : 0);
-    assertEquals(fixture.topicExists.get(), recoveryPush);
-    assertEquals(helixResource.get(), recoveryPush);
-    assertEquals(fixture.snapshots.get() > 0, recoveryPush);
-    verify(monitor, monitorAlreadyExists || !recoveryPush ? never() : times(1))
-        .startMonitorOfflinePush(anyString(), anyInt(), anyInt(), any());
     fixture.admin.disableMetaSystemStore(clusterName, storeName);
-    fixture.topicExists.set(false);
-    versionTopic.set(false);
-    helixResource.set(false);
     expectThrows(MetaSystemStoreDisabledException.class, retry::run);
-    assertEquals(versionTopicsCreated.get(), recoveryPush ? 1 : 0);
-    assertFalse(fixture.topicExists.get());
-    assertFalse(helixResource.get());
-    assertFalse(versionTopic.get());
+    assertEquals(metadata.getLargestUsedVersionNumber(), 1);
+    assertEquals(fixture.topicCreations.get(), 0);
   }
 
   @Test
@@ -2163,31 +2116,22 @@ public class TestVeniceHelixAdmin {
     }
   }
 
-  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
-  public void testCurrentPropertyProofIsRequiredOnlyForMetadataRecovery(boolean recoveryPush) {
+  @Test
+  public void testExplicitlyDisabledMetadataDoesNotReadHeartbeat() {
     String regularName = "heartbeat-read-control";
     String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(regularName);
     VeniceHelixAdmin admin = mock(VeniceHelixAdmin.class);
     Store regular = TestUtils.createTestStore(regularName, "owner", 1L);
-    regular.setStoreMetaSystemStoreEnabled(recoveryPush);
-    Store metadata = TestUtils.createTestStore(metaName, "owner", 1L);
-    metadata.addVersion(
-        new VersionImpl(metaName, 1, recoveryPush ? MetaStoreRecovery.PUSH_ID_PREFIX + "1" : "ordinary-bootstrap"));
-    metadata.setCurrentVersion(1);
     MetaStoreReader reader = mock(MetaStoreReader.class);
     doReturn(regular).when(admin).getStore(clusterName, regularName);
-    doReturn(metadata).when(admin).getStore(clusterName, metaName);
     doReturn(reader).when(admin).getMetaStoreReader();
     doReturn(123L).when(reader).getHeartbeat(regularName);
-    doReturn(123L).when(reader).getHeartbeat(clusterName, regular);
     doCallRealMethod().when(admin).getHeartbeatFromSystemStore(clusterName, metaName);
 
     assertEquals(admin.getHeartbeatFromSystemStore(clusterName, metaName), 123L);
-
-    verify(reader, recoveryPush ? times(1) : never()).getHeartbeat(clusterName, regular);
-    verify(reader, recoveryPush ? never() : times(1)).getHeartbeat(regularName);
     regular.setStoreMetaSystemStoreExplicitlyDisabled(true);
     assertEquals(admin.getHeartbeatFromSystemStore(clusterName, metaName), -1L);
+    verify(reader).getHeartbeat(regularName);
   }
 
   /**

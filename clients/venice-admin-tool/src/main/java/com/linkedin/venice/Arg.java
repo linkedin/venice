@@ -58,7 +58,9 @@ public enum Arg {
   ),
   ENABLE_META_STORE(
       "enable-meta-store", "ems", false,
-      "Explicitly recover the metadata system store: drain older admin work while disabled, clear the veto in selected regions, rebuild current metadata, and verify recovery. Send through the parent; include the parent region if its veto is set. Cannot combine with --disable-meta-store or --replicate-all-configs."
+      "Clear explicit disable in the selected regions so normal repair can rebuild the metadata store asynchronously. "
+          + "Send through the parent and include its region if it is disabled. "
+          + "Cannot combine with --disable-meta-store or --replicate-all-configs."
   ),
   DISABLE_DAVINCI_PUSH_STATUS_STORE(
       "disable-davinci-push-status-store", "ddvc", false,

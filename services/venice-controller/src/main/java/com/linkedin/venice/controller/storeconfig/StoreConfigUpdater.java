@@ -141,6 +141,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -1036,7 +1037,7 @@ public final class StoreConfigUpdater {
    * {@code VeniceParentHelixAdmin.updateStore}'s {@code acquireAdminMessageLock} try-finally; the
    * lock acquire/release stays in the public wrapper there.
    */
-  public static long applyOnParent(
+  public static void applyOnParent(
       VeniceParentHelixAdmin admin,
       String clusterName,
       String storeName,
@@ -1136,6 +1137,9 @@ public final class StoreConfigUpdater {
     if (currStore == null) {
       LOGGER.error(errorMessagePrefix + "store does not exist, and thus cannot be updated.");
       throw new VeniceNoStoreException(storeName, clusterName);
+    }
+    if (params.disableMetaStore().equals(Optional.of(false))) {
+      validateMetaStoreEnable(admin.getVeniceHelixAdmin(), clusterName, currStore, regionsFilter, replicateAllConfigs);
     }
     validatePubSubEncryptionKeyUrn(currStore, pubSubEncryptionKeyUrn, true);
     UpdateStore setStore = (UpdateStore) AdminMessageType.UPDATE_STORE.getNewInstance();
@@ -1742,6 +1746,43 @@ public final class StoreConfigUpdater {
     if (activeActiveReplicationJustEnabled) {
       admin.updateReplicationMetadataSchemaForAllValueSchema(clusterName, storeName);
     }
-    return message.executionId;
+  }
+
+  private static void validateMetaStoreEnable(
+      VeniceHelixAdmin admin,
+      String clusterName,
+      Store store,
+      Optional<String> regionsFilter,
+      boolean replicateAllConfigs) {
+    if (replicateAllConfigs || store.isSystemStore()) {
+      throw new VeniceHttpException(
+          HttpStatus.SC_BAD_REQUEST,
+          "--enable-meta-store requires a regular store and cannot be combined with --replicate-all-configs",
+          ErrorType.BAD_REQUEST);
+    }
+    if (store.isMigrating()) {
+      throw new VeniceHttpException(
+          HttpStatus.SC_BAD_REQUEST,
+          "Finish store migration before enabling metadata for " + store.getName(),
+          ErrorType.BAD_REQUEST);
+    }
+    if (regionsFilter.isPresent()) {
+      String parentRegion = admin.getMultiClusterConfigs().getRegionName();
+      Set<String> regions = parseRegionsFilterList(regionsFilter.get());
+      Set<String> availableRegions = new HashSet<>(admin.getControllerClientMap(clusterName).keySet());
+      availableRegions.add(parentRegion);
+      if (regions.isEmpty() || !availableRegions.containsAll(regions)) {
+        throw new VeniceHttpException(
+            HttpStatus.SC_BAD_REQUEST,
+            "Unknown or empty metadata enable regions " + regions + "; available regions: " + availableRegions,
+            ErrorType.BAD_REQUEST);
+      }
+      if (store.isStoreMetaSystemStoreExplicitlyDisabled() && !regions.contains(parentRegion)) {
+        throw new VeniceHttpException(
+            HttpStatus.SC_BAD_REQUEST,
+            "Include parent region " + parentRegion + " explicitly to allow metadata repair",
+            ErrorType.BAD_REQUEST);
+      }
+    }
   }
 }

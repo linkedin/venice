@@ -1,6 +1,7 @@
 package com.linkedin.venice.controller.systemstore;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
 import com.linkedin.venice.common.VeniceSystemStoreType;
@@ -44,9 +45,12 @@ public final class MetadataRetirementTestSupport {
   }
 
   public static void assertMetadataAbsent(VeniceHelixAdmin admin, String cluster, String store) {
-    Store regular = admin.getStore(cluster, store);
-    assertTrue(regular.isStoreMetaSystemStoreExplicitlyDisabled());
-    org.testng.Assert.assertFalse(regular.isStoreMetaSystemStoreEnabled());
+    assertTrue(admin.getStore(cluster, store).isStoreMetaSystemStoreExplicitlyDisabled());
+    assertMetadataNotMaterialized(admin, cluster, store);
+  }
+
+  public static void assertMetadataNotMaterialized(VeniceHelixAdmin admin, String cluster, String store) {
+    assertFalse(admin.getStore(cluster, store).isStoreMetaSystemStoreEnabled());
     String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(store);
     Store metadata = admin.getStore(cluster, metaName);
     assertTrue(metadata == null || metadata.getVersions().isEmpty());

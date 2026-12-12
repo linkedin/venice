@@ -2629,60 +2629,12 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       int repushSourceVersion,
       int currentRTVersionNumber,
       int repushTtlSeconds) {
-    boolean metadataStore = VeniceSystemStoreType.getSystemStoreType(storeName) == VeniceSystemStoreType.META_STORE;
-    if (metadataStore) {
-      try (AutoCloseableLock ignored = lockMetaSystemStoreForMutation(clusterName, storeName)) {
-        checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
-        Store current = getStore(clusterName, storeName);
-        if (current == null) {
-          throw new VeniceNoStoreException(storeName, clusterName);
-        }
-        if (versionNumber <= current.getLargestUsedVersionNumber()) {
-          Version allocated = current.getVersion(versionNumber);
-          if (allocated != null && allocated.getPushJobId().equals(pushJobId)
-              && pushJobId.startsWith(MetaStoreRecovery.PUSH_ID_PREFIX) && allocated.getStatus() == STARTED) {
-            // A crash can persist the version before topics/monitor/Helix setup. Resume the same immutable
-            // recovery version under the veto lock instead of acknowledging it forever without resources.
-            LOGGER.info(
-                "Resuming interrupted metadata recovery {} version {} in {}",
-                pushJobId,
-                versionNumber,
-                clusterName);
-            setUpMetaStoreAndMayProduceSnapshot(
-                clusterName,
-                VeniceSystemStoreType.META_STORE.extractRegularStoreName(storeName));
-            createSpecificVersionTopic(clusterName, storeName, allocated);
-            if (!containsHelixResource(clusterName, allocated.kafkaTopicName())) {
-              ExecutionStatus status = getHelixVeniceClusterResources(clusterName).getPushMonitor()
-                  .getPushStatusAndDetails(allocated.kafkaTopicName())
-                  .getStatus();
-              if (status.isError()) {
-                throw new VeniceException("Cannot resume failed metadata recovery " + pushJobId + ": " + status);
-              }
-              if (status == ExecutionStatus.NOT_CREATED) {
-                startMonitorOfflinePush(
-                    clusterName,
-                    allocated.kafkaTopicName(),
-                    allocated.getPartitionCount(),
-                    current.getReplicationFactor(),
-                    current.getOffLinePushStrategy());
-              }
-              getHelixAdminClient().createVeniceStorageClusterResources(
-                  clusterName,
-                  allocated.kafkaTopicName(),
-                  allocated.getPartitionCount(),
-                  current.getReplicationFactor());
-            }
-          }
-          return;
-        }
-      }
-    }
+    checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
     Store store = getStore(clusterName, storeName);
     if (store == null) {
       throw new VeniceNoStoreException(storeName, clusterName);
     }
-    if (!metadataStore && versionNumber <= store.getLargestUsedVersionNumber()) {
+    if (versionNumber <= store.getLargestUsedVersionNumber()) {
       LOGGER.info(
           "Ignoring the add version message since version {} is less than the largestUsedVersionNumber of {} for "
               + " store: {} in cluster: {}",
@@ -6166,7 +6118,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     });
   }
 
-  /** Called only for an explicitly selected UPDATE_STORE recovery after the ordered admin queue has drained. */
+  /** Explicit enable makes the store eligible for normal repair; it does not materialize it. */
   public void clearMetaSystemStoreExplicitDisable(String clusterName, String storeName) {
     storeMetadataUpdate(clusterName, storeName, (store, resources) -> {
       store.setStoreMetaSystemStoreExplicitlyDisabled(false);
@@ -6209,7 +6161,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     if (params.disableMetaStore().equals(Optional.of(false))) {
       throw new VeniceHttpException(
           HttpStatus.SC_BAD_REQUEST,
-          "Metadata recovery must be requested through the parent controller to drain older admin work",
+          "Enable metadata through the parent controller so the update is ordered with older admin work",
           ErrorType.BAD_REQUEST);
     }
     updateStoreWithLock(clusterName, storeName, params);
@@ -6217,7 +6169,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
 
   /**
    * The caller is the admin consumer, which serializes regular and synthetic store operations under the regular
-   * store's FIFO/checkpoint key. A direct child HTTP update must not bypass that consumption barrier.
+   * store's FIFO/checkpoint key. A direct child HTTP update must not overtake older work.
    */
   public void applyMetaStoreRecoveryFromAdminMessage(
       String clusterName,
@@ -9933,17 +9885,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
           if (store == null || store.isStoreMetaSystemStoreExplicitlyDisabled()) {
             return -1L;
           }
-          Store metadata = getStore(clusterName, systemStoreName);
-          Version current = metadata == null ? null : metadata.getVersion(metadata.getCurrentVersion());
-          if (current != null && current.getPushJobId().startsWith(MetaStoreRecovery.PUSH_ID_PREFIX)) {
-            if (!store.isStoreMetaSystemStoreEnabled()) {
-              return -1L;
-            }
-            retrievedTimestamp = getMetaStoreReader().getHeartbeat(clusterName, store);
-          } else {
-            // Preserve ordinary META heartbeat reads; the additional snapshot proof belongs to operator recovery.
-            retrievedTimestamp = getMetaStoreReader().getHeartbeat(userStoreName);
-          }
+          retrievedTimestamp = getMetaStoreReader().getHeartbeat(userStoreName);
         }
         return retrievedTimestamp;
       }, 3, Duration.ofSeconds(1), Collections.singletonList(VeniceException.class));

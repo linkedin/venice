@@ -3,6 +3,8 @@ package com.linkedin.venice.controller;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_AUTO_MATERIALIZE_DAVINCI_PUSH_STATUS_SYSTEM_STORE;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.DISABLE_META_STORE;
+import static com.linkedin.venice.system.store.MetaStoreWriter.KEY_STRING_CLUSTER_NAME;
+import static com.linkedin.venice.system.store.MetaStoreWriter.KEY_STRING_STORE_NAME;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -12,11 +14,15 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 import com.linkedin.venice.AdminTool;
+import com.linkedin.venice.client.store.AvroSpecificStoreClient;
+import com.linkedin.venice.client.store.ClientConfig;
+import com.linkedin.venice.client.store.ClientFactory;
 import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.controller.kafka.AdminTopicUtils;
 import com.linkedin.venice.controller.kafka.protocol.admin.AdminOperation;
@@ -24,8 +30,8 @@ import com.linkedin.venice.controller.kafka.protocol.admin.MetaSystemStoreAutoCr
 import com.linkedin.venice.controller.kafka.protocol.admin.UpdateStore;
 import com.linkedin.venice.controller.kafka.protocol.enums.AdminMessageType;
 import com.linkedin.venice.controller.kafka.protocol.serializer.AdminOperationSerializer;
-import com.linkedin.venice.controller.storeconfig.StoreConfigUpdater;
 import com.linkedin.venice.controller.systemstore.MetadataRetirementTestSupport;
+import com.linkedin.venice.controller.systemstore.SystemStoreRepairTask;
 import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.ControllerResponse;
 import com.linkedin.venice.controllerapi.MultiStoreResponse;
@@ -43,7 +49,11 @@ import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreInfo;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.meta.VersionStatus;
+import com.linkedin.venice.system.store.MetaStoreDataType;
+import com.linkedin.venice.systemstore.schemas.StoreMetaKey;
+import com.linkedin.venice.systemstore.schemas.StoreMetaValue;
 import com.linkedin.venice.utils.AvroRecordUtils;
+import com.linkedin.venice.utils.SslUtils;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.TestWriteUtils;
 import com.linkedin.venice.utils.Utils;
@@ -54,6 +64,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
@@ -87,8 +98,13 @@ public class AdminToolE2ETest {
   @BeforeClass
   public void setUp() {
     // Disable auto materialization here as we need to test the back-fill command.
+    setUp(false);
+  }
+
+  void setUp(boolean autoMaterializeMetaStore) {
     Properties parentControllerProperties = new Properties();
-    parentControllerProperties.setProperty(CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE, "false");
+    parentControllerProperties
+        .setProperty(CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE, Boolean.toString(autoMaterializeMetaStore));
     parentControllerProperties.setProperty(CONTROLLER_AUTO_MATERIALIZE_DAVINCI_PUSH_STATUS_SYSTEM_STORE, "false");
 
     VeniceMultiRegionClusterCreateOptions.Builder optionsBuilder =
@@ -114,10 +130,10 @@ public class AdminToolE2ETest {
 
   @Test(timeOut = TEST_TIMEOUT)
   public void testMetaSystemStoreBackfill() throws Exception {
-    runMetaSystemStoreBackfill(false);
+    runMetaSystemStoreScenario(false);
   }
 
-  void runMetaSystemStoreBackfill(boolean durableRecovery) throws Exception {
+  void runMetaSystemStoreScenario(boolean durableRecovery) throws Exception {
     String clusterName = clusterNames[0];
     String testStoreName = Utils.getUniqueString("test-store");
 
@@ -145,13 +161,14 @@ public class AdminToolE2ETest {
           .assertCommand(parentControllerClient.createNewStore(controlStoreName, "test", "\"string\"", "\"string\""));
     }
 
-    verifyMetaSystemStoreStatus(parentControllerClient, "parentController", testStoreName, false);
-    verifyMetaSystemStoreStatus(dc0Client, "dc0ControllerClient", testStoreName, false);
-    verifyMetaSystemStoreStatus(dc1Client, "dc1ControllerClient", testStoreName, false);
-
-    String[] adminToolArgs = { "--url", parentControllerClient.getLeaderControllerUrl(), "--cluster", clusterName,
-        "--backfill-system-stores", "--system-store-type", "meta_store" };
-    AdminTool.main(adminToolArgs);
+    if (!durableRecovery) {
+      verifyMetaSystemStoreStatus(parentControllerClient, "parentController", testStoreName, false);
+      verifyMetaSystemStoreStatus(dc0Client, "dc0ControllerClient", testStoreName, false);
+      verifyMetaSystemStoreStatus(dc1Client, "dc1ControllerClient", testStoreName, false);
+      AdminTool.main(
+          new String[] { "--url", parentControllerClient.getLeaderControllerUrl(), "--cluster", clusterName,
+              "--backfill-system-stores", "--system-store-type", "meta_store" });
+    }
 
     verifyMetaSystemStoreStatus(parentControllerClient, "parentController", testStoreName, true);
     verifyMetaSystemStoreStatus(dc0Client, "dc0ControllerClient", testStoreName, true);
@@ -174,7 +191,7 @@ public class AdminToolE2ETest {
     /* Test - disable meta store */
 
     // try some random update store operation, and it shouldn't disable meta store
-    adminToolArgs = new String[] { "--url", parentControllerClient.getLeaderControllerUrl(), "--cluster", clusterName,
+    String[] adminToolArgs = { "--url", parentControllerClient.getLeaderControllerUrl(), "--cluster", clusterName,
         "--store", testStoreName, "--update-store", "--bootstrap-to-online-timeout", "1", };
     AdminTool.main(adminToolArgs);
 
@@ -520,78 +537,67 @@ public class AdminToolE2ETest {
                 .getCurrentVersion() > 0);
       });
 
-      // Selected recovery after a global disable must explicitly include the parent's coordination region.
       String selected = parentRegion + "," + firstRegion;
-      // Model an interrupted recovery after its durable clear and parent allocation, but before child Helix setup.
-      // The child persists a STARTED version with no resource, restarts, and must resume that same push on replay.
-      parent = parentAdmin(cluster);
-      long clearId = StoreConfigUpdater.applyOnParent(
-          parent,
-          cluster,
-          store,
-          new UpdateStoreQueryParams().setDisableMetaStore(false).setRegionsFilter(selected));
-      verifyMarker(parentClient, store, false);
-      verifyMarker(firstClient, store, false);
+      VeniceHelixAdmin firstAdmin = first.getLeaderController(cluster).getVeniceHelixAdmin();
+      int firstHistory = firstAdmin.getStore(cluster, metaName).getLargestUsedVersionNumber();
+      Version queuedVersion = replaySeed.cloneVersion();
+      queuedVersion.setNumber(Math.max(largestBeforeCleanup, firstHistory) + 1);
       for (VeniceControllerWrapper controller: first.getControllers().values()) {
         controller.getAdminConsumerServiceByCluster(cluster).stop();
       }
-      int partialNumber = parent.getStore(cluster, metaName).getLargestUsedVersionNumber() + 1;
-      Version partial = parent.addVersionAndTopicOnly(
-          cluster,
-          metaName,
-          MetaStoreRecovery.PUSH_ID_PREFIX + clearId,
-          partialNumber,
-          parent.calculateNumberOfPartitions(cluster, metaName),
-          parent.getReplicationFactor(cluster, metaName),
-          Version.PushType.BATCH,
-          false,
-          false,
-          null,
-          Optional.of(firstRegion),
-          -1,
-          -1,
-          Optional.empty(),
-          false,
-          selected,
-          -1,
-          Version.DEFAULT_RT_VERSION_NUMBER,
-          -1,
-          false);
-      VeniceHelixAdmin partialChild = first.getLeaderController(cluster).getVeniceHelixAdmin();
-      partialChild.addSpecificVersion(cluster, metaName, partial.cloneVersion());
-      Store partialStore = partialChild.getStore(cluster, metaName);
-      partialChild.getHelixVeniceClusterResources(cluster)
-          .getPushMonitor()
-          .startMonitorOfflinePush(
-              partial.kafkaTopicName(),
-              partial.getPartitionCount(),
-              partialStore.getReplicationFactor(),
-              partialStore.getOffLinePushStrategy());
-      assertFalse(partialChild.containsHelixResource(cluster, partial.kafkaTopicName()));
-      assertEquals(partialChild.getStore(cluster, metaName).getLargestUsedVersionNumber(), partialNumber);
-      for (VeniceControllerWrapper controller: first.getControllers().values()) {
-        controller.stopForTest();
+      long enableId;
+      try {
+        // A fresh version number makes this a real mutation if consumed after the enable by mistake.
+        parent.sendAddVersionAdminMessage(
+            cluster,
+            metaName,
+            "queued-before-enable",
+            queuedVersion,
+            queuedVersion.getPartitionCount(),
+            Version.PushType.BATCH,
+            firstRegion,
+            -1,
+            Version.DEFAULT_RT_VERSION_NUMBER);
+        long queuedId = parentClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId();
+        updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", selected);
+        enableId = parentClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId();
+        assertTrue(enableId > queuedId);
+        assertTrue(firstClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId() < queuedId);
+        verifyMarker(parentClient, store, false);
+        assertMetadataAbsent(firstAdmin, cluster, store);
+      } finally {
+        for (VeniceControllerWrapper controller: first.getControllers().values()) {
+          controller.getAdminConsumerServiceByCluster(cluster).start();
+        }
       }
-      for (VeniceControllerWrapper controller: first.getControllers().values()) {
-        controller.restartForTest();
-      }
-      updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", selected);
-      verifyMarker(parentClient, store, false);
       verifyMarker(firstClient, store, false);
-      verifyMarker(secondClient, store, true);
-      int recovered = firstClient.getStore(metaName).getStore().getCurrentVersion();
-      assertEquals(recovered, partialNumber, "restart/retry must finish the allocated recovery push, not replace it");
-      assertTrue(recovered > largestBeforeCleanup);
-      assertMetadataOnline(firstClient, store, recovered);
-      assertMetadataAbsent(childDatacenters.get(1).getLeaderController(cluster).getVeniceHelixAdmin(), cluster, store);
+      TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, () -> {
+        assertTrue(firstClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId() >= enableId);
+        assertEquals(firstAdmin.getStore(cluster, metaName).getLargestUsedVersionNumber(), firstHistory);
+        MetadataRetirementTestSupport.assertMetadataNotMaterialized(firstAdmin, cluster, store);
+      });
+      MetadataRetirementTestSupport.assertMetadataNotMaterialized(parent.getVeniceHelixAdmin(), cluster, store);
+      VeniceMultiClusterWrapper second = childDatacenters.get(1);
+      VeniceHelixAdmin secondAdmin = second.getLeaderController(cluster).getVeniceHelixAdmin();
+      MetadataRetirementTestSupport.runRepairRounds(parent, cluster, 1, () -> {
+        assertMetadataAbsent(secondAdmin, cluster, store);
+      });
+      int recovered = assertRepairedMetadataOnline(firstClient, store, largestBeforeCleanup);
+      assertReadableMetadata(first, cluster, store, "after-terminal-skip");
+
       updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", selected);
       assertEquals(firstClient.getStore(metaName).getStore().getCurrentVersion(), recovered);
       assertEquals(parentClient.getStore(metaName).getStore().getLargestUsedVersionNumber(), recovered);
 
       updateMetaFlag(parentClient, cluster, store, "--enable-meta-store", null);
       verifyMarker(secondClient, store, false);
-      int globalVersion = secondClient.getStore(metaName).getStore().getCurrentVersion();
-      assertMetadataOnline(secondClient, store, globalVersion);
+      MetadataRetirementTestSupport.assertMetadataNotMaterialized(secondAdmin, cluster, store);
+      MetadataRetirementTestSupport.runRepairRounds(parent, cluster, 1, () -> {
+        verifyMarker(firstClient, store, false);
+        verifyMarker(secondClient, store, false);
+      });
+      int globalVersion = assertRepairedMetadataOnline(secondClient, store, recovered);
+      assertReadableMetadata(second, cluster, store, "after-terminal-skip");
       replayControl(parentAdmin(cluster), cluster, store, oldDisable, true);
       TestUtils
           .assertCommand(parentClient.updateStore(store, new UpdateStoreQueryParams().setOwner("after-old-disable")));
@@ -701,16 +707,38 @@ public class AdminToolE2ETest {
     MetadataRetirementTestSupport.assertMetadataAbsent(admin, cluster, store);
   }
 
-  private void assertMetadataOnline(ControllerClient client, String store, int version) {
+  private int assertRepairedMetadataOnline(ControllerClient client, String store, int previousVersion) {
     String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(store);
-    StoreInfo metadata = client.getStore(metaName).getStore();
-    assertEquals(metadata.getCurrentVersion(), version);
-    assertEquals(
-        metadata.getVersions().stream().filter(v -> v.getNumber() == version).findFirst().get().getStatus(),
-        VersionStatus.ONLINE);
+    StoreResponse response = client.getStore(metaName);
+    assertFalse(response.isError(), response.getError());
+    StoreInfo metadata = response.getStore();
+    int version = metadata.getCurrentVersion();
+    assertTrue(version > previousVersion, "Repair must advance the metadata version");
+    Version current = metadata.getVersions().stream().filter(v -> v.getNumber() == version).findFirst().get();
+    assertEquals(current.getStatus(), VersionStatus.ONLINE);
+    assertTrue(current.getPushJobId().startsWith(SystemStoreRepairTask.SYSTEM_STORE_REPAIR_JOB_PREFIX));
     assertFalse(client.getKafkaTopicConfigs(Version.composeKafkaTopic(metaName, version)).isError());
     assertFalse(client.getKafkaTopicConfigs(Utils.getRealTimeTopicName(metadata)).isError());
-    assertTrue(client.getHeartbeatFromSystemStore(metaName).getHeartbeatTimestamp() > 0);
+    return version;
+  }
+
+  private void assertReadableMetadata(VeniceMultiClusterWrapper child, String cluster, String store, String owner) {
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(store);
+    StoreMetaKey key = MetaStoreDataType.STORE_PROPERTIES
+        .getStoreMetaKey(Map.of(KEY_STRING_CLUSTER_NAME, cluster, KEY_STRING_STORE_NAME, store));
+    try (AvroSpecificStoreClient<StoreMetaKey, StoreMetaValue> client = ClientFactory.getAndStartSpecificAvroClient(
+        ClientConfig.defaultSpecificClientConfig(metaName, StoreMetaValue.class)
+            .setVeniceURL(child.getClusters().get(cluster).getRandomRouterURL())
+            .setSslFactory(SslUtils.getVeniceLocalSslFactory()))) {
+      TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, true, true, () -> {
+        StoreMetaValue value = client.get(key).get(5, TimeUnit.SECONDS);
+        assertNotNull(value);
+        assertNotNull(value.storeProperties);
+        assertEquals(value.storeProperties.owner.toString(), owner);
+        assertTrue(value.storeProperties.storeMetaSystemStoreEnabled);
+        assertFalse(value.storeProperties.storeMetaSystemStoreExplicitlyDisabled);
+      });
+    }
   }
 
   private void replayControl(
