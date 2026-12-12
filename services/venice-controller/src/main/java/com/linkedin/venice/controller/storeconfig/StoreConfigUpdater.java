@@ -1767,7 +1767,7 @@ public final class StoreConfigUpdater {
           ErrorType.BAD_REQUEST);
     }
     if (regionsFilter.isPresent()) {
-      String parentRegion = admin.getMultiClusterConfigs().getRegionName();
+      String parentRegion = admin.getRegionName();
       Set<String> regions = parseRegionsFilterList(regionsFilter.get());
       Set<String> availableRegions = new HashSet<>(admin.getControllerClientMap(clusterName).keySet());
       availableRegions.add(parentRegion);

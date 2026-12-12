@@ -155,7 +155,7 @@ public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
   public void testMetaStoreControlPreservesExplicitValueAndRegionInAdminMessage(boolean disable) {
     String storeName = "metadata-control";
     doReturn(TestUtils.createTestStore(storeName, "owner", 1L)).when(internalAdmin).getStore(clusterName, storeName);
-    mockMetadataParentRegion();
+    doReturn("parent-region").when(internalAdmin).getRegionName();
     parentAdmin.initStorageCluster(clusterName);
     parentAdmin.updateStore(
         clusterName,
@@ -177,7 +177,7 @@ public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
     Store regular = TestUtils.createTestStore(storeName, "owner", 1L);
     regular.setStoreMetaSystemStoreExplicitlyDisabled(true);
     doReturn(regular).when(internalAdmin).getStore(clusterName, storeName);
-    mockMetadataParentRegion();
+    doReturn("parent-region").when(internalAdmin).getRegionName();
     parentAdmin.initStorageCluster(clusterName);
 
     UpdateStoreQueryParams params = new UpdateStoreQueryParams().setDisableMetaStore(false);
@@ -194,12 +194,6 @@ public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
             .contains("Include parent region"));
     verify(veniceWriter, never())
         .put(any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
-  }
-
-  private void mockMetadataParentRegion() {
-    VeniceControllerMultiClusterConfig multi = mock(VeniceControllerMultiClusterConfig.class);
-    doReturn("parent-region").when(multi).getRegionName();
-    doReturn(multi).when(internalAdmin).getMultiClusterConfigs();
   }
 
   @DataProvider(name = "metaStoreControlValues")
