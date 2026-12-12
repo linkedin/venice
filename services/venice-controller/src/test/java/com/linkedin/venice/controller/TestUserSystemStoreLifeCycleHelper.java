@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -18,6 +19,7 @@ import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.meta.ReadWriteStoreRepository;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.Version;
@@ -25,6 +27,7 @@ import com.linkedin.venice.meta.VersionImpl;
 import com.linkedin.venice.pushmonitor.PushMonitorDelegator;
 import com.linkedin.venice.pushstatushelper.PushStatusStoreWriter;
 import com.linkedin.venice.system.store.MetaStoreWriter;
+import com.linkedin.venice.utils.DataProviderUtils;
 import java.util.Collections;
 import java.util.Optional;
 import org.apache.logging.log4j.LogManager;
@@ -97,8 +100,8 @@ public class TestUserSystemStoreLifeCycleHelper {
     verify(mockAdmin).truncateOldTopics(CLUSTER_NAME, mockStore, true);
   }
 
-  @Test
-  public void testExplicitMetadataVetoSkipsOnlyMetadataAutomaticMaterialization() {
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testUnavailableOrDisabledMetadataDoesNotBlockOtherAutomaticMaterialization(boolean disabled) {
     VeniceParentHelixAdmin parent = mock(VeniceParentHelixAdmin.class);
     VeniceControllerMultiClusterConfig multi = mock(VeniceControllerMultiClusterConfig.class);
     VeniceControllerClusterConfig config = mock(VeniceControllerClusterConfig.class);
@@ -109,7 +112,11 @@ public class TestUserSystemStoreLifeCycleHelper {
     doReturn(true).when(config).isZkSharedDaVinciPushStatusSystemSchemaStoreAutoCreationEnabled();
     doReturn(true).when(config).isAutoMaterializeDaVinciPushStatusSystemStoreEnabled();
     doReturn(mockStore).when(parent).getStore(CLUSTER_NAME, STORE_NAME);
-    doReturn(true).when(mockStore).isStoreMetaSystemStoreExplicitlyDisabled();
+    doReturn(disabled).when(mockStore).isStoreMetaSystemStoreExplicitlyDisabled();
+    if (!disabled) {
+      doThrow(new VeniceRetriableException("Child metadata checkpoint is unavailable")).when(parent)
+          .checkMetaSystemStoreNotExplicitlyDisabled(CLUSTER_NAME, META_STORE_NAME);
+    }
     doReturn(1).when(parent).calculateNumberOfPartitions(CLUSTER_NAME, DAVINCI_STORE_NAME);
     doReturn(1).when(parent).getReplicationFactor(CLUSTER_NAME, DAVINCI_STORE_NAME);
     Version control = new VersionImpl(DAVINCI_STORE_NAME, 1, "control-push");
@@ -133,7 +140,6 @@ public class TestUserSystemStoreLifeCycleHelper {
         org.mockito.ArgumentMatchers.anyInt(),
         org.mockito.ArgumentMatchers.anyInt());
     verify(parent).writeEndOfPush(CLUSTER_NAME, DAVINCI_STORE_NAME, 1, true);
-    assertTrue(mockStore.isStoreMetaSystemStoreExplicitlyDisabled());
   }
 
   @Test

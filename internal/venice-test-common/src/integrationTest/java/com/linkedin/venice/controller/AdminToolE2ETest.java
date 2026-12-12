@@ -397,7 +397,7 @@ public class AdminToolE2ETest {
     doAnswer(invocation -> {
       checkedPending.countDown();
       return invocation.callRealMethod();
-    }).when(observedChild).getAdminTopicMetadata(any());
+    }).when(observedChild).getAdminTopicMetadataWithTimeout(any(), anyInt());
     for (VeniceControllerWrapper controller: child.getControllers().values()) {
       controller.getAdminConsumerServiceByCluster(cluster).stop();
     }

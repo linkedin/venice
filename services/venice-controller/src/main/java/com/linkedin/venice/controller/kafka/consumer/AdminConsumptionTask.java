@@ -300,7 +300,8 @@ public class AdminConsumptionTask implements Runnable, Closeable {
         maxWorkerThreadPoolSize,
         pubSubTopicRepository,
         regionName,
-        StoreUpdateHandler.NO_OP);
+        StoreUpdateHandler.NO_OP,
+        new ConcurrentHashMap<>());
   }
 
   public AdminConsumptionTask(
@@ -319,7 +320,8 @@ public class AdminConsumptionTask implements Runnable, Closeable {
       int maxWorkerThreadPoolSize,
       PubSubTopicRepository pubSubTopicRepository,
       String regionName,
-      StoreUpdateHandler storeUpdateHandler) {
+      StoreUpdateHandler storeUpdateHandler,
+      ConcurrentHashMap<String, AtomicInteger> inflightThreadsByStore) {
     this.clusterName = clusterName;
     this.pubSubAdminTopic = pubSubTopicRepository.getTopic(AdminTopicUtils.getTopicNameFromClusterName(clusterName));
     this.adminTopicPartition = new PubSubTopicPartitionImpl(pubSubAdminTopic, AdminTopicUtils.ADMIN_TOPIC_PARTITION_ID);
@@ -342,7 +344,7 @@ public class AdminConsumptionTask implements Runnable, Closeable {
 
     this.adminOperationsByStore = new ConcurrentHashMap<>();
     this.problematicStores = new ConcurrentHashMap<>();
-    this.inflightThreadsByStore = new ConcurrentHashMap<>();
+    this.inflightThreadsByStore = inflightThreadsByStore;
     // since we use an unbounded queue the core pool size is really the max pool size
     this.executorService = new ThreadPoolExecutor(
         maxWorkerThreadPoolSize,
@@ -564,6 +566,8 @@ public class AdminConsumptionTask implements Runnable, Closeable {
    * @throws InterruptedException
    */
   private void executeMessagesAndCollectResults() throws InterruptedException {
+    // Only an older owner already running when we read ZK can finish after this cycle's checkpoint snapshot.
+    Set<String> storesWithEarlierOwners = new HashSet<>(inflightThreadsByStore.keySet());
     lastSucceededExecutionIdMap =
         new ConcurrentHashMap<>(executionIdAccessor.getLastSucceededExecutionIdMap(clusterName));
     /** This set is used to track which store has a task scheduled, so that we schedule at most one per store. */
@@ -626,7 +630,9 @@ public class AdminConsumptionTask implements Runnable, Closeable {
             stats,
             regionName,
             inflightThreadsByStore,
-            storeUpdateHandler);
+            storeUpdateHandler,
+            isRunning::get,
+            storesWithEarlierOwners.contains(storeName));
         // Check if there is previously created scheduled task still occupying one thread from the pool.
         if (storesWithScheduledTask.add(storeName)) {
           // Log the store name and the position of the task being added into the task list
@@ -1129,8 +1135,9 @@ public class AdminConsumptionTask implements Runnable, Closeable {
   }
 
   private void persistAdminTopicMetadata() {
-    if (!inflightThreadsByStore.isEmpty()) {
-      // In particular, do not acknowledge a prefix while an earlier cancelled Future's worker is still draining.
+    if (!isRunning.get() || !inflightThreadsByStore.isEmpty()
+        || adminOperationsByStore.values().stream().anyMatch(queue -> !queue.isEmpty())) {
+      // An earlier owner can release after scheduling skipped its store, leaving its failed operation queued.
       return;
     }
     if (lastDelegatedExecutionId == lastPersistedExecutionId && lastDelegatedPosition.equals(lastPersistedPosition)) {
@@ -1139,6 +1146,9 @@ public class AdminConsumptionTask implements Runnable, Closeable {
     }
     try (AutoCloseableLock ignore =
         admin.getHelixVeniceClusterResources(clusterName).getClusterLockManager().createClusterWriteLock()) {
+      if (!isRunning.get()) {
+        return;
+      }
       AdminMetadata adminMetadata = new AdminMetadata();
       adminMetadata.setExecutionId(lastDelegatedExecutionId);
       if (remoteConsumptionEnabled) {

@@ -7093,56 +7093,53 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       String storeName,
       VeniceSystemStoreType systemStoreType) {
     checkControllerLeadershipFor(clusterName);
-    try (AutoCloseableLock ignored =
-        lockMetaSystemStoreForMutation(clusterName, systemStoreType.getSystemStoreName(storeName))) {
-      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, systemStoreType.getSystemStoreName(storeName));
-      if (isParent()) {
-        // Parent validation has no ingestion to retry, but an intentional veto still terminally skips queued work.
-        return;
-      }
-      ReadWriteStoreRepository repository = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository();
-      Store store = repository.getStoreOrThrow(storeName);
-      String systemStoreName = systemStoreType.getSystemStoreName(storeName);
-      if (!UserSystemStoreLifeCycleHelper.isSystemStoreTypeEnabledInUserStore(store, systemStoreType)) {
-        LOGGER.warn(
-            "System store type {} is not enabled in user store: {}, will skip the validation.",
-            systemStoreType,
-            storeName);
-        return;
-      }
-      SystemStoreAttributes systemStoreAttributes = store.getSystemStores().get(systemStoreType.getPrefix());
-      if (systemStoreAttributes.getCurrentVersion() == NON_EXISTING_VERSION) {
-        int latestVersionNumber = systemStoreAttributes.getLargestUsedVersionNumber();
-        List<Version> filteredVersionList = systemStoreAttributes.getVersions()
-            .stream()
-            .filter(v -> (v.getNumber() == latestVersionNumber))
-            .collect(Collectors.toList());
-        if (filteredVersionList.isEmpty() || filteredVersionList.get(0).getStatus().equals(ERROR)) {
-          // Latest push failed, we should issue a local empty push to create a new version.
-          String pushJobId = AUTO_META_SYSTEM_STORE_PUSH_ID_PREFIX + System.currentTimeMillis();
-          LOGGER.info("Empty push is triggered to store: {} in cluster: {}", storeName, clusterName);
-          Version version = incrementVersionIdempotent(
-              clusterName,
-              systemStoreName,
-              pushJobId,
-              calculateNumberOfPartitions(clusterName, systemStoreName),
-              getReplicationFactor(clusterName, systemStoreName));
-          int versionNumber = version.getNumber();
-          writeEndOfPush(clusterName, systemStoreName, versionNumber, true);
-          LOGGER.warn(
-              "System store: {} pushed failed. Issuing a new empty push to create version: {} ",
-              systemStoreName,
-              versionNumber);
-        } else {
-          throw new VeniceRetriableException(
-              "System store:" + systemStoreName + " push is still ongoing, will check it again. This is not an error.");
-        }
-      } else {
-        LOGGER.info(
-            "System store: {} pushed with version id: {}",
+    checkMetaSystemStoreNotExplicitlyDisabled(clusterName, systemStoreType.getSystemStoreName(storeName));
+    if (isParent()) {
+      // Parent validation has no ingestion to retry, but an intentional veto still terminally skips queued work.
+      return;
+    }
+    ReadWriteStoreRepository repository = getHelixVeniceClusterResources(clusterName).getStoreMetadataRepository();
+    Store store = repository.getStoreOrThrow(storeName);
+    String systemStoreName = systemStoreType.getSystemStoreName(storeName);
+    if (!UserSystemStoreLifeCycleHelper.isSystemStoreTypeEnabledInUserStore(store, systemStoreType)) {
+      LOGGER.warn(
+          "System store type {} is not enabled in user store: {}, will skip the validation.",
+          systemStoreType,
+          storeName);
+      return;
+    }
+    SystemStoreAttributes systemStoreAttributes = store.getSystemStores().get(systemStoreType.getPrefix());
+    if (systemStoreAttributes.getCurrentVersion() == NON_EXISTING_VERSION) {
+      int latestVersionNumber = systemStoreAttributes.getLargestUsedVersionNumber();
+      List<Version> filteredVersionList = systemStoreAttributes.getVersions()
+          .stream()
+          .filter(v -> (v.getNumber() == latestVersionNumber))
+          .collect(Collectors.toList());
+      if (filteredVersionList.isEmpty() || filteredVersionList.get(0).getStatus().equals(ERROR)) {
+        // Allocation and EOP recheck the veto under their own locks; assignment must wait without a write lock.
+        String pushJobId = AUTO_META_SYSTEM_STORE_PUSH_ID_PREFIX + System.currentTimeMillis();
+        LOGGER.info("Empty push is triggered to store: {} in cluster: {}", storeName, clusterName);
+        Version version = incrementVersionIdempotent(
+            clusterName,
             systemStoreName,
-            systemStoreAttributes.getCurrentVersion());
+            pushJobId,
+            calculateNumberOfPartitions(clusterName, systemStoreName),
+            getReplicationFactor(clusterName, systemStoreName));
+        int versionNumber = version.getNumber();
+        writeEndOfPush(clusterName, systemStoreName, versionNumber, true);
+        LOGGER.warn(
+            "System store: {} pushed failed. Issuing a new empty push to create version: {} ",
+            systemStoreName,
+            versionNumber);
+      } else {
+        throw new VeniceRetriableException(
+            "System store:" + systemStoreName + " push is still ongoing, will check it again. This is not an error.");
       }
+    } else {
+      LOGGER.info(
+          "System store: {} pushed with version id: {}",
+          systemStoreName,
+          systemStoreAttributes.getCurrentVersion());
     }
   }
 
@@ -9882,7 +9879,8 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
               getPushStatusStoreReader().getHeartbeat(userStoreName, CONTROLLER_HEARTBEAT_INSTANCE_NAME);
         } else {
           Store store = getStore(clusterName, userStoreName);
-          if (store == null || store.isStoreMetaSystemStoreExplicitlyDisabled()) {
+          if (store == null || !store.isStoreMetaSystemStoreEnabled()
+              || store.isStoreMetaSystemStoreExplicitlyDisabled()) {
             return -1L;
           }
           retrievedTimestamp = getMetaStoreReader().getHeartbeat(userStoreName);
