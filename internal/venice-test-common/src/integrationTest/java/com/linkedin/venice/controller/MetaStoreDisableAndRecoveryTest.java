@@ -11,7 +11,7 @@ public class MetaStoreDisableAndRecoveryTest {
 
   @BeforeClass
   public void setUp() {
-    scenario.setUp();
+    scenario.setUp(true);
   }
 
   @AfterClass(alwaysRun = true)
@@ -21,6 +21,6 @@ public class MetaStoreDisableAndRecoveryTest {
 
   @Test(timeOut = 300_000)
   public void testDurableDisableAndRecovery() throws Exception {
-    scenario.runMetaSystemStoreBackfill(true);
+    scenario.runMetaSystemStoreScenario(true);
   }
 }

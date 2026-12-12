@@ -37,47 +37,32 @@ after regional application and in-flight work are accounted for.
 
 ## Explicit recovery
 
-Send `--update-store --enable-meta-store` through the parent controller, using the same region-filter semantics. It
-cannot be combined with `--disable-meta-store` or `--replicate-all-configs`. A direct child HTTP request cannot bypass
-the parent/admin-channel recovery barrier.
+Send `--update-store --enable-meta-store` through the parent controller, using the same region filter as disable. It
+cannot be combined with `--disable-meta-store` or `--replicate-all-configs`, and is rejected for a migrating store.
 
-If the parent's veto is set, explicitly include its logical region when recovering children. A selected recovery must
-not silently enable the parent or siblings. A parent-only enable restores coordination only: the parent has no metadata
-data plane, and no child is claimed recovered or allocated a topic by that request.
+The parent sends one ordered admin update. When it is consumed in a selected region, it clears only explicit disable
+intent. Older regular-store and synthetic metadata operations share the same queue, so work ahead of the enable still
+sees the veto. A direct child request cannot bypass that queue. Omitted or default false values, including from
+full-config replication, do not clear intent.
 
-For child recovery, the controller:
+If the parent is disabled, include its logical region when enabling children. A parent-only enable removes the
+parent-side veto without changing child intent. Repair may refresh already-enabled children, but it will not materialize
+a store in a child that remains explicitly disabled.
 
-1. Requires authoritative regular-store metadata and shared metadata schemas. Recovery during store migration is
-   rejected.
-2. Reasserts disable and waits for the selected durable checkpoints while still disabled. Regular-store updates and
-   synthetic metadata work share the same regular-store FIFO key, including across worker cancellation and restart.
-3. Clears intent through an explicitly selected `UPDATE_STORE.disableMetaStore=false`. Default, absent, unrelated, and
-   replicate-all false values cannot act as recovery.
-4. Creates a fresh empty-push version above retained allocation history and rebuilds snapshots. The source must be a
-   known enabled selected child, not an intentionally disabled default source.
-5. Waits for child creation checkpoints and verifies each selected child has the ONLINE current version, version and RT
-   topics, and a fresh heartbeat read backed by current `STORE_PROPERTIES` from the metadata data plane.
+Enable does not create a version or wait for a rebuild. The normal system-store repair service rebuilds eligible stores
+asynchronously. It needs a permitted source child and, for missing metadata, auto-materialization enabled. The normal
+age and migration checks still apply.
 
-Retries reuse the persisted recovery version's push ID and can re-emit its idempotent creation message after
-interruption. They do not allocate a new version unconditionally. A failed recovery push remains a failure; resolve its
-cause and explicitly disable/clean up before starting a fresh recovery cycle.
-
-## Partial or failed recovery
-
-Unknown or unavailable authoritative region state is an error, not intentional retirement or successful completion.
-Pending checkpoints, partial application, failed pushes, missing topics, and stale or missing metadata reads prevent a
-successful recovery response.
-
-Some selected markers may already be cleared when a later phase fails. Do not report the store recovered from marker
-clearing alone. Retain the reported scope and push identity, investigate the failure, and retry that scope to resume. A
-subsequent explicit disable restores the veto in its selected targets.
+Verify that each targeted child consumed the update. To confirm recovery, check that it serves an ONLINE metadata
+version, has its version and RT topics, and returns current metadata through the router. If repair has not finished or a
+child is unavailable, report that region as pending or unverified, not recovered. A subsequent disable restores the veto
+in its selected regions.
 
 ## Local regression proof and rollout
 
-The regression tests exercise CLI parsing and controller transport, real disable/cleanup/recovery, queued terminal skips
-followed by ordinary work, controller restart/failover and old opposite-control replay, completed repair rounds with
-resources absent, mixed-region scope, and request-based DaVinci subscription/read/version swap without metadata
-resources.
+The regression tests cover queued work ahead of enable, ordinary repair restoring readable metadata, and a second
+disable surviving restart, replay, and completed repair rounds. They also cover mixed-region intent and request-based
+DaVinci subscription, reads, and version swaps without metadata resources.
 
 Before a production retirement, obtain separate approval for the rollout, canary, disable, and cleanup. A pre-production
 canary should verify at least three completed repair rounds and a restart/replay with no recreated resources, alongside

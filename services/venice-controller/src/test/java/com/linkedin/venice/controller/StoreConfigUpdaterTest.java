@@ -155,18 +155,51 @@ public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
   public void testMetaStoreControlPreservesExplicitValueAndRegionInAdminMessage(boolean disable) {
     String storeName = "metadata-control";
     doReturn(TestUtils.createTestStore(storeName, "owner", 1L)).when(internalAdmin).getStore(clusterName, storeName);
+    mockMetadataParentRegion();
     parentAdmin.initStorageCluster(clusterName);
-    StoreConfigUpdater.applyOnParent(
-        parentAdmin,
+    parentAdmin.updateStore(
         clusterName,
         storeName,
-        new UpdateStoreQueryParams().setDisableMetaStore(disable).setRegionsFilter("selected-child"));
+        new UpdateStoreQueryParams().setDisableMetaStore(disable).setRegionsFilter(regionName));
 
     UpdateStore message = captureLastUpdateStore();
     assertEquals(message.disableMetaStore, disable);
-    assertEquals(message.regionsFilter.toString(), "selected-child");
+    assertEquals(message.regionsFilter.toString(), regionName);
     assertTrue(message.updatedConfigsList.stream().anyMatch(DISABLE_META_STORE::contentEquals));
     assertFalse(message.replicateAllConfigs);
+    verify(veniceWriter)
+        .put(any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void testMetadataEnableRejectsUnknownRegionsAndRequiresDisabledParentInScope() {
+    String storeName = "disabled-metadata";
+    Store regular = TestUtils.createTestStore(storeName, "owner", 1L);
+    regular.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    doReturn(regular).when(internalAdmin).getStore(clusterName, storeName);
+    mockMetadataParentRegion();
+    parentAdmin.initStorageCluster(clusterName);
+
+    UpdateStoreQueryParams params = new UpdateStoreQueryParams().setDisableMetaStore(false);
+    assertTrue(
+        expectThrows(
+            VeniceHttpException.class,
+            () -> parentAdmin.updateStore(clusterName, storeName, params.setRegionsFilter("unknown-region")))
+            .getMessage()
+            .contains("Unknown or empty metadata enable regions"));
+    assertTrue(
+        expectThrows(
+            VeniceHttpException.class,
+            () -> parentAdmin.updateStore(clusterName, storeName, params.setRegionsFilter(regionName))).getMessage()
+            .contains("Include parent region"));
+    verify(veniceWriter, never())
+        .put(any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+  }
+
+  private void mockMetadataParentRegion() {
+    VeniceControllerMultiClusterConfig multi = mock(VeniceControllerMultiClusterConfig.class);
+    doReturn("parent-region").when(multi).getRegionName();
+    doReturn(multi).when(internalAdmin).getMultiClusterConfigs();
   }
 
   @DataProvider(name = "metaStoreControlValues")

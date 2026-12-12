@@ -3199,11 +3199,7 @@ public class VeniceParentHelixAdmin implements Admin {
   public void updateStore(String clusterName, String storeName, UpdateStoreQueryParams params) {
     acquireAdminMessageLock(clusterName, storeName);
     try {
-      if (params.disableMetaStore().equals(Optional.of(false))) {
-        new MetaStoreRecovery(this, waitingTimeForConsumptionMs).recover(clusterName, storeName, params);
-      } else {
-        StoreConfigUpdater.applyOnParent(this, clusterName, storeName, params);
-      }
+      StoreConfigUpdater.applyOnParent(this, clusterName, storeName, params);
     } finally {
       releaseAdminMessageLock(clusterName, storeName);
     }
@@ -4929,8 +4925,8 @@ public class VeniceParentHelixAdmin implements Admin {
     return true;
   }
 
-  /** Check the immutable push source before either resending creation or writing SOP/EOP to it. */
-  void checkMetaSystemStoreVersionSource(String clusterName, String storeName, Version version) {
+  /** Check the immutable push source before writing SOP/EOP to it. */
+  private void checkMetaSystemStoreVersionSource(String clusterName, String storeName, Version version) {
     String sourceRegion = version.getNativeReplicationSourceFabric();
     ControllerClient source = getVeniceHelixAdmin().getControllerClientMap(clusterName).get(sourceRegion);
     if (source == null) {
