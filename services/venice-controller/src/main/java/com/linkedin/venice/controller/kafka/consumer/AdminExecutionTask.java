@@ -77,6 +77,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang.StringUtils;
 import org.apache.logging.log4j.Logger;
@@ -104,6 +105,8 @@ public class AdminExecutionTask implements Callable<Void> {
 
   private final ConcurrentHashMap<String, AtomicInteger> inflightThreadsByStore;
   private final StoreUpdateHandler storeUpdateHandler;
+  private final BooleanSupplier isRunning;
+  private final boolean refreshCheckpoint;
 
   AdminExecutionTask(
       Logger LOGGER,
@@ -131,7 +134,9 @@ public class AdminExecutionTask implements Callable<Void> {
         stats,
         regionName,
         inflightThreadsByStore,
-        StoreUpdateHandler.NO_OP);
+        StoreUpdateHandler.NO_OP,
+        () -> true,
+        false);
   }
 
   AdminExecutionTask(
@@ -147,7 +152,9 @@ public class AdminExecutionTask implements Callable<Void> {
       AdminConsumptionStats stats,
       String regionName,
       ConcurrentHashMap<String, AtomicInteger> inflightThreadsByStore,
-      StoreUpdateHandler storeUpdateHandler) {
+      StoreUpdateHandler storeUpdateHandler,
+      BooleanSupplier isRunning,
+      boolean refreshCheckpoint) {
     this.LOGGER = LOGGER;
     this.clusterName = clusterName;
     this.storeName = storeName;
@@ -161,19 +168,27 @@ public class AdminExecutionTask implements Callable<Void> {
     this.regionName = regionName;
     this.inflightThreadsByStore = inflightThreadsByStore;
     this.storeUpdateHandler = storeUpdateHandler;
+    this.isRunning = isRunning;
+    this.refreshCheckpoint = refreshCheckpoint;
   }
 
   @Override
   public Void call() {
     taskOnStart(storeName);
     try {
-      // A scheduling snapshot can predate the completion of an outliving worker on an abandoned queue.
-      // Once ownership is ours, refresh its durable checkpoint before replaying any opposite control.
-      Long durableCheckpoint = executionIdAccessor.getLastSucceededExecutionIdMap(clusterName).get(storeName);
-      if (durableCheckpoint != null) {
-        lastSucceededExecutionIdMap.merge(storeName, durableCheckpoint, Math::max);
+      if (!isRunning.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+        throw new VeniceRetriableException("Admin worker was stopped before processing store " + storeName);
+      }
+      if (refreshCheckpoint) {
+        Long durableCheckpoint = executionIdAccessor.getLastSucceededExecutionIdMap(clusterName).get(storeName);
+        if (durableCheckpoint != null) {
+          lastSucceededExecutionIdMap.merge(storeName, durableCheckpoint, Math::max);
+        }
       }
       while (!internalTopic.isEmpty()) {
+        if (!isRunning.getAsBoolean()) {
+          throw new VeniceRetriableException("Admin consumption is stopping for cluster " + clusterName);
+        }
         if (!admin.isLeaderControllerFor(clusterName)) {
           throw new VeniceRetriableException(
               "This controller is no longer the leader of: " + clusterName

@@ -7,7 +7,9 @@ import static com.linkedin.venice.meta.Version.DEFAULT_RT_VERSION_NUMBER;
 import com.linkedin.venice.authorization.AuthorizerService;
 import com.linkedin.venice.authorization.Resource;
 import com.linkedin.venice.common.VeniceSystemStoreType;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.meta.ReadWriteStoreRepository;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.Version;
@@ -79,7 +81,15 @@ public class UserSystemStoreLifeCycleHelper {
         }
       }
       String pushJobId = AUTO_META_SYSTEM_STORE_PUSH_ID_PREFIX + System.currentTimeMillis();
-      materializeSystemStore(parentAdmin, clusterName, systemStoreName, pushJobId);
+      try {
+        materializeSystemStore(parentAdmin, clusterName, systemStoreName, pushJobId);
+      } catch (MetaSystemStoreDisabledException | VeniceRetriableException e) {
+        if (systemStoreType != VeniceSystemStoreType.META_STORE) {
+          throw e;
+        }
+        LOGGER.warn("Deferring automatic metadata materialization for {} in {}", userStoreName, clusterName, e);
+        continue;
+      }
       createdSystemStoreTypes.add(systemStoreType);
     }
     return createdSystemStoreTypes;

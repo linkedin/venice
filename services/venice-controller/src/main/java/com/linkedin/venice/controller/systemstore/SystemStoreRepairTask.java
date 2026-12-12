@@ -139,7 +139,18 @@ public class SystemStoreRepairTask implements Runnable {
             clusterName,
             version.getNumber());
       } catch (MetaSystemStoreDisabledException e) {
-        if (isMetaStoreDisabledInAllChildRegions(clusterName, systemStoreName)) {
+        boolean disabledInAllChildren;
+        try {
+          disabledInAllChildren = isMetaStoreDisabledInAllChildRegions(clusterName, systemStoreName);
+        } catch (VeniceException lookupFailure) {
+          LOGGER.warn(
+              "Cannot verify retirement for {} in {}; keeping it unhealthy",
+              systemStoreName,
+              clusterName,
+              lookupFailure);
+          continue;
+        }
+        if (disabledInAllChildren) {
           LOGGER.info("Retiring stale repair selection for explicitly disabled metadata store {}", systemStoreName);
           unhealthySystemStoreSet.remove(systemStoreName);
           attemptedStores.remove(systemStoreName);

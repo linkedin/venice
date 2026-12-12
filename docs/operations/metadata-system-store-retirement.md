@@ -7,8 +7,15 @@ resources, or restore deleted user data.
 
 Upgrade every relevant parent, child, standby controller, and metadata writer before relying on durable retirement.
 Older binaries cannot enforce or reliably preserve the new `StoreProperties.storeMetaSystemStoreExplicitlyDisabled`
-boolean. Its default is `false`; existing records remain readable. Reapply disable for previously retired stores after
-the upgrade rather than inferring intent from missing topics or retained version counters.
+boolean. Its default is `false`; existing records remain readable, but missing topics and retained version counters do
+not identify prior operator intent.
+
+For clusters with previously retired metadata stores, pause parent repair
+(`controller.parent.system.store.repair.service.enabled`) and metadata auto-materialization
+(`controller.auto.materialize.meta.system.store`) before upgrading. Let already-issued metadata creation work finish and
+verify its admin checkpoints. After upgrading all relevant controllers and writers, reapply disable and verify it in
+every affected region before restoring those settings. Otherwise the first repair round can recreate a previously
+retired store before the new marker is set.
 
 The existing metadata-enabled flags describe observed materialization. The new boolean describes region-local operator
 intent. Failed initial bootstrap remains repairable until an operator explicitly disables it. Automatic creation,
@@ -33,7 +40,10 @@ regular store's existing normalized write lock. Queued metadata creation and cre
 skip and checkpoint; real failures still retry.
 
 Disable does not delete RT topics, version topics, versions, or Helix resources. Cleanup is a separate operator action
-after regional application and in-flight work are accounted for.
+after regional application and in-flight work are accounted for. The admin checkpoint does not fence direct
+source-broker requests. If the parent leader changes, verify that the former leader is no longer issuing source writes
+and that outstanding topic and producer requests have settled before cleanup. Defer cleanup when this cannot be
+verified.
 
 ## Explicit recovery
 

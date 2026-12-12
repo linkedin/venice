@@ -175,7 +175,9 @@ public class AdminExecutionTaskTest {
         mockStats,
         regionName,
         inflightThreadsByStore,
-        handler).call();
+        handler,
+        () -> true,
+        false).call();
   }
 
   @DataProvider(name = "metaStoreUpdatePresence")
@@ -509,7 +511,7 @@ public class AdminExecutionTaskTest {
     ConcurrentHashMap<String, Long> staleSnapshot = new ConcurrentHashMap<>(durable);
     AdminExecutionTask replacement = new AdminExecutionTask(
         mockLogger, clusterName, storeName, staleSnapshot, 9L, replacementQueue, mockAdmin, mockExecutionIdAccessor,
-        false, mockStats, regionName, inflightThreadsByStore);
+        false, mockStats, regionName, inflightThreadsByStore, StoreUpdateHandler.NO_OP, () -> true, true);
     ExecutorService worker = Executors.newSingleThreadExecutor();
     try {
       Future<?> older = worker.submit(() -> runAdminQueue(abandoned, false, StoreUpdateHandler.NO_OP));
@@ -525,6 +527,7 @@ public class AdminExecutionTaskTest {
       assertTrue(replacementQueue.isEmpty());
       assertEquals(durable.get(storeName), Long.valueOf(12));
       verify(mockAdmin, org.mockito.Mockito.times(1)).applyMetaStoreRecoveryFromAdminMessage(eq(clusterName), eq(storeName), any());
+      verify(mockExecutionIdAccessor).getLastSucceededExecutionIdMap(clusterName);
       verify(mockExecutionIdAccessor, org.mockito.Mockito.times(1)).updateLastSucceededExecutionIdMap(clusterName, storeName, 10L);
     } finally {
       release.countDown();
@@ -937,7 +940,9 @@ public class AdminExecutionTaskTest {
         mockStats,
         regionName,
         inflightThreadsByStore,
-        storeUpdateHandler);
+        storeUpdateHandler,
+        () -> true,
+        false);
 
     task.call();
 
@@ -988,7 +993,9 @@ public class AdminExecutionTaskTest {
         mockStats,
         regionName,
         inflightThreadsByStore,
-        storeUpdateHandler);
+        storeUpdateHandler,
+        () -> true,
+        false);
 
     task.call();
 
@@ -1050,7 +1057,9 @@ public class AdminExecutionTaskTest {
         mockStats,
         regionName,
         inflightThreadsByStore,
-        storeUpdateHandler);
+        storeUpdateHandler,
+        () -> true,
+        false);
 
     task.call();
 
@@ -1093,7 +1102,9 @@ public class AdminExecutionTaskTest {
         mockStats,
         regionName,
         inflightThreadsByStore,
-        storeUpdateHandler);
+        storeUpdateHandler,
+        () -> true,
+        false);
 
     StoreUpdateCallbackException thrown = expectThrows(StoreUpdateCallbackException.class, task::call);
     assertTrue(thrown.getCause() instanceof VeniceUnsupportedOperationException);
@@ -1144,7 +1155,9 @@ public class AdminExecutionTaskTest {
         mockStats,
         regionName,
         inflightThreadsByStore,
-        storeUpdateHandler);
+        storeUpdateHandler,
+        () -> true,
+        false);
 
     // A handler throwing VeniceNoStoreException must be wrapped so the admin consumer cannot mistake it for the
     // UPDATE_STORE target being absent and auto-skip a durable update that actually succeeded.
@@ -1176,7 +1189,9 @@ public class AdminExecutionTaskTest {
         mockStats,
         regionName,
         inflightThreadsByStore,
-        storeUpdateHandler);
+        storeUpdateHandler,
+        () -> true,
+        false);
 
     // A missing final store must fail retriably rather than NPE, must not advance the execution id, and must be
     // classified as a retriable admin consumption failure so it is retried consistently with callback failures.

@@ -213,6 +213,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import javax.annotation.Nonnull;
 import org.apache.avro.Schema;
 import org.apache.commons.lang.StringUtils;
@@ -1180,44 +1181,58 @@ public class VeniceParentHelixAdmin implements Admin {
       boolean versionSwapDeferred,
       int repushSourceVersion,
       int repushTtlSeconds) {
-    checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
-    Store store = getStore(clusterName, storeName);
-    if (store == null) {
-      throw new VeniceNoStoreException(storeName, clusterName);
+    boolean metadataStore = VeniceSystemStoreType.getSystemStoreType(storeName) == VeniceSystemStoreType.META_STORE;
+    if (metadataStore) {
+      acquireAdminMessageLock(clusterName, storeName);
     }
-
-    // Parent controller will always pick the replicationMetadataVersionId from configs.
-    final int replicationMetadataVersionId = getRmdVersionID(storeName, clusterName);
-    int largestUsedRTVersionNumber = store.getLargestUsedRTVersionNumber();
-    Version version = getVeniceHelixAdmin().addVersionOnly(
-        clusterName,
-        storeName,
-        pushJobId,
-        versionNumber,
-        numberOfPartitions,
-        pushType,
-        remoteKafkaBootstrapServers,
-        rewindTimeInSecondsOverride,
-        rewindEpochTimeInSecondsOverride,
-        replicationMetadataVersionId,
-        largestUsedRTVersionNumber);
-    if (version.isActiveActiveReplicationEnabled()) {
-      parentSchemaOrchestrator.updateReplicationMetadataSchemaForAllValueSchema(clusterName, storeName);
-    }
-    acquireAdminMessageLock(clusterName, storeName);
     try {
-      sendAddVersionAdminMessage(
+      checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
+      Store store = getStore(clusterName, storeName);
+      if (store == null) {
+        throw new VeniceNoStoreException(storeName, clusterName);
+      }
+
+      // Parent controller will always pick the replicationMetadataVersionId from configs.
+      final int replicationMetadataVersionId = getRmdVersionID(storeName, clusterName);
+      int largestUsedRTVersionNumber = store.getLargestUsedRTVersionNumber();
+      Version version = getVeniceHelixAdmin().addVersionOnly(
           clusterName,
           storeName,
           pushJobId,
-          version,
+          versionNumber,
           numberOfPartitions,
           pushType,
-          null,
-          -1,
+          remoteKafkaBootstrapServers,
+          rewindTimeInSecondsOverride,
+          rewindEpochTimeInSecondsOverride,
+          replicationMetadataVersionId,
           largestUsedRTVersionNumber);
+      if (version.isActiveActiveReplicationEnabled()) {
+        parentSchemaOrchestrator.updateReplicationMetadataSchemaForAllValueSchema(clusterName, storeName);
+      }
+      if (!metadataStore) {
+        acquireAdminMessageLock(clusterName, storeName);
+      }
+      try {
+        sendAddVersionAdminMessage(
+            clusterName,
+            storeName,
+            pushJobId,
+            version,
+            numberOfPartitions,
+            pushType,
+            null,
+            -1,
+            largestUsedRTVersionNumber);
+      } finally {
+        if (!metadataStore) {
+          releaseAdminMessageLock(clusterName, storeName);
+        }
+      }
     } finally {
-      releaseAdminMessageLock(clusterName, storeName);
+      if (metadataStore) {
+        releaseAdminMessageLock(clusterName, storeName);
+      }
     }
   }
 
@@ -2180,10 +2195,9 @@ public class VeniceParentHelixAdmin implements Admin {
         if (candidates.isEmpty()) {
           throw new VeniceException("No configured child matches metadata materialization targets: " + targets);
         }
-        waitForPriorMetadataStoreOperations(clusterName, storeName, candidates);
-        checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
         Map<String, ControllerClient> enabledRegions =
-            SystemStoreRegionUtils.getEnabledRegions(clusterName, storeName, candidates);
+            getEnabledMetadataSourcesAfterAdminOperations(clusterName, storeName, candidates);
+        checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
         if (enabledRegions.isEmpty()) {
           throw new MetaSystemStoreDisabledException(storeName);
         }
@@ -2197,10 +2211,13 @@ public class VeniceParentHelixAdmin implements Admin {
               ErrorType.BAD_REQUEST);
         }
         emergencySourceRegion = effectiveEmergencySource;
-        String sourceRegion = sourceGridFabric.orElse(store.getNativeReplicationSourceFabric());
-        if (!enabledRegions.containsKey(sourceRegion)) {
-          sourceGridFabric = Optional.of(enabledRegions.keySet().iterator().next());
-        }
+        sourceGridFabric = Optional.of(
+            getVeniceHelixAdmin().getNativeReplicationSourceFabric(
+                clusterName,
+                store,
+                sourceGridFabric,
+                emergencySourceRegion,
+                String.join(",", enabledRegions.keySet())));
       }
 
       final int replicationMetadataVersionId = getRmdVersionID(storeName, clusterName);
@@ -2270,7 +2287,7 @@ public class VeniceParentHelixAdmin implements Admin {
     }
   }
 
-  private void waitForPriorMetadataStoreOperations(
+  private Map<String, ControllerClient> getEnabledMetadataSourcesAfterAdminOperations(
       String clusterName,
       String metaName,
       Map<String, ControllerClient> candidates) {
@@ -2282,42 +2299,68 @@ public class VeniceParentHelixAdmin implements Admin {
     int attempts = Math.max(1, waitingTimeForConsumptionMs / 100);
     Duration pollInterval = Duration.ofMillis(100);
     Duration maxPollInterval = Duration.ofMillis(200);
-    Duration deadline = Duration.ofMillis(Math.max(1000, waitingTimeForConsumptionMs));
+    Duration probeBudget = Duration.ofMillis(Math.max(1000, waitingTimeForConsumptionMs));
+    long deadlineNs = System.nanoTime() + probeBudget.toNanos();
     AdminMetadata parentCheckpoint = RetryUtils.executeWithMaxAttemptAndExponentialBackoffNoLog(
         () -> getVeniceHelixAdmin().getProcessedStoreAdminCheckpoint(clusterName, regularName, generatedPrefix),
         attempts,
         pollInterval,
         maxPollInterval,
-        deadline,
+        probeBudget,
         Collections.singletonList(VeniceRetriableException.class));
-    if (parentCheckpoint == null) {
-      // No current parent control exists for this legacy store; the final authoritative marker reads still apply.
-      return;
-    }
-    RetryUtils.executeWithMaxAttemptAndExponentialBackoffNoLog(() -> {
+    Supplier<Map<String, ControllerClient>> probe = () -> {
+      Map<String, ControllerClient> enabled = new HashMap<>();
       for (Map.Entry<String, ControllerClient> candidate: candidates.entrySet()) {
-        StoreResponse state = candidate.getValue().getStore(regularName);
-        if (state == null || state.isError() || state.getStore() == null) {
-          // A newly created regular store can still be queued on the child. Wait for authority, never infer
-          // an enabled state; a genuinely unavailable region remains an error when the bounded wait expires.
-          throw new VeniceRetriableException(
-              "Cannot read authoritative metadata intent in " + candidate.getKey() + " for " + regularName);
+        StoreInfo state = readMetadataSourceIntent(regularName, candidate, deadlineNs);
+        if (state.isStoreMetaSystemStoreExplicitlyDisabled()) {
+          continue;
         }
-        if (state.getStore().isStoreMetaSystemStoreExplicitlyDisabled()) {
-          continue; // A veto never needs an automatic clear or an enabled-sibling checkpoint wait.
+        if (parentCheckpoint != null) {
+          AdminTopicMetadataResponse child = candidate.getValue()
+              .getAdminTopicMetadataWithTimeout(Optional.of(regularName), remainingMetadataProbeTimeMs(deadlineNs));
+          if (child == null || child.isError() || child.getExecutionId() < parentCheckpoint.getExecutionId()) {
+            throw new VeniceRetriableException(
+                "Prior metadata control is pending or unavailable in " + candidate.getKey() + " for " + regularName);
+          }
+          // Admission must use the intent observed after the child reaches the issued prefix.
+          state = readMetadataSourceIntent(regularName, candidate, deadlineNs);
         }
-        AdminTopicMetadataResponse child = candidate.getValue().getAdminTopicMetadata(Optional.of(regularName));
-        if (child == null || child.isError()) {
-          throw new VeniceRetriableException(
-              "Cannot read durable metadata checkpoint in " + candidate.getKey() + " for " + regularName);
-        }
-        if (child.getExecutionId() < parentCheckpoint.getExecutionId()) {
-          throw new VeniceRetriableException(
-              "Prior metadata control is pending or unavailable in " + candidate.getKey() + " for " + regularName);
+        if (!state.isStoreMetaSystemStoreExplicitlyDisabled()) {
+          enabled.put(candidate.getKey(), candidate.getValue());
         }
       }
-      return true;
-    }, attempts, pollInterval, maxPollInterval, deadline, Collections.singletonList(VeniceRetriableException.class));
+      return enabled;
+    };
+    return parentCheckpoint == null
+        ? probe.get()
+        : RetryUtils.executeWithMaxAttemptAndExponentialBackoffNoLog(
+            probe::get,
+            attempts,
+            pollInterval,
+            maxPollInterval,
+            Duration.ofMillis(remainingMetadataProbeTimeMs(deadlineNs)),
+            Collections.singletonList(VeniceRetriableException.class));
+  }
+
+  private StoreInfo readMetadataSourceIntent(
+      String regularName,
+      Map.Entry<String, ControllerClient> candidate,
+      long deadlineNs) {
+    StoreResponse response =
+        candidate.getValue().getStoreWithTimeout(regularName, remainingMetadataProbeTimeMs(deadlineNs));
+    if (response == null || response.isError() || response.getStore() == null) {
+      throw new VeniceRetriableException(
+          "Cannot read authoritative metadata intent in " + candidate.getKey() + " for " + regularName);
+    }
+    return response.getStore();
+  }
+
+  private static int remainingMetadataProbeTimeMs(long deadlineNs) {
+    long remainingNs = deadlineNs - System.nanoTime();
+    if (remainingNs <= 0) {
+      throw new VeniceRetriableException("Timed out verifying metadata source authority");
+    }
+    return (int) Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNs));
   }
 
   void sendAddVersionAdminMessage(
@@ -3845,25 +3888,17 @@ public class VeniceParentHelixAdmin implements Admin {
     int versionNum = Version.parseVersionFromKafkaTopicName(kafkaTopic);
     HelixVeniceClusterResources resources = getVeniceHelixAdmin().getHelixVeniceClusterResources(clusterName);
     ReadWriteStoreRepository repository = resources.getStoreMetadataRepository();
-    Store parentStore = repository.getStore(storeName);
-    if (parentStore == null) {
-      throw new VeniceNoStoreException(storeName, clusterName);
-    }
-    // The version can be null when it was deleted while a client is still polling job status for it (e.g. a system
-    // push that was killed and had its stranded version removed), or when a client polls before the push has created
-    // it. Its status is read where it is used, through getParentVersionStatus, because
-    // updateParentVersionStatusIfTerminal below can change it.
-    Version version = parentStore.getVersion(versionNum);
-
-    // Check if push is in a terminal status in target regions for pushes using deferred swap and try
-    // updating the parent status. Parent status should only be updated if it is currently in a STARTED state to avoid
-    // multiple duplicate updates as vpj will keep polling until all regions are complete
-    boolean isParentVersionStatusStarted = parentStore.getVersionStatus(versionNum).equals(STARTED);
-    if (isTargetRegionPushWithDeferredSwap && isParentVersionStatusStarted) {
-      updateParentVersionStatusIfTerminal(targetedRegionSet, extraInfo, parentStore, repository, versionNum);
-    }
-
-    try (AutoCloseableLock ignore = resources.getClusterLockManager().createStoreWriteLock(storeName)) {
+    String lockStoreName =
+        metadataStore ? VeniceSystemStoreType.META_STORE.extractRegularStoreName(storeName) : storeName;
+    try (AutoCloseableLock ignore = resources.getClusterLockManager().createStoreWriteLock(lockStoreName)) {
+      Store parentStore = repository.getStore(storeName);
+      if (parentStore == null) {
+        throw new VeniceNoStoreException(storeName, clusterName);
+      }
+      Version version = parentStore.getVersion(versionNum);
+      if (isTargetRegionPushWithDeferredSwap && parentStore.getVersionStatus(versionNum) == STARTED) {
+        updateParentVersionStatusIfTerminal(targetedRegionSet, extraInfo, parentStore, repository, versionNum);
+      }
       if (currentReturnStatus.isTerminal()) {
         LOGGER.info("Received terminal status: {} for topic: {}", currentReturnStatus, kafkaTopic);
         clearPushRetryCooldownAttemptIfSucceeded(clusterName, storeName, version, currentReturnStatus);
@@ -4933,8 +4968,7 @@ public class VeniceParentHelixAdmin implements Admin {
       throw new VeniceException("Unknown metadata push source region: " + sourceRegion);
     }
     Map<String, ControllerClient> sourceClient = Collections.singletonMap(sourceRegion, source);
-    waitForPriorMetadataStoreOperations(clusterName, storeName, sourceClient);
-    if (SystemStoreRegionUtils.getEnabledRegions(clusterName, storeName, sourceClient).isEmpty()) {
+    if (getEnabledMetadataSourcesAfterAdminOperations(clusterName, storeName, sourceClient).isEmpty()) {
       throw new MetaSystemStoreDisabledException(storeName);
     }
   }

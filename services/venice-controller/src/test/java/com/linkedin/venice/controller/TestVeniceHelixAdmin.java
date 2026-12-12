@@ -2117,7 +2117,7 @@ public class TestVeniceHelixAdmin {
   }
 
   @Test
-  public void testExplicitlyDisabledMetadataDoesNotReadHeartbeat() {
+  public void testDisabledOrUnmaterializedMetadataDoesNotReadRetainedHeartbeat() {
     String regularName = "heartbeat-read-control";
     String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(regularName);
     VeniceHelixAdmin admin = mock(VeniceHelixAdmin.class);
@@ -2128,7 +2128,11 @@ public class TestVeniceHelixAdmin {
     doReturn(123L).when(reader).getHeartbeat(regularName);
     doCallRealMethod().when(admin).getHeartbeatFromSystemStore(clusterName, metaName);
 
+    regular.setStoreMetaSystemStoreEnabled(true);
     assertEquals(admin.getHeartbeatFromSystemStore(clusterName, metaName), 123L);
+    regular.setStoreMetaSystemStoreEnabled(false);
+    assertEquals(admin.getHeartbeatFromSystemStore(clusterName, metaName), -1L);
+    regular.setStoreMetaSystemStoreEnabled(true);
     regular.setStoreMetaSystemStoreExplicitlyDisabled(true);
     assertEquals(admin.getHeartbeatFromSystemStore(clusterName, metaName), -1L);
     verify(reader).getHeartbeat(regularName);

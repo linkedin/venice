@@ -75,7 +75,7 @@ public class SystemStoreRepairTaskTest {
 
   @DataProvider(name = "childMetadataIntent")
   public Object[][] childMetadataIntent() {
-    return new Object[][] { { "disabled" }, { "enabled" }, { "unknown" } };
+    return new Object[][] { { "disabled" }, { "enabled" }, { "unknown" }, { "becomes-unavailable" } };
   }
 
   @Test(dataProvider = "childMetadataIntent")
@@ -99,7 +99,14 @@ public class SystemStoreRepairTaskTest {
       single.setStore(childStore);
     }
     when(child.getClusterStores(cluster)).thenReturn(batch);
-    when(child.getStore(storeName)).thenReturn(single);
+    boolean becomesUnavailable = childIntent.equals("becomes-unavailable");
+    if (becomesUnavailable) {
+      StoreResponse unavailable = new StoreResponse();
+      unavailable.setError("unavailable authoritative state");
+      when(child.getStore(storeName)).thenReturn(single, unavailable);
+    } else {
+      when(child.getStore(storeName)).thenReturn(single);
+    }
     VeniceParentHelixAdmin parent = mockParentWithLocalAdmin();
     VeniceHelixAdmin local = parent.getVeniceHelixAdmin();
     when(local.getControllerClientMap(cluster)).thenReturn(Collections.singletonMap("child", child));
@@ -128,8 +135,10 @@ public class SystemStoreRepairTaskTest {
       assertTrue(
           unhealthy.contains(metaName),
           "a parent veto cannot turn an enabled/unknown sibling failure into success");
+      verify(task).pollSystemStorePushStatus(eq(cluster), anyMap(), eq(unhealthy), anyInt());
     }
-    verify(task, childIntent.equals("enabled") ? times(1) : never()).getNewSystemStoreVersion(any(), any(), any());
+    verify(task, childIntent.equals("enabled") || becomesUnavailable ? times(1) : never())
+        .getNewSystemStoreVersion(any(), any(), any());
   }
 
   @Test

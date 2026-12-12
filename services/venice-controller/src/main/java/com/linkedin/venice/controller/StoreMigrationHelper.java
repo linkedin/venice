@@ -76,7 +76,9 @@ final class StoreMigrationHelper {
     remainingRegions.add(localRegion);
     for (Map.Entry<String, StoreInfo> entry: srcStoresInChildColos.get(storeName).entrySet()) {
       UpdateStoreQueryParams paramsInChildColo = migrationConfigs(entry.getValue());
-      if (params.isDifferent(paramsInChildColo)) {
+      // An omitted child veto must not inherit the parent's explicit disable.
+      if (!params.disableMetaStore().equals(paramsInChildColo.disableMetaStore())
+          || params.isDifferent(paramsInChildColo)) {
         paramsInChildColo.setRegionsFilter(entry.getKey());
         logger.info("Sending update-store request {} to store {} in {}", paramsInChildColo, storeName, entry.getKey());
         ControllerResponse updateStoreResponse = destControllerClient.updateStore(storeName, paramsInChildColo);
