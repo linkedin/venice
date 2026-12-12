@@ -25,7 +25,9 @@ import com.linkedin.venice.utils.locks.AutoCloseableLock;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 
 /**
@@ -41,6 +43,7 @@ public class AdminConsumerService extends AbstractVeniceService {
   private final MetricsRepository metricsRepository;
   private final boolean remoteConsumptionEnabled;
   private final Optional<String> remoteKafkaServerUrl;
+  private final ConcurrentHashMap<String, AtomicInteger> inflightThreadsByStore = new ConcurrentHashMap<>();
   // Only support single cluster right now
   private AdminConsumptionTask consumerTask;
   private final ThreadFactory threadFactory;
@@ -140,7 +143,8 @@ public class AdminConsumerService extends AbstractVeniceService {
         config.getAdminConsumptionMaxWorkerThreadPoolSize(),
         pubSubTopicRepository,
         config.getRegionName(),
-        storeUpdateHandler);
+        storeUpdateHandler,
+        inflightThreadsByStore);
   }
 
   /**
@@ -196,6 +200,11 @@ public class AdminConsumerService extends AbstractVeniceService {
    */
   public Long getLastSucceededExecutionId(String storeName) {
     return consumerTask == null ? null : consumerTask.getLastSucceededExecutionId(storeName);
+  }
+
+  /** Read-only readiness for the existing regular/system-store FIFO and admin execution prefix. */
+  public boolean hasProcessedStoreAdminOperations(String storeName, long generatedPrefix) {
+    return consumerTask != null && consumerTask.hasProcessedStoreAdminOperations(storeName, generatedPrefix);
   }
 
   /**

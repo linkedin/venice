@@ -232,6 +232,7 @@ public class ZKStore extends AbstractStore implements DataModelBackedStructure<S
     setNativeReplicationSourceFabric(store.getNativeReplicationSourceFabric());
     setDaVinciPushStatusStoreEnabled(store.isDaVinciPushStatusStoreEnabled());
     setStoreMetaSystemStoreEnabled(store.isStoreMetaSystemStoreEnabled());
+    setStoreMetaSystemStoreExplicitlyDisabled(store.isStoreMetaSystemStoreExplicitlyDisabled());
     setActiveActiveReplicationEnabled(store.isActiveActiveReplicationEnabled());
     setRmdVersion(store.getRmdVersion());
     setViewConfigs(store.getViewConfigs());
@@ -637,6 +638,7 @@ public class ZKStore extends AbstractStore implements DataModelBackedStructure<S
   /**
    * @deprecated The store level accessControlled flag is no longer valid to be used to skip ACL checks.
    */
+  @Deprecated
   @Override
   public boolean isAccessControlled() {
     return this.storeProperties.accessControlled;
@@ -645,6 +647,7 @@ public class ZKStore extends AbstractStore implements DataModelBackedStructure<S
   /**
    * @deprecated The store level accessControlled flag is no longer valid to be used to skip ACL checks.
    */
+  @Deprecated
   @Override
   public void setAccessControlled(boolean accessControlled) {
     this.storeProperties.accessControlled = accessControlled;
@@ -868,6 +871,16 @@ public class ZKStore extends AbstractStore implements DataModelBackedStructure<S
   @Override
   public void setStoreMetaSystemStoreEnabled(boolean storeMetaSystemStoreEnabled) {
     this.storeProperties.storeMetaSystemStoreEnabled = storeMetaSystemStoreEnabled;
+  }
+
+  @Override
+  public boolean isStoreMetaSystemStoreExplicitlyDisabled() {
+    return this.storeProperties.storeMetaSystemStoreExplicitlyDisabled;
+  }
+
+  @Override
+  public void setStoreMetaSystemStoreExplicitlyDisabled(boolean explicitlyDisabled) {
+    this.storeProperties.storeMetaSystemStoreExplicitlyDisabled = explicitlyDisabled;
   }
 
   @Override

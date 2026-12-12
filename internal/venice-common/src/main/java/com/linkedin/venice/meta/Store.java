@@ -256,6 +256,11 @@ public interface Store {
 
   void setStoreMetaSystemStoreEnabled(boolean storeMetaSystemStoreEnabled);
 
+  /** Region-local operator intent, independent of whether the metadata store has been materialized. */
+  boolean isStoreMetaSystemStoreExplicitlyDisabled();
+
+  void setStoreMetaSystemStoreExplicitlyDisabled(boolean explicitlyDisabled);
+
   long getLatestVersionPromoteToCurrentTimestamp();
 
   void setLatestVersionPromoteToCurrentTimestamp(long latestVersionPromoteToCurrentTimestamp);

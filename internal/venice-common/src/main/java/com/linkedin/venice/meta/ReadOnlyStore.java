@@ -1115,6 +1115,7 @@ public class ReadOnlyStore implements Store {
     storeProperties.setLatestSuperSetValueSchemaId(getLatestSuperSetValueSchemaId());
     storeProperties.setHybridStoreDiskQuotaEnabled(isHybridStoreDiskQuotaEnabled());
     storeProperties.setStoreMetaSystemStoreEnabled(isStoreMetaSystemStoreEnabled());
+    storeProperties.setStoreMetaSystemStoreExplicitlyDisabled(isStoreMetaSystemStoreExplicitlyDisabled());
     storeProperties.setStoreMetadataSystemStoreEnabled(isStoreMetadataSystemStoreEnabled());
     storeProperties.setEtlConfig(convertETLStoreConfig(getEtlStoreConfig()));
     storeProperties.setPartitionerConfig(convertPartitionerConfig(getPartitionerConfig()));
@@ -1531,6 +1532,16 @@ public class ReadOnlyStore implements Store {
 
   @Override
   public void setStoreMetaSystemStoreEnabled(boolean storeMetaSystemStoreEnabled) {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public boolean isStoreMetaSystemStoreExplicitlyDisabled() {
+    return this.delegate.isStoreMetaSystemStoreExplicitlyDisabled();
+  }
+
+  @Override
+  public void setStoreMetaSystemStoreExplicitlyDisabled(boolean explicitlyDisabled) {
     throw new UnsupportedOperationException();
   }
 

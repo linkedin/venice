@@ -60,6 +60,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -164,7 +165,7 @@ public class AdminConsumptionTask implements Runnable, Closeable {
   private final Optional<Integer> minInSyncReplicas;
   private final boolean remoteConsumptionEnabled;
 
-  private boolean isSubscribed;
+  private volatile boolean isSubscribed;
   private final PubSubConsumerAdapter consumer;
   private volatile PubSubPosition positionToSkip = PubSubSymbolicPosition.EARLIEST;
   private volatile long executionIdToSkip = UNASSIGNED_VALUE;
@@ -218,6 +219,8 @@ public class AdminConsumptionTask implements Runnable, Closeable {
    * messages from the admin topic.
    */
   private long lastDelegatedExecutionId = UNASSIGNED_VALUE;
+  // Read-only publication of an existing execution ID, after delegation/enqueue succeeds. Not a lifecycle generation.
+  private volatile long lastSuccessfullyDelegatedExecutionId = UNASSIGNED_VALUE;
   /**
    * The corresponding position to {@code lastDelegatedExecutionId}
    */
@@ -297,7 +300,8 @@ public class AdminConsumptionTask implements Runnable, Closeable {
         maxWorkerThreadPoolSize,
         pubSubTopicRepository,
         regionName,
-        StoreUpdateHandler.NO_OP);
+        StoreUpdateHandler.NO_OP,
+        new ConcurrentHashMap<>());
   }
 
   public AdminConsumptionTask(
@@ -316,7 +320,8 @@ public class AdminConsumptionTask implements Runnable, Closeable {
       int maxWorkerThreadPoolSize,
       PubSubTopicRepository pubSubTopicRepository,
       String regionName,
-      StoreUpdateHandler storeUpdateHandler) {
+      StoreUpdateHandler storeUpdateHandler,
+      ConcurrentHashMap<String, AtomicInteger> inflightThreadsByStore) {
     this.clusterName = clusterName;
     this.pubSubAdminTopic = pubSubTopicRepository.getTopic(AdminTopicUtils.getTopicNameFromClusterName(clusterName));
     this.adminTopicPartition = new PubSubTopicPartitionImpl(pubSubAdminTopic, AdminTopicUtils.ADMIN_TOPIC_PARTITION_ID);
@@ -339,7 +344,7 @@ public class AdminConsumptionTask implements Runnable, Closeable {
 
     this.adminOperationsByStore = new ConcurrentHashMap<>();
     this.problematicStores = new ConcurrentHashMap<>();
-    this.inflightThreadsByStore = new ConcurrentHashMap<>();
+    this.inflightThreadsByStore = inflightThreadsByStore;
     // since we use an unbounded queue the core pool size is really the max pool size
     this.executorService = new ThreadPoolExecutor(
         maxWorkerThreadPoolSize,
@@ -447,6 +452,7 @@ public class AdminConsumptionTask implements Runnable, Closeable {
               updateLastPosition(record.getPosition());
             }
             undelegatedRecords.remove();
+            lastSuccessfullyDelegatedExecutionId = lastDelegatedExecutionId;
           } catch (DataValidationException dve) {
             // Very unlikely but DataValidationException could be thrown here.
             LOGGER.error(
@@ -502,10 +508,12 @@ public class AdminConsumptionTask implements Runnable, Closeable {
        */
       lastDelegatedPosition = lastPersistedPosition;
       lastDelegatedExecutionId = lastPersistedExecutionId;
+      lastSuccessfullyDelegatedExecutionId = lastPersistedExecutionId;
     } else {
       LOGGER.info("Admin topic metadata is empty, will resume consumption from the starting position");
       lastDelegatedPosition = PubSubSymbolicPosition.EARLIEST;
       lastDelegatedExecutionId = UNASSIGNED_VALUE;
+      lastSuccessfullyDelegatedExecutionId = UNASSIGNED_VALUE;
     }
     // Subscribe the admin topic
     consumer.subscribe(adminTopicPartition, lastDelegatedPosition, true);
@@ -520,6 +528,8 @@ public class AdminConsumptionTask implements Runnable, Closeable {
 
   private void unSubscribe() {
     if (isSubscribed) {
+      isSubscribed = false;
+      lastSuccessfullyDelegatedExecutionId = UNASSIGNED_VALUE;
       consumer.unSubscribe(adminTopicPartition);
       adminOperationsByStore.clear();
       problematicStores.clear();
@@ -538,7 +548,6 @@ public class AdminConsumptionTask implements Runnable, Closeable {
       stats.recordPendingAdminMessagesCount(UNASSIGNED_VALUE);
       stats.recordStoresWithPendingAdminMessagesCount(UNASSIGNED_VALUE);
       resetConsumptionLag();
-      isSubscribed = false;
       LOGGER.info(
           "Unsubscribed from topic name: {}. Remote consumption flag before unsubscription: {}",
           adminTopicPartition,
@@ -557,6 +566,8 @@ public class AdminConsumptionTask implements Runnable, Closeable {
    * @throws InterruptedException
    */
   private void executeMessagesAndCollectResults() throws InterruptedException {
+    // Only an older owner already running when we read ZK can finish after this cycle's checkpoint snapshot.
+    Set<String> storesWithEarlierOwners = new HashSet<>(inflightThreadsByStore.keySet());
     lastSucceededExecutionIdMap =
         new ConcurrentHashMap<>(executionIdAccessor.getLastSucceededExecutionIdMap(clusterName));
     /** This set is used to track which store has a task scheduled, so that we schedule at most one per store. */
@@ -574,6 +585,16 @@ public class AdminConsumptionTask implements Runnable, Closeable {
     for (Map.Entry<String, Queue<AdminOperationWrapper>> entry: adminOperationsByStore.entrySet()) {
       String storeName = entry.getKey();
       Queue<AdminOperationWrapper> storeQueue = entry.getValue();
+      if (inflightThreadsByStore.containsKey(storeName)) {
+        // A cancelled Future may still own this queue. Do not schedule a competitor or remove its head.
+        continue;
+      }
+      if (storeQueue.isEmpty()) {
+        // An outliving owner can finish after its Future was marked problematic, leaving no replacement task
+        // whose result would normally clear that stale error. Real failures retain their nonempty queue.
+        problematicStores.remove(storeName);
+        continue;
+      }
       if (!storeQueue.isEmpty()) {
         AdminOperationWrapper nextOp = storeQueue.peek();
         if (nextOp == null) {
@@ -609,7 +630,9 @@ public class AdminConsumptionTask implements Runnable, Closeable {
             stats,
             regionName,
             inflightThreadsByStore,
-            storeUpdateHandler);
+            storeUpdateHandler,
+            isRunning::get,
+            storesWithEarlierOwners.contains(storeName));
         // Check if there is previously created scheduled task still occupying one thread from the pool.
         if (storesWithScheduledTask.add(storeName)) {
           // Log the store name and the position of the task being added into the task list
@@ -900,7 +923,7 @@ public class AdminConsumptionTask implements Runnable, Closeable {
       for (Store store: stores) {
         String storeName = store.getName();
         Queue<AdminOperationWrapper> operationQueue =
-            adminOperationsByStore.computeIfAbsent(storeName, n -> new LinkedList<>());
+            adminOperationsByStore.computeIfAbsent(storeName, n -> new ConcurrentLinkedQueue<>());
         AdminOperationWrapper adminOperationWrapper = new AdminOperationWrapper(
             adminOperation,
             record.getPosition(),
@@ -933,7 +956,7 @@ public class AdminConsumptionTask implements Runnable, Closeable {
           Math.max(0, adminOperationWrapper.getDelegateTimestamp() - adminOperationWrapper.getLocalBrokerTimestamp()),
           adminMessageType);
       String storeName = extractStoreName(adminOperation);
-      adminOperationsByStore.putIfAbsent(storeName, new LinkedList<>());
+      adminOperationsByStore.putIfAbsent(storeName, new ConcurrentLinkedQueue<>());
       adminOperationsByStore.get(storeName).add(adminOperationWrapper);
     }
     return executionId;
@@ -1112,12 +1135,20 @@ public class AdminConsumptionTask implements Runnable, Closeable {
   }
 
   private void persistAdminTopicMetadata() {
+    if (!isRunning.get() || !inflightThreadsByStore.isEmpty()
+        || adminOperationsByStore.values().stream().anyMatch(queue -> !queue.isEmpty())) {
+      // An earlier owner can release after scheduling skipped its store, leaving its failed operation queued.
+      return;
+    }
     if (lastDelegatedExecutionId == lastPersistedExecutionId && lastDelegatedPosition.equals(lastPersistedPosition)) {
       // Skip since there are no new admin messages processed.
       return;
     }
     try (AutoCloseableLock ignore =
         admin.getHelixVeniceClusterResources(clusterName).getClusterLockManager().createClusterWriteLock()) {
+      if (!isRunning.get()) {
+        return;
+      }
       AdminMetadata adminMetadata = new AdminMetadata();
       adminMetadata.setExecutionId(lastDelegatedExecutionId);
       if (remoteConsumptionEnabled) {
@@ -1132,6 +1163,21 @@ public class AdminConsumptionTask implements Runnable, Closeable {
       lastPersistedExecutionId = lastDelegatedExecutionId;
       LOGGER.info("Updated lastPersistedPosition to {}", lastPersistedPosition);
     }
+  }
+
+  /**
+   * Observe the completed delegation prefix and the normalized FIFO together. An unrelated blocked store need not
+   * hold this store back; an abandoned queue's outliving worker must still finish before this store is ready.
+   */
+  public boolean hasProcessedStoreAdminOperations(String storeName, long generatedPrefix) {
+    long delegated = lastSuccessfullyDelegatedExecutionId;
+    if (!isSubscribed || delegated < generatedPrefix) {
+      return false;
+    }
+    String regularName = VeniceSystemStoreType.extractUserStoreName(storeName);
+    Queue<AdminOperationWrapper> queue = adminOperationsByStore.get(regularName);
+    boolean idle = (queue == null || queue.isEmpty()) && !inflightThreadsByStore.containsKey(regularName);
+    return idle && isSubscribed && delegated == lastSuccessfullyDelegatedExecutionId;
   }
 
   void skipMessageWithPosition(PubSubPosition position) {

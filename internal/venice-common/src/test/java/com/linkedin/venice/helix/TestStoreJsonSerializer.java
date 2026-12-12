@@ -40,17 +40,24 @@ public class TestStoreJsonSerializer {
   public void testWriteQuotaEnabledJsonRoundTrip(boolean enabled) throws IOException {
     Store store = TestUtils.createTestStore("writeQuotaStore", "owner", 1L);
     store.setWriteQuotaEnabled(enabled);
+    store.setStoreMetaSystemStoreExplicitlyDisabled(enabled);
     StoreJSONSerializer serializer = new StoreJSONSerializer();
     byte[] bytes = serializer.serialize(store, "");
     Assert.assertEquals(
         ObjectMapperFactory.getInstance().readTree(bytes).get("writeQuotaEnabled").booleanValue(),
         enabled);
     Assert.assertEquals(serializer.deserialize(bytes, "").isWriteQuotaEnabled(), enabled);
+    Assert.assertEquals(serializer.deserialize(bytes, "").isStoreMetaSystemStoreExplicitlyDisabled(), enabled);
     StoreInfo info = StoreInfo.fromStore(store);
     Assert.assertEquals(
         ObjectMapperFactory.getInstance()
             .readValue(ObjectMapperFactory.getInstance().writeValueAsBytes(info), StoreInfo.class)
             .isWriteQuotaEnabled(),
+        enabled);
+    Assert.assertEquals(
+        ObjectMapperFactory.getInstance()
+            .readValue(ObjectMapperFactory.getInstance().writeValueAsBytes(info), StoreInfo.class)
+            .isStoreMetaSystemStoreExplicitlyDisabled(),
         enabled);
   }
 
@@ -59,6 +66,9 @@ public class TestStoreJsonSerializer {
     byte[] bytes = "{\"name\":\"legacyStore\"}".getBytes(StandardCharsets.UTF_8);
     Assert.assertFalse(new StoreJSONSerializer().deserialize(bytes, "").isWriteQuotaEnabled());
     Assert.assertFalse(ObjectMapperFactory.getInstance().readValue(bytes, StoreInfo.class).isWriteQuotaEnabled());
+    Assert.assertFalse(new StoreJSONSerializer().deserialize(bytes, "").isStoreMetaSystemStoreExplicitlyDisabled());
+    Assert.assertFalse(
+        ObjectMapperFactory.getInstance().readValue(bytes, StoreInfo.class).isStoreMetaSystemStoreExplicitlyDisabled());
   }
 
   @Test

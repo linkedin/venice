@@ -1,6 +1,7 @@
 package com.linkedin.venice.controller.kafka.consumer;
 
 import static com.linkedin.venice.controller.kafka.consumer.AdminConsumptionTask.IGNORED_CURRENT_VERSION;
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.DISABLE_META_STORE;
 
 import com.linkedin.venice.annotation.VisibleForTesting;
 import com.linkedin.venice.common.VeniceSystemStoreType;
@@ -45,6 +46,7 @@ import com.linkedin.venice.controller.kafka.protocol.enums.AdminMessageType;
 import com.linkedin.venice.controller.stats.AdminConsumptionStats;
 import com.linkedin.venice.controllerapi.UpdateStoragePersonaQueryParams;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.exceptions.VeniceUnsupportedOperationException;
@@ -69,11 +71,13 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang.StringUtils;
 import org.apache.logging.log4j.Logger;
@@ -101,6 +105,8 @@ public class AdminExecutionTask implements Callable<Void> {
 
   private final ConcurrentHashMap<String, AtomicInteger> inflightThreadsByStore;
   private final StoreUpdateHandler storeUpdateHandler;
+  private final BooleanSupplier isRunning;
+  private final boolean refreshCheckpoint;
 
   AdminExecutionTask(
       Logger LOGGER,
@@ -128,7 +134,9 @@ public class AdminExecutionTask implements Callable<Void> {
         stats,
         regionName,
         inflightThreadsByStore,
-        StoreUpdateHandler.NO_OP);
+        StoreUpdateHandler.NO_OP,
+        () -> true,
+        false);
   }
 
   AdminExecutionTask(
@@ -144,7 +152,9 @@ public class AdminExecutionTask implements Callable<Void> {
       AdminConsumptionStats stats,
       String regionName,
       ConcurrentHashMap<String, AtomicInteger> inflightThreadsByStore,
-      StoreUpdateHandler storeUpdateHandler) {
+      StoreUpdateHandler storeUpdateHandler,
+      BooleanSupplier isRunning,
+      boolean refreshCheckpoint) {
     this.LOGGER = LOGGER;
     this.clusterName = clusterName;
     this.storeName = storeName;
@@ -158,13 +168,27 @@ public class AdminExecutionTask implements Callable<Void> {
     this.regionName = regionName;
     this.inflightThreadsByStore = inflightThreadsByStore;
     this.storeUpdateHandler = storeUpdateHandler;
+    this.isRunning = isRunning;
+    this.refreshCheckpoint = refreshCheckpoint;
   }
 
   @Override
   public Void call() {
     taskOnStart(storeName);
     try {
+      if (!isRunning.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+        throw new VeniceRetriableException("Admin worker was stopped before processing store " + storeName);
+      }
+      if (refreshCheckpoint) {
+        Long durableCheckpoint = executionIdAccessor.getLastSucceededExecutionIdMap(clusterName).get(storeName);
+        if (durableCheckpoint != null) {
+          lastSucceededExecutionIdMap.merge(storeName, durableCheckpoint, Math::max);
+        }
+      }
       while (!internalTopic.isEmpty()) {
+        if (!isRunning.getAsBoolean()) {
+          throw new VeniceRetriableException("Admin consumption is stopping for cluster " + clusterName);
+        }
         if (!admin.isLeaderControllerFor(clusterName)) {
           throw new VeniceRetriableException(
               "This controller is no longer the leader of: " + clusterName
@@ -219,36 +243,31 @@ public class AdminExecutionTask implements Callable<Void> {
   }
 
   /**
-   * Record the number of threads processing admin messages for the same store in parallel. If there is more than 1 thread
-   * processing admin messages for the same store in parallel, record a violation.
+   * Claim the regular-store FIFO, including its synthetic stores. A cancelled Future does not prove its worker stopped:
+   * an uninterruptible older operation must drain before a replacement worker can consume a control update.
    * @param storeName the name of the store being processed
    */
   @VisibleForTesting
   public void taskOnStart(String storeName) {
-    int currentInFlightStartCount =
-        inflightThreadsByStore.computeIfAbsent(storeName, k -> new AtomicInteger(0)).incrementAndGet();
-    if (currentInFlightStartCount > 1) {
-      LOGGER.error(
-          "There are {} in-flight threads processing admin messages for store: {} in the cluster {}. Current thread: {} - {}",
-          currentInFlightStartCount,
-          storeName,
-          clusterName,
-          Thread.currentThread().getId(),
-          Thread.currentThread().getName());
-    }
+    inflightThreadsByStore.compute(storeName, (key, counter) -> {
+      if (counter != null && counter.get() != 0) {
+        throw new VeniceRetriableException(
+            "An older admin worker is still draining for store " + storeName + " in cluster " + clusterName);
+      }
+      return new AtomicInteger(1);
+    });
     LOGGER.debug(
         "The thread id={}, name={} is processing admin messages for store: {} in cluster: {}. Current in-flight threads for this store: {}",
         Thread.currentThread().getId(),
         Thread.currentThread().getName(),
         storeName,
         clusterName,
-        currentInFlightStartCount);
+        1);
 
   }
 
   /**
-   * Decrement the number of threads processing admin messages for the same store in parallel. If the number of threads
-   * processing admin messages for the same store reduce to 1, decrease the violation count.
+   * Release ownership atomically with respect to the next claim; never remove a counter another worker just acquired.
    * @param storeName the name of the store being processed
    */
   @VisibleForTesting
@@ -389,6 +408,14 @@ public class AdminExecutionTask implements Callable<Void> {
         default:
           throw new VeniceException("Unknown admin operation type: " + adminOperation.operationType);
       }
+    } catch (MetaSystemStoreDisabledException e) {
+      LOGGER.info(
+          "Terminally skipping {} execution {} for store {} in region {}: metadata system store is explicitly disabled",
+          AdminMessageType.valueOf(adminOperation),
+          adminOperation.executionId,
+          storeName,
+          regionName);
+      // Fall through to the normal persisted checkpoint. Genuine creation failures still leave the entry queued.
     } catch (VeniceUnsupportedOperationException e) {
       LOGGER.info(
           "Ignoring the {} caught when processing {} with detailed message: {}",
@@ -738,6 +765,10 @@ public class AdminExecutionTask implements Callable<Void> {
 
     if (message.disableMetaStore) {
       params.setDisableMetaStore();
+    } else if (!message.replicateAllConfigs && message.updatedConfigsList != null
+        && message.updatedConfigsList.stream().anyMatch(config -> DISABLE_META_STORE.contentEquals(config))) {
+      // A schema default or a replicate-all payload is not operator recovery.
+      params.setDisableMetaStore(false);
     }
 
     if (message.disableDavinciPushStatusStore) {
@@ -796,7 +827,11 @@ public class AdminExecutionTask implements Callable<Void> {
         message.migrationDuplicateStore)) {
       admin.replicateUpdateStore(clusterName, storeName, finalParams);
     }
-    admin.updateStore(clusterName, storeName, finalParams);
+    if (finalParams.disableMetaStore().equals(Optional.of(false))) {
+      admin.applyMetaStoreRecoveryFromAdminMessage(clusterName, storeName, finalParams);
+    } else {
+      admin.updateStore(clusterName, storeName, finalParams);
+    }
 
     LOGGER.info("Set store: {} in cluster: {}", storeName, clusterName);
   }
@@ -884,6 +919,9 @@ public class AdminExecutionTask implements Callable<Void> {
         clusterName,
         versionNumber);
     if (isParentController) {
+      // The parent branch normally has no local allocation, but must not mirror disabled queued metadata work.
+      // Its regular-store FIFO excludes concurrent control consumption; direct allocations use the write-lock guard.
+      admin.checkMetaSystemStoreNotExplicitlyDisabled(clusterName, storeName);
       if (checkPreConditionForReplicateAddVersion(clusterName, storeName)) {
         // Parent controller mirrors new version to src or dest cluster if the store is migrating
         admin.replicateAddVersionAndStartIngestion(

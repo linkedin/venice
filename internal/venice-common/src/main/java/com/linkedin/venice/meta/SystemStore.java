@@ -599,6 +599,17 @@ public class SystemStore extends AbstractStore {
   }
 
   @Override
+  public boolean isStoreMetaSystemStoreExplicitlyDisabled() {
+    // The intent belongs to the regular store, not to this synthetic store or its shared schema store.
+    return false;
+  }
+
+  @Override
+  public void setStoreMetaSystemStoreExplicitlyDisabled(boolean explicitlyDisabled) {
+    throwUnsupportedOperationException("setStoreMetaSystemStoreExplicitlyDisabled");
+  }
+
+  @Override
   public long getLatestVersionPromoteToCurrentTimestamp() {
     SystemStoreAttributes systemStoreAttributes = fetchAndBackfillSystemStoreAttributes(true);
     return systemStoreAttributes.getLatestVersionPromoteToCurrentTimestamp();
