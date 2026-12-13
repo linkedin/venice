@@ -1326,7 +1326,7 @@ impl AvroGenericStoreClient {
                 let mut keys_seen = std::collections::HashSet::new();
                 let mut success_key_count = 0u32;
 
-                for record in &records {
+                for record in records {
                     // Java batch_get uses keyIndex as a direct non-negative index into
                     // the route's key list. Negative keyIndex handling only exists in
                     // the compute path (via AbstractRecordStreamDecoder).
@@ -1342,7 +1342,7 @@ impl AvroGenericStoreClient {
                     let decompression_start = Instant::now();
                     let decompressed_value =
                         if response.compression_strategy == CompressionStrategy::NoOp {
-                            record.value.clone()
+                            record.value
                         } else {
                             match metadata_for_handler
                                 .get_compressor(response.compression_strategy, current_version)
@@ -1581,7 +1581,7 @@ impl AvroGenericStoreClient {
             let success_key_counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
             for (route_index, route) in routes.iter().enumerate() {
-                let route_keys: Vec<KeyInfo<K>> = request_context.keys_for_route(route).to_vec();
+                let route_keys: Vec<KeyInfo<K>> = request_context.take_keys_for_route(route);
 
                 // Java: long nanoTsBeforeSerialization = System.nanoTime(); (line 378)
                 let serialization_start = Instant::now();

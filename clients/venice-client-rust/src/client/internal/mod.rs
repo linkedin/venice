@@ -6,11 +6,12 @@ pub use types::{EntityResponse, VeniceResponseMap};
 
 use crate::client::request_context::KeyInfo;
 use crate::error::{VeniceError, VeniceResult};
+use crate::schema::avro_binary;
 use apache_avro::{Schema, to_avro_datum, types::Value as AvroValue};
 
 /// Serialize a list of [`KeyInfo`] entries into a multi-get request body.
 ///
-/// For each key, builds a `MultiGetRouterRequestKeyV1` Avro record with:
+/// For each key, writes a `MultiGetRouterRequestKeyV1` Avro record with:
 ///   - `keyIndex`   — the position of the key within this route's list
 ///   - `keyBytes`   — the serialized key bytes from [`KeyInfo::get_serialized_key`]
 ///   - `partitionId`— the partition the key maps to from [`KeyInfo::get_partition_id`]
@@ -35,10 +36,20 @@ pub(crate) fn serialize_multi_get_request<K>(
     schema: &Schema,
     key_list: &[KeyInfo<K>],
 ) -> VeniceResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(key_list.len() * 16);
+    let mut buf = Vec::with_capacity(router_request_keys_max_len(key_list));
     append_router_request_keys(&mut buf, schema, "MultiGetRouterRequestKeyV1", key_list)?;
     // Java: return MULTI_GET_REQUEST_SERIALIZER.serializeObjects(routerRequestKeys);
     Ok(buf)
+}
+
+/// An upper bound on the encoded size of the router request key records: each
+/// record is its key bytes, at most five bytes for each of its two ints and at
+/// most ten for the key's length.
+fn router_request_keys_max_len<K>(key_list: &[KeyInfo<K>]) -> usize {
+    key_list
+        .iter()
+        .map(|key_info| key_info.get_serialized_key().len() + 20)
+        .sum()
 }
 
 /// Append one router request key record per key to `buf`.
@@ -46,26 +57,58 @@ pub(crate) fn serialize_multi_get_request<K>(
 /// `MultiGetRouterRequestKeyV1` and `ComputeRouterRequestKeyV1` have the same
 /// fields in the same order (`keyIndex`, `keyBytes`, `partitionId`), so both
 /// request bodies are built the same way; `record_name` only labels errors.
+///
+/// The records are written directly, without apache-avro (see
+/// [`avro_binary`]). A schema without exactly those fields goes through
+/// apache-avro instead, which reports how it differs.
 fn append_router_request_keys<K>(
     buf: &mut Vec<u8>,
     schema: &Schema,
     record_name: &str,
     key_list: &[KeyInfo<K>],
 ) -> VeniceResult<()> {
+    if !avro_binary::has_layout(schema, avro_binary::ROUTER_REQUEST_KEY) {
+        return append_router_request_keys_generic(buf, schema, record_name, key_list);
+    }
     for (i, key_info) in key_list.iter().enumerate() {
-        // Java: MultiGetRouterRequestKeyV1 routerRequestKey = new MultiGetRouterRequestKeyV1();
-        //       routerRequestKey.keyBytes = ByteBuffer.wrap(keyInfo.getSerializedKey());
-        //       routerRequestKey.keyIndex = i;
-        //       routerRequestKey.partitionId = keyInfo.getPartitionId();
+        write_router_request_key(buf, key_index(i, record_name)?, key_info);
+    }
+    Ok(())
+}
+
+/// Write one router request key record.
+fn write_router_request_key<K>(buf: &mut Vec<u8>, key_index: i32, key_info: &KeyInfo<K>) {
+    // Java: routerRequestKey.keyIndex = i;
+    //       routerRequestKey.keyBytes = ByteBuffer.wrap(keyInfo.getSerializedKey());
+    //       routerRequestKey.partitionId = keyInfo.getPartitionId();
+    avro_binary::write_long(buf, i64::from(key_index));
+    avro_binary::write_bytes(buf, key_info.get_serialized_key());
+    avro_binary::write_long(buf, i64::from(key_info.get_partition_id()));
+}
+
+/// `keyIndex` is an Avro `int`, so a route can carry at most `i32::MAX + 1` keys.
+fn key_index(i: usize, record_name: &str) -> VeniceResult<i32> {
+    i32::try_from(i).map_err(|_| {
+        VeniceError::SerializationError(format!(
+            "Key index {} exceeds i32::MAX in {}",
+            i, record_name
+        ))
+    })
+}
+
+/// [`append_router_request_keys`] through apache-avro: each record is built as
+/// an Avro value and validated against `schema` before it is encoded.
+fn append_router_request_keys_generic<K>(
+    buf: &mut Vec<u8>,
+    schema: &Schema,
+    record_name: &str,
+    key_list: &[KeyInfo<K>],
+) -> VeniceResult<()> {
+    for (i, key_info) in key_list.iter().enumerate() {
         let record = AvroValue::Record(vec![
             (
                 "keyIndex".to_string(),
-                AvroValue::Int(i32::try_from(i).map_err(|_| {
-                    VeniceError::SerializationError(format!(
-                        "Key index {} exceeds i32::MAX in {}",
-                        i, record_name
-                    ))
-                })?),
+                AvroValue::Int(key_index(i, record_name)?),
             ),
             (
                 "keyBytes".to_string(),
@@ -104,7 +147,8 @@ pub(crate) fn serialize_compute_request<K>(
     compute_request_bytes: &[u8],
     key_list: &[KeyInfo<K>],
 ) -> VeniceResult<Vec<u8>> {
-    let mut buf = Vec::with_capacity(compute_request_bytes.len() + key_list.len() * 16);
+    let mut buf =
+        Vec::with_capacity(compute_request_bytes.len() + router_request_keys_max_len(key_list));
     buf.extend_from_slice(compute_request_bytes);
     append_router_request_keys(
         &mut buf,
@@ -292,5 +336,162 @@ mod tests {
             other => panic!("expected Record, got {other:?}"),
         }
         assert_eq!(cursor.position() as usize, body.len() - prefix.len());
+    }
+
+    /// A deterministic sequence, so a failing input can be reproduced.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    const BOUNDARY_INTS: [i32; 9] = [i32::MIN, -65, -64, -1, 0, 1, 63, 64, i32::MAX];
+
+    /// Each record is byte-identical to apache-avro's encoding of the same
+    /// record, for both protocol schemas, with each field at values where its
+    /// encoding changes length.
+    #[test]
+    fn test_router_request_key_record_matches_apache_avro() {
+        let schemas = [
+            schema(),
+            crate::schema::load_compute_router_request_key_schema().unwrap(),
+        ];
+        let key_indexes = [
+            0,
+            1,
+            63,
+            64,
+            8191,
+            8192,
+            (1 << 20) - 1,
+            1 << 20,
+            (1 << 27) - 1,
+            1 << 27,
+            i32::MAX,
+        ];
+        for key_index in key_indexes {
+            for partition_id in BOUNDARY_INTS {
+                for key_len in [0, 1, 63, 64, 8191, 8192] {
+                    let key: Vec<u8> = (0..key_len).map(|i| (i * 7) as u8).collect();
+                    let mut ours = Vec::new();
+                    write_router_request_key(
+                        &mut ours,
+                        key_index,
+                        &KeyInfo::new((), key.clone(), partition_id),
+                    );
+                    let record = AvroValue::Record(vec![
+                        ("keyIndex".to_string(), AvroValue::Int(key_index)),
+                        ("keyBytes".to_string(), AvroValue::Bytes(key)),
+                        ("partitionId".to_string(), AvroValue::Int(partition_id)),
+                    ]);
+                    for schema in &schemas {
+                        assert_eq!(
+                            ours,
+                            to_avro_datum(schema, record.clone()).unwrap(),
+                            "keyIndex {key_index}, partitionId {partition_id}, key length {key_len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whole request bodies are byte-identical to the apache-avro path: random
+    /// key lists, and one long enough for keyIndex to need three bytes.
+    #[test]
+    fn test_request_bodies_match_apache_avro() {
+        let multi_get_schema = schema();
+        let compute_schema = crate::schema::load_compute_router_request_key_schema().unwrap();
+        let mut rng = Lcg(1);
+        let mut random_keys = |count: usize| -> Vec<KeyInfo<()>> {
+            (0..count)
+                .map(|_| {
+                    let len = match rng.next() % 4 {
+                        0 => 0,
+                        1 => 1 + (rng.next() % 5) as usize,
+                        2 => 120 + (rng.next() % 16) as usize,
+                        _ => (rng.next() % 300) as usize,
+                    };
+                    let key = (0..len).map(|_| rng.next() as u8).collect();
+                    let partition_id = match rng.next() % 3 {
+                        0 => BOUNDARY_INTS[(rng.next() % 9) as usize],
+                        1 => (rng.next() % 1024) as i32,
+                        _ => rng.next() as i32,
+                    };
+                    KeyInfo::new((), key, partition_id)
+                })
+                .collect()
+        };
+        let mut lists: Vec<Vec<KeyInfo<()>>> = (0..300).map(|n| random_keys(n % 40)).collect();
+        lists.push(random_keys(8193));
+
+        for keys in &lists {
+            let mut expected = Vec::new();
+            append_router_request_keys_generic(
+                &mut expected,
+                &multi_get_schema,
+                "MultiGetRouterRequestKeyV1",
+                keys,
+            )
+            .unwrap();
+            assert_eq!(
+                serialize_multi_get_request(&multi_get_schema, keys).unwrap(),
+                expected,
+                "{} keys",
+                keys.len()
+            );
+
+            let prefix = [0x02, 0xAB];
+            let mut expected_compute = prefix.to_vec();
+            append_router_request_keys_generic(
+                &mut expected_compute,
+                &compute_schema,
+                "ComputeRouterRequestKeyV1",
+                keys,
+            )
+            .unwrap();
+            assert_eq!(
+                serialize_compute_request(&compute_schema, &prefix, keys).unwrap(),
+                expected_compute,
+                "{} keys",
+                keys.len()
+            );
+        }
+    }
+
+    /// A schema without the protocol's fields is not encoded directly:
+    /// apache-avro validates against it and the mismatch is reported.
+    #[test]
+    fn test_request_with_other_schema_reports_apache_avro_error() {
+        let keys = vec![key_info(b"k", 0)];
+        match serialize_multi_get_request(&Schema::String, &keys) {
+            Err(VeniceError::SerializationError(message)) => assert!(
+                message.starts_with("Failed to serialize MultiGetRouterRequestKeyV1 at index 0: "),
+                "{message}"
+            ),
+            other => panic!("expected SerializationError, got {other:?}"),
+        }
+    }
+
+    /// A key index that does not fit in an Avro `int` fails the request.
+    #[test]
+    fn test_key_index_must_fit_in_an_int() {
+        assert_eq!(
+            key_index(i32::MAX as usize, "MultiGetRouterRequestKeyV1").unwrap(),
+            i32::MAX
+        );
+        match key_index(i32::MAX as usize + 1, "MultiGetRouterRequestKeyV1") {
+            Err(VeniceError::SerializationError(message)) => assert_eq!(
+                message,
+                "Key index 2147483648 exceeds i32::MAX in MultiGetRouterRequestKeyV1"
+            ),
+            other => panic!("expected SerializationError, got {other:?}"),
+        }
     }
 }

@@ -8,6 +8,8 @@ use apache_avro::{Schema, from_avro_datum, to_avro_datum, to_value, types::Value
 use serde::Serialize;
 use std::io::Cursor;
 
+pub(crate) mod avro_binary;
+
 #[cfg(test)]
 pub(crate) mod test_schemas {
     //! Minimal Avro schemas and payloads shared by `#[cfg(test)]` call sites
@@ -249,6 +251,12 @@ pub fn serialize_key<K: Serialize>(schema: &Schema, key: &K) -> VeniceResult<Vec
     let value = to_value(key).map_err(|e| {
         VeniceError::SerializationError(format!("Failed to convert key to Avro value: {}", e))
     })?;
+    // A string, int or long key for a schema of exactly that type is written
+    // directly: `to_avro_datum` would accept it and produce the same bytes,
+    // after resolving the schema twice.
+    if let Some(bytes) = avro_binary::encode_primitive(schema, &value) {
+        return Ok(bytes);
+    }
     // A composite key arrives from serde as a map, but Avro records are
     // positional on the wire, so it has to be resolved against the schema to
     // pick up declaration order. Resolution is deliberately restricted to the
@@ -644,6 +652,41 @@ pub fn deserialize_multi_get_response(
     if data.is_empty() {
         return Ok(Vec::new());
     }
+    if avro_binary::has_layout(schema, avro_binary::MULTI_GET_RESPONSE_RECORD)
+        && let Some(records) = read_multi_get_response_records(data)
+    {
+        return Ok(records);
+    }
+    deserialize_multi_get_response_generic(schema, data)
+}
+
+/// Read `MultiGetResponseRecordV1` records directly, without building an Avro
+/// value per record. `None` if apache-avro would reject the body, which then
+/// decodes it again to report why.
+fn read_multi_get_response_records(data: &[u8]) -> Option<Vec<MultiGetResponseRecord>> {
+    let max_value_len = avro_binary::max_bytes_len();
+    let mut reader = avro_binary::Reader::new(data);
+    let mut records = Vec::new();
+    while !reader.is_at_end() {
+        let key_index = reader.read_int()?;
+        let value = reader.read_bytes(max_value_len)?.to_vec();
+        let schema_id = reader.read_int()?;
+        records.push(MultiGetResponseRecord {
+            key_index,
+            value,
+            schema_id,
+        });
+    }
+    Some(records)
+}
+
+/// [`deserialize_multi_get_response`] through apache-avro's generic decoder,
+/// for a schema without the protocol's layout or a body the direct reader
+/// rejects.
+fn deserialize_multi_get_response_generic(
+    schema: &Schema,
+    data: &[u8],
+) -> VeniceResult<Vec<MultiGetResponseRecord>> {
     let mut cursor = Cursor::new(data);
     let mut records = Vec::new();
 
@@ -893,6 +936,36 @@ pub fn deserialize_compute_response(
     if data.is_empty() {
         return Ok(Vec::new());
     }
+    if avro_binary::has_layout(schema, avro_binary::COMPUTE_RESPONSE_RECORD)
+        && let Some(records) = read_compute_response_records(data)
+    {
+        return Ok(records);
+    }
+    deserialize_compute_response_generic(schema, data)
+}
+
+/// Read `ComputeResponseRecordV1` records directly, without building an Avro
+/// value per record. `None` if apache-avro would reject the body, which then
+/// decodes it again to report why.
+fn read_compute_response_records(data: &[u8]) -> Option<Vec<ComputeResponseRecord>> {
+    let max_value_len = avro_binary::max_bytes_len();
+    let mut reader = avro_binary::Reader::new(data);
+    let mut records = Vec::new();
+    while !reader.is_at_end() {
+        let key_index = reader.read_int()?;
+        let value = reader.read_bytes(max_value_len)?.to_vec();
+        records.push(ComputeResponseRecord { key_index, value });
+    }
+    Some(records)
+}
+
+/// [`deserialize_compute_response`] through apache-avro's generic decoder,
+/// for a schema without the protocol's layout or a body the direct reader
+/// rejects.
+fn deserialize_compute_response_generic(
+    schema: &Schema,
+    data: &[u8],
+) -> VeniceResult<Vec<ComputeResponseRecord>> {
     let mut cursor = Cursor::new(data);
     let mut records = Vec::new();
 
@@ -2007,6 +2080,125 @@ mod tests {
                 assert_eq!(fields[1].0, "version");
             }
             other => panic!("expected a record, got {other:?}"),
+        }
+    }
+
+    /// A string, int or long key encodes to apache-avro's bytes. Other pairings
+    /// are not written directly and keep apache-avro's behaviour: an `i32` key
+    /// for a `"long"` schema encodes as a long, an `i64` key for an `"int"`
+    /// schema is rejected even when it fits.
+    #[test]
+    fn test_serialize_key_primitives_match_apache_avro() {
+        for key in [i32::MIN, -1, 0, 1, 63, 64, i32::MAX] {
+            assert_eq!(
+                serialize_key(&Schema::Int, &key).unwrap(),
+                to_avro_datum(&Schema::Int, AvroValue::Int(key)).unwrap()
+            );
+            assert_eq!(
+                serialize_key(&Schema::Long, &key).unwrap(),
+                to_avro_datum(&Schema::Long, AvroValue::Long(key.into())).unwrap()
+            );
+        }
+        for key in [i64::MIN, -1, 0, 1 << 40, i64::MAX] {
+            assert_eq!(
+                serialize_key(&Schema::Long, &key).unwrap(),
+                to_avro_datum(&Schema::Long, AvroValue::Long(key)).unwrap()
+            );
+        }
+        for key in ["", "member:42", "héllo wörld"] {
+            assert_eq!(
+                serialize_key(&Schema::String, &key).unwrap(),
+                to_avro_datum(&Schema::String, AvroValue::String(key.to_string())).unwrap()
+            );
+        }
+        assert!(serialize_key(&Schema::Int, &1i64).is_err());
+    }
+
+    /// The direct response readers accept exactly the bodies apache-avro
+    /// accepts and return the same records: for well-formed bodies, every
+    /// truncation of them, a corrupted byte, and random bytes.
+    #[test]
+    fn test_response_readers_agree_with_apache_avro() {
+        let multi_get = load_multi_get_response_schema().unwrap();
+        let compute = load_compute_response_schema().unwrap();
+        let check = |data: &[u8]| {
+            let ours = read_multi_get_response_records(data).map(|records| {
+                records
+                    .into_iter()
+                    .map(|r| (r.key_index, r.value, r.schema_id))
+                    .collect::<Vec<_>>()
+            });
+            let theirs = deserialize_multi_get_response_generic(&multi_get, data)
+                .ok()
+                .map(|records| {
+                    records
+                        .into_iter()
+                        .map(|r| (r.key_index, r.value, r.schema_id))
+                        .collect::<Vec<_>>()
+                });
+            assert_eq!(ours, theirs, "multi-get response {data:02x?}");
+
+            let ours = read_compute_response_records(data).map(|records| {
+                records
+                    .into_iter()
+                    .map(|r| (r.key_index, r.value))
+                    .collect::<Vec<_>>()
+            });
+            let theirs = deserialize_compute_response_generic(&compute, data)
+                .ok()
+                .map(|records| {
+                    records
+                        .into_iter()
+                        .map(|r| (r.key_index, r.value))
+                        .collect::<Vec<_>>()
+                });
+            assert_eq!(ours, theirs, "compute response {data:02x?}");
+        };
+
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let ints = [i32::MIN, -1_000_000, -1, 0, 1, 63, 64, i32::MAX];
+        for _ in 0..40 {
+            let mut multi_get_body = Vec::new();
+            let mut compute_body = Vec::new();
+            for _ in 0..next() % 4 {
+                let key_index = if next() % 2 == 0 {
+                    ints[(next() % 8) as usize]
+                } else {
+                    next() as i32
+                };
+                let value_len = [0, 1, 127, 128][(next() % 4) as usize];
+                let value: Vec<u8> = (0..value_len).map(|_| next() as u8).collect();
+                let schema_id = ints[(next() % 8) as usize];
+                let multi_get_record = AvroValue::Record(vec![
+                    ("keyIndex".to_string(), AvroValue::Int(key_index)),
+                    ("value".to_string(), AvroValue::Bytes(value.clone())),
+                    ("schemaId".to_string(), AvroValue::Int(schema_id)),
+                ]);
+                multi_get_body.extend(to_avro_datum(&multi_get, multi_get_record).unwrap());
+                let compute_record = AvroValue::Record(vec![
+                    ("keyIndex".to_string(), AvroValue::Int(key_index)),
+                    ("value".to_string(), AvroValue::Bytes(value)),
+                ]);
+                compute_body.extend(to_avro_datum(&compute, compute_record).unwrap());
+            }
+            for body in [multi_get_body, compute_body] {
+                for end in 0..=body.len() {
+                    check(&body[..end]);
+                }
+                if !body.is_empty() {
+                    let mut corrupted = body.clone();
+                    corrupted[next() as usize % body.len()] = next() as u8;
+                    check(&corrupted);
+                }
+            }
+            let random: Vec<u8> = (0..next() % 48).map(|_| next() as u8).collect();
+            check(&random);
         }
     }
 }

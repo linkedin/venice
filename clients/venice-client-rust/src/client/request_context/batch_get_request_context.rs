@@ -431,6 +431,15 @@ impl<K> MultiKeyRequestContext<K> {
             .unwrap_or(&[])
     }
 
+    /// Move the keys dispatched to `route` out of the context, for the route
+    /// task to own. Nothing reads them from the context after dispatch.
+    pub(crate) fn take_keys_for_route(&mut self, route: &str) -> Vec<KeyInfo<K>> {
+        self.route_requests
+            .get_mut(route)
+            .map(|rrc| std::mem::take(&mut rrc.keys_requested))
+            .unwrap_or_default()
+    }
+
     /// Return the set of routes already used for a given partition.
     /// Used during retry routing to exclude previously-tried replicas.
     ///
