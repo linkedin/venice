@@ -31,8 +31,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 The client finds a store's cluster through two named services: the cluster discovery service (`venice-discovery`), which
 routers announce, and the server service of each cluster, which servers announce. With the `zookeeper` feature it reads
-them from the D2 registry in ZooKeeper, where routers and servers announce themselves when `router.d2.announce.enabled`
-and `server.d2.announce.enabled` are set, as in the Docker quickstart.
+them from the D2 registry in ZooKeeper. Routers and servers announce themselves there when `router.d2.announce.enabled`
+and `server.d2.announce.enabled` are set, and routers name each cluster's server service, the servers'
+`server.d2.service.name`, in `cluster.to.server.d2`. The single-datacenter Docker quickstart sets all three.
 
 ```rust
 use std::sync::Arc;
@@ -75,7 +76,9 @@ tracking, metadata refresh interval and request timeouts, with the same defaults
 By default the client uses HTTP/2 when a TLS server negotiates it and HTTP/1.1 otherwise. Servers accept HTTP/2 only
 with SSL enabled, so a plaintext deployment such as the quickstart is read over HTTP/1.1. `http_protocol` can require
 either version. For `https://` hosts, pass a `rustls::ClientConfig` with `tls_config`, including a client certificate
-for mutual TLS.
+for mutual TLS. Routers and servers announce `http://` URIs to D2, so for TLS the hosts have to be announced as
+`https://` by other means, under services that list `https` in `prioritizedSchemes`, or listed with
+`StaticServiceTransportFactory`.
 
 ## Metrics
 
