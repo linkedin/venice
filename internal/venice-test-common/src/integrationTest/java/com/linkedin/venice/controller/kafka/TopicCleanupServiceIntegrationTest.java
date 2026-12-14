@@ -63,16 +63,16 @@ public class TopicCleanupServiceIntegrationTest {
           TimeUnit.SECONDS,
           () -> assertFalse(admin.getStoreConfigRepo().getStoreConfig(storeName).isPresent()));
 
-      // The state a partial store deletion leaves behind: the store is gone but its RT keeps ordinary retention.
       PubSubTopicRepository topics = cluster.getPubSubTopicRepository();
       TopicManager topicManager = admin.getTopicManager();
-      PubSubTopic orphanTopic = topics.getTopic(Utils.composeRealTimeTopic(storeName));
       PubSubTopic unownedTopic = topics.getTopic(Utils.composeRealTimeTopic(Utils.getUniqueString("no-graveyard")));
-      topicManager.createTopic(orphanTopic, 1, 1, false);
       topicManager.createTopic(unownedTopic, 1, 1, false);
-      long ordinaryRetentionMs = topicManager.getTopicRetention(orphanTopic);
-      assertFalse(admin.isTopicTruncatedBasedOnRetention(orphanTopic.getName(), ordinaryRetentionMs));
+      long ordinaryRetentionMs = topicManager.getTopicRetention(unownedTopic);
+      assertFalse(admin.isTopicTruncatedBasedOnRetention(unownedTopic.getName(), ordinaryRetentionMs));
 
+      // The state a partial store deletion leaves behind: the store is gone but its RT keeps ordinary retention.
+      PubSubTopic orphanTopic = topics.getTopic(Utils.composeRealTimeTopic(storeName));
+      topicManager.createTopic(orphanTopic, 1, 1, false);
       TestUtils.waitForNonDeterministicAssertion(
           90,
           TimeUnit.SECONDS,

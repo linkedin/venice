@@ -4672,8 +4672,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
 
   private void safeDeleteRTTopic(String clusterName, Version version) {
     String realTimeTopicName = Utils.getRealTimeTopicName(version);
-    boolean rtDeletionPermitted =
-        isRTTopicDeletionPermittedByAllControllers(Optional.of(clusterName), realTimeTopicName);
+    boolean rtDeletionPermitted = isRTTopicDeletionPermittedByAllControllers(clusterName, realTimeTopicName);
 
     if (rtDeletionPermitted) {
       deleteRTTopicFromAllFabrics(realTimeTopicName, clusterName);
@@ -4687,39 +4686,18 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   }
 
   @Override
-  public boolean isAdminTopic(String topicName) {
-    if (!PubSubTopicType.isAdminTopic(topicName)) {
-      return false;
-    }
-    String clusterName = AdminTopicUtils.getClusterNameFromTopicName(topicName);
-    return getMultiClusterConfigs().getClusters().contains(clusterName)
-        || getZkClient().exists(HelixUtils.getHelixClusterZkPath(clusterName));
-  }
+  public boolean isRTTopicDeletionPermittedByAllControllers(String clusterName, String rtTopicName) {
+    // Perform RT cleanup checks for batch only store that used to be hybrid. Check versions
+    // to see if any version is still using RT before deleting the RT.
+    // Since we perform this check everytime when a store version is deleted we can afford to do best effort
+    // approach if some fabrics are unavailable or out of sync (temporarily).
+    Map<String, ControllerClient> controllerClientMap = getControllerClientMap(clusterName);
 
-  @Override
-  public boolean isRTTopicDeletionPermittedByAllControllers(Optional<String> clusterName, String rtTopicName) {
-    return isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName, false);
-  }
-
-  @Override
-  public boolean isRTTopicDeletionPermittedByAllControllers(
-      Optional<String> clusterName,
-      String rtTopicName,
-      boolean alreadyDeprecated) {
-    if (isAdminTopic(rtTopicName) || !Version.isRealTimeTopic(rtTopicName)) {
-      return false;
-    }
-    String storeName = Version.parseStoreFromRealTimeTopic(rtTopicName);
-    if (!clusterName.isPresent()) {
-      // A store-less RT topic is deletable only after its retention is deprecated and no local metadata owns or
-      // references it.
-      return alreadyDeprecated && isRealTimeTopicUnusedInLocalRegion(storeName, rtTopicName, true);
-    }
-    String cluster = clusterName.get();
-    for (Map.Entry<String, ControllerClient> controllerClientEntry: getControllerClientMap(cluster).entrySet()) {
-      checkRTTopicCleanupInterrupted();
+    for (Map.Entry<String, ControllerClient> controllerClientEntry: controllerClientMap.entrySet()) {
       StoreResponse storeResponse;
+      String storeName = null;
       try {
+        storeName = Version.parseStoreFromRealTimeTopic(rtTopicName);
         String finalStoreName = storeName;
         storeResponse = RetryUtils.executeWithMaxAttemptAndExponentialBackoff(() -> {
           StoreResponse response = controllerClientEntry.getValue().getStore(finalStoreName);
@@ -4733,20 +4711,19 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             Duration.ofMillis(500),
             Duration.ofSeconds(5),
             Collections.singletonList(VeniceNoStoreException.class));
-        checkRTTopicCleanupInterrupted();
         if (storeResponse.isError()) {
           if (storeResponse.getError().contains(DOES_NOT_EXISTS)) {
             LOGGER.warn(
                 "Store {} does not exist in cluster {} in fabric {}, probably deleted already, skipping RT check",
                 storeName,
-                cluster,
+                clusterName,
                 controllerClientEntry.getKey());
             continue;
           }
           LOGGER.warn(
               "Skipping RT cleanup check for store: {} in cluster: {} due to unable to get store from fabric: {} Error: {}",
               storeName,
-              cluster,
+              clusterName,
               controllerClientEntry.getKey(),
               storeResponse.getError());
           return false;
@@ -4755,15 +4732,14 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         LOGGER.warn(
             "Store {} does not exist in cluster {} in fabric {}, probably deleted already, skipping RT check",
             storeName,
-            cluster,
+            clusterName,
             controllerClientEntry.getKey());
         continue;
       } catch (VeniceException e) {
-        checkRTTopicCleanupInterrupted();
         LOGGER.warn(
             "Unable to establish RT deletion eligibility for topic {} in cluster {} in fabric {}.",
             rtTopicName,
-            cluster,
+            clusterName,
             controllerClientEntry.getKey(),
             e);
         return false;
@@ -4776,28 +4752,27 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         return false;
       }
     }
-    return isRealTimeTopicUnusedInLocalRegion(storeName, rtTopicName, false);
+    return true;
   }
 
-  private static void checkRTTopicCleanupInterrupted() {
-    if (Thread.currentThread().isInterrupted()) {
-      throw new VeniceException("RT topic cleanup interrupted", new InterruptedException());
+  private boolean isAdminTopic(String topicName) {
+    if (!PubSubTopicType.isAdminTopic(topicName)) {
+      return false;
     }
+    String clusterName = AdminTopicUtils.getClusterNameFromTopicName(topicName);
+    return getMultiClusterConfigs().getClusters().contains(clusterName)
+        || getZkClient().exists(HelixUtils.getHelixClusterZkPath(clusterName));
   }
 
-  private boolean isRealTimeTopicUnusedInLocalRegion(
-      String storeName,
-      String rtTopicName,
-      boolean requireMetadataAbsence) {
+  private boolean isRealTimeTopicUnusedInLocalRegion(String storeName, String rtTopicName) {
     String metadataStoreName = getMetadataStoreNameForRealTimeTopic(storeName);
     String storeConfigPath = "/" + STORE_CONFIGS + "/" + metadataStoreName;
     ZkClient zkClient = getZkClient();
     StoreConfig storeConfig = zkClient.readData(storeConfigPath, true);
-    if (requireMetadataAbsence && (getStoreConfigRepo().getStoreConfig(metadataStoreName).isPresent()
-        || storeConfig != null || zkClient.exists(storeConfigPath))) {
+    if (getStoreConfigRepo().getStoreConfig(metadataStoreName).isPresent() || storeConfig != null
+        || zkClient.exists(storeConfigPath)) {
       return false;
     }
-    boolean ownStoreFound = false;
     // The cleanup controller need not lead every cluster. Read fresh metadata, including split version znodes,
     // without attaching repository watches or relying on another cluster's leadership-local cache.
     for (String cluster: zkClient.getChildren("/")) {
@@ -4805,35 +4780,20 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         continue;
       }
       String storeRoot = HelixUtils.getHelixClusterZkPath(cluster) + STORE_REPOSITORY_PATH;
-      if (requireMetadataAbsence
-          && (zkClient.exists(storeRoot + "/" + metadataStoreName) || zkClient.exists(storeRoot + "/" + storeName))) {
+      if (zkClient.exists(storeRoot + "/" + metadataStoreName) || zkClient.exists(storeRoot + "/" + storeName)) {
         return false;
       }
       if (zkClient.exists(storeRoot)) {
         for (Store store: readFreshClusterStores(cluster)) {
-          boolean ownStore = storeName.equals(store.getName()) || metadataStoreName.equals(store.getName());
-          ownStoreFound |= ownStore;
-          if (ownStore && requireMetadataAbsence) {
-            return false;
-          }
-          boolean deletingStore = ownStore && storeConfig != null && storeConfig.isDeleting() && !store.isMigrating()
-              && store.getVersions().isEmpty() && (VeniceSystemStoreUtils.isUserSystemStore(store.getName())
-                  || (!store.isEnableReads() && !store.isEnableWrites()));
-          if (!deletingStore && referencesRealTimeTopic(StoreInfo.fromStore(store), rtTopicName)) {
+          if (storeName.equals(store.getName()) || metadataStoreName.equals(store.getName())
+              || referencesRealTimeTopic(StoreInfo.fromStore(store), rtTopicName)) {
             return false;
           }
         }
       }
     }
     StoreConfig latestConfig = zkClient.readData(storeConfigPath, true);
-    if (requireMetadataAbsence) {
-      return latestConfig == null && !zkClient.exists(storeConfigPath);
-    }
-    if (latestConfig == null && zkClient.exists(storeConfigPath)) {
-      throw new VeniceException("Cannot read StoreConfig metadata at " + storeConfigPath);
-    }
-    return latestConfig == null || latestConfig.isDeleting()
-        || (ownStoreFound && (storeConfig == null || !storeConfig.isDeleting()));
+    return latestConfig == null && !zkClient.exists(storeConfigPath);
   }
 
   private List<Store> readFreshClusterStores(String cluster) {
@@ -4903,7 +4863,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       LOGGER.warn("Skipping orphan RT topic {} because no deleted store in the local graveyard owns it", rtTopicName);
       return false;
     }
-    return isRealTimeTopicUnusedInLocalRegion(storeName, rtTopicName, true);
+    return isRealTimeTopicUnusedInLocalRegion(storeName, rtTopicName);
   }
 
   private boolean isOwnedByDeletedStore(String storeName, String rtTopicName) {

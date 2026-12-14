@@ -20,6 +20,7 @@ import static com.linkedin.venice.ConfigKeys.CONTROLLER_HELIX_REST_CUSTOMIZED_HE
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_HELIX_SERVER_CLUSTER_FAULT_ZONE_TYPE;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_HELIX_SERVER_CLUSTER_TOPOLOGY;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_HELIX_SERVER_CLUSTER_TOPOLOGY_AWARE;
+import static com.linkedin.venice.ConfigKeys.CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PARENT_MODE;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PUBSUB_ALTERNATIVE_BACKEND_ALL;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_PUBSUB_ALTERNATIVE_BACKEND_BATCH_JOB_HEARTBEAT_STORE_RT;
@@ -106,6 +107,21 @@ public class TestVeniceControllerClusterConfig {
     for (int limit: new int[] { 0, -1 }) {
       props.put(ConfigKeys.TOPIC_CLEANUP_MAX_ORPHAN_RT_TOPICS_PER_CYCLE, limit);
       assertThrows(VeniceException.class, () -> new VeniceControllerClusterConfig(new VeniceProperties(props)));
+    }
+  }
+
+  @Test
+  public void testOrphanTopicMarkerIntervalMs() {
+    Properties props = getBaseSingleRegionProperties(false);
+    props.setProperty(CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS, "1");
+    assertEquals(new VeniceControllerClusterConfig(new VeniceProperties(props)).getOrphanTopicMarkerIntervalMs(), 1L);
+
+    for (String interval: Arrays.asList("0", "-1")) {
+      props.setProperty(CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS, interval);
+      ConfigurationException error = expectThrows(
+          ConfigurationException.class,
+          () -> new VeniceControllerClusterConfig(new VeniceProperties(props)));
+      assertTrue(error.getMessage().contains(CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS));
     }
   }
 

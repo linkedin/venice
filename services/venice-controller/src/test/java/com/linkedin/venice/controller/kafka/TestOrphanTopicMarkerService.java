@@ -8,6 +8,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.linkedin.venice.controller.Admin;
@@ -22,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.testng.annotations.BeforeMethod;
@@ -51,25 +53,30 @@ public class TestOrphanTopicMarkerService {
     doReturn(10).when(config).getTopicCleanupMaxOrphanRTTopicsPerCycle();
     doReturn(DEPRECATED_RETENTION_MS).when(config).getDeprecatedRealTimeTopicRetentionMs();
     service = new OrphanTopicMarkerService(admin, config);
+    service.markOrphanRealTimeTopics(); // Observe leadership for the first time, without scanning.
   }
 
   @Test
   public void testMarksOnlyConfirmedNormalRetentionOrphansOnLeader() {
-    PubSubTopic orphan = topic("orphan_rt");
+    List<PubSubTopic> orphans =
+        Arrays.asList(topic("orphan_rt"), topic("orphan_rt_sep"), topic("orphan_rt_v1"), topic("orphan_rt_v1_sep"));
     PubSubTopic unconfirmed = topic("unconfirmed_rt");
     PubSubTopic storeBacked = topic("existing_store_rt");
     PubSubTopic alreadyMarked = topic("marked_orphan_rt");
     PubSubTopic versionTopic = topic("orphan_v1");
     Map<PubSubTopic, Long> retentions = new HashMap<>();
-    for (PubSubTopic topic: Arrays.asList(orphan, unconfirmed, storeBacked, versionTopic)) {
-      retentions.put(topic, Long.MAX_VALUE);
+    for (PubSubTopic orphan: orphans) {
+      retentions.put(orphan, Long.MAX_VALUE);
+      doReturn(true).when(admin).isOrphanRealTimeTopic(orphan.getName());
     }
+    retentions.put(versionTopic, Long.MAX_VALUE);
+    retentions.put(storeBacked, Long.MAX_VALUE);
+    retentions.put(unconfirmed, Long.MAX_VALUE);
     retentions.put(alreadyMarked, DEPRECATED_RETENTION_MS);
     doReturn(retentions).when(topicManager).getAllTopicRetentions();
     doReturn(Optional.of(new StoreConfig(storeBacked.getStoreName()))).when(storeConfigRepository)
         .getStoreConfig(storeBacked.getStoreName());
     doReturn(true).when(admin).isTopicTruncatedBasedOnRetention(alreadyMarked.getName(), DEPRECATED_RETENTION_MS);
-    doReturn(true).when(admin).isOrphanRealTimeTopic(orphan.getName());
 
     doReturn(false).when(admin).isLeaderControllerOfControllerCluster();
     service.markOrphanRealTimeTopics();
@@ -77,12 +84,19 @@ public class TestOrphanTopicMarkerService {
 
     doReturn(true).when(admin).isLeaderControllerOfControllerCluster();
     service.markOrphanRealTimeTopics();
+    verify(topicManager, never()).getAllTopicRetentions();
 
-    verify(topicManager).updateTopicRetention(orphan, DEPRECATED_RETENTION_MS);
+    service.markOrphanRealTimeTopics();
+    verify(admin, times(4)).isLeaderControllerOfControllerCluster();
+
+    for (PubSubTopic orphan: orphans) {
+      verify(topicManager).updateTopicRetention(orphan, DEPRECATED_RETENTION_MS);
+    }
     verify(admin).isOrphanRealTimeTopic(unconfirmed.getName());
     verify(topicManager, never()).updateTopicRetention(eq(unconfirmed), anyLong());
     for (PubSubTopic skipped: Arrays.asList(storeBacked, alreadyMarked, versionTopic)) {
       verify(admin, never()).isOrphanRealTimeTopic(skipped.getName());
+      verify(topicManager, never()).updateTopicRetention(eq(skipped), anyLong());
     }
     verify(topicManager, never()).ensureTopicIsDeletedAndBlockWithRetry(any());
   }

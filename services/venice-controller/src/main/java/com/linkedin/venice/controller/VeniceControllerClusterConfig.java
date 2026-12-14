@@ -1095,6 +1095,10 @@ public class VeniceControllerClusterConfig {
     this.parentOrphanTopicMarkerEnabled = props.getBoolean(CONTROLLER_PARENT_ORPHAN_TOPIC_MARKER_ENABLED, false);
     this.orphanTopicMarkerIntervalMs =
         props.getLong(CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS, TimeUnit.MINUTES.toMillis(5));
+    if (orphanTopicMarkerIntervalMs <= 0) {
+      throw new ConfigurationException(
+          CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS + " must be positive, got " + orphanTopicMarkerIntervalMs);
+    }
 
     this.disabledReplicaEnablerServiceIntervalMs =
         props.getLong(CONTROLLER_DISABLED_REPLICA_ENABLER_INTERVAL_MS, TimeUnit.HOURS.toMillis(16));

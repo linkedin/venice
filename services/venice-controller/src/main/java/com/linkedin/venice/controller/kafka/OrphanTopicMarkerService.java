@@ -2,6 +2,7 @@ package com.linkedin.venice.controller.kafka;
 
 import com.linkedin.venice.controller.Admin;
 import com.linkedin.venice.controller.VeniceControllerMultiClusterConfig;
+import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.manager.TopicManager;
 import com.linkedin.venice.service.AbstractVeniceService;
@@ -14,6 +15,7 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -27,11 +29,11 @@ import org.apache.logging.log4j.Logger;
  * {@link TopicCleanupService} deletes them on a later pass. A candidate is a real-time topic with normal retention
  * whose store has no StoreConfig; {@link Admin#isOrphanRealTimeTopic(String)} decides whether a candidate is marked.
  *
- * This service only lowers retention; it never deletes topics. It acts only on the leader controller of the controller
- * cluster and scans the same PubSub clusters that {@link TopicCleanupService} cleans up: a child controller scans its
- * region's cluster, and a parent controller scans each parent fabric's cluster. Child and parent controllers are
- * enabled separately. Disabling it stops new marks, while topics that are already marked remain eligible for
- * deletion.
+ * This service only lowers retention; it never deletes topics. It starts a scan after observing controller-cluster
+ * leadership on two consecutive polls. It scans the same PubSub clusters that {@link TopicCleanupService} cleans up:
+ * a child controller scans its region's cluster, and a parent controller scans each parent fabric's cluster. Child
+ * and parent controllers are enabled separately. Disabling it stops new marks, while topics that are already marked
+ * remain eligible for deletion.
  */
 public class OrphanTopicMarkerService extends AbstractVeniceService {
   private static final Logger LOGGER = LogManager.getLogger(OrphanTopicMarkerService.class);
@@ -40,6 +42,7 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
   private final VeniceControllerMultiClusterConfig multiClusterConfigs;
   private final ScheduledExecutorService executor;
   private final Map<String, LinkedHashSet<PubSubTopic>> orphanTopicsToCheck = new HashMap<>();
+  private boolean wasLeaderOnPreviousPoll;
 
   public OrphanTopicMarkerService(Admin admin, VeniceControllerMultiClusterConfig multiClusterConfigs) {
     this.admin = admin;
@@ -76,10 +79,15 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
 
   void markOrphanRealTimeTopics() {
     if (!admin.isLeaderControllerOfControllerCluster()) {
+      wasLeaderOnPreviousPoll = false;
+      return;
+    }
+    if (!wasLeaderOnPreviousPoll) {
+      wasLeaderOnPreviousPoll = true;
       return;
     }
     List<TopicManager> topicManagers =
-        TopicCleanupService.getTopicManagersToScan(admin, multiClusterConfigs, admin::getTopicManager, () -> {});
+        TopicCleanupService.getTopicManagersToScan(admin, multiClusterConfigs, this::getParentTopicManager);
     for (TopicManager topicManager: topicManagers) {
       try {
         markOrphanRealTimeTopics(topicManager);
@@ -95,13 +103,26 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
     }
   }
 
+  private Optional<TopicManager> getParentTopicManager(String kafkaBootstrapServers) {
+    try {
+      return Optional.of(admin.getTopicManager(kafkaBootstrapServers));
+    } catch (RuntimeException e) {
+      if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
+        throw e;
+      }
+      LOGGER.error("Cannot initialize topic manager for parent broker {}", kafkaBootstrapServers, e);
+      return Optional.empty();
+    }
+  }
+
   private void markOrphanRealTimeTopics(TopicManager topicManager) {
     String pubSubClusterAddress = topicManager.getPubSubClusterAddress();
     Set<PubSubTopic> candidates = new HashSet<>();
     for (Map.Entry<PubSubTopic, Long> entry: topicManager.getAllTopicRetentions().entrySet()) {
       PubSubTopic topic = entry.getKey();
       try {
-        if (topic.isRealTime() && !admin.isTopicTruncatedBasedOnRetention(topic.getName(), entry.getValue())
+        if (Version.isRealTimeTopic(topic.getName())
+            && !admin.isTopicTruncatedBasedOnRetention(topic.getName(), entry.getValue())
             && !admin.getStoreConfigRepo().getStoreConfig(topic.getStoreName()).isPresent()) {
           candidates.add(topic);
         }
