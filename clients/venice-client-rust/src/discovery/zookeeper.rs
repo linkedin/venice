@@ -482,6 +482,58 @@ mod tests {
         }
     }
 
+    /// Forwards TCP connections to ZooKeeper, so a test can cut a client off from it.
+    struct Proxy {
+        address: String,
+        state: Arc<std::sync::Mutex<ProxyState>>,
+    }
+
+    #[derive(Default)]
+    struct ProxyState {
+        paused: bool,
+        connections: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Proxy {
+        async fn start(upstream: &str) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let state = Arc::new(std::sync::Mutex::new(ProxyState::default()));
+            let upstream = upstream.to_string();
+            let accepted = state.clone();
+            tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    let mut state = accepted.lock().unwrap();
+                    // While paused, a new connection is closed right away.
+                    if state.paused {
+                        continue;
+                    }
+                    let upstream = upstream.clone();
+                    state.connections.push(tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    }));
+                }
+            });
+            Self { address, state }
+        }
+
+        /// Closes the forwarded connections and refuses new ones until `resume`.
+        fn pause(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.paused = true;
+            for connection in state.connections.drain(..) {
+                connection.abort();
+            }
+        }
+
+        fn resume(&self) {
+            self.state.lock().unwrap().paused = false;
+        }
+    }
+
     fn persistent() -> zk::CreateOptions<'static> {
         zk::CreateMode::Persistent.with_acls(zk::Acls::anyone_all())
     }
@@ -652,28 +704,36 @@ mod tests {
         registry
             .announce("svc_d2_cluster", "http://127.0.0.1:17001", 1.0)
             .await;
-        let factory = registry.factory(&address).await;
+        // The factory reaches ZooKeeper through a proxy, so the test can keep it away from its
+        // session.
+        let proxy = Proxy::start(&address).await;
+        let factory = registry.factory(&proxy.address).await;
         let transport = factory
             .create_transport("svc", Arc::new(RecordingHttp::default()))
             .await
             .unwrap();
         let old_session = factory.client().await.unwrap();
 
-        // Expire the factory's session: resume it from another client, then close that client.
-        // The factory's client reconnects to its session right away and can take it back before
-        // the other client's connect completes, so try again until the session has ended.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !old_session.state().is_terminated() {
+        // End the factory's session from another client: resume the session there, then close
+        // it. The factory's client would reconnect to the session right away and take it back,
+        // so it is cut off from ZooKeeper until the session has ended.
+        proxy.pause();
+        let twin = zk::Client::connector()
+            .with_session(old_session.session().clone())
+            .connect(&address)
+            .await
+            .unwrap();
+        // Ephemeral nodes of a session are deleted when the session ends.
+        let marker = format!("{}/session-marker", registry.root);
+        let ephemeral = zk::CreateMode::Ephemeral.with_acls(zk::Acls::anyone_all());
+        twin.create(&marker, b"", &ephemeral).await.unwrap();
+        drop(twin);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while registry.client.check_stat(&marker).await.unwrap().is_some() {
             assert!(Instant::now() < deadline, "session did not end");
-            if let Ok(twin) = zk::Client::connector()
-                .with_session(old_session.session().clone())
-                .connect(&address)
-                .await
-            {
-                drop(twin);
-            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        proxy.resume();
 
         registry
             .announce("svc_d2_cluster", "http://127.0.0.1:17002", 1.0)
