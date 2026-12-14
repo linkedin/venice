@@ -21,13 +21,16 @@ implementation to maintain.
 
 ## Problem Statement
 
-Applications that do not run on the JVM can read Venice only through the thin client and the routers, which adds a
-network hop and a component to every read, or by running a JVM next to the application.
+Venice's clients run only on the JVM. Applications that do not can read through the routers by calling the HTTP
+endpoints that the thin client calls, which adds a network hop and a component to every read, or they can run a JVM next
+to the application. Reading from the servers directly needs what the Fast Client does on the client side: fetching store
+metadata, mapping keys to partitions, choosing replicas and tracking their health, retrying slow requests, and
+decompressing with ZSTD dictionaries. That logic exists only in Java.
 
 A non-JVM Fast Client is acceptable only if:
 
 1. It uses the existing server and router endpoints and protocols, with no server change.
-2. It works with an open source Venice deployment as documented, including the Docker quickstart.
+2. It works with an open source Venice deployment as documented, including the single-datacenter Docker quickstart.
 3. It has no dependency on LinkedIn-internal libraries or services.
 4. LinkedIn runs the published code, not a fork, so that fixes and features reach both.
 
@@ -46,6 +49,7 @@ A non-JVM Fast Client is acceptable only if:
 
    - Writes, Da Vinci and the thin client.
    - Python and Go bindings. They are built on this crate at LinkedIn and could follow in a later VIP.
+   - Tehuti metrics. The client records only the Java Fast Client's OpenTelemetry metrics.
    - Any change to servers, routers or controllers.
 
 ## Project Justification
@@ -108,13 +112,24 @@ The client calls two named services: the cluster discovery service (`venice-disc
 and the server service that the discovery response names for the store's cluster. A `ServiceTransportFactory` turns a
 service name into hosts. Two implementations ship with the crate:
 
-- `ZkD2ServiceTransportFactory` (cargo feature `zookeeper`) reads `/d2/services/<service>` and the hosts announced under
-  `/d2/uris/<cluster>`, as written by `D2ConfigUtils` in routers and servers when `router.d2.announce.enabled` and
-  `server.d2.announce.enabled` are set. It honors the service's path, prioritized schemes, banned hosts and host
-  weights, and follows changes through ZooKeeper watches.
+- `ZkD2ServiceTransportFactory` (cargo feature `zookeeper`) reads `/d2/services/<service>`, the record of the service's
+  cluster under `/d2/clusters/<cluster>`, and the hosts announced under `/d2/uris/<cluster>`, as written by
+  `D2ConfigUtils` in routers and servers when `router.d2.announce.enabled` and `server.d2.announce.enabled` are set. It
+  honors the service's path and prioritized schemes, hosts banned in the service or the cluster record, and host
+  weights, and follows changes to all three through ZooKeeper watches. As in rest.li, a service whose cluster has no
+  record has no hosts.
 - `StaticServiceTransportFactory` takes fixed host lists, for tests or for deployments behind load balancers.
 
 Applications with their own service discovery implement the trait.
+
+Routers name the server service in their discovery response from `cluster.to.server.d2`, which must map the store's
+cluster to the servers' `server.d2.service.name`. The single-datacenter Docker quickstart sets this and both
+announcement settings; the multi-datacenter quickstart sets none of them.
+
+The built-in announcers publish `http://` URIs, and the service records they write list only `http` in
+`prioritizedSchemes`, so the client reaches routers and servers found through them over plain HTTP. For TLS, hosts have
+to be announced as `https://` under services that list `https`, or come from static or custom discovery. Storage reads
+go to the replica URLs in the store's metadata, which are `https://` when servers have SSL enabled.
 
 ### Errors
 
@@ -144,6 +159,11 @@ clients/venice-client-rust/
   scripts/              schema check, and a single-node cluster for the end-to-end test
 ```
 
+Other Rust clients, such as a producer or a Da Vinci client, would be crates of their own next to this one, as the Java
+clients are separate modules under `clients/`. Code they share with this crate, such as the protocol schemas, transport
+and discovery, can then move into a shared crate in a Cargo workspace; the published name of this crate does not change
+when its directory does.
+
 The crate is not part of the Gradle build. Its CI workflow runs when files under `clients/venice-client-rust/` or the
 protocol schemas under `internal/` change, and once a day on `main` to catch server changes that break the client. The
 existing Java workflows keep running on every pull request, because they report the checks that `main` requires;
@@ -158,10 +178,12 @@ from the protocol.
 ### Compatibility
 
 Every embedded schema version is selected by the schema id the server reports, as the Java client does. A server newer
-than the client can report a `MetadataResponseRecord` version the client does not embed; the client then reads it with
-the newest version it has. That is only correct while each new version adds fields at the end of the top-level record,
-as versions 5 and 6 do, so the same CI check verifies that every version under `internal/` newer than the embedded ones
-has that shape. A version that does not fails CI, and the protocol change lands together with the client change.
+than the client can report a `MetadataResponseRecord` version the client does not embed. The client then does what
+`RequestBasedMetadata` does in Java: it fetches that version's schema from the routers, which serve it as a value schema
+of `venice_system_store_SERVER_METADATA_RESPONSE`, and resolves the response to the newest version it embeds. A released
+client therefore keeps reading metadata from newer servers, including versions that change a nested record, as version 4
+did when it added a field to `VersionProperties`. If the routers cannot provide the schema, the metadata refresh fails
+and the next one tries again.
 
 ### What stays at LinkedIn
 
@@ -208,6 +230,8 @@ documentation. The Rust page in the read APIs documentation covers usage.
 ### Security
 
 TLS is provided by `rustls` and configured by the application; mutual TLS is supported by passing a client certificate.
+The configuration applies to `https://` hosts. Which scheme a host has comes from discovery and, for storage reads, from
+the replica URLs in the store's metadata; the client does not refuse `http://` hosts when it has a TLS configuration.
 The client does not implement access control; servers enforce it as they do for the Java client. Dependencies are
 checked by `cargo deny` (licenses and advisories) in CI.
 
@@ -225,8 +249,8 @@ checked by `cargo deny` (licenses and advisories) in CI.
    existing implementation.
 2. **Integration tests** for ZooKeeper discovery against a real ZooKeeper (a service container in CI), using records in
    the exact format that rest.li writes.
-3. **Protocol tests**: the schema drift check described above, and decoding of responses produced by the Java server
-   code.
+3. **Protocol tests**: the schema drift check described above, decoding of responses produced by the Java server code,
+   and reading metadata written with a version the client does not embed.
 4. **End-to-end tests** against `venice-standalone` built from the same commit, with ZooKeeper and Kafka: push an
    uncompressed store and a `ZSTD_WITH_DICT` store with VPJ, then read them with single gets, batch gets and streaming
    batch gets and compare every value with what was pushed. Building the servers from the same commit, not a released
