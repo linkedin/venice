@@ -2,8 +2,8 @@
 
 The Rust Fast Client is a Rust implementation of the [Fast Client](fast-client.md): it keeps the store's metadata, sends
 each request directly to a server that holds the key's partition, and speaks the same protocol, so it needs no server
-change. It is published on crates.io as [`venice-client`](https://crates.io/crates/venice-client) from
-`clients/venice-client-rust`, and described in [VIP-7](../../contributing/proposals/vip-7.md).
+change. It is published as `venice-client` from `clients/venice-client-rust` to LinkedIn's JFrog Artifactory, where
+Venice's Java artifacts are published too, and described in [VIP-7](../../contributing/proposals/vip-7.md).
 
 Its API is not stable yet.
 
@@ -11,9 +11,19 @@ Its API is not stable yet.
 
 ### Dependency
 
+The crate is not published on crates.io and therefore requires adding an extra registry definition, as Venice's Java
+artifacts require an extra repository. Add the registry to `.cargo/config.toml`:
+
+```toml
+[registries.venice]
+index = "sparse+https://linkedin.jfrog.io/artifactory/api/cargo/venice-cargo/index/"
+```
+
+and depend on the crate from it:
+
 ```toml
 [dependencies]
-venice-client = { version = "0.1", features = ["zookeeper"] }
+venice-client = { version = "0.1", registry = "venice", features = ["zookeeper"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

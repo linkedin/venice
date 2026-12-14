@@ -6,12 +6,13 @@ license = "BSD-2-Clause"
 description = "Async client for Venice, a derived data platform"
 repository = "https://github.com/linkedin/venice"
 homepage = "https://venicedb.org"
-documentation = "https://docs.rs/venice-client"
 readme = "README.md"
 keywords = ["venice", "key-value", "avro", "client", "async"]
 categories = ["database", "asynchronous"]
 # Development scripts stay in the repository.
 exclude = ["scripts/"]
+# Published to the venice-cargo registry on LinkedIn's JFrog Artifactory, not to crates.io (see VIP-7).
+publish = ["venice"]
 
 [lib]
 name = "venice_client"
@@ -22,9 +23,6 @@ zookeeper = ["dep:zookeeper-client"]
 # Exposes test helpers (in-process transports, insecure HTTP clients and the
 # `RequestBasedMetadata` routing-state setters) to downstream test code.
 test-util = []
-
-[package.metadata.docs.rs]
-all-features = true
 
 [dependencies]
 anyhow = "1.0.103"

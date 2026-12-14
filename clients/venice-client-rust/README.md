@@ -17,9 +17,19 @@ The API is not stable yet.
 
 ## Usage
 
+The crate is published to LinkedIn's JFrog Artifactory, like Venice's Java artifacts, and not to crates.io. Add the
+registry to `.cargo/config.toml`:
+
+```toml
+[registries.venice]
+index = "sparse+https://linkedin.jfrog.io/artifactory/api/cargo/venice-cargo/index/"
+```
+
+and depend on the crate from it:
+
 ```toml
 [dependencies]
-venice-client = { version = "0.1", features = ["zookeeper"] }
+venice-client = { version = "0.1", registry = "venice", features = ["zookeeper"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

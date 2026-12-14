@@ -1,14 +1,10 @@
 name: Publish Rust Fast Client
 
-# Publishes the Rust Fast Client crate (clients/venice-client-rust, see VIP-7) to crates.io.
+# Publishes the Rust Fast Client crate (clients/venice-client-rust, see VIP-7) to the venice-cargo Cargo repository on
+# LinkedIn's JFrog Artifactory (linkedin.jfrog.io), with the same credentials as the Java release.
 #
 # Run by hand from the Actions tab. This workflow is deliberately not triggered by tags: every tag pushed to this
 # repository starts the Java release build (build-and-upload-archives-upon-pushing-tags.yml).
-#
-# Publishing uses crates.io trusted publishing, so no crates.io token is stored in this repository. The crate's
-# trusted publisher on crates.io must name this repository, this workflow file and the `crates-io` environment. The
-# very first release of a new crate cannot use trusted publishing and is published once by a crate owner with their
-# own token; every later release goes through this workflow.
 on:
   workflow_dispatch:
     inputs:
@@ -26,6 +22,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The registry named in `publish` in Cargo.toml.
+  CARGO_REGISTRIES_VENICE_INDEX: sparse+https://linkedin.jfrog.io/artifactory/api/cargo/venice-cargo/index/
 
 defaults:
   run:
@@ -37,10 +35,6 @@ jobs:
     if: github.repository == 'linkedin/venice'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    environment: crates-io
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -50,19 +44,22 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
 
-      - name: Check that this version is not on crates.io yet
+      - name: Check that this version is not published yet
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "venice-client") | .version')
           echo "Version in Cargo.toml: ${version}"
-          status=$(curl -s -o /dev/null -w '%{http_code}' \
-            -A 'venice-ci (https://github.com/linkedin/venice)' \
-            "https://crates.io/api/v1/crates/venice-client/${version}")
+          # The registry's sparse index lists every published version of the crate, one JSON object per line.
+          index_file="${RUNNER_TEMP}/venice-client-index"
+          index_url="${CARGO_REGISTRIES_VENICE_INDEX#sparse+}ve/ni/venice-client"
+          status=$(curl -s -o "${index_file}" -w '%{http_code}' "${index_url}")
           if [ "${status}" = "200" ]; then
-            echo "venice-client ${version} is already published; bump the version in Cargo.toml first."
-            exit 1
+            if jq -e --arg version "${version}" 'select(.vers == $version)' "${index_file}" > /dev/null; then
+              echo "venice-client ${version} is already published; bump the version in Cargo.toml first."
+              exit 1
+            fi
           elif [ "${status}" != "404" ]; then
-            echo "Unexpected response ${status} from crates.io; not publishing."
+            echo "Unexpected response ${status} from ${index_url}; not publishing."
             exit 1
           fi
           echo "VERSION=${version}" >> "${GITHUB_ENV}"
@@ -71,17 +68,17 @@ jobs:
         run: cargo test --locked --all-features
 
       - name: Package and verify
-        run: cargo publish --locked --dry-run
-
-      - name: Get a crates.io token
-        if: ${{ !inputs.dry_run }}
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
+        run: cargo package --locked
 
       - name: Publish
         if: ${{ !inputs.dry_run }}
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          JFROG_USERNAME: ${{ secrets.JFROG_USERNAME }}
+          JFROG_API_KEY: ${{ secrets.JFROG_API_KEY }}
         run: |
-          cargo publish --locked
+          # Artifactory accepts the Base64-encoded username:password as a Cargo token.
+          CARGO_REGISTRIES_VENICE_TOKEN=$(printf '%s:%s' "${JFROG_USERNAME}" "${JFROG_API_KEY}" | base64 -w0)
+          echo "::add-mask::${CARGO_REGISTRIES_VENICE_TOKEN}"
+          export CARGO_REGISTRIES_VENICE_TOKEN
+          cargo publish --locked --registry venice
           echo "Published venice-client ${VERSION} from ${GITHUB_SHA}" >> "${GITHUB_STEP_SUMMARY}"

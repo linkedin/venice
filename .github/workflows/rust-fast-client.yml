@@ -100,7 +100,7 @@ jobs:
         run: cargo doc --locked --all-features --no-deps
 
       - name: Check the crate packages and builds on its own
-        run: cargo publish --locked --dry-run
+        run: cargo package --locked
 
   e2e:
     name: End-to-end test against venice-standalone
