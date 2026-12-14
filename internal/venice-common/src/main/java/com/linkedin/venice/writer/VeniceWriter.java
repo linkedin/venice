@@ -1561,9 +1561,6 @@ public class VeniceWriter<K, V, U> extends AbstractVeniceWriter<K, V, U> {
   /**
    * This function might need synchronized locking. It might be possible that segments are ended while another thread is
    * broadcasting EOP. However, we could not trigger this scenario using tests.
-   * This issue could surface when we support fully auto stream reprocessing in future. Users would call
-   * broadcastEndOfPush inside their Samza processors which can have multiple threads.
-   *
    *
    * Here is an example without synchronization:
    * - Thread A: broadcastControlMessage execution completes.

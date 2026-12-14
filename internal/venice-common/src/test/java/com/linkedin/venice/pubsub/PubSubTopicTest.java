@@ -6,6 +6,7 @@ import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertTrue;
 
 import com.linkedin.venice.pubsub.api.PubSubTopic;
+import com.linkedin.venice.pubsub.api.PubSubTopicType;
 import org.testng.annotations.Test;
 
 
@@ -22,8 +23,6 @@ public class PubSubTopicTest {
     assertFalse(topic1.equals(new Object()));
     assertTrue(topic1.isRealTime());
     assertFalse(topic1.isVersionTopic());
-    assertFalse(topic1.isStreamReprocessingTopic());
-    assertFalse(topic1.isVersionTopicOrStreamReprocessingTopic());
 
     PubSubTopic topic3 = pubSubTopicRepository.getTopic("2_rt");
     assertNotEquals(topic1, topic3);
@@ -33,28 +32,20 @@ public class PubSubTopicTest {
     assertNotEquals(topic3, topic4);
     assertFalse(topic4.isRealTime());
     assertTrue(topic4.isVersionTopic());
-    assertFalse(topic4.isStreamReprocessingTopic());
-    assertTrue(topic4.isVersionTopicOrStreamReprocessingTopic());
 
-    PubSubTopic topic5 = pubSubTopicRepository.getTopic("1_v1_sr");
+    PubSubTopic topic5 = pubSubTopicRepository.getTopic("1_v1_testView_mv");
     assertNotEquals(topic1, topic5);
     assertNotEquals(topic3, topic5);
     assertNotEquals(topic4, topic5);
     assertFalse(topic5.isRealTime());
     assertFalse(topic5.isVersionTopic());
-    assertTrue(topic5.isStreamReprocessingTopic());
-    assertTrue(topic5.isVersionTopicOrStreamReprocessingTopic());
-
-    PubSubTopic topic6 = pubSubTopicRepository.getTopic("1_v1_testView_mv");
-    assertNotEquals(topic1, topic6);
-    assertNotEquals(topic3, topic6);
-    assertNotEquals(topic4, topic6);
-    assertNotEquals(topic5, topic6);
-    assertFalse(topic6.isRealTime());
-    assertFalse(topic6.isVersionTopic());
-    assertFalse(topic6.isStreamReprocessingTopic());
-    assertFalse(topic6.isVersionTopicOrStreamReprocessingTopic());
-    assertTrue(topic6.isViewTopic());
+    assertTrue(topic5.isViewTopic());
   }
 
+  @Test
+  public void testRetiredTopicIsUnknown() {
+    PubSubTopic topic = new PubSubTopicRepository().getTopic("1_v1_sr");
+    assertEquals(topic.getPubSubTopicType(), PubSubTopicType.UNKNOWN_TYPE_TOPIC);
+    assertEquals(topic.getStoreName(), "");
+  }
 }

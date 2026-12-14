@@ -273,8 +273,6 @@ public class CreateVersion extends AbstractRoute {
       }
     } else if (pushType == PushType.STREAM) {
       responseTopic = Utils.getRealTimeTopicName(version);
-    } else if (pushType == PushType.STREAM_REPROCESSING) {
-      responseTopic = Version.composeStreamReprocessingTopic(storeName, version.getNumber());
     } else {
       responseTopic = version.kafkaTopicName();
     }
@@ -504,7 +502,7 @@ public class CreateVersion extends AbstractRoute {
         RequestTopicForPushRequest requestTopicForPushRequest = new RequestTopicForPushRequest(
             request.queryParams(CLUSTER),
             request.queryParams(NAME),
-            PushType.extractPushType(request.queryParams(PUSH_TYPE)),
+            parsePushType(request.queryParams(PUSH_TYPE)),
             request.queryParams(PUSH_JOB_ID));
 
         // populate the request object with optional parameters
@@ -519,6 +517,14 @@ public class CreateVersion extends AbstractRoute {
 
       return AdminSparkServer.OBJECT_MAPPER.writeValueAsString(responseObject);
     };
+  }
+
+  private static PushType parsePushType(String pushType) {
+    try {
+      return PushType.extractPushType(pushType);
+    } catch (IllegalArgumentException e) {
+      throw new VeniceHttpException(HttpStatus.SC_BAD_REQUEST, e.getMessage(), e, ErrorType.BAD_REQUEST);
+    }
   }
 
   /**
@@ -653,16 +659,7 @@ public class CreateVersion extends AbstractRoute {
         String pushJobId = request.queryParams(PUSH_JOB_ID);
         int versionNumber = Utils.parseIntFromString(request.queryParams(VERSION), VERSION);
         int partitionCount = Utils.parseIntFromString(request.queryParams(PARTITION_COUNT), PARTITION_COUNT);
-        PushType pushType;
-        try {
-          pushType = PushType.valueOf(request.queryParams(PUSH_TYPE));
-        } catch (RuntimeException parseException) {
-          throw new VeniceHttpException(
-              HttpStatus.SC_BAD_REQUEST,
-              request.queryParams(PUSH_TYPE) + " is an invalid " + PUSH_TYPE,
-              parseException,
-              ErrorType.BAD_REQUEST);
-        }
+        PushType pushType = parsePushType(request.queryParams(PUSH_TYPE));
         String remoteKafkaBootstrapServers = null;
         if (request.queryParams().contains(REMOTE_KAFKA_BOOTSTRAP_SERVERS)) {
           remoteKafkaBootstrapServers = request.queryParams(REMOTE_KAFKA_BOOTSTRAP_SERVERS);

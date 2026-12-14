@@ -24,6 +24,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 
@@ -45,8 +46,6 @@ import com.linkedin.venice.meta.VersionImpl;
 import com.linkedin.venice.pubsub.api.PubSubProduceResult;
 import com.linkedin.venice.pubsub.api.PubSubProducerAdapter;
 import com.linkedin.venice.pubsub.api.PubSubProducerCallback;
-import com.linkedin.venice.pushmonitor.ExecutionStatus;
-import com.linkedin.venice.pushmonitor.RouterBasedPushMonitor;
 import com.linkedin.venice.utils.Pair;
 import com.linkedin.venice.utils.VeniceProperties;
 import com.linkedin.venice.writer.AbstractVeniceWriter;
@@ -56,10 +55,9 @@ import com.linkedin.venice.writer.VeniceWriterHook;
 import com.linkedin.venice.writer.VeniceWriterOptions;
 import com.linkedin.venice.writer.update.UpdateBuilder;
 import com.linkedin.venice.writer.update.UpdateBuilderImpl;
-import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.BlockingQueue;
@@ -155,7 +153,7 @@ public class VeniceSystemProducerTest {
     producerInDC0.stop();
   }
 
-  @Test(dataProvider = "BatchOrStreamReprocessing")
+  @Test(dataProvider = "supportedPushTypes")
   public void testGetVeniceWriter(Version.PushType pushType) {
     VeniceSystemProducer producerInDC0 = new VeniceSystemProducer(
         new VeniceSystemProducerConfig.Builder().setStoreName("test_store")
@@ -193,7 +191,7 @@ public class VeniceSystemProducerTest {
     assertEquals(resultantVeniceWriter, veniceWriterMock);
     assertEquals(capturedProperties.getProperty(KAFKA_BOOTSTRAP_SERVERS), "venice-kafka.db:2023");
     assertEquals(capturedVwo.getTopicName(), "test_store_v1");
-    if (pushType != Version.PushType.BATCH && pushType != Version.PushType.STREAM_REPROCESSING) {
+    if (!pushType.isBatch()) {
       // invoke create venice write without partition count
       assertNull(capturedVwo.getPartitionCount());
     } else {
@@ -277,108 +275,9 @@ public class VeniceSystemProducerTest {
     producerSpy.stop();
   }
 
-  @Test(dataProvider = "BatchOrStreamReprocessing")
-  public void testSendThrowsExceptionForError(Version.PushType pushType) {
-    VeniceSystemProducer producerInDC0 = new VeniceSystemProducer(
-        new VeniceSystemProducerConfig.Builder().setStoreName("test_store")
-            .setPushType(pushType)
-            .setSamzaJobId("push-job-id-1")
-            .setRunningFabric("dc-0")
-            .setFactory(mock(VeniceSystemFactory.class))
-            .setDiscoveryUrl("discoveryUrl")
-            .build());
-    VeniceSystemProducer mockveniceSystemProducer = spy(producerInDC0);
-    doNothing().when(mockveniceSystemProducer).setupClientsAndReInitProvider();
-    doNothing().when(mockveniceSystemProducer).refreshSchemaCache();
-    doNothing().when(mockveniceSystemProducer).getKeySchema();
-    ControllerClient mockControllerClient = mock(ControllerClient.class);
-
-    VersionCreationResponse mockVersionCreationResponse = new VersionCreationResponse();
-    // set correct topicName for different pushType
-    if (pushType == Version.PushType.BATCH) {
-      mockVersionCreationResponse.setKafkaTopic("test_store_v1");
-    } else if (pushType == Version.PushType.STREAM_REPROCESSING) {
-      mockVersionCreationResponse.setKafkaTopic("test_store_v1_sr");
-    }
-    when(
-        mockControllerClient.requestTopicForWrites(
-            anyString(),
-            anyLong(),
-            any(),
-            anyString(),
-            anyBoolean(),
-            anyBoolean(),
-            anyBoolean(),
-            any(),
-            any(),
-            any(),
-            anyBoolean(),
-            anyLong())).thenReturn(mockVersionCreationResponse);
-
-    StoreResponse mockStoreResponse = new StoreResponse();
-    StoreInfo mockStoreInfo = new StoreInfo();
-    List<Version> versions = new ArrayList<>();
-    versions.add(new VersionImpl("test_store", 0, "test_store_v1"));
-    mockStoreInfo.setVersions(versions);
-    mockStoreResponse.setStore(mockStoreInfo);
-    when(mockControllerClient.getStore(anyString())).thenReturn(mockStoreResponse);
-
-    VeniceWriter<byte[], byte[], byte[]> mockVeniceWriter = mock(VeniceWriter.class);
-    doReturn(mockVeniceWriter).when(mockveniceSystemProducer).getVeniceWriter(any());
-    mockveniceSystemProducer.setControllerClient(mockControllerClient);
-    mockveniceSystemProducer.start();
-    RouterBasedPushMonitor mockPushMonitor = mock(RouterBasedPushMonitor.class);
-    mockveniceSystemProducer.setPushMonitor(mockPushMonitor);
-
-    when(mockPushMonitor.getCurrentStatus()).thenReturn(ExecutionStatus.ERROR);
-    doAnswer(invocation -> null).when(mockveniceSystemProducer).send((Object) any(), (Object) any());
-    try {
-      mockveniceSystemProducer.send(
-          "test",
-          new OutgoingMessageEnvelope(new SystemStream("venice", "test_store"), "key1", new byte[] { 1, 2, 3 }));
-      if (pushType == Version.PushType.STREAM_REPROCESSING) {
-        fail();
-      }
-    } catch (Exception e) {
-      if (pushType != Version.PushType.STREAM_REPROCESSING) {
-        fail();
-      }
-      assertTrue(e.getMessage().contains("is in error state"));
-    }
-
-    when(mockPushMonitor.getCurrentStatus()).thenReturn(ExecutionStatus.DVC_INGESTION_ERROR_OTHER);
-    doAnswer(invocation -> null).when(mockveniceSystemProducer).send((Object) any(), (Object) any());
-    try {
-      mockveniceSystemProducer.send(
-          "test",
-          new OutgoingMessageEnvelope(new SystemStream("venice", "test_store"), "key1", new byte[] { 1, 2, 3 }));
-      if (pushType == Version.PushType.STREAM_REPROCESSING) {
-        fail();
-      }
-    } catch (Exception e) {
-      if (pushType != Version.PushType.STREAM_REPROCESSING) {
-        fail();
-      }
-      assertTrue(e.getMessage().contains("is in error state"));
-    }
-
-    when(mockPushMonitor.getCurrentStatus()).thenReturn(ExecutionStatus.COMPLETED);
-    doAnswer(invocation -> null).when(mockveniceSystemProducer).send((Object) any(), (Object) any());
-    try {
-      mockveniceSystemProducer.send(
-          "test",
-          new OutgoingMessageEnvelope(new SystemStream("venice", "test_store"), "key1", new byte[] { 1, 2, 3 }));
-    } catch (Exception e) {
-      fail();
-    }
-
-    mockveniceSystemProducer.stop();
-  }
-
-  @DataProvider(name = "BatchOrStreamReprocessing")
-  public Version.PushType[] batchOrStreamReprocessing() {
-    return new Version.PushType[] { Version.PushType.BATCH, Version.PushType.STREAM_REPROCESSING,
-        Version.PushType.STREAM, Version.PushType.INCREMENTAL };
+  @DataProvider
+  public Version.PushType[] supportedPushTypes() {
+    return new Version.PushType[] { Version.PushType.BATCH, Version.PushType.STREAM, Version.PushType.INCREMENTAL };
   }
 
   @Test
@@ -409,6 +308,11 @@ public class VeniceSystemProducerTest {
     assertEquals(options.getProducerThreadCount(), 2);
     assertEquals(options.getProducerQueueSize(), 102400000);
     assertEquals(properties.getProperty(KAFKA_BUFFER_MEMORY), "10240");
+  }
+
+  @Test(expectedExceptions = SamzaException.class, expectedExceptionsMessageRegExp = "Cannot parse venice push type: STREAM_REPROCESSING.*")
+  public void testGetProducerRejectsRetiredPushType() {
+    new VeniceSystemFactory().getProducer("venice", "test_store", false, "STREAM_REPROCESSING", new MapConfig());
   }
 
   @Test
@@ -465,6 +369,7 @@ public class VeniceSystemProducerTest {
 
     verify(factory).createSystemProducer(configCaptor.capture());
     VeniceSystemProducerConfig capturedConfig = configCaptor.getValue();
+    assertSame(capturedConfig.getFactory(), factory);
     assertEquals(capturedConfig.getProvidedChildColoD2Client(), mockChildD2Client);
     assertEquals(capturedConfig.getProvidedPrimaryControllerColoD2Client(), mockPrimaryD2Client);
     assertNull(capturedConfig.getVeniceChildD2ZkHost());
@@ -498,6 +403,7 @@ public class VeniceSystemProducerTest {
     factory.getProducer("testSystem", "testStore", true, "BATCH", config);
 
     verify(factory).createSystemProducer(configCaptor.capture());
+    assertSame(configCaptor.getValue().getFactory(), factory);
     assertEquals(configCaptor.getValue().getClusterDiscoveryD2ServiceName(), "venice-discovery-custom");
   }
 
@@ -548,8 +454,16 @@ public class VeniceSystemProducerTest {
       ControllerClient mockControllerClient,
       AbstractVeniceWriter<byte[], byte[], byte[]> mockWriter,
       Config samzaConfig) {
+    return buildStartedProducerSpy(mockControllerClient, mockWriter, samzaConfig, Version.PushType.STREAM);
+  }
+
+  private VeniceSystemProducer buildStartedProducerSpy(
+      ControllerClient mockControllerClient,
+      AbstractVeniceWriter<byte[], byte[], byte[]> mockWriter,
+      Config samzaConfig,
+      Version.PushType pushType) {
     VeniceSystemProducerConfig.Builder builder = new VeniceSystemProducerConfig.Builder().setStoreName("test_store")
-        .setPushType(Version.PushType.STREAM)
+        .setPushType(pushType)
         .setSamzaJobId("push-job-id-1")
         .setRunningFabric("dc-0")
         .setFactory(mock(VeniceSystemFactory.class))
@@ -860,6 +774,7 @@ public class VeniceSystemProducerTest {
     when(mockControllerClient.getKeySchema(anyString())).thenReturn(keySchemaResponse);
 
     VersionCreationResponse vcr = new VersionCreationResponse();
+    vcr.setVersion(1);
     vcr.setKafkaTopic(kafkaTopic);
     vcr.setKafkaBootstrapServers("kafka:9092");
     when(
@@ -875,11 +790,15 @@ public class VeniceSystemProducerTest {
             any(),
             any(),
             anyBoolean(),
-            anyLong())).thenReturn(vcr);
+            anyLong()))
+        .thenReturn(vcr);
 
     StoreResponse storeResponse = new StoreResponse();
     StoreInfo storeInfo = new StoreInfo();
-    storeInfo.setVersions(new ArrayList<>());
+    storeInfo.setVersions(
+        Version.isVersionTopic(kafkaTopic)
+            ? Collections.singletonList(new VersionImpl("test_store", vcr.getVersion(), "push-job-id-1"))
+            : Collections.emptyList());
     storeInfo.setWriteComputationEnabled(writeComputationEnabled);
     storeResponse.setStore(storeInfo);
     when(mockControllerClient.getStore(anyString())).thenReturn(storeResponse);
@@ -892,16 +811,18 @@ public class VeniceSystemProducerTest {
     return mockControllerClient;
   }
 
-  @Test
-  public void testSendCallsWriterPut() {
+  @Test(dataProvider = "supportedPushTypes")
+  public void testSendCallsWriterPut(Version.PushType pushType) {
     VeniceWriter<byte[], byte[], byte[]> mockWriter = mock(VeniceWriter.class);
-    ControllerClient mockControllerClient = buildMockControllerClient(1, -1);
-    VeniceSystemProducer producerSpy = buildStartedProducerSpy(mockControllerClient, mockWriter);
-
-    awaitSubmitted(producerSpy.send("myKey", "myValue"));
-
-    verify(mockWriter).put(any(), any(), eq(1), anyLong(), any());
-    producerSpy.stop();
+    String topic = pushType.isBatch() ? "test_store_v1" : "test_store_rt";
+    ControllerClient mockControllerClient = buildMockControllerClient(1, -1, false, topic);
+    try (VeniceSystemProducer producer = buildStartedProducerSpy(mockControllerClient, mockWriter, null, pushType)) {
+      producer.send("src", new OutgoingMessageEnvelope(new SystemStream("venice", "test_store"), "myKey", "myValue"));
+      verify(mockWriter).put(any(), any(), eq(1), anyLong(), any());
+      producer.flush("src");
+      verify(mockWriter).flush();
+    }
+    verify(mockWriter).close();
   }
 
   @Test

@@ -81,6 +81,7 @@ import com.linkedin.venice.exceptions.VeniceHttpException;
 import com.linkedin.venice.exceptions.VeniceNoStoreException;
 import com.linkedin.venice.exceptions.VeniceStoreAlreadyExistsException;
 import com.linkedin.venice.exceptions.VeniceUnsupportedOperationException;
+import com.linkedin.venice.helix.HelixReadOnlyStoreConfigRepository;
 import com.linkedin.venice.helix.HelixReadWriteStoreRepository;
 import com.linkedin.venice.meta.BufferReplayPolicy;
 import com.linkedin.venice.meta.DegradedDcInfo;
@@ -96,6 +97,7 @@ import com.linkedin.venice.meta.RegionPushDetails;
 import com.linkedin.venice.meta.RoutingStrategy;
 import com.linkedin.venice.meta.StorageMode;
 import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.StoreConfig;
 import com.linkedin.venice.meta.StoreInfo;
 import com.linkedin.venice.meta.StoreVersionInfo;
 import com.linkedin.venice.meta.VeniceETLStrategy;
@@ -989,8 +991,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       doReturn(
           CompletableFuture.completedFuture(
               new SimplePubSubProduceResultImpl(topicName, partitionId, mock(PubSubPosition.class), -1)))
-                  .when(veniceWriter)
-                  .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+          .when(veniceWriter)
+          .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
       partialMockParentAdmin.incrementVersionIdempotent(clusterName, storeName, pushJobId, 1, 1);
       verify(internalAdmin).addVersionAndTopicOnly(
           clusterName,
@@ -1123,26 +1125,21 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     }
   }
 
-  @DataProvider(name = "version-creation-push-types")
-  public Object[][] versionCreationPushTypes() {
-    return new Object[][] { { Version.PushType.BATCH }, { Version.PushType.STREAM_REPROCESSING } };
-  }
-
-  @Test(dataProvider = "version-creation-push-types")
-  public void testPushRetryCooldownRecordsFirstAttemptAndRejectsDifferentPushId(Version.PushType pushType) {
+  @Test
+  public void testPushRetryCooldownRecordsFirstAttemptAndRejectsDifferentPushId() {
     String storeName = Utils.getUniqueString("test_store");
     TestMockTime mockTime = enablePushRetryCooldown();
 
-    parentAdmin.checkAndRecordPushAttempt(clusterName, storeName, "first-push", pushType);
+    parentAdmin.checkAndRecordPushAttempt(clusterName, storeName, "first-push", Version.PushType.BATCH);
     mockTime.addMilliseconds(1);
 
     VeniceHttpException exception = expectThrows(
         VeniceHttpException.class,
-        () -> parentAdmin.checkAndRecordPushAttempt(clusterName, storeName, "second-push", pushType));
+        () -> parentAdmin.checkAndRecordPushAttempt(clusterName, storeName, "second-push", Version.PushType.BATCH));
 
     assertEquals(exception.getHttpStatusCode(), HttpStatus.SC_TOO_MANY_REQUESTS);
     assertTrue(exception.getMessage().contains("Retry in " + (PUSH_RETRY_COOLDOWN_MS - 1) + " ms"));
-    verify(adminStats).recordPushRetryCooldownRejection(pushType);
+    verify(adminStats).recordPushRetryCooldownRejection(Version.PushType.BATCH);
   }
 
   @Test
@@ -1323,8 +1320,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       doReturn(
           CompletableFuture.completedFuture(
               new SimplePubSubProduceResultImpl(topicName, partitionId, mock(PubSubPosition.class), -1)))
-                  .when(veniceWriter)
-                  .put(any(), any(), anyInt());
+          .when(veniceWriter)
+          .put(any(), any(), anyInt());
       Version newVersion = partialMockParentAdmin.incrementVersionIdempotent(
           clusterName,
           storeName,
@@ -1422,8 +1419,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       doReturn(
           CompletableFuture.completedFuture(
               new SimplePubSubProduceResultImpl(topicName, partitionId, mock(PubSubPosition.class), -1)))
-                  .when(veniceWriter)
-                  .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+          .when(veniceWriter)
+          .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
       partialMockParentAdmin.incrementVersionIdempotent(
           clusterName,
           storeName,
@@ -1594,7 +1591,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -1707,7 +1706,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -1822,7 +1823,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -1910,7 +1913,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -2026,7 +2031,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -2120,7 +2127,9 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             time,
             controllerAdmin,
             requesterCert,
-            identityParser) -> false).when(mockParentAdmin).getLingeringStoreVersionChecker();
+            identityParser) -> false)
+        .when(mockParentAdmin)
+        .getLingeringStoreVersionChecker();
     doReturn(mock(UserSystemStoreLifeCycleHelper.class)).when(mockParentAdmin).getSystemStoreLifeCycleHelper();
     doReturn(new VeniceControllerMultiClusterConfig(configMap)).when(mockParentAdmin).getMultiClusterConfigs();
     doReturn(Optional.of(version.kafkaTopicName())).when(mockParentAdmin)
@@ -3155,12 +3164,13 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     assertEquals(offlineJobStatus.getExecutionStatus(), ExecutionStatus.ERROR);
     assertEquals(extraInfo.get("cluster-complete"), ExecutionStatus.COMPLETED.toString());
 
-    // Test whether errored topics will be truncated or not when 'maxErroredTopicNumToKeep' is > 0.
+    // An errored push retains the parent topic diagnostic when configured.
     parentAdmin.setMaxErroredTopicNumToKeep(2);
     offlineJobStatus = parentAdmin.getOffLineJobStatus("mycluster", "topic12_v1", errorMap);
     extraInfo = offlineJobStatus.getExtraInfo();
     verify(internalAdmin, never()).truncateKafkaTopic("topic12_v1");
     assertEquals(offlineJobStatus.getExecutionStatus(), ExecutionStatus.ERROR);
+    assertTrue(offlineJobStatus.getStatusDetails().contains("Parent Kafka topic won't be truncated"));
     // Reset
     parentAdmin.setMaxErroredTopicNumToKeep(0);
 
@@ -3177,6 +3187,45 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     completeMap.remove("cluster-slow");
     offlineJobStatus = parentAdmin.getOffLineJobStatus("IGNORED", "topic2_v1", completeMap);
     assertEquals(offlineJobStatus.getExecutionStatus(), ExecutionStatus.COMPLETED);
+  }
+
+  @Test(timeOut = 5_000)
+  public void testTerminalStateCheckerOnlyPollsVersionTopics() {
+    VeniceParentHelixAdmin controller = mock(VeniceParentHelixAdmin.class);
+    TopicManager topicManager = mock(TopicManager.class);
+    HelixReadOnlyStoreConfigRepository storeConfigs = mock(HelixReadOnlyStoreConfigRepository.class);
+    String versionTopic = Version.composeKafkaTopic(storeName, 1);
+    StoreConfig storeConfig = new StoreConfig(storeName);
+    storeConfig.setCluster(clusterName);
+    when(controller.getTopicManager()).thenReturn(topicManager);
+    when(controller.isLeaderControllerFor(clusterName)).thenReturn(true);
+    doReturn(mock(Store.class)).when(controller).getStore(anyString(), anyString());
+    when(controller.getOffLinePushStatus(anyString(), anyString()))
+        .thenReturn(new Admin.OfflinePushStatusInfo(ExecutionStatus.COMPLETED));
+    when(storeConfigs.getStoreConfig(anyString())).thenReturn(Optional.of(storeConfig));
+    when(topicManager.getAllTopicRetentions()).thenReturn(
+        Map.of(
+            pubSubTopicRepository.getTopic(versionTopic),
+            Long.MAX_VALUE,
+            pubSubTopicRepository.getTopic(Utils.composeRealTimeTopic(storeName, 1)),
+            Long.MAX_VALUE,
+            pubSubTopicRepository.getTopic(versionTopic + "_sr"),
+            Long.MAX_VALUE));
+
+    try (TerminalStateTopicCheckerForParentController checker =
+        new TerminalStateTopicCheckerForParentController(controller, storeConfigs, 0)) {
+      doAnswer(invocation -> {
+        // Stop after this poll without starting a background thread.
+        checker.close();
+        return null;
+      }).when(storeConfigs).refresh();
+      checker.run();
+    }
+
+    verify(storeConfigs, times(2)).getStoreConfig(storeName);
+    verify(storeConfigs, times(2)).getStoreConfig(anyString());
+    verify(controller).getOffLinePushStatus(clusterName, versionTopic);
+    verify(controller, times(1)).getOffLinePushStatus(anyString(), anyString());
   }
 
   @Test
@@ -3339,7 +3388,7 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     version.setStatus(STARTED);
     version.setVersionSwapDeferred(true);
     version.setTargetSwapRegion("cluster-err");
-    version.setPushType(Version.PushType.STREAM_REPROCESSING);
+    version.setPushType(Version.PushType.BATCH);
     store.addVersion(version);
     doReturn(store).when(internalAdmin).getStore(anyString(), anyString());
 
@@ -3355,6 +3404,7 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     controllerClients.put("cluster-err", clientMap.get(ExecutionStatus.ERROR));
     controllerClients.put("cluster-complete", clientMap.get(ExecutionStatus.COMPLETED));
     doReturn(controllerClients).when(internalAdmin).getControllerClientMap(anyString());
+    parentAdmin.setMaxErroredTopicNumToKeep(1);
 
     Admin.OfflinePushStatusInfo offlineJobStatus = parentAdmin.getOffLinePushStatus(
         clusterName,
@@ -3366,7 +3416,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
 
     assertEquals(offlineJobStatus.getExecutionStatus(), ExecutionStatus.ERROR);
     assertEquals(store.getVersionStatus(1), VersionStatus.ERROR);
-    verify(internalAdmin).truncateKafkaTopic(Version.composeStreamReprocessingTopic(storeName, 1));
+    assertTrue(offlineJobStatus.getStatusDetails().contains("Parent Kafka topic won't be truncated"));
+    verify(internalAdmin, never()).truncateKafkaTopic(anyString());
   }
 
   @Test
@@ -4695,8 +4746,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       doReturn(
           CompletableFuture.completedFuture(
               new SimplePubSubProduceResultImpl(topicName, partitionId, mock(PubSubPosition.class), -1)))
-                  .when(veniceWriter)
-                  .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+          .when(veniceWriter)
+          .put(any(), any(), anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
       mockControllerClients(storeName);
 
       if (isIncrementalPush) {
@@ -5993,10 +6044,10 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
       parentAdmin.incrementVersionIdempotent(
           clusterName,
           storeName,
-          "push-1",
+          Version.generateRePushId("push-1"),
           1,
           1,
-          Version.PushType.STREAM_REPROCESSING,
+          Version.PushType.BATCH,
           false,
           false,
           null,

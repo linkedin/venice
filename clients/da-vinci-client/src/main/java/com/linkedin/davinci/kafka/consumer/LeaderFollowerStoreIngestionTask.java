@@ -287,8 +287,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
      * Therefore, in native replication where leader needs to producer all messages it consumes from remote, the first
      * message that leader consumes is not SOP, in this case, leader doesn't know whether chunking is enabled.
      *
-     * Notice that the pattern is different in stream reprocessing which contains a lot more segments and is also
-     * different in some test cases which reuse the same VeniceWriter.
+     * The sequence may differ when the same VeniceWriter is reused, such as in tests.
      */
     String versionTopicName = getVersionTopic().getName();
     this.veniceWriter = Lazy.of(() -> constructVeniceWriter(veniceWriterFactory, versionTopicName, version, true, 1));
@@ -798,7 +797,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
             throw new VeniceException(errorMsg);
           }
 
-          /** If LEADER is consuming remote VT or SR, EOP is already received, switch back to local fabrics. */
+          /** After consuming EOP from the remote VT, the leader can switch back to the local fabric. */
           if (shouldLeaderSwitchToLocalConsumption(partitionConsumptionState)) {
             // Unsubscribe from remote Kafka topic, but keep the consumer in cache.
             unsubscribeFromTopic(currentLeaderTopic, partitionConsumptionState);
@@ -841,14 +840,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
             break;
           }
 
-          /**
-           * Otherwise, execute the TopicSwitch message stored in metadata store if one of the below conditions is true:
-           * 1. it has been 5 minutes since the last update in the current topic
-           * 2. leader is consuming SR topic right now and TS wants leader to switch to another topic.
-           */
           long lastTimestamp = getLastConsumedMessageTimestamp(partition);
-          if (LatencyUtils.getElapsedTimeFromMsToMs(lastTimestamp) > newLeaderInactiveTime
-              || switchAwayFromStreamReprocessingTopic(currentLeaderTopic, newSourceTopic)) {
+          if (LatencyUtils.getElapsedTimeFromMsToMs(lastTimestamp) > newLeaderInactiveTime) {
             leaderExecuteTopicSwitch(partitionConsumptionState, topicSwitchWrapper.getTopicSwitch(), newSourceTopic);
           }
           break;
@@ -1446,10 +1439,6 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     preparePositionCheckpointAndStartConsumptionAsLeader(leaderTopic, partitionConsumptionState, true);
   }
 
-  private boolean switchAwayFromStreamReprocessingTopic(PubSubTopic currentLeaderTopic, PubSubTopic topicSwitchTopic) {
-    return currentLeaderTopic.isStreamReprocessingTopic() && !topicSwitchTopic.isStreamReprocessingTopic();
-  }
-
   protected void leaderExecuteTopicSwitch(
       PartitionConsumptionState partitionConsumptionState,
       TopicSwitch topicSwitch,
@@ -1686,7 +1675,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   /**
-   * If leader is consuming remote VT or SR, once EOP is received, switch back to local VT to consume TOPIC_SWITCH,
+   * If the leader is consuming a remote VT, once EOP is received, switch back to the local VT to consume TOPIC_SWITCH,
    * unless there are more data to be consumed in remote topic in the following case:
    * The version is hybrid or incremental push enabled and data recovery is in progress.
    */
@@ -1702,9 +1691,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       }
     }
     return partitionConsumptionState.consumeRemotely() && partitionConsumptionState.isEndOfPushReceived()
-        && partitionConsumptionState.getOffsetRecord()
-            .getLeaderTopic(pubSubTopicRepository)
-            .isVersionTopicOrStreamReprocessingTopic()
+        && partitionConsumptionState.getOffsetRecord().getLeaderTopic(pubSubTopicRepository).isVersionTopic()
         && (!isDataRecovery || partitionConsumptionState.isDataRecoveryCompleted());
   }
 
@@ -1929,8 +1916,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       /**
        * If either (1) this is a follower replica or (2) this is a leader replica who is consuming from version topic
        * in a local Kafka cluster, we can update the offset metadata in offset record right after consuming a message;
-       * otherwise, if the leader is consuming from real-time topic or reprocessing topic, it should update offset
-       * metadata after successfully produce a corresponding message.
+       * a leader consuming from RT or a remote VT updates the offset metadata after producing the corresponding message.
        */
       KafkaMessageEnvelope kafkaValue = consumerRecord.getValue();
       // Advance the processed VT position only on the post-persist pass. Advancing it on the pre-persist (dry-run) pass
@@ -2670,10 +2656,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
        *    before promoting a replica to leader, the leader topic metadata may not be initialized yet (the first time
        *    when we initialize the leader topic is either when a replica is promoted to leader successfully or encounter
        *    TopicSwitch control message.), so leader topic can be null during the 5 minutes inactivity.
-       * 2. It's also possible that the replica is promoted to leader already but haven't received the TopicSwitch
-       *    command from controllers to start consuming from real-time topic (for example, reprocessing Samza job has
-       *    finished producing the batch input to the transient reprocessing topic, but user haven't sent END_OF_PUSH
-       *    so controllers haven't sent TopicSwitch).
+       * 2. A promoted leader may still be waiting for the TopicSwitch command to start consuming from RT.
        */
       return Long.MAX_VALUE;
     }
@@ -2833,8 +2816,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   /**
-   * For Leader/Follower model, the follower should have the same kind of check as the Online/Offline model;
-   * for leader, it's possible that it consumers from real-time topic or GF topic.
+   * A leader may consume from a real-time topic or a remote version topic in addition to the local version topic.
    */
   @Override
   protected boolean shouldProcessRecord(DefaultPubSubMessage record) {
@@ -2849,8 +2831,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       case LEADER:
         PubSubTopic currentLeaderTopic =
             partitionConsumptionState.getOffsetRecord().getLeaderTopic(pubSubTopicRepository);
-        if (partitionConsumptionState.consumeRemotely()
-            && currentLeaderTopic.isVersionTopicOrStreamReprocessingTopic()) {
+        if (partitionConsumptionState.consumeRemotely() && currentLeaderTopic.isVersionTopic()) {
           if (partitionConsumptionState.skipKafkaMessage()) {
             /**
              * Regional system stores (meta_store, push_status_store) have their NR source set to
@@ -3424,7 +3405,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
          * TODO: An improvement can be made to fail all future versions for fatal DIV exceptions after EOP.
          */
         // shouldProduceToVersionTopic() means this leader is consuming from a non-local-VT source
-        // (e.g. RT, remote VT in NR mode, or stream-reprocessing topic) and producing to local VT.
+        // (RT or a remote VT in NR mode) and producing to local VT.
         // For RT, use REALTIME_TOPIC_TYPE so segments are tracked per broker URL in rtSegments.
         // For all other cases keep VERSION_TOPIC so segments are tracked in vtSegments and synced to OffsetRecord.
         TopicType topicType = PartitionTracker.VERSION_TOPIC;
@@ -3457,7 +3438,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   /**
-   * The goal of this function is to possibly produce the incoming kafka message consumed from local VT, remote VT, RT or SR topic to
+   * The goal of this function is to possibly produce the incoming Kafka message consumed from local VT, remote VT or RT to
    * local VT if needed. It's decided based on the function output of {@link #shouldProduceToVersionTopic} and message type.
    * It also perform any necessary additional computation operation such as for write-compute/update message.
    * It returns a boolean indicating if it was produced to kafka or not.
@@ -3605,9 +3586,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
              * Note update: the first time we call {@link veniceWriter#get()} is different in various use cases:
              * 1. For hybrid store with L/F enabled, the first time a VeniceWriter is created is after leader switches to RT and
              *    consumes the first message; potential message type: SOS, EOS, data message.
-             * 2. For store version generated by stream reprocessing push type, the first time is after leader switches to
-             *    SR topic and consumes the first message; potential message type: SOS, EOS, data message (consider server restart).
-             * 3. For store with native replication enabled, the first time is after leader switches to remote topic and start
+             * 2. For store with native replication enabled, the first time is after leader switches to remote topic and start
              *    consumes the first message; potential message type: SOS, EOS, SOP, EOP, data message (consider server restart).
              */
           case END_OF_PUSH:
@@ -3652,9 +3631,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           case START_OF_SEGMENT:
           case END_OF_SEGMENT:
             /**
-             * SOS and EOS will be produced to the local version topic with DIV pass-through mode by leader in the following cases:
-             * 1. SOS and EOS are from stream-reprocessing topics (use cases: stream-reprocessing)
-             * 2. SOS and EOS are from version topics in a remote fabric (use cases: native replication for remote fabrics)
+             * Leaders forward SOS and EOS from remote version topics to the local VT in DIV pass-through mode.
              *
              * SOS and EOS will not be produced to local version topic in the following cases:
              * 1. SOS and EOS are from real-time topics (use cases: hybrid ingestion, incremental push to RT)

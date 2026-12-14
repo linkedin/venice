@@ -28,7 +28,6 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
   String VERSION_SEPARATOR = "_v";
   String REAL_TIME_TOPIC_SUFFIX = "_rt";
   String REAL_TIME_TOPIC_TEMPLATE = "%s_rt_v%d";
-  String STREAM_REPROCESSING_TOPIC_SUFFIX = "_sr";
   /**
    * Special number indicating no replication metadata version is set.
    */
@@ -60,7 +59,7 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
    */
   enum PushType implements VeniceDimensionInterface {
     BATCH(0), // Batch jobs will create a new version topic and write to it in a batch manner.
-    STREAM_REPROCESSING(1), // Reprocessing jobs will create a new version topic and a reprocessing topic.
+    // Push type ID 1 is retired and must not be reused.
     STREAM(2), // Stream jobs will write to a buffer or RT topic.
     INCREMENTAL(3); // Incremental jobs will re-use an existing version topic and write on top of it.
 
@@ -90,14 +89,6 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
 
     public boolean isIncremental() {
       return this == INCREMENTAL;
-    }
-
-    public boolean isStreamReprocessing() {
-      return this == STREAM_REPROCESSING;
-    }
-
-    public boolean isBatchOrStreamReprocessing() {
-      return this == BATCH || this == STREAM_REPROCESSING;
     }
 
     /**
@@ -394,19 +385,14 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
   }
 
   /**
-   * This API works for both version topic and stream-reprocessing topics; other topic names will fail
-   * with IllegalArgumentException.
+   * Extracts the version number from a version topic or view topic.
    */
   static int parseVersionFromKafkaTopicName(String kafkaTopic) {
     int versionStartIndex = getLastIndexOfVersionSeparator(kafkaTopic) + VERSION_SEPARATOR.length();
-    if (kafkaTopic.endsWith(STREAM_REPROCESSING_TOPIC_SUFFIX)) {
-      return Integer
-          .parseInt(kafkaTopic.substring(versionStartIndex, kafkaTopic.lastIndexOf(STREAM_REPROCESSING_TOPIC_SUFFIX)));
-    } else if (VeniceView.isViewTopic(kafkaTopic)) {
+    if (VeniceView.isViewTopic(kafkaTopic)) {
       return VeniceView.parseVersionFromViewTopic(kafkaTopic);
-    } else {
-      return Integer.parseInt(kafkaTopic.substring(versionStartIndex));
     }
+    return Integer.parseInt(kafkaTopic.substring(versionStartIndex));
   }
 
   /**
@@ -455,21 +441,6 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
     return storeName + VERSION_SEPARATOR + versionNumber;
   }
 
-  static String composeStreamReprocessingTopic(String storeName, int versionNumber) {
-    return composeKafkaTopic(storeName, versionNumber) + STREAM_REPROCESSING_TOPIC_SUFFIX;
-  }
-
-  static String composeStreamReprocessingTopicFromVersionTopic(String versionTopic) {
-    return versionTopic + STREAM_REPROCESSING_TOPIC_SUFFIX;
-  }
-
-  static String composeVersionTopicFromStreamReprocessingTopic(String kafkaTopic) {
-    if (!isStreamReprocessingTopic(kafkaTopic)) {
-      throw new VeniceException("Kafka topic: " + kafkaTopic + " is not a stream-reprocessing topic");
-    }
-    return kafkaTopic.substring(0, kafkaTopic.lastIndexOf(STREAM_REPROCESSING_TOPIC_SUFFIX));
-  }
-
   static String parseStoreFromRealTimeTopic(String kafkaTopic) {
     if (!isRealTimeTopic(kafkaTopic)) {
       throw new VeniceException("Kafka topic: " + kafkaTopic + " is not a real-time topic");
@@ -484,13 +455,6 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
         .substring(0, topicWithoutRTVersionSuffix.length() - REAL_TIME_TOPIC_SUFFIX.length());
   }
 
-  static String parseStoreFromStreamReprocessingTopic(String kafkaTopic) {
-    if (!isStreamReprocessingTopic(kafkaTopic)) {
-      throw new VeniceException("Kafka topic: " + kafkaTopic + " is not a stream reprocessing topic");
-    }
-    return kafkaTopic.substring(0, kafkaTopic.length() - STREAM_REPROCESSING_TOPIC_SUFFIX.length());
-  }
-
   /**
    * Parse the store name of the given topic accordingly depending on the type of the kafka topic.
    * @param kafkaTopic to parse.
@@ -499,8 +463,6 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
   static String parseStoreFromKafkaTopicName(String kafkaTopic) {
     if (isRealTimeTopic(kafkaTopic)) {
       return parseStoreFromRealTimeTopic(kafkaTopic);
-    } else if (isStreamReprocessingTopic(kafkaTopic)) {
-      return parseStoreFromStreamReprocessingTopic(kafkaTopic);
     } else if (isVersionTopic(kafkaTopic)) {
       return parseStoreFromVersionTopic(kafkaTopic);
     } else if (VeniceView.isViewTopic(kafkaTopic)) {
@@ -523,42 +485,24 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
     return topicWithoutVersionSuffix.endsWith(SEPARATE_TOPIC_SUFFIX);
   }
 
-  static boolean isStreamReprocessingTopic(String kafkaTopic) {
-    return checkVersionSRTopic(kafkaTopic, true);
-  }
-
   /**
-   * Return true if the input topic name is a version topic or stream-reprocessing topic.
-   */
-  static boolean isVersionTopicOrStreamReprocessingTopic(String kafkaTopic) {
-    return checkVersionSRTopic(kafkaTopic, false) || checkVersionSRTopic(kafkaTopic, true);
-  }
-
-  /**
-   * Determines if the the inputted topic is a topic which is versioned. Today that includes reprocessing topics, version
-   * topics, and view topics. This method is named this way in order to avoid confusion with the isVersionTopic (where the
-   * alternative would be isVersionedTopic).
-   *
-   * @param kafkaTopic
-   * @return
+   * Includes both version topics and view topics, unlike {@link #isVersionTopic(String)}.
    */
   static boolean isATopicThatIsVersioned(String kafkaTopic) {
-    return checkVersionSRTopic(kafkaTopic, false) || checkVersionSRTopic(kafkaTopic, true)
-        || VeniceView.isViewTopic(kafkaTopic);
+    return isVersionTopic(kafkaTopic) || VeniceView.isViewTopic(kafkaTopic);
   }
 
-  static boolean checkVersionSRTopic(String kafkaTopic, boolean checkSR) {
+  /**
+   * Only return true if the input topic name is a version topic.
+   */
+  static boolean isVersionTopic(String kafkaTopic) {
     int lastIndexOfVersionSeparator = kafkaTopic.lastIndexOf(VERSION_SEPARATOR);
     if (lastIndexOfVersionSeparator != -1
         && kafkaTopic.substring(0, lastIndexOfVersionSeparator).endsWith(REAL_TIME_TOPIC_SUFFIX)) {
       return false;
     }
-    if (checkSR && !kafkaTopic.endsWith(STREAM_REPROCESSING_TOPIC_SUFFIX)) {
-      return false;
-    }
-
     int start = lastIndexOfVersionSeparator + VERSION_SEPARATOR.length();
-    int end = kafkaTopic.length() - (checkSR ? STREAM_REPROCESSING_TOPIC_SUFFIX.length() : 0);
+    int end = kafkaTopic.length();
     if (end == start) { // no version info
       return false;
     }
@@ -568,13 +512,6 @@ public interface Version extends Comparable<Version>, DataModelBackedStructure<S
       }
     }
     return true;
-  }
-
-  /**
-   * Only return true if the input topic name is a version topic.
-   */
-  static boolean isVersionTopic(String kafkaTopic) {
-    return checkVersionSRTopic(kafkaTopic, false);
   }
 
   static String guidBasedDummyPushId() {

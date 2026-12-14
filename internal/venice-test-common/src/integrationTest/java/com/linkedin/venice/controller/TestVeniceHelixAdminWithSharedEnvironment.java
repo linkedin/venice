@@ -233,7 +233,6 @@ public class TestVeniceHelixAdminWithSharedEnvironment extends AbstractTestVenic
         "venice_system_store_meta_store_retention_rt",
         "venice_system_store_davinci_push_status_store_retention_rt",
         "retention_v1",
-        "retention_v1_sr",
         "retention_v1_test_mv")) {
       PubSubTopic topic = pubSubTopicRepository.getTopic(topicName);
       for (long retention: retentions) {

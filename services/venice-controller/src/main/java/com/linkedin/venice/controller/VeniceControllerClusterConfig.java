@@ -52,7 +52,6 @@ import static com.linkedin.venice.ConfigKeys.CONTROLLER_DEFERRED_VERSION_SWAP_SL
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_DISABLED_REPLICA_ENABLER_INTERVAL_MS;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_DISABLED_ROUTES;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_DISABLE_PARENT_REQUEST_TOPIC_FOR_STREAM_PUSHES;
-import static com.linkedin.venice.ConfigKeys.CONTROLLER_DISABLE_PARENT_TOPIC_TRUNCATION_UPON_COMPLETION;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_EARLY_DELETE_BACKUP_ENABLED;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_ENABLE_DISABLED_REPLICA_ENABLED;
 import static com.linkedin.venice.ConfigKeys.CONTROLLER_ENABLE_STREAM_PUSH_SOURCE_GRID_FABRIC_OVERRIDE;
@@ -388,12 +387,6 @@ public class VeniceControllerClusterConfig {
   private final boolean enforceSSLOnly;
   private final long terminalStateTopicCheckerDelayMs;
   private final List<ControllerRoute> disabledRoutes;
-  /**
-   * Test only config used to disable parent topic truncation upon job completion. This is needed because kafka cluster
-   * in test environment is shared between parent and child controllers. Truncating topic upon completion will confuse
-   * child controllers in certain scenarios.
-   */
-  private final boolean disableParentTopicTruncationUponCompletion;
   private final Set<String> parentFabrics;
   private final boolean zkSharedMetaSystemSchemaStoreAutoCreationEnabled;
   /**
@@ -1135,8 +1128,6 @@ public class VeniceControllerClusterConfig {
     this.enforceSSLOnly = props.getBoolean(CONTROLLER_ENFORCE_SSL, false);
     this.terminalStateTopicCheckerDelayMs =
         props.getLong(TERMINAL_STATE_TOPIC_CHECK_DELAY_MS, TimeUnit.MINUTES.toMillis(10));
-    this.disableParentTopicTruncationUponCompletion =
-        props.getBoolean(CONTROLLER_DISABLE_PARENT_TOPIC_TRUNCATION_UPON_COMPLETION, false);
     this.zkSharedMetaSystemSchemaStoreAutoCreationEnabled =
         props.getBoolean(CONTROLLER_ZK_SHARED_META_SYSTEM_SCHEMA_STORE_AUTO_CREATION_ENABLED, true);
     this.pushStatusStoreHeartbeatExpirationTimeInSeconds = props.getLong(
@@ -2116,10 +2107,6 @@ public class VeniceControllerClusterConfig {
 
   public long getTerminalStateTopicCheckerDelayMs() {
     return terminalStateTopicCheckerDelayMs;
-  }
-
-  public boolean disableParentTopicTruncationUponCompletion() {
-    return disableParentTopicTruncationUponCompletion;
   }
 
   public boolean isZkSharedMetaSystemSchemaStoreAutoCreationEnabled() {

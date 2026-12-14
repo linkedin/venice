@@ -104,24 +104,13 @@ public class TestHybridQuota {
     Utils.closeQuietlyWithErrorLogged(sharedVenice);
   }
 
-  /**
-   * N.B.: Non-L/F does not support chunking and querying push status from router, so this permutation is skipped.
-   */
   @DataProvider(name = "testHybridQuotaPermutations", parallel = false)
   public static Object[][] testHybridQuotaPermutations() {
-    return new Object[][] { { false, false, true },
-        // { false, true, true },
-        // { true, true, true },
-        { true, false, true }, { false, false, false },
-        // { false, true, false },
-        { false, false, false },
-        // { true, true, false },
-        { true, false, false } };
+    return new Object[][] { { false, true }, { true, true }, { false, false }, { true, false } };
   }
 
   @Test(dataProvider = "testHybridQuotaPermutations", timeOut = 180 * Time.MS_PER_SECOND)
-  public void testHybridStoreQuota(boolean chunkingEnabled, boolean isStreamReprocessing, boolean recoverFromViolation)
-      throws Exception {
+  public void testHybridStoreQuota(boolean chunkingEnabled, boolean recoverFromViolation) throws Exception {
     SystemProducer veniceProducer = null;
     long streamingRewindSeconds = 10L;
     long streamingMessageLag = 2L;
@@ -241,15 +230,7 @@ public class TestHybridQuota {
               .setChunkingEnabled(chunkingEnabled)
               .setHybridStoreDiskQuotaEnabled(true)
               .setStorageQuotaInByte(storageQuotaInByte));
-      if (isStreamReprocessing) {
-        veniceProducer = getSamzaProducer(sharedVenice, storeName, Version.PushType.STREAM_REPROCESSING); // new
-                                                                                                          // producer,
-                                                                                                          // new DIV
-                                                                                                          // segment.
-      } else {
-        veniceProducer = getSamzaProducer(sharedVenice, storeName, Version.PushType.STREAM); // new producer, new DIV
-                                                                                             // segment.
-      }
+      veniceProducer = getSamzaProducer(sharedVenice, storeName, Version.PushType.STREAM);
       for (int i = 1; i <= 20; i++) {
         try {
           sendCustomSizeStreamingRecord(veniceProducer, storeName, i, TestHybrid.STREAMING_RECORD_SIZE);
@@ -262,11 +243,10 @@ public class TestHybridQuota {
       LOGGER.info("normalTimeForConsuming:{}", normalTimeForConsuming);
       Utils.sleep(normalTimeForConsuming);
 
-      String topicVersion = isStreamReprocessing ? Version.composeKafkaTopic(storeName, 4) : topicForStoreVersion3;
       assertEquals(
-          hybridStoreQuotaOnlyRepository.getHybridStoreQuotaStatus(topicVersion),
+          hybridStoreQuotaOnlyRepository.getHybridStoreQuotaStatus(topicForStoreVersion3),
           HybridStoreQuotaStatus.QUOTA_VIOLATED);
-      assertTrue(offlinePushRepository.containsKafkaTopic(topicVersion));
+      assertTrue(offlinePushRepository.containsKafkaTopic(topicForStoreVersion3));
 
       if (!recoverFromViolation) {
         sendStreamingRecord(veniceProducer, storeName, 21);
@@ -276,7 +256,7 @@ public class TestHybridQuota {
         controllerClient.updateStore(storeName, new UpdateStoreQueryParams().setHybridStoreDiskQuotaEnabled(false));
         Utils.sleep(normalTimeForConsuming);
         assertEquals(
-            hybridStoreQuotaOnlyRepository.getHybridStoreQuotaStatus(topicVersion),
+            hybridStoreQuotaOnlyRepository.getHybridStoreQuotaStatus(topicForStoreVersion3),
             HybridStoreQuotaStatus.QUOTA_NOT_VIOLATED);
 
         // Re-enable HybridStoreDiskQuota and increase the quota to 100x so that disk quota is not violated.
@@ -289,30 +269,13 @@ public class TestHybridQuota {
         if (veniceProducer != null) {
           veniceProducer.stop();
         }
-        if (isStreamReprocessing) {
-          veniceProducer = getSamzaProducer(sharedVenice, storeName, Version.PushType.STREAM_REPROCESSING); // new
-                                                                                                            // producer,
-                                                                                                            // new DIV
-                                                                                                            // segment.
-        } else {
-          veniceProducer = getSamzaProducer(sharedVenice, storeName, Version.PushType.STREAM); // new producer, new DIV
-                                                                                               // segment.
-        }
+        veniceProducer = getSamzaProducer(sharedVenice, storeName, Version.PushType.STREAM);
 
         sendStreamingRecord(veniceProducer, storeName, 21);
-        if (isStreamReprocessing) {
-          // Version 4 does not exist anymore, new version created.
-          String topicForStoreVersion5 = Version.composeKafkaTopic(storeName, 5);
-          assertEquals(
-              hybridStoreQuotaOnlyRepository.getHybridStoreQuotaStatus(topicForStoreVersion5),
-              HybridStoreQuotaStatus.QUOTA_NOT_VIOLATED);
-          assertTrue(offlinePushRepository.containsKafkaTopic(topicForStoreVersion5));
-        } else {
-          assertEquals(
-              hybridStoreQuotaOnlyRepository.getHybridStoreQuotaStatus(topicForStoreVersion3),
-              HybridStoreQuotaStatus.QUOTA_NOT_VIOLATED);
-          assertTrue(offlinePushRepository.containsKafkaTopic(topicForStoreVersion3));
-        }
+        assertEquals(
+            hybridStoreQuotaOnlyRepository.getHybridStoreQuotaStatus(topicForStoreVersion3),
+            HybridStoreQuotaStatus.QUOTA_NOT_VIOLATED);
+        assertTrue(offlinePushRepository.containsKafkaTopic(topicForStoreVersion3));
       }
 
     } catch (VeniceException e) {

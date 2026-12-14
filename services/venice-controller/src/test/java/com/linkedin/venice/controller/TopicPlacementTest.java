@@ -78,13 +78,13 @@ public class TopicPlacementTest {
     doReturn(store).when(admin).getStore(eq(config.getClusterName()), any());
     doReturn(topics).when(admin).getPubSubTopicRepository();
     doCallRealMethod().when(admin).setTopicPlacement(any());
-    doCallRealMethod().when(admin).createBatchTopics(any(), any(), any(), anyInt(), any(), anyBoolean());
+    doCallRealMethod().when(admin).createBatchTopic(any(), any(), any(), anyInt(), any(), anyBoolean());
     admin.setTopicPlacement(placement);
     when(manager.getPubSubClusterAddress()).thenReturn("destination.example:9092");
   }
 
   private void create(String name, PushType type) {
-    admin.createBatchTopics(new VersionImpl(name, 1, "push", 2), type, manager, 2, config, false);
+    admin.createBatchTopic(new VersionImpl(name, 1, "push", 2), type, manager, 2, config, false);
   }
 
   private void verifyCreate(String name, boolean alternative) {
@@ -268,8 +268,7 @@ public class TopicPlacementTest {
 
   @DataProvider
   public Object[][] excludedScope() {
-    return new Object[][] { { "batch-store", PushType.STREAM_REPROCESSING, false },
-        { "batch-store", PushType.INCREMENTAL, false },
+    return new Object[][] { { "batch-store", PushType.INCREMENTAL, false },
         { VeniceSystemStoreUtils.getParticipantStoreNameForCluster("cluster"), PushType.BATCH, false },
         { VeniceSystemStoreUtils.getPushJobDetailsStoreName(), PushType.BATCH, false },
         { VeniceSystemStoreUtils.getMetaStoreName("batch-store"), PushType.BATCH, false },
@@ -284,17 +283,6 @@ public class TopicPlacementTest {
       configureStaticSettings(name, staticAlternative);
       create(name, type);
       verifyCreate(name, staticAlternative);
-      if (type.isStreamReprocessing()) {
-        verify(manager).createTopic(
-            topics.getTopic(Version.composeStreamReprocessingTopic(name, 1)),
-            2,
-            config.getKafkaReplicationFactor(),
-            true,
-            false,
-            config.getMinInSyncReplicas(),
-            false,
-            staticAlternative);
-      }
     }
     verify(placement, never()).select(any());
   }
@@ -350,7 +338,7 @@ public class TopicPlacementTest {
     if (recovering) {
       version.setDataRecoveryVersionConfig(new DataRecoveryVersionConfigImpl("source-region", false, 1));
     }
-    admin.createBatchTopics(version, PushType.BATCH, manager, 2, config, false);
+    admin.createBatchTopic(version, PushType.BATCH, manager, 2, config, false);
     verify(placement).select(any());
     verifyCreate("batch-store", alternative);
   }

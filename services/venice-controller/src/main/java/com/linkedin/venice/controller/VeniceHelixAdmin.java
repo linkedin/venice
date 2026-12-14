@@ -1942,9 +1942,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
               + ".  Cannot end push for version that does not exist");
     }
 
-    String topicToReceiveEndOfPush = version.getPushType().isStreamReprocessing()
-        ? Version.composeStreamReprocessingTopic(storeName, versionNumber)
-        : Version.composeKafkaTopic(storeName, versionNumber);
+    String topicToReceiveEndOfPush = Version.composeKafkaTopic(storeName, versionNumber);
 
     // write EOP message
     VeniceWriterFactory factory = getVeniceWriterFactory();
@@ -2975,7 +2973,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       VeniceControllerClusterConfig controllerConfig = getHelixVeniceClusterResources(clusterName).getConfig();
       int amplificationFactor = version.getPartitionerConfig().getAmplificationFactor();
       topicToCreationTime.computeIfAbsent(version.kafkaTopicName(), topic -> System.currentTimeMillis());
-      createBatchTopics(
+      createBatchTopic(
           version,
           version.getPushType(),
           getTopicManager(),
@@ -3109,7 +3107,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     this.topicPlacement = topicPlacement;
   }
 
-  void createBatchTopics(
+  void createBatchTopic(
       Version version,
       PushType pushType,
       TopicManager topicManager,
@@ -3117,32 +3115,24 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       VeniceControllerClusterConfig clusterConfig,
       boolean useFastKafkaOperationTimeout) {
     PubSubTopic versionTopic = getPubSubTopicRepository().getTopic(version.kafkaTopicName());
-    List<PubSubTopic> topicNamesToCreate = new ArrayList<>(2);
-    topicNamesToCreate.add(versionTopic);
-    if (pushType.isStreamReprocessing()) {
-      PubSubTopic streamReprocessingTopic = getPubSubTopicRepository()
-          .getTopic(Version.composeStreamReprocessingTopic(version.getStoreName(), version.getNumber()));
-      topicNamesToCreate.add(streamReprocessingTopic);
-    }
-    boolean useAltBackend = shouldUseAlternativeBackendForBatchTopics(
+    boolean useAltBackend = shouldUseAlternativeBackendForBatchTopic(
         version.getStoreName(),
         pushType,
         versionTopic,
         topicManager,
         clusterConfig);
-    topicNamesToCreate.forEach(
-        topicNameToCreate -> topicManager.createTopic(
-            topicNameToCreate,
-            partitionCount,
-            clusterConfig.getKafkaReplicationFactor(),
-            true,
-            false,
-            clusterConfig.getMinInSyncReplicas(),
-            useFastKafkaOperationTimeout,
-            useAltBackend));
+    topicManager.createTopic(
+        versionTopic,
+        partitionCount,
+        clusterConfig.getKafkaReplicationFactor(),
+        true,
+        false,
+        clusterConfig.getMinInSyncReplicas(),
+        useFastKafkaOperationTimeout,
+        useAltBackend);
   }
 
-  private boolean shouldUseAlternativeBackendForBatchTopics(
+  private boolean shouldUseAlternativeBackendForBatchTopic(
       String storeName,
       PushType pushType,
       PubSubTopic versionTopic,
@@ -3484,7 +3474,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             long createBatchTopicStartTime = System.currentTimeMillis();
             if (!isParent()) {
               topicToCreationTime.computeIfAbsent(version.kafkaTopicName(), topic -> System.currentTimeMillis());
-              createBatchTopics(
+              createBatchTopic(
                   version,
                   pushType,
                   getTopicManager(),
@@ -3579,7 +3569,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
               }
               long createBatchTopicInParentTimestamp = System.currentTimeMillis();
               parentSourceFabricPubSubAddress = sourceKafkaBootstrapServers;
-              createBatchTopics(
+              createBatchTopic(
                   version,
                   pushType,
                   getTopicManager(sourceKafkaBootstrapServers),
@@ -3635,14 +3625,6 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
                     version.getCompressionStrategy(),
                     Optional.ofNullable(compressionDictionaryBuffer),
                     Collections.emptyMap());
-                if (pushType.isStreamReprocessing()) {
-                  // Send TS message to version topic to inform leader to switch to the stream reprocessing topic
-                  veniceWriter.broadcastTopicSwitch(
-                      Collections.singletonList(getKafkaBootstrapServers(isSslToKafka())),
-                      Version.composeStreamReprocessingTopic(version.getStoreName(), version.getNumber()),
-                      -1L, // -1 indicates rewinding from the beginning of the source topic
-                      new HashMap<>());
-                }
                 addVersionLatencyStats
                     .recordStartOfPushLatency(LatencyUtils.getElapsedTimeFromMsToMs(sendStartOfPushTimestamp));
               } finally {
@@ -3757,20 +3739,19 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       }
       if (version != null && parentSourceFabricPubSubAddress != null) {
         /**
-         * The parent created the batch topics in the NR source fabric with infinite retention, but the AddVersion
-         * admin message was never sent, so no child controller knows about this version and none will truncate them.
+         * The parent created the version topic in the NR source fabric with infinite retention, but the AddVersion
+         * admin message was never sent, so no child controller knows about this version and none will truncate it.
          * {@link #deleteOneStoreVersion} skips truncation in the parent, and the TopicCleanupService only deletes
-         * already-truncated topics, so truncate them here or they leak forever.
+         * already-truncated topics.
          */
         try {
-          truncateSourceFabricBatchTopicsAfterVersionCreationFailure(
+          truncateSourceFabricVersionTopicAfterCreationFailure(
               getTopicManager(parentSourceFabricPubSubAddress),
               version,
-              pushType,
               deprecatedJobTopicRetentionMs);
         } catch (Throwable e2) {
           LOGGER.error(
-              "Failed to truncate batch topics in source fabric {} for failed version {} of store {} in cluster {}",
+              "Failed to truncate version topic in source fabric {} for failed version {} of store {} in cluster {}",
               parentSourceFabricPubSubAddress,
               version.getNumber(),
               storeName,
@@ -3804,40 +3785,31 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
   }
 
   /**
-   * Truncates the batch topics (version topic and, for stream reprocessing, the stream reprocessing topic) that the
-   * parent controller created in the NR source fabric for a version whose creation failed. Missing topics are skipped,
-   * since the creation may have failed before the topic was created.
+   * Truncates the version topic in the NR source fabric without masking the original version creation failure.
    */
-  void truncateSourceFabricBatchTopicsAfterVersionCreationFailure(
+  void truncateSourceFabricVersionTopicAfterCreationFailure(
       TopicManager sourceTopicManager,
       Version version,
-      PushType pushType,
       long retentionMs) {
-    List<String> topicNames = new ArrayList<>(2);
-    topicNames.add(Version.composeKafkaTopic(version.getStoreName(), version.getNumber()));
-    if (pushType.isStreamReprocessing()) {
-      topicNames.add(Version.composeStreamReprocessingTopic(version.getStoreName(), version.getNumber()));
-    }
-    for (String topicName: topicNames) {
-      try {
-        if (sourceTopicManager.updateTopicRetention(getPubSubTopicRepository().getTopic(topicName), retentionMs)) {
-          LOGGER.info(
-              "Truncated topic {} in {} after version creation failure",
-              topicName,
-              sourceTopicManager.getPubSubClusterAddress());
-        }
-      } catch (PubSubTopicDoesNotExistException e) {
+    String topicName = Version.composeKafkaTopic(version.getStoreName(), version.getNumber());
+    try {
+      if (sourceTopicManager.updateTopicRetention(getPubSubTopicRepository().getTopic(topicName), retentionMs)) {
         LOGGER.info(
-            "Topic {} does not exist in {}, skipping truncation after version creation failure",
+            "Truncated topic {} in {} after version creation failure",
             topicName,
             sourceTopicManager.getPubSubClusterAddress());
-      } catch (Exception e) {
-        LOGGER.error(
-            "Failed to truncate topic {} in {} after version creation failure",
-            topicName,
-            sourceTopicManager.getPubSubClusterAddress(),
-            e);
       }
+    } catch (PubSubTopicDoesNotExistException e) {
+      LOGGER.info(
+          "Topic {} does not exist in {}, skipping truncation after version creation failure",
+          topicName,
+          sourceTopicManager.getPubSubClusterAddress());
+    } catch (Exception e) {
+      LOGGER.error(
+          "Failed to truncate topic {} in {} after version creation failure",
+          topicName,
+          sourceTopicManager.getPubSubClusterAddress(),
+          e);
     }
   }
 
@@ -4614,9 +4586,6 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
             }
           }
 
-          if (deletedVersion.get().getPushType().isStreamReprocessing()) {
-            truncateKafkaTopic(Version.composeStreamReprocessingTopic(storeName, versionNumber));
-          }
           cleanUpViewResources(new Properties(), store, deletedVersion.get());
         }
         if (store.isDaVinciPushStatusStoreEnabled() && !isParent()) {
@@ -7971,7 +7940,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
 
   void checkPreConditionForKillOfflinePush(String clusterName, String kafkaTopic) {
     checkControllerLeadershipFor(clusterName);
-    if (!Version.isVersionTopicOrStreamReprocessingTopic(kafkaTopic)) {
+    if (!Version.isVersionTopic(kafkaTopic)) {
       throw new VeniceException("Topic: " + kafkaTopic + " is not a valid Venice version topic.");
     }
   }
