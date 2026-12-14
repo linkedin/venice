@@ -21,6 +21,7 @@ import static org.testng.Assert.expectThrows;
 import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.StoreResponse;
+import com.linkedin.venice.exceptions.ResourceStillExistsException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.helix.CachedReadOnlyStoreRepository;
@@ -216,6 +217,33 @@ public class TestRealTimeTopicDeletion {
     doReturn(true).when(admin).isParent();
     admin.cleanupRealTimeTopicsForStoreDeletion(CLUSTER, STORE, false);
     verify(local).updateTopicRetention(RT, RETENTION);
+  }
+
+  @Test
+  public void testParentGraveyardRemovalWaitsForRealTimeTopicsInEveryParentFabric() {
+    TopicManager first = mock(TopicManager.class);
+    TopicManager second = mock(TopicManager.class);
+    configureParent(first, second);
+    doReturn("first-kafka").when(local).getPubSubClusterAddress();
+    doReturn("first-kafka").when(first).getPubSubClusterAddress();
+    doReturn("second-kafka").when(second).getPubSubClusterAddress();
+    doReturn(Collections.emptySet()).when(local).listTopics();
+    doReturn(Collections.singleton(RT)).when(second).listTopics();
+    VeniceParentHelixAdmin parent = mock(VeniceParentHelixAdmin.class);
+    StoreGraveyard graveyard = mock(StoreGraveyard.class);
+    doReturn(admin).when(parent).getVeniceHelixAdmin();
+    doReturn(graveyard).when(parent).getStoreGraveyard();
+    doCallRealMethod().when(parent).removeStoreFromGraveyard(CLUSTER, STORE);
+    doCallRealMethod().when(admin).checkKafkaTopicAndHelixResource(CLUSTER, STORE, true, false, false);
+    doCallRealMethod().when(admin).checkRealTimeTopicsDeletedInParentFabrics(STORE);
+
+    expectThrows(ResourceStillExistsException.class, () -> parent.removeStoreFromGraveyard(CLUSTER, STORE));
+    verify(graveyard, never()).removeStoreFromGraveyard(anyString(), anyString());
+    verify(first, never()).listTopics();
+
+    doReturn(Collections.emptySet()).when(second).listTopics();
+    parent.removeStoreFromGraveyard(CLUSTER, STORE);
+    verify(graveyard).removeStoreFromGraveyard(CLUSTER, STORE);
   }
 
   @Test

@@ -577,6 +577,14 @@ public class ConfigKeys {
    */
   public static final String CONTROLLER_ORPHAN_TOPIC_MARKER_ENABLED = "controller.orphan.topic.marker.enabled";
 
+  /**
+   * Whether parent controllers mark orphan RT topics in the PubSub clusters of their parent fabrics with deprecated
+   * retention so that TopicCleanupService can delete them later. It is independent of
+   * {@link #CONTROLLER_ORPHAN_TOPIC_MARKER_ENABLED}, which only applies to child controllers.
+   */
+  public static final String CONTROLLER_PARENT_ORPHAN_TOPIC_MARKER_ENABLED =
+      "controller.parent.orphan.topic.marker.enabled";
+
   /** Interval between orphan RT topic marking scans. */
   public static final String CONTROLLER_ORPHAN_TOPIC_MARKER_INTERVAL_MS = "controller.orphan.topic.marker.interval.ms";
 

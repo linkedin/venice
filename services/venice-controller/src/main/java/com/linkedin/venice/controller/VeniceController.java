@@ -359,7 +359,10 @@ public class VeniceController {
   }
 
   private Optional<OrphanTopicMarkerService> createOrphanTopicMarkerService() {
-    if (!multiClusterConfigs.isParent() && multiClusterConfigs.isOrphanTopicMarkerEnabled()) {
+    boolean enabled = multiClusterConfigs.isParent()
+        ? multiClusterConfigs.isParentOrphanTopicMarkerEnabled()
+        : multiClusterConfigs.isOrphanTopicMarkerEnabled();
+    if (enabled) {
       return Optional.of(new OrphanTopicMarkerService(controllerService.getVeniceHelixAdmin(), multiClusterConfigs));
     }
     return Optional.empty();

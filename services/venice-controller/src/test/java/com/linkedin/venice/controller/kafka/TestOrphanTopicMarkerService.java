@@ -19,7 +19,9 @@ import com.linkedin.venice.pubsub.PubSubTopicRepository;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.manager.TopicManager;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
 import org.testng.annotations.BeforeMethod;
@@ -124,6 +126,31 @@ public class TestOrphanTopicMarkerService {
     verify(admin).isOrphanRealTimeTopic(first.getName());
     verify(admin).isOrphanRealTimeTopic(second.getName());
     verify(topicManager, never()).updateTopicRetention(any(), anyLong());
+  }
+
+  @Test
+  public void testParentMarksOrphansInEveryParentFabric() {
+    TopicManager unavailable = mock(TopicManager.class);
+    TopicManager remote = mock(TopicManager.class);
+    doReturn("unavailable-kafka").when(unavailable).getPubSubClusterAddress();
+    doReturn("remote-kafka").when(remote).getPubSubClusterAddress();
+    doReturn(true).when(admin).isParent();
+    doReturn(new LinkedHashSet<>(Arrays.asList("unavailable", "remote"))).when(config).getParentFabrics();
+    Map<String, String> kafkaUrls = new HashMap<>();
+    kafkaUrls.put("unavailable", "unavailable-kafka");
+    kafkaUrls.put("remote", "remote-kafka");
+    doReturn(kafkaUrls).when(config).getChildDataCenterKafkaUrlMap();
+    doReturn(unavailable).when(admin).getTopicManager("unavailable-kafka");
+    doReturn(remote).when(admin).getTopicManager("remote-kafka");
+    PubSubTopic orphan = topic("orphan_rt");
+    doThrow(new VeniceException("Broker unavailable")).when(unavailable).getAllTopicRetentions();
+    doReturn(Collections.singletonMap(orphan, Long.MAX_VALUE)).when(remote).getAllTopicRetentions();
+    doReturn(true).when(admin).isOrphanRealTimeTopic(orphan.getName());
+
+    service.markOrphanRealTimeTopics();
+
+    verify(remote).updateTopicRetention(orphan, DEPRECATED_RETENTION_MS);
+    verify(topicManager, never()).getAllTopicRetentions();
   }
 
   private PubSubTopic topic(String name) {

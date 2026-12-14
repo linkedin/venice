@@ -159,6 +159,10 @@ public class VeniceControllerMultiClusterConfig {
     return getCommonConfig().isOrphanTopicMarkerEnabled();
   }
 
+  public boolean isParentOrphanTopicMarkerEnabled() {
+    return getCommonConfig().isParentOrphanTopicMarkerEnabled();
+  }
+
   public long getOrphanTopicMarkerIntervalMs() {
     return getCommonConfig().getOrphanTopicMarkerIntervalMs();
   }

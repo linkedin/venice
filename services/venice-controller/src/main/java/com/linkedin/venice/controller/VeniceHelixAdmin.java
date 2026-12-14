@@ -9295,27 +9295,10 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
       boolean checkVersionTopic,
       boolean checkHelixResource,
       boolean checkOfflinePush) {
-    Set<String> allRelevantStores = Arrays.stream(VeniceSystemStoreType.values())
-        .filter(VeniceSystemStoreType::isStoreZkShared)
-        .map(s -> s.getSystemStoreName(storeName))
-        .collect(Collectors.toSet());
-    allRelevantStores.add(storeName);
+    Set<String> allRelevantStores = getStoreAndZkSharedSystemStoreNames(storeName);
 
     // Check Kafka topics belonging to this store.
-    Set<PubSubTopic> topics = getTopicManager().listTopics();
-    topics.forEach(topic -> {
-      String storeNameForTopic = null;
-      if (topic.isRealTime()) {
-        storeNameForTopic = topic.getStoreName();
-      } else if (checkVersionTopic) {
-        storeNameForTopic = topic.getStoreName();
-      }
-      if (storeNameForTopic != null && allRelevantStores.contains(storeNameForTopic)) {
-        throw new ResourceStillExistsException(
-            "Topic: " + topic + " still exists for store: " + storeName + ", please make sure all "
-                + (checkVersionTopic ? "" : "real-time ") + "topics are removed.");
-      }
-    });
+    checkStoreTopicsDeleted(getTopicManager(), storeName, allRelevantStores, checkVersionTopic);
     // Check all helix resources.
     if (checkHelixResource) {
       List<String> helixAliveResources = getAllLiveHelixResources(clusterName);
@@ -9351,6 +9334,52 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         }
       });
     }
+  }
+
+  /**
+   * Fails if a real-time topic of the store or its ZK-shared system stores still exists in a parent fabric's PubSub
+   * cluster other than the default one checked by {@link #checkKafkaTopicAndHelixResource}. A parent controller
+   * truncates and deletes a store's real-time topics in every parent fabric, and its graveyard entry is the proof the
+   * orphan topic marker needs to show that such a topic was left behind by store deletion, so the entry must outlive
+   * those topics.
+   */
+  void checkRealTimeTopicsDeletedInParentFabrics(String storeName) {
+    Set<String> allRelevantStores = getStoreAndZkSharedSystemStoreNames(storeName);
+    String defaultPubSubClusterAddress = getTopicManager().getPubSubClusterAddress();
+    for (TopicManager topicManager: getTopicManagersForStoreDeletion()) {
+      if (!defaultPubSubClusterAddress.equals(topicManager.getPubSubClusterAddress())) {
+        checkStoreTopicsDeleted(topicManager, storeName, allRelevantStores, false);
+      }
+    }
+  }
+
+  private static Set<String> getStoreAndZkSharedSystemStoreNames(String storeName) {
+    Set<String> allRelevantStores = Arrays.stream(VeniceSystemStoreType.values())
+        .filter(VeniceSystemStoreType::isStoreZkShared)
+        .map(s -> s.getSystemStoreName(storeName))
+        .collect(Collectors.toSet());
+    allRelevantStores.add(storeName);
+    return allRelevantStores;
+  }
+
+  private static void checkStoreTopicsDeleted(
+      TopicManager topicManager,
+      String storeName,
+      Set<String> allRelevantStores,
+      boolean checkVersionTopic) {
+    topicManager.listTopics().forEach(topic -> {
+      String storeNameForTopic = null;
+      if (topic.isRealTime()) {
+        storeNameForTopic = topic.getStoreName();
+      } else if (checkVersionTopic) {
+        storeNameForTopic = topic.getStoreName();
+      }
+      if (storeNameForTopic != null && allRelevantStores.contains(storeNameForTopic)) {
+        throw new ResourceStillExistsException(
+            "Topic: " + topic + " still exists for store: " + storeName + ", please make sure all "
+                + (checkVersionTopic ? "" : "real-time ") + "topics are removed.");
+      }
+    });
   }
 
   Store checkPreConditionForAclOp(String clusterName, String storeName) {

@@ -32,6 +32,7 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -250,13 +251,28 @@ public class TopicCleanupService extends AbstractVeniceService {
     }
   }
 
-  /**
-   * The topic managers whose Kafka clusters should be scanned for deprecated topics. A parent controller
-   * truncates topics across every parent fabric (see {@code VeniceHelixAdmin#truncateKafkaTopicInParentFabrics}),
-   * so cleanup must also run against each parent fabric's Kafka cluster; otherwise topics truncated in the
-   * non-default fabrics would never be deleted. Every other deployment cleans up its single default cluster.
-   */
   List<TopicManager> getTopicManagersForCleanup() {
+    return getTopicManagersToScan(
+        admin,
+        multiClusterConfigs,
+        this::getTopicManager,
+        topicCleanupServiceStats::recordTopicDeletionError);
+  }
+
+  /**
+   * The topic managers whose Kafka clusters hold this controller's topics. A parent controller truncates topics
+   * across every parent fabric (see {@code VeniceHelixAdmin#truncateKafkaTopicInParentFabrics}), so each parent
+   * fabric's Kafka cluster must be scanned; otherwise topics in the non-default fabrics would never be processed.
+   * Every other deployment scans its single default cluster.
+   *
+   * @param topicManagerFactory creates the topic manager for a parent fabric's Kafka bootstrap servers
+   * @param onInitFailure runs when a parent fabric's topic manager cannot be created; that fabric is skipped
+   */
+  static List<TopicManager> getTopicManagersToScan(
+      Admin admin,
+      VeniceControllerMultiClusterConfig multiClusterConfigs,
+      Function<String, TopicManager> topicManagerFactory,
+      Runnable onInitFailure) {
     Set<String> parentFabrics = multiClusterConfigs.getParentFabrics();
     if (admin.isParent() && !parentFabrics.isEmpty()) {
       Map<String, String> childDataCenterKafkaUrlMap = multiClusterConfigs.getChildDataCenterKafkaUrlMap();
@@ -264,28 +280,26 @@ public class TopicCleanupService extends AbstractVeniceService {
       for (String parentFabric: parentFabrics) {
         String kafkaBootstrapServers = childDataCenterKafkaUrlMap.get(parentFabric);
         if (kafkaBootstrapServers == null) {
-          // A misconfigured fabric without a Kafka URL must not crash the whole cleanup loop and stall topic
-          // deletion for every fabric; skip it and keep cleaning up the fabrics that are configured correctly.
-          LOGGER.warn(
-              "No Kafka bootstrap servers configured for parent fabric: {}. Skipping topic cleanup for it.",
-              parentFabric);
+          // A misconfigured fabric without a Kafka URL must not stall the scan for every fabric; skip it and keep
+          // scanning the fabrics that are configured correctly.
+          LOGGER.warn("No Kafka bootstrap servers configured for parent fabric: {}. Skipping it.", parentFabric);
           continue;
         }
         try {
-          topicManagers.add(getTopicManager(kafkaBootstrapServers));
+          topicManagers.add(topicManagerFactory.apply(kafkaBootstrapServers));
         } catch (RuntimeException e) {
           if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
             throw e;
           }
-          LOGGER.error("Cannot initialize topic cleanup for parent fabric {}", parentFabric, e);
-          topicCleanupServiceStats.recordTopicDeletionError();
+          LOGGER.error("Cannot initialize topic manager for parent fabric {}", parentFabric, e);
+          onInitFailure.run();
         }
       }
       if (!topicManagers.isEmpty()) {
         return topicManagers;
       }
     }
-    return Collections.singletonList(getTopicManager());
+    return Collections.singletonList(admin.getTopicManager());
   }
 
   void cleanupVeniceTopics(TopicManager topicManager) {
