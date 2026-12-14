@@ -1247,14 +1247,16 @@ async fn test_deserialize_metadata_response_with_valid_avro() {
     let client = Arc::new(MockHttpClient);
     let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
 
-    // A metadata response written with schema id 1, which selects the v2
-    // writer schema.
-    let schema = crate::schema::load_metadata_response_schema_for_id(1).unwrap();
+    // A metadata response written with schema id 2, one of the embedded
+    // writer schemas.
+    let schema = crate::schema::embedded_metadata_response_schema(2)
+        .unwrap()
+        .unwrap();
     let (payload, _) = crate::schema::test_schemas::SyntheticStore::small().encode(&schema);
 
     // Create response with valid schema ID
     let response = TransportClientResponse {
-        schema_id: 1,
+        schema_id: 2,
         compression_strategy: CompressionStrategy::NoOp,
         body: payload.into(),
     };
@@ -1267,61 +1269,176 @@ async fn test_deserialize_metadata_response_with_valid_avro() {
     assert_eq!(metadata_record.batch_get_limit, 500);
 }
 
-/// An open-source Venice server answers `/metadata` with
-/// `X-VENICE-SCHEMA-ID: 6`. Versions 5 and 6 of `MetadataResponseRecord`
-/// only append fields at the end of the top-level record, so the client reads
-/// the response with v4, the newest schema it embeds: the v4 fields decode and
-/// the appended bytes are left unread. The response here is written with v4
-/// plus two appended top-level fields, standing in for v5 and v6.
+/// Serves `MetadataResponseRecord` schemas as routers do, from
+/// `value_schema/venice_system_store_SERVER_METADATA_RESPONSE/<id>`, and counts the requests.
+struct SchemaRouter {
+    schemas: HashMap<i32, String>,
+    requests: std::sync::atomic::AtomicUsize,
+}
+
+impl SchemaRouter {
+    fn new(schemas: impl IntoIterator<Item = (i32, String)>) -> Self {
+        Self {
+            schemas: schemas.into_iter().collect(),
+            requests: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait]
+impl TransportClient for SchemaRouter {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let schema = request_path
+            .strip_prefix("/value_schema/venice_system_store_SERVER_METADATA_RESPONSE/")
+            .and_then(|id| id.parse::<i32>().ok())
+            .and_then(|id| self.schemas.get(&id).map(|schema| (id, schema)));
+        // A router answers an unknown schema id with 404.
+        let Some((id, schema)) = schema else {
+            return Err(VeniceError::KeyNotFound);
+        };
+        let body = serde_json::json!({
+            "cluster": "venice-cluster0",
+            "name": "venice_system_store_SERVER_METADATA_RESPONSE",
+            "error": null,
+            "errorType": null,
+            "id": id,
+            "derivedSchemaId": -1,
+            "schemaStr": schema,
+        });
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            serde_json::to_vec(&body).unwrap(),
+        ))
+    }
+}
+
+/// A server newer than the client writes a `MetadataResponseRecord` version the client does not
+/// embed (an open-source Venice server reports schema id 6). As the Java client does, the client
+/// fetches that version's schema from the routers and reads the response into v4. The version
+/// here, standing in for a future one, adds a field inside `VersionProperties`, as v4 did, which
+/// shifts every field after it, and appends one at the top level. The added field is a timestamp,
+/// which the client's conversion of records does not handle, so the record has to be resolved to
+/// v4 before it is converted.
 #[tokio::test]
 async fn test_deserialize_metadata_response_from_a_newer_server() {
     use apache_avro::types::Value;
 
-    let config = ClientConfig::for_test();
-    let metadata =
-        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
-
-    let v4 = crate::schema::load_metadata_response_schema_for_id(4).unwrap();
+    let v4 = crate::schema::embedded_metadata_response_schema(4)
+        .unwrap()
+        .unwrap();
     let (v4_bytes, expected) = crate::schema::test_schemas::SyntheticStore::small().encode(&v4);
 
-    let mut newer: serde_json::Value = serde_json::from_str(include_str!(concat!(
+    let mut v7: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/resources/schema/MetadataResponseRecordV4.avsc"
     )))
     .unwrap();
-    newer["fields"].as_array_mut().unwrap().extend([
-        serde_json::json!({"name": "appendedLong", "type": "long", "default": 0}),
+    assert_eq!(v7["fields"][0]["name"], "versionMetadata");
+    v7["fields"][0]["type"][1]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": "addedInside",
+            "type": {"type": "long", "logicalType": "timestamp-millis"},
+            "default": 0
+        }));
+    v7["fields"].as_array_mut().unwrap().push(
         serde_json::json!({"name": "appendedText", "type": ["null", "string"], "default": null}),
-    ]);
-    let newer = apache_avro::Schema::parse_str(&newer.to_string()).unwrap();
+    );
+    let v7_text = v7.to_string();
+    let v7 = apache_avro::Schema::parse_str(&v7_text).unwrap();
 
     let Value::Record(mut fields) =
         apache_avro::from_avro_datum(&v4, &mut v4_bytes.as_slice(), None).unwrap()
     else {
         panic!("MetadataResponseRecord is a record");
     };
-    fields.push(("appendedLong".to_string(), Value::Long(1_234_567)));
+    let Value::Union(_, version_properties) = &mut fields[0].1 else {
+        panic!("versionMetadata is a union");
+    };
+    let Value::Record(version_fields) = version_properties.as_mut() else {
+        panic!("VersionProperties is a record");
+    };
+    version_fields.push(("addedInside".to_string(), Value::TimestampMillis(1_234_567)));
     fields.push((
         "appendedText".to_string(),
         Value::Union(1, Box::new(Value::String("appended".to_string()))),
     ));
-    let newer_bytes = apache_avro::to_avro_datum(&newer, Value::Record(fields)).unwrap();
-    // Reading it with v4 consumes the v4 part and leaves the appended fields.
-    let mut cursor = std::io::Cursor::new(newer_bytes.as_slice());
-    apache_avro::from_avro_datum(&v4, &mut cursor, None).unwrap();
-    assert_eq!(cursor.position() as usize, v4_bytes.len());
-    assert!(newer_bytes.len() > v4_bytes.len());
+    let v7_bytes = apache_avro::to_avro_datum(&v7, Value::Record(fields)).unwrap();
+    // Read with v4 instead, the bytes do not give the record back.
+    let as_v4 = crate::schema::deserialize_metadata_response(&v7_bytes, &v4, None);
+    assert!(as_v4.is_err_and(|e| e.to_string().contains("Avro decode")));
 
-    let response = TransportClientResponse {
-        schema_id: 6,
+    let router = Arc::new(SchemaRouter::new([(7, v7_text)]));
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test(),
+        router.clone(),
+    );
+    // An embedded version is read without asking the routers.
+    let embedded = TransportClientResponse {
+        schema_id: 4,
         compression_strategy: CompressionStrategy::NoOp,
-        body: newer_bytes.into(),
+        body: v4_bytes.into(),
     };
     let record = metadata
-        .deserialize_metadata_response(&response)
+        .deserialize_metadata_response(&embedded)
         .await
-        .expect("a schema id 6 response decodes with v4");
+        .unwrap();
     assert_eq!(serde_json::to_value(&record).unwrap(), expected);
+    assert_eq!(router.requests(), 0);
+
+    let newer = TransportClientResponse {
+        schema_id: 7,
+        compression_strategy: CompressionStrategy::NoOp,
+        body: v7_bytes.into(),
+    };
+    for _ in 0..2 {
+        let record = metadata
+            .deserialize_metadata_response(&newer)
+            .await
+            .expect("a schema id 7 response decodes with the routers' schema");
+        assert_eq!(serde_json::to_value(&record).unwrap(), expected);
+    }
+    // The fetched schema is kept.
+    assert_eq!(router.requests(), 1);
+}
+
+/// When the routers cannot provide the schema a response was written with, the response is not
+/// read at all, even if its bytes would decode with an embedded schema; the next refresh asks the
+/// routers again. The Java client also fails the refresh in this case.
+#[tokio::test]
+async fn test_metadata_response_with_a_schema_the_routers_lack_fails() {
+    let v4 = crate::schema::embedded_metadata_response_schema(4)
+        .unwrap()
+        .unwrap();
+    let (v4_bytes, _) = crate::schema::test_schemas::SyntheticStore::small().encode(&v4);
+    let router = Arc::new(SchemaRouter::new([]));
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test(),
+        router.clone(),
+    );
+    let response = TransportClientResponse {
+        schema_id: 7,
+        compression_strategy: CompressionStrategy::NoOp,
+        body: v4_bytes.into(),
+    };
+    for attempt in 1..=2 {
+        let error = metadata
+            .deserialize_metadata_response(&response)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no metadata response schema 7"),
+            "{error}"
+        );
+        assert_eq!(router.requests(), attempt);
+    }
 }
 
 #[tokio::test]

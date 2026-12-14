@@ -441,78 +441,78 @@ pub fn decode_avro_checked(writer_schema: &Schema, bytes: &[u8]) -> VeniceResult
     Ok(value)
 }
 
-/// Load the `MetadataResponseRecord` writer schema for a schema id, from the
-/// copies of the protocol schemas embedded in the client.
-///
-/// Avro is untagged: the writer's schema decides the byte layout, so a record
-/// written by a v4 server cannot be read with the v2 schema. Reading it that
-/// way misaligns every field after the first added one, which surfaces as a
-/// union index out of bounds rather than as a version error. The server tells
-/// us which one it used, so select on that.
-///
-/// Schemas are the ones published in `venice-common`, under
-/// `avro/MetadataResponseRecord/v{2,3,4}/MetadataResponseRecord.avsc`.
-pub fn load_metadata_response_schema_for_id(schema_id: i32) -> VeniceResult<Schema> {
-    const V2: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/resources/schema/MetadataResponseRecordV2.avsc"
-    ));
-    const V3: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/resources/schema/MetadataResponseRecordV3.avsc"
-    ));
-    const V4: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/resources/schema/MetadataResponseRecordV4.avsc"
-    ));
+const METADATA_RESPONSE_V2: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/schema/MetadataResponseRecordV2.avsc"
+));
+const METADATA_RESPONSE_V3: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/schema/MetadataResponseRecordV3.avsc"
+));
+const METADATA_RESPONSE_V4: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/schema/MetadataResponseRecordV4.avsc"
+));
 
-    let schema_str = match schema_id {
-        ..=2 => V2,
-        3 => V3,
-        // A server newer than this client still writes a superset of v4, and
-        // reading it as v4 recovers every field this client knows about.
-        _ => V4,
+/// The `MetadataResponseRecord` schema with this id, if the client embeds it.
+///
+/// Avro is untagged: the writer's schema decides the byte layout, so a response must be read with
+/// the schema it was written with. Reading a v4 record with the v2 schema misaligns every field
+/// after the first one v4 added, which surfaces as a union index out of bounds rather than as a
+/// version error. The server reports the version it wrote. The client embeds versions 2 to 4,
+/// copied from `venice-common`'s `avro/MetadataResponseRecord/v{2,3,4}/MetadataResponseRecord.avsc`;
+/// for any other version this returns `None`, and the schema has to come from the routers, which
+/// is where the Java client gets every version.
+pub fn embedded_metadata_response_schema(schema_id: i32) -> VeniceResult<Option<Schema>> {
+    let text = match schema_id {
+        2 => METADATA_RESPONSE_V2,
+        3 => METADATA_RESPONSE_V3,
+        4 => METADATA_RESPONSE_V4,
+        _ => return Ok(None),
     };
-    Schema::parse_str(schema_str)
-        .map_err(|e| VeniceError::SchemaError(format!("Failed to parse schema: {}", e)))
+    parse_metadata_response_schema(text).map(Some)
+}
+
+/// The newest `MetadataResponseRecord` schema the client embeds (v4). A response written with a
+/// version the client does not embed is read into this one.
+pub fn newest_embedded_metadata_response_schema() -> VeniceResult<Schema> {
+    parse_metadata_response_schema(METADATA_RESPONSE_V4)
 }
 
 /// The v2 schema, kept for callers that have no schema id to hand.
-/// Prefer [`load_metadata_response_schema_for_id`], which reads what the
+/// Prefer [`embedded_metadata_response_schema`], which reads what the
 /// server actually wrote.
 pub fn load_metadata_response_schema() -> VeniceResult<Schema> {
-    load_metadata_response_schema_for_id(2)
+    parse_metadata_response_schema(METADATA_RESPONSE_V2)
 }
 
-/// Deserialize MetadataResponseRecord from Avro-encoded bytes
+fn parse_metadata_response_schema(text: &str) -> VeniceResult<Schema> {
+    Schema::parse_str(text)
+        .map_err(|e| VeniceError::SchemaError(format!("Failed to parse schema: {}", e)))
+}
+
+/// Deserialize a `MetadataResponseRecord` from Avro-encoded bytes.
 ///
-/// # Arguments
-/// * `data` - Avro-encoded bytes containing a MetadataResponseRecord
-/// * `schema` - The Avro schema to use for deserialization
-///
-/// # Returns
-/// Deserialized MetadataResponseRecord
+/// `writer` is the schema the server wrote the record with, and the bytes must match it exactly,
+/// as [`decode_avro_checked`] checks. With a `reader`, the record is then resolved to that schema
+/// by Avro's rules: fields only the writer has are dropped, and fields only the reader has take
+/// their defaults. That is how a version the client does not embed is read into the newest one it
+/// does, as the Java client reads every version into the one it was built with.
 ///
 /// # Errors
-/// Returns error if deserialization fails
+/// Returns an error if the bytes do not match `writer`, if the record cannot be resolved to
+/// `reader`, or if it does not convert to [`MetadataResponseRecord`].
 pub fn deserialize_metadata_response(
     data: &[u8],
-    schema: &Schema,
+    writer: &Schema,
+    reader: Option<&Schema>,
 ) -> VeniceResult<MetadataResponseRecord> {
-    let mut reader = Cursor::new(data);
-
-    // Deserialize from Avro using apache_avro
-    let avro_value = from_avro_datum(schema, &mut reader, None)
-        .map_err(|e| VeniceError::DeserializationError(format!("Avro decode failed: {}", e)))?;
-
-    // Bytes left unread here are expected, so do not add the trailing-bytes
-    // check `decode_avro_checked` makes. A server newer than this client
-    // writes a later schema version (an open-source Venice server reports
-    // schema id 6), and `load_metadata_response_schema_for_id` reads it with
-    // v4. That works because versions 5 and 6 only append fields at the end
-    // of the top-level record: v4 decodes their prefix and their appended
-    // fields remain in the buffer. Rejecting trailing bytes would make every
-    // such server unreadable.
+    let mut avro_value = decode_avro_checked(writer, data)?;
+    if let Some(reader) = reader {
+        avro_value = avro_value.resolve(reader).map_err(|e| {
+            VeniceError::DeserializationError(format!("Avro schema resolution failed: {e}"))
+        })?;
+    }
 
     // Convert Avro Value to serde_json::Value for easier struct conversion
     let json_value = avro_value_to_json(&avro_value)?;
@@ -1304,8 +1304,8 @@ mod tests {
     /// property that covers both: the two schemas disagree.
     #[test]
     fn test_v4_payload_is_not_readable_as_v2() {
-        let v4 = load_metadata_response_schema_for_id(4).expect("v4 schema");
-        let v2 = load_metadata_response_schema_for_id(2).expect("v2 schema");
+        let v4 = embedded(4);
+        let v2 = embedded(2);
 
         let encoded = encode_metadata_response(&v4);
 
@@ -1325,16 +1325,24 @@ mod tests {
         }
     }
 
-    /// The schema id the server reports is what selects the writer schema.
+    fn embedded(id: i32) -> Schema {
+        embedded_metadata_response_schema(id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("schema id {id} must be embedded"))
+    }
+
+    /// The schema id the server reports is what selects the writer schema. Only v2 to v4 are
+    /// embedded; every other version has to come from the routers.
     #[test]
     fn test_schema_id_selects_the_writer_schema() {
-        for id in [1, 2, 3, 4, 5] {
-            let schema = load_metadata_response_schema_for_id(id)
-                .unwrap_or_else(|e| panic!("schema id {id} must resolve: {e}"));
-            assert!(matches!(schema, Schema::Record { .. }));
+        for id in [1, 5, 6] {
+            assert!(
+                embedded_metadata_response_schema(id).unwrap().is_none(),
+                "schema id {id} must not be embedded"
+            );
         }
 
-        let fields = |id: i32| match load_metadata_response_schema_for_id(id).unwrap() {
+        let fields = |id: i32| match embedded(id) {
             Schema::Record(record) => record
                 .fields
                 .iter()
@@ -1349,6 +1357,10 @@ mod tests {
         assert!(!fields(2).contains(&"externalStorageReadMode".to_string()));
         assert!(fields(3).contains(&"externalStorageReadMode".to_string()));
         assert!(fields(4).contains(&"externalStorageReadMode".to_string()));
+        assert_eq!(
+            newest_embedded_metadata_response_schema().unwrap(),
+            embedded(4)
+        );
     }
 
     /// Encode a MetadataResponseRecord, taking the non-null branch of every
@@ -1412,7 +1424,7 @@ mod tests {
         let schema = load_metadata_response_schema().expect("Failed to load schema");
         let (payload, expected_json) = test_schemas::SyntheticStore::small().encode(&schema);
 
-        let metadata = deserialize_metadata_response(&payload, &schema)
+        let metadata = deserialize_metadata_response(&payload, &schema, None)
             .expect("Deserialization of the synthetic metadata response failed");
 
         let actual_json: serde_json::Value =
@@ -1615,7 +1627,7 @@ mod tests {
         let schema = load_metadata_response_schema().expect("Failed to load schema");
         let invalid_data = b"not valid avro data";
 
-        let result = deserialize_metadata_response(invalid_data, &schema);
+        let result = deserialize_metadata_response(invalid_data, &schema, None);
         assert!(result.is_err());
         match result {
             Err(VeniceError::DeserializationError(msg)) => {
@@ -1630,7 +1642,7 @@ mod tests {
         let schema = load_metadata_response_schema().expect("Failed to load schema");
         let empty_data = b"";
 
-        let result = deserialize_metadata_response(empty_data, &schema);
+        let result = deserialize_metadata_response(empty_data, &schema, None);
         assert!(result.is_err());
     }
 
@@ -1996,7 +2008,7 @@ mod tests {
         let schema = load_metadata_response_schema().expect("Failed to load schema");
         let (payload, expected_json) = test_schemas::SyntheticStore::large().encode(&schema);
 
-        let metadata = deserialize_metadata_response(&payload, &schema)
+        let metadata = deserialize_metadata_response(&payload, &schema, None)
             .expect("Failed to deserialize the synthetic metadata response");
 
         let actual_json: serde_json::Value =

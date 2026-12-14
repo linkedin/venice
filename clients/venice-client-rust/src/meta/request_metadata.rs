@@ -73,6 +73,25 @@ const VERSION_PARTITION_SEPARATOR: &str = "_";
 
 const DEFAULT_PARTITIONER_CLASS: &str = "com.linkedin.venice.partitioner.DefaultVenicePartitioner";
 
+/// The store whose value schemas are the `MetadataResponseRecord` versions. Routers serve them like
+/// the value schemas of any other store.
+///
+/// **Java**: `AvroProtocolDefinition.SERVER_METADATA_RESPONSE.getSystemStoreName()`
+const METADATA_RESPONSE_SCHEMA_STORE: &str = "venice_system_store_SERVER_METADATA_RESPONSE";
+
+/// The fields of a router's `value_schema/<store>/<id>` answer that a schema lookup reads.
+///
+/// **Java**: `com.linkedin.venice.controllerapi.SchemaResponse`, as `RouterBackedSchemaReader`
+/// reads it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RouterSchemaResponse {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    schema_str: Option<String>,
+}
+
 /// Main RequestBasedMetadata implementation matching Java class structure
 ///
 /// **Java class**: `com.linkedin.venice.fastclient.meta.RequestBasedMetadata`
@@ -130,6 +149,12 @@ pub struct RequestBasedMetadata {
 
     /// **Java**: `private final Map<Integer, ByteBuffer> versionZstdDictionaryMap` (line 101)
     version_zstd_dictionary_map: Arc<DashMap<i32, Vec<u8>>>,
+
+    /// `MetadataResponseRecord` schemas this client does not embed, fetched from the routers by
+    /// schema id.
+    ///
+    /// **Java**: `RouterBackedSchemaReader metadataResponseSchemaReader` (line 154)
+    metadata_response_schemas: Arc<DashMap<i32, Arc<Schema>>>,
 
     /// Compression strategy per version, populated by `update_cache()`.
     /// Used to determine whether a dictionary should be expected for a given version.
@@ -332,6 +357,7 @@ impl RequestBasedMetadata {
             version_partitioner_map: Arc::new(DashMap::new()),
             version_partition_count_map: Arc::new(DashMap::new()),
             version_zstd_dictionary_map: Arc::new(DashMap::new()),
+            metadata_response_schemas: Arc::new(DashMap::new()),
             version_compression_strategy_map: Arc::new(DashMap::new()),
             compressor_factory: Arc::new(CompressorFactory::new()),
             helix_group_info: Arc::new(DashMap::new()),
@@ -1922,7 +1948,7 @@ impl RequestBasedMetadata {
 
     /// Deserialize MetadataResponseRecord from transport response
     ///
-    /// **Java code**: Lines 386-398 in updateCache()
+    /// **Java code**: Lines 505-511 in updateCache()
     ///
     /// This method supports both Avro and JSON deserialization:
     /// - If response has a valid schema ID, uses Avro deserialization
@@ -1931,15 +1957,9 @@ impl RequestBasedMetadata {
         &self,
         response: &TransportClientResponse,
     ) -> VeniceResult<MetadataResponseRecord> {
-        // **Java**: lines 394-395 `FastSerializerDeserializerFactory.getFastAvroSpecificDeserializer(...)`
-
         // Try Avro deserialization first if we have a valid schema ID
         let avro_error = if response.is_schema_id_valid() {
-            // Load the MetadataResponseRecord schema
-            let schema = crate::schema::load_metadata_response_schema_for_id(response.schema_id)?;
-
-            // Try to deserialize as Avro
-            match crate::schema::deserialize_metadata_response(&response.body, &schema) {
+            match self.decode_avro_metadata_response(response).await {
                 Ok(metadata) => return Ok(metadata),
                 Err(e) => {
                     warn!(
@@ -1964,6 +1984,70 @@ impl RequestBasedMetadata {
                 VeniceError::InvalidMetadataResponse(json_err.to_string())
             }
         })
+    }
+
+    /// Reads an Avro metadata response with the schema it was written with. A version the client
+    /// does not embed is fetched from the routers and read into the newest embedded version.
+    ///
+    /// **Java**: lines 506-511 read every response this way, with
+    /// `FastSerializerDeserializerFactory.getFastAvroSpecificDeserializer(writerSchema, ...)`.
+    async fn decode_avro_metadata_response(
+        &self,
+        response: &TransportClientResponse,
+    ) -> VeniceResult<MetadataResponseRecord> {
+        if let Some(writer) = crate::schema::embedded_metadata_response_schema(response.schema_id)?
+        {
+            return crate::schema::deserialize_metadata_response(&response.body, &writer, None);
+        }
+        let writer = self
+            .fetch_metadata_response_schema(response.schema_id)
+            .await?;
+        let reader = crate::schema::newest_embedded_metadata_response_schema()?;
+        crate::schema::deserialize_metadata_response(&response.body, &writer, Some(&reader))
+    }
+
+    /// The `MetadataResponseRecord` schema with this id, from the routers, which serve it as a
+    /// value schema of [`METADATA_RESPONSE_SCHEMA_STORE`]. A fetched schema is kept for the life of
+    /// the client; a failed fetch is retried at the next refresh.
+    ///
+    /// **Java**: `metadataResponseSchemaReader.getValueSchema(writerSchemaId)` (line 507)
+    async fn fetch_metadata_response_schema(&self, schema_id: i32) -> VeniceResult<Arc<Schema>> {
+        if let Some(schema) = self.metadata_response_schemas.get(&schema_id) {
+            return Ok(Arc::clone(schema.value()));
+        }
+        let path = format!("/value_schema/{METADATA_RESPONSE_SCHEMA_STORE}/{schema_id}");
+        let response = self
+            .cluster_discovery_client
+            .get(&path)
+            .await
+            .map_err(|e| match e {
+                VeniceError::KeyNotFound => VeniceError::SchemaError(format!(
+                    "the routers have no metadata response schema {schema_id} ('{path}' was not found)"
+                )),
+                other => VeniceError::SchemaError(format!(
+                    "failed to fetch metadata response schema {schema_id} from the routers at '{path}': {other}"
+                )),
+            })?;
+        let answer: RouterSchemaResponse = serde_json::from_slice(&response.body).map_err(|e| {
+            VeniceError::SchemaError(format!("invalid answer from the routers for '{path}': {e}"))
+        })?;
+        if let Some(error) = answer.error {
+            return Err(VeniceError::SchemaError(format!(
+                "the routers answered '{path}' with an error: {error}"
+            )));
+        }
+        let text = answer.schema_str.ok_or_else(|| {
+            VeniceError::SchemaError(format!("the routers answered '{path}' without a schema"))
+        })?;
+        let schema = Arc::new(Schema::parse_str(&text).map_err(|e| {
+            VeniceError::SchemaError(format!(
+                "invalid metadata response schema {schema_id} from the routers: {e}"
+            ))
+        })?);
+        info!("Fetched metadata response schema {schema_id} from the routers");
+        self.metadata_response_schemas
+            .insert(schema_id, Arc::clone(&schema));
+        Ok(schema)
     }
 
     /// Start background refresh loop
@@ -2054,6 +2138,7 @@ impl RequestBasedMetadata {
             version_partitioner_map: Arc::clone(&self.version_partitioner_map),
             version_partition_count_map: Arc::clone(&self.version_partition_count_map),
             version_zstd_dictionary_map: Arc::clone(&self.version_zstd_dictionary_map),
+            metadata_response_schemas: Arc::clone(&self.metadata_response_schemas),
             version_compression_strategy_map: Arc::clone(&self.version_compression_strategy_map),
             compressor_factory: Arc::clone(&self.compressor_factory),
             helix_group_info: Arc::clone(&self.helix_group_info),
