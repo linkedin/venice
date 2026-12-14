@@ -5,13 +5,16 @@
 //! - `services/<service>`: the service record. Its `clusterName` names the cluster whose hosts
 //!   serve the service, `path` is a prefix for every request path, `prioritizedSchemes` lists the
 //!   acceptable URI schemes in order of preference, and `banned` lists hosts to skip.
+//! - `clusters/<cluster>`: the cluster record. Its `bannedUris` lists hosts to skip for every
+//!   service of the cluster.
 //! - `uris/<cluster>/<child>`: one ephemeral node per announced host. Each holds that host's URI
 //!   and its weight in the default partition, under `partitionDesc` and, from older writers, also
 //!   under `weights`.
 //!
-//! Field names and fallbacks follow rest.li's `ServicePropertiesJsonSerializer` and
-//! `UriPropertiesJsonSerializer`; host selection follows `SimpleLoadBalancer`, which sends a
-//! request to the host URI followed by the service path and the request path.
+//! Field names and fallbacks follow rest.li's `ServicePropertiesJsonSerializer`,
+//! `ClusterPropertiesJsonSerializer` and `UriPropertiesJsonSerializer`; host selection follows
+//! `SimpleLoadBalancer`, which sends a request to the host URI followed by the service path and
+//! the request path.
 
 use crate::discovery::{Endpoint, EndpointSet};
 use crate::error::{VeniceError, VeniceResult};
@@ -44,16 +47,22 @@ impl D2Service {
         })
     }
 
-    /// The hosts that serve this service, given the URI records announced for its cluster.
+    /// The hosts that serve this service, given its cluster's record and the URI records
+    /// announced for that cluster.
     ///
     /// Records are merged in order, so a later record for the same URI replaces an earlier one.
-    /// Banned hosts are skipped. Of the remaining hosts, only those with the first scheme in
-    /// `prioritizedSchemes` that has any hosts are kept; a service that lists no schemes has no
-    /// usable hosts, as in rest.li.
+    /// Hosts banned by the service or by the cluster are skipped. Of the remaining hosts, only
+    /// those with the first scheme in `prioritizedSchemes` that has any hosts are kept; a service
+    /// that lists no schemes has no usable hosts, as in rest.li. Without a cluster record there
+    /// are no usable hosts either: rest.li fails such requests (`PEGA_1008`).
     pub(crate) fn endpoints<'a>(
         &self,
+        cluster: Option<&D2Cluster>,
         records: impl IntoIterator<Item = &'a D2Uris>,
     ) -> EndpointSet {
+        let Some(cluster) = cluster else {
+            return EndpointSet::default();
+        };
         let mut weights = BTreeMap::new();
         for record in records {
             for (uri, weight) in record.host_weights() {
@@ -63,6 +72,7 @@ impl D2Service {
         let banned: HashSet<&str> = self
             .banned
             .iter()
+            .chain(&cluster.banned_uris)
             .flatten()
             .map(|uri| trim_trailing_slash(uri))
             .collect();
@@ -93,13 +103,39 @@ impl D2Service {
     }
 
     /// One line for error messages and logs.
-    pub(crate) fn describe(&self) -> String {
+    pub(crate) fn describe(&self, cluster: Option<&D2Cluster>) -> String {
+        let cluster_bans = match cluster {
+            Some(cluster) => format!(
+                "{} banned by the cluster",
+                cluster.banned_uris.as_ref().map_or(0, Vec::len)
+            ),
+            None => "no cluster record".to_string(),
+        };
         format!(
-            "cluster '{}', schemes {:?}, {} banned",
+            "cluster '{}', schemes {:?}, {} banned by the service, {cluster_bans}",
             self.cluster_name,
             self.prioritized_schemes.as_deref().unwrap_or_default(),
             self.banned.as_ref().map_or(0, Vec::len)
         )
+    }
+}
+
+/// The part of a D2 cluster record that host selection needs.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct D2Cluster {
+    /// Unlike the service record's `banned`, rest.li reads this field only as `bannedUris`.
+    #[serde(default)]
+    banned_uris: Option<Vec<String>>,
+}
+
+impl D2Cluster {
+    pub(crate) fn parse(cluster_name: &str, bytes: &[u8]) -> VeniceResult<Self> {
+        serde_json::from_slice(bytes).map_err(|e| {
+            VeniceError::ServiceDiscovery(format!(
+                "invalid D2 cluster record for '{cluster_name}': {e}"
+            ))
+        })
     }
 }
 
@@ -166,6 +202,13 @@ mod tests {
     const SERVER_SERVICE: &str =
         include_str!("../../testdata/d2/services/venice-server-cluster0-d2.json");
     const SECURE_SERVICE: &str = include_str!("../../testdata/d2/services/venice-secure-d2.json");
+    const DISCOVERY_CLUSTER: &str =
+        include_str!("../../testdata/d2/clusters/venice-discovery_d2_cluster.json");
+    const SERVER_CLUSTER: &str =
+        include_str!("../../testdata/d2/clusters/venice-server-cluster0-d2_d2_cluster.json");
+    // The same cluster record after banning http://127.0.0.1:17002 in it, also written by rest.li.
+    const SERVER_CLUSTER_BANNED: &str =
+        include_str!("../../testdata/d2/clusters/venice-server-cluster0-d2_d2_cluster.banned.json");
     const ROUTER_URI: &str = include_str!(
         "../../testdata/d2/uris/venice-discovery_d2_cluster/ephemoral-0000000000.json"
     );
@@ -186,8 +229,20 @@ mod tests {
         D2Service::parse("svc", json.as_bytes()).unwrap()
     }
 
+    fn cluster(json: &str) -> D2Cluster {
+        D2Cluster::parse("c", json.as_bytes()).unwrap()
+    }
+
     fn uris(json: &str) -> D2Uris {
         D2Uris::parse("/d2/uris/c/ephemoral-0", json.as_bytes()).unwrap()
+    }
+
+    /// Host selection for a cluster whose record bans nothing.
+    fn endpoints<'a>(
+        service: &D2Service,
+        records: impl IntoIterator<Item = &'a D2Uris>,
+    ) -> EndpointSet {
+        service.endpoints(Some(&D2Cluster::default()), records)
     }
 
     fn hosts(set: &EndpointSet) -> Vec<(String, f64)> {
@@ -201,12 +256,15 @@ mod tests {
     fn records_written_by_restli_resolve_to_their_hosts() {
         let discovery = service(DISCOVERY_SERVICE);
         assert_eq!(discovery.cluster_name, "venice-discovery_d2_cluster");
-        let set = discovery.endpoints([&uris(ROUTER_URI)]);
+        let set = discovery.endpoints(Some(&cluster(DISCOVERY_CLUSTER)), [&uris(ROUTER_URI)]);
         assert_eq!(hosts(&set), [("http://127.0.0.1:17777".to_string(), 1.0)]);
 
         let server = service(SERVER_SERVICE);
         assert_eq!(server.cluster_name, "venice-server-cluster0-d2_d2_cluster");
-        let set = server.endpoints([&uris(SERVER_URI_1), &uris(SERVER_URI_2)]);
+        let set = server.endpoints(
+            Some(&cluster(SERVER_CLUSTER)),
+            [&uris(SERVER_URI_1), &uris(SERVER_URI_2)],
+        );
         assert_eq!(
             hosts(&set),
             [
@@ -222,24 +280,27 @@ mod tests {
         let secure = service(SECURE_SERVICE);
         let both = [uris(SECURE_HTTPS_URI), uris(SECURE_HTTP_URI)];
         assert_eq!(
-            hosts(&secure.endpoints(&both)),
+            hosts(&endpoints(&secure, &both)),
             [("https://127.0.0.1:17443".to_string(), 1.0)]
         );
         // Without the https host, the http host is used.
         assert_eq!(
-            hosts(&secure.endpoints([&uris(SECURE_HTTP_URI)])),
+            hosts(&endpoints(&secure, [&uris(SECURE_HTTP_URI)])),
             [("http://127.0.0.1:17080".to_string(), 1.0)]
         );
         // A service that only accepts http never uses an https host.
         let http_only = service(SERVER_SERVICE);
-        assert!(http_only.endpoints([&uris(SECURE_HTTPS_URI)]).is_empty());
+        assert!(endpoints(&http_only, [&uris(SECURE_HTTPS_URI)]).is_empty());
     }
 
     #[test]
     fn service_without_schemes_has_no_hosts() {
         let none = service(r#"{"clusterName":"c","path":"/"}"#);
-        assert!(none.endpoints([&uris(ROUTER_URI)]).is_empty());
-        assert!(none.describe().contains("schemes []"));
+        assert!(endpoints(&none, [&uris(ROUTER_URI)]).is_empty());
+        assert!(
+            none.describe(Some(&D2Cluster::default()))
+                .contains("schemes []")
+        );
     }
 
     #[test]
@@ -250,11 +311,41 @@ mod tests {
                 r#"{{"clusterName":"c","path":"/","prioritizedSchemes":["http"],"{field}":["http://127.0.0.1:17002/"]}}"#
             ));
             assert_eq!(
-                hosts(&svc.endpoints(&record)),
+                hosts(&endpoints(&svc, &record)),
                 [("http://127.0.0.1:17001".to_string(), 1.0)],
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn cluster_bans_apply_together_with_service_bans() {
+        let server = service(SERVER_SERVICE);
+        let record = [uris(SERVER_URI_1), uris(SERVER_URI_2)];
+        let banned = cluster(SERVER_CLUSTER_BANNED);
+        assert_eq!(
+            hosts(&server.endpoints(Some(&banned), &record)),
+            [("http://127.0.0.1:17001".to_string(), 1.0)]
+        );
+        // A host is skipped when either record bans it.
+        let svc = service(
+            r#"{"clusterName":"c","path":"/","prioritizedSchemes":["http"],"banned":["http://127.0.0.1:17001"]}"#,
+        );
+        assert!(svc.endpoints(Some(&banned), &record).is_empty());
+        // rest.li reads cluster bans only from `bannedUris`.
+        let other_field = cluster(r#"{"banned":["http://127.0.0.1:17002"]}"#);
+        assert_eq!(server.endpoints(Some(&other_field), &record).len(), 2);
+    }
+
+    #[test]
+    fn service_has_no_hosts_without_a_cluster_record() {
+        let server = service(SERVER_SERVICE);
+        assert!(
+            server
+                .endpoints(None, [&uris(SERVER_URI_1), &uris(SERVER_URI_2)])
+                .is_empty()
+        );
+        assert!(server.describe(None).contains("no cluster record"));
     }
 
     #[test]
@@ -269,7 +360,7 @@ mod tests {
             let svc = service(&format!(
                 r#"{{"clusterName":"c","path":{path},"prioritizedSchemes":["http"]}}"#
             ));
-            let set = svc.endpoints([&uris(ROUTER_URI)]);
+            let set = endpoints(&svc, [&uris(ROUTER_URI)]);
             assert_eq!(set.endpoints()[0].base_url(), expected, "path {path}");
             assert_eq!(
                 set.endpoints()[0].url_for("/discover_cluster/s"),
@@ -287,7 +378,7 @@ mod tests {
                 "weights":{"http://a:1":9.0,"http://b:1":9.0}}"#,
         );
         assert_eq!(
-            hosts(&svc.endpoints([&record])),
+            hosts(&endpoints(&svc, [&record])),
             [("http://a:1".to_string(), 3.0)]
         );
     }
@@ -301,7 +392,7 @@ mod tests {
             r#"{"clusterName":"c","partitionDesc":null,"weights":{"http://a:1":2.0}}"#,
         ] {
             assert_eq!(
-                hosts(&svc.endpoints([&uris(json)])),
+                hosts(&endpoints(&svc, [&uris(json)])),
                 [("http://a:1".to_string(), 2.0)],
                 "{json}"
             );
@@ -314,7 +405,7 @@ mod tests {
         let first = uris(r#"{"partitionDesc":{"http://a:1":{"0":{"weight":1.0}}}}"#);
         let second = uris(r#"{"partitionDesc":{"http://a:1/":{"0":{"weight":4.0}}}}"#);
         assert_eq!(
-            hosts(&svc.endpoints([&first, &second])),
+            hosts(&endpoints(&svc, [&first, &second])),
             [("http://a:1".to_string(), 4.0)]
         );
     }
@@ -334,5 +425,10 @@ mod tests {
         let error =
             D2Uris::parse("/d2/uris/c/x", br#"{"weights":{"http://a:1":"1.0"}}"#).unwrap_err();
         assert!(matches!(error, VeniceError::ServiceDiscovery(_)));
+        let error = D2Cluster::parse("c", br#"{"bannedUris":"http://a:1"}"#).unwrap_err();
+        assert!(
+            matches!(&error, VeniceError::ServiceDiscovery(m) if m.contains("'c'")),
+            "{error}"
+        );
     }
 }

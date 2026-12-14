@@ -1,6 +1,6 @@
 //! [`ServiceTransportFactory`] backed by the D2 registry in ZooKeeper.
 
-use super::d2::{D2Service, D2Uris};
+use super::d2::{D2Cluster, D2Service, D2Uris};
 use super::{ServiceTransportFactory, validate_service_name};
 use crate::discovery::{EndpointSet, ServiceTransportClient};
 use crate::error::{VeniceError, VeniceResult};
@@ -60,8 +60,8 @@ impl ZkD2Config {
 /// announce into ZooKeeper.
 ///
 /// All transports created by one factory share a single ZooKeeper session. Each transport watches
-/// its service record and its cluster's host list, and switches to new hosts as soon as either
-/// changes. If ZooKeeper cannot be read, transports keep using the last hosts they saw; if the
+/// its service record, its cluster's record and its cluster's host list, and switches to new
+/// hosts as soon as any of them changes. If ZooKeeper cannot be read, transports keep using the last hosts they saw; if the
 /// session expires, the factory opens a new one.
 ///
 /// ```no_run
@@ -81,24 +81,30 @@ struct Inner {
     session: tokio::sync::Mutex<Option<zk::Client>>,
 }
 
-/// One read of a service: its hosts, plus watches that fire when the service record or the host
-/// list changes, or when the session ends.
+/// One read of a service: its hosts, plus watches that fire when the service record, the cluster
+/// record or the host list changes, or when the session ends.
 struct Snapshot {
     endpoints: EndpointSet,
     service: Option<D2Service>,
+    cluster: Option<D2Cluster>,
     announced: usize,
     watches: Watches,
 }
 
-/// The service-record watch, and the host-list watch once the service record names a cluster.
-struct Watches(zk::OneshotWatcher, Option<zk::OneshotWatcher>);
+/// The service-record watch, plus the cluster-record and host-list watches once the service
+/// record names a cluster.
+struct Watches {
+    service: zk::OneshotWatcher,
+    cluster: Option<(zk::OneshotWatcher, zk::OneshotWatcher)>,
+}
 
 impl Watches {
     async fn changed(self) -> zk::WatchedEvent {
-        match self {
-            Watches(service, None) => service.changed().await,
-            Watches(service, Some(hosts)) => tokio::select! {
-                event = service.changed() => event,
+        match self.cluster {
+            None => self.service.changed().await,
+            Some((record, hosts)) => tokio::select! {
+                event = self.service.changed() => event,
+                event = record.changed() => event,
                 event = hosts.changed() => event,
             },
         }
@@ -149,7 +155,7 @@ impl ZkD2ServiceTransportFactory {
                 "D2 service '{service_name}' has no usable hosts yet ({} announced; {}); requests \
                  fail until hosts appear",
                 snapshot.announced,
-                service.describe()
+                service.describe(snapshot.cluster.as_ref())
             );
         }
         let shared = Arc::new(ArcSwap::from_pointee(snapshot.endpoints));
@@ -211,8 +217,17 @@ impl ZkD2ServiceTransportFactory {
                         "D2 service '{service_name}': {} hosts",
                         snapshot.endpoints.len()
                     );
-                    if snapshot.service.is_none() {
-                        log::warn!("D2 service '{service_name}' is no longer registered");
+                    match (&snapshot.service, &snapshot.cluster) {
+                        (None, _) => {
+                            log::warn!("D2 service '{service_name}' is no longer registered")
+                        }
+                        (Some(service), None) => log::warn!(
+                            "D2 service '{service_name}' has no usable hosts: its cluster '{}' \
+                             has no record under {}/clusters",
+                            service.cluster_name,
+                            self.inner.base_path
+                        ),
+                        (Some(_), Some(_)) => {}
                     }
                     shared.store(Arc::new(snapshot.endpoints));
                     pending = Some(snapshot.watches);
@@ -244,10 +259,11 @@ impl ZkD2ServiceTransportFactory {
         Ok(client)
     }
 
-    /// Reads the service record and its cluster's host list, and sets watches on both.
+    /// Reads the service record, its cluster's record and its cluster's host list, and sets
+    /// watches on all three.
     ///
-    /// A missing service record or host list is not an error here: it yields no hosts and a watch
-    /// that fires when the node is created.
+    /// A missing service record, cluster record or host list is not an error here: it yields no
+    /// hosts and a watch that fires when the node is created.
     async fn read(&self, client: &zk::Client, service_name: &str) -> VeniceResult<Snapshot> {
         for _ in 0..READ_ATTEMPTS {
             if let Some(snapshot) = self.try_read(client, service_name).await? {
@@ -275,13 +291,30 @@ impl ZkD2ServiceTransportFactory {
                 return Ok(watch.map(|watch| Snapshot {
                     endpoints: EndpointSet::default(),
                     service: None,
+                    cluster: None,
                     announced: 0,
-                    watches: Watches(watch, None),
+                    watches: Watches {
+                        service: watch,
+                        cluster: None,
+                    },
                 }));
             }
             Err(e) => return Err(zk_error("read", &service_path, e)),
         };
         let service = D2Service::parse(service_name, &bytes)?;
+
+        let cluster_path = format!("{}/clusters/{}", self.inner.base_path, service.cluster_name);
+        let (cluster, cluster_watch) = match client.get_and_watch_data(&cluster_path).await {
+            Ok((bytes, _, watch)) => (
+                Some(D2Cluster::parse(&service.cluster_name, &bytes)?),
+                watch,
+            ),
+            Err(zk::Error::NoNode) => match watch_creation(client, &cluster_path).await? {
+                Some(watch) => (None, watch),
+                None => return Ok(None),
+            },
+            Err(e) => return Err(zk_error("read", &cluster_path, e)),
+        };
 
         let hosts_path = format!("{}/uris/{}", self.inner.base_path, service.cluster_name);
         let (children, hosts_watch) = match client.get_and_watch_children(&hosts_path).await {
@@ -306,10 +339,14 @@ impl ZkD2ServiceTransportFactory {
             }
         }
         Ok(Some(Snapshot {
-            endpoints: service.endpoints(&records),
+            endpoints: service.endpoints(cluster.as_ref(), &records),
             announced: records.len(),
             service: Some(service),
-            watches: Watches(service_watch, Some(hosts_watch)),
+            cluster,
+            watches: Watches {
+                service: service_watch,
+                cluster: Some((cluster_watch, hosts_watch)),
+            },
         }))
     }
 }
@@ -417,7 +454,7 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             );
-            for dir in ["services", "uris"] {
+            for dir in ["services", "clusters", "uris"] {
                 client
                     .mkdir(&format!("{root}/{dir}"), &persistent())
                     .await
@@ -431,8 +468,20 @@ mod tests {
             ZkD2ServiceTransportFactory::connect(config).await.unwrap()
         }
 
-        /// Same fields and values as a service record written by Venice's D2ConfigUtils.
+        /// Writes what Venice's D2ConfigUtils writes for a service: the cluster record, unless it
+        /// exists, and the service record.
         async fn register_service(&self, service: &str, cluster: &str) {
+            let cluster_path = format!("{}/clusters/{cluster}", self.root);
+            let bytes = cluster_record(cluster, &[]);
+            match self
+                .client
+                .create(&cluster_path, &bytes, &persistent())
+                .await
+            {
+                Ok(_) | Err(zk::Error::NodeExists) => {}
+                Err(e) => panic!("cannot create {cluster_path}: {e}"),
+            }
+            // Same fields and values as a service record written by D2ConfigUtils.
             let record = json!({
                 "canaryConfigs": null, "canaryDistributionStrategy": null, "path": "/",
                 "degraderProperties": {"degrader.minCallCount": "10"}, "backupRequests": [],
@@ -452,6 +501,25 @@ mod tests {
 
         async fn unregister_service(&self, service: &str) {
             let path = format!("{}/services/{service}", self.root);
+            self.client.delete(&path, None).await.unwrap();
+        }
+
+        /// Rewrites the cluster record with these hosts in its `bannedUris`, as an operator does
+        /// to take hosts out of rotation.
+        async fn set_cluster_bans(&self, cluster: &str, banned: &[&str]) {
+            let path = format!("{}/clusters/{cluster}", self.root);
+            let bytes = cluster_record(cluster, banned);
+            match self.client.create(&path, &bytes, &persistent()).await {
+                Ok(_) => {}
+                Err(zk::Error::NodeExists) => {
+                    self.client.set_data(&path, &bytes, None).await.unwrap();
+                }
+                Err(e) => panic!("cannot create {path}: {e}"),
+            }
+        }
+
+        async fn remove_cluster(&self, cluster: &str) {
+            let path = format!("{}/clusters/{cluster}", self.root);
             self.client.delete(&path, None).await.unwrap();
         }
 
@@ -532,6 +600,18 @@ mod tests {
         fn resume(&self) {
             self.state.lock().unwrap().paused = false;
         }
+    }
+
+    /// Same fields and values as a cluster record written by Venice's D2ConfigUtils, apart from
+    /// `bannedUris`.
+    fn cluster_record(cluster: &str, banned: &[&str]) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "canaryConfigs": null, "canaryDistributionStrategy": null, "properties": {},
+            "prioritizedSchemes": [], "partitionProperties": {"partitionType": "NONE"},
+            "darkClusters": {}, "bannedUris": banned, "clusterName": cluster,
+            "delegated": false, "sslSessionValidationStrings": []
+        }))
+        .unwrap()
     }
 
     fn persistent() -> zk::CreateOptions<'static> {
@@ -654,6 +734,39 @@ mod tests {
             .await;
         wait_for_hosts(&transport, &[host("http://127.0.0.1:17001", 1.0)]).await;
         assert!(transport.get("/x").await.is_ok());
+        registry.remove().await;
+    }
+
+    #[tokio::test]
+    async fn transport_follows_the_cluster_record() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        registry.register_service("svc", "svc_d2_cluster").await;
+        for uri in ["http://127.0.0.1:17001", "http://127.0.0.1:17002"] {
+            registry.announce("svc_d2_cluster", uri, 1.0).await;
+        }
+        let factory = registry.factory(&address).await;
+        let transport = factory
+            .create_transport("svc", Arc::new(RecordingHttp::default()))
+            .await
+            .unwrap();
+        let both = [
+            host("http://127.0.0.1:17001", 1.0),
+            host("http://127.0.0.1:17002", 1.0),
+        ];
+        assert_eq!(hosts(&transport), both);
+
+        registry
+            .set_cluster_bans("svc_d2_cluster", &["http://127.0.0.1:17002"])
+            .await;
+        wait_for_hosts(&transport, &both[..1]).await;
+
+        // Like rest.li, no hosts while the cluster has no record.
+        registry.remove_cluster("svc_d2_cluster").await;
+        wait_for_hosts(&transport, &[]).await;
+
+        registry.set_cluster_bans("svc_d2_cluster", &[]).await;
+        wait_for_hosts(&transport, &both).await;
         registry.remove().await;
     }
 
