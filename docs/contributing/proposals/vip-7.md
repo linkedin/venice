@@ -1,6 +1,6 @@
 # VIP-7: Rust Fast Client
 
-- **Status**: _Under Discussion_
+- **Status**: _Accepted_
 - **Author(s)**: _Leo Li_
 - **Pull Request**: [PR 3181](https://github.com/linkedin/venice/pull/3181)
 - **Release**: _N/A_
