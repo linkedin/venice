@@ -1,7 +1,10 @@
 package com.linkedin.venice.utils.locks;
 
+import com.linkedin.venice.common.VeniceSystemStoreType;
+import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Time;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.testng.Assert;
@@ -15,6 +18,31 @@ public class TestClusterLockManager {
   @BeforeClass
   public void setUp() {
     clusterLockManager = new ClusterLockManager("cluster");
+  }
+
+  @Test(timeOut = 10 * Time.MS_PER_SECOND)
+  public void testMetadataStoreSharesWriteLockWithUserStoreNamedAfterCluster() throws Exception {
+    String store = "cluster";
+    String metadataStore = VeniceSystemStoreType.META_STORE.getSystemStoreName(store);
+    CountDownLatch attemptingLock = new CountDownLatch(1);
+    FutureTask<Void> allocation = new FutureTask<>(() -> {
+      attemptingLock.countDown();
+      try (AutoCloseableLock ignored = clusterLockManager.createStoreWriteLock(metadataStore)) {
+        return null;
+      }
+    });
+    Thread worker = new Thread(allocation);
+    worker.setDaemon(true);
+
+    try (AutoCloseableLock ignored = clusterLockManager.createStoreWriteLock(store)) {
+      worker.start();
+      Assert.assertTrue(attemptingLock.await(5, TimeUnit.SECONDS));
+      TestUtils.waitForNonDeterministicAssertion(2, TimeUnit.SECONDS, () -> {
+        Assert.assertFalse(allocation.isDone(), "Synthetic allocation must not overtake regular-store disable");
+        Assert.assertEquals(worker.getState(), Thread.State.WAITING);
+      });
+    }
+    allocation.get(5, TimeUnit.SECONDS);
   }
 
   /**

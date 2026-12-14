@@ -58,7 +58,9 @@ public class ClusterLockManager {
     VeniceSystemStoreType systemStore = VeniceSystemStoreType.getSystemStoreType(storeName);
     if (systemStore != null && systemStore.isStoreZkShared()) {
       String regularStoreName = systemStore.extractRegularStoreName(storeName);
-      if (!regularStoreName.equals(clusterName)) {
+      // The shared metadata schema store has a distinct name. A user store named after its cluster still
+      // shares the metadata mutation lock with its per-user metadata store.
+      if (systemStore == VeniceSystemStoreType.META_STORE || !regularStoreName.equals(clusterName)) {
         storeName = regularStoreName;
       }
     }

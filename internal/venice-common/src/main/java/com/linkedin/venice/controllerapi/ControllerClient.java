@@ -1403,6 +1403,12 @@ public class ControllerClient implements Closeable {
     return request(ControllerRoute.GET_STORES_IN_CLUSTER, params, MultiStoreInfoResponse.class);
   }
 
+  /** Single attempt, with one budget shared by leader discovery and the bulk store query. */
+  public MultiStoreInfoResponse getClusterStoresWithTimeout(String clusterName, int timeoutMs) {
+    QueryParams params = newParams().add(CLUSTER, clusterName);
+    return requestWithTimeout(ControllerRoute.GET_STORES_IN_CLUSTER, params, MultiStoreInfoResponse.class, timeoutMs);
+  }
+
   /**
    * This method gets a list of store names that are ready for compaction.
    * @param clusterName, the name of the cluster to query for compaction eligible stores

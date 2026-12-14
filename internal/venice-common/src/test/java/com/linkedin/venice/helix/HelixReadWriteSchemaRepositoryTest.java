@@ -1,10 +1,12 @@
 package com.linkedin.venice.helix;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -18,17 +20,59 @@ import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.ValueSchemaCreatedListener;
 import com.linkedin.venice.schema.SchemaData;
 import com.linkedin.venice.schema.SchemaEntry;
+import com.linkedin.venice.system.store.MetaStoreWriter;
+import com.linkedin.venice.utils.TestUtils;
+import com.linkedin.venice.utils.locks.AutoCloseableLock;
+import com.linkedin.venice.utils.locks.ClusterLockManager;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Optional;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
 
 public class HelixReadWriteSchemaRepositoryTest {
+  @Test
+  public void testValueSchemaChangesPublishOnlyUnderTheStoreLockAndWithoutAVeto() {
+    String name = "schema-snapshot-store";
+    Store store = TestUtils.createTestStore(name, "owner", 1L);
+    store.setStoreMetaSystemStoreEnabled(true);
+    ReadWriteStoreRepository storeRepository = mock(ReadWriteStoreRepository.class);
+    doReturn(true).when(storeRepository).hasStore(name);
+    doReturn(store).when(storeRepository).getStoreOrThrow(name);
+    HelixSchemaAccessor accessor = mock(HelixSchemaAccessor.class);
+    SchemaEntry latest = new SchemaEntry(2, "\"string\"");
+    doReturn(Collections.singletonList(latest)).when(accessor).getAllValueSchemas(name);
+    ClusterLockManager locks = mock(ClusterLockManager.class);
+    AutoCloseableLock guard = mock(AutoCloseableLock.class);
+    doReturn(guard).when(locks).createStoreWriteLock(name);
+    MetaStoreWriter writer = mock(MetaStoreWriter.class);
+    HelixReadWriteSchemaRepository repo =
+        new HelixReadWriteSchemaRepository(storeRepository, Optional.of(writer), accessor, locks);
+
+    repo.addValueSchema(name, "\"string\"", 2);
+    repo.removeValueSchema(name, 1);
+
+    InOrder order = inOrder(locks, writer, guard);
+    for (int i = 0; i < 2; i++) {
+      order.verify(locks).createStoreWriteLock(name);
+      order.verify(writer).writeStoreValueSchemas(name, Collections.singletonList(latest));
+      order.verify(guard).close();
+    }
+
+    // Keep the observed flag true to prove the write path honors the explicit veto itself.
+    store.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    repo.addValueSchema(name, "\"string\"", 3);
+    repo.removeValueSchema(name, 1);
+    verify(accessor).addValueSchemaIfAbsent(eq(name), argThat(entry -> entry.getId() == 3));
+    verify(accessor, times(2)).removeValueSchema(name, 1);
+    verify(writer, times(2)).writeStoreValueSchemas(eq(name), any());
+  }
+
   @Test
   public void testEnumSchemaEvolution() {
     String valueSchemaWithEnumDefaultDefined = "{\n" + "  \"name\": \"EnumTestRecord\",\n"

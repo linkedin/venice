@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -269,6 +270,9 @@ public class SystemStoreRepairTask implements Runnable {
    */
   Set<String> preFilterSystemStores(String clusterName, Set<String> unhealthySystemStoreSet) {
     Set<String> candidates = new HashSet<>();
+    if (!shouldContinue(clusterName)) {
+      return candidates;
+    }
     Map<String, Long> userStoreToCreationTimestampMap = new HashMap<>();
     Set<String> explicitlyDisabledMetaStores = new HashSet<>();
     Set<String> parentDisabledMetaStores = new HashSet<>();
@@ -292,7 +296,8 @@ public class SystemStoreRepairTask implements Runnable {
         boolean noRequiredChildren = children.isEmpty() && store.isStoreMetaSystemStoreExplicitlyDisabled();
         if (!children.isEmpty()) {
           try {
-            noRequiredChildren = SystemStoreRegionUtils.getEnabledRegions(metaName, children, regionalStores).isEmpty();
+            noRequiredChildren =
+                SystemStoreRegionUtils.getEnabledRegions(clusterName, metaName, children, regionalStores).isEmpty();
           } catch (VeniceException e) {
             LOGGER
                 .debug("Cannot establish regional metadata intent for {}; health check remains required", metaName, e);
@@ -395,18 +400,19 @@ public class SystemStoreRepairTask implements Runnable {
     if (VeniceSystemStoreType.getSystemStoreType(systemStoreName) != VeniceSystemStoreType.META_STORE) {
       return false;
     }
-    Store regularStore = getParentAdmin()
-        .getStore(clusterName, VeniceSystemStoreType.META_STORE.extractRegularStoreName(systemStoreName));
     VeniceHelixAdmin admin = getParentAdmin().getVeniceHelixAdmin();
     Map<String, ControllerClient> clients = admin.getControllerClientMap(clusterName);
-    return clients.isEmpty()
-        ? regularStore != null && regularStore.isStoreMetaSystemStoreExplicitlyDisabled()
-        : SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, clients).isEmpty();
+    if (!clients.isEmpty()) {
+      return SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, clients).isEmpty();
+    }
+    Store regularStore = getParentAdmin()
+        .getStore(clusterName, VeniceSystemStoreType.META_STORE.extractRegularStoreName(systemStoreName));
+    return regularStore != null && regularStore.isStoreMetaSystemStoreExplicitlyDisabled();
   }
 
   /**
    * Poll the system store push status until it reaches terminal status.
-   * If push job completes in given check period, it will remove from unhealthy store set.
+   * Remove a store from the unhealthy set when the push completes or all metadata targets are explicitly retired.
    */
   void pollSystemStorePushStatus(
       String clusterName,
@@ -418,13 +424,25 @@ public class SystemStoreRepairTask implements Runnable {
       List<String> keyToRemove = new ArrayList<>();
       for (Map.Entry<String, Integer> entry: systemStoreToRepairJobVersionMap.entrySet()) {
         try {
-          if (isMetaStoreDisabledInAllChildRegions(clusterName, entry.getKey())) {
-            keyToRemove.add(entry.getKey());
-            unhealthySystemStoreSet.remove(entry.getKey());
-            continue;
-          }
           String kafkaTopic = Version.composeKafkaTopic(entry.getKey(), entry.getValue());
-          Admin.OfflinePushStatusInfo pushStatus = getParentAdmin().getOffLinePushStatus(clusterName, kafkaTopic);
+          Admin.OfflinePushStatusInfo pushStatus;
+          if (VeniceSystemStoreType.getSystemStoreType(entry.getKey()) == VeniceSystemStoreType.META_STORE) {
+            // Resolve intent once in the same check that queries the required children's job status.
+            Optional<Admin.OfflinePushStatusInfo> metaPushStatus =
+                getParentAdmin().getMetaStoreRepairPushStatus(clusterName, kafkaTopic);
+            if (!metaPushStatus.isPresent()) {
+              LOGGER.info(
+                  "Retiring repair poll for {} in {}: all targets are explicitly disabled",
+                  entry.getKey(),
+                  clusterName);
+              keyToRemove.add(entry.getKey());
+              unhealthySystemStoreSet.remove(entry.getKey());
+              continue;
+            }
+            pushStatus = metaPushStatus.get();
+          } else {
+            pushStatus = getParentAdmin().getOffLinePushStatus(clusterName, kafkaTopic);
+          }
           if (pushStatus.getExecutionStatus().isTerminal()) {
             keyToRemove.add(entry.getKey());
             long elapsedTimeInMillis = System.currentTimeMillis() - startCheckingTime;

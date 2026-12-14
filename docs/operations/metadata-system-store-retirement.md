@@ -40,10 +40,11 @@ regular store's existing normalized write lock. Queued metadata creation and cre
 skip and checkpoint; real failures still retry.
 
 Disable does not delete RT topics, version topics, versions, or Helix resources. Cleanup is a separate operator action
-after regional application and in-flight work are accounted for. The admin checkpoint does not fence direct
-source-broker requests. If the parent leader changes, verify that the former leader is no longer issuing source writes
-and that outstanding topic and producer requests have settled before cleanup. Defer cleanup when this cannot be
-verified.
+after regional application and in-flight work are accounted for. Storage nodes stop recording in-use schemas once their
+local store metadata observes disable. Before cleanup, verify that those writers have observed the marker and that
+outstanding topic and producer requests have settled. The admin checkpoint proves neither condition. After a parent
+leadership change, also verify the former leader is no longer issuing source writes. Defer cleanup if any of these
+conditions cannot be verified.
 
 ## Explicit recovery
 
@@ -62,6 +63,9 @@ a store in a child that remains explicitly disabled.
 Enable does not create a version or wait for a rebuild. The normal system-store repair service rebuilds eligible stores
 asynchronously. It needs a permitted source child and, for missing metadata, auto-materialization enabled. The normal
 age and migration checks still apply.
+
+In a single-region deployment with no parent, send enable to the local controller. It clears the local veto. If the
+metadata store needs rebuilding, use the existing empty-push operation; there is no parent repair service.
 
 Verify that each targeted child consumed the update. To confirm recovery, check that it serves an ONLINE metadata
 version, has its version and RT topics, and returns current metadata through the router. If repair has not finished or a

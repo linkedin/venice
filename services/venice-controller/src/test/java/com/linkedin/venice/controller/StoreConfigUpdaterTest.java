@@ -83,6 +83,7 @@ import com.linkedin.venice.utils.ConfigCommonUtils;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.VeniceProperties;
+import com.linkedin.venice.utils.locks.ClusterLockManager;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -199,6 +200,26 @@ public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
   @DataProvider(name = "metaStoreControlValues")
   public Object[][] metaStoreControlValues() {
     return new Object[][] { { true }, { false } };
+  }
+
+  @Test(dataProvider = "metaStoreControlValues")
+  public void testDirectMetadataEnableRequiresAStandaloneController(boolean multiRegion) {
+    String name = "standalone-metadata";
+    VeniceHelixAdmin admin = newChildAdminMock(name);
+    HelixVeniceClusterResources resources = admin.getHelixVeniceClusterResources(clusterName);
+    VeniceControllerClusterConfig config = resources.getConfig();
+    doReturn(config).when(admin).getControllerConfig(clusterName);
+    doReturn(multiRegion).when(config).isMultiRegion();
+    doReturn(new ClusterLockManager(clusterName)).when(resources).getClusterLockManager();
+    doCallRealMethod().when(admin).updateStore(eq(clusterName), eq(name), any());
+
+    UpdateStoreQueryParams enable = new UpdateStoreQueryParams().setDisableMetaStore(false);
+    if (multiRegion) {
+      expectThrows(VeniceHttpException.class, () -> admin.updateStore(clusterName, name, enable));
+    } else {
+      admin.updateStore(clusterName, name, enable);
+    }
+    verify(admin, times(multiRegion ? 0 : 1)).clearMetaSystemStoreExplicitDisable(clusterName, name);
   }
 
   @Test(dataProvider = "metaStoreControlValues")

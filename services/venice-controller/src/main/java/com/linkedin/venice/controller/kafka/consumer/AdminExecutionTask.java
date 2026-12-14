@@ -176,6 +176,9 @@ public class AdminExecutionTask implements Callable<Void> {
   public Void call() {
     taskOnStart(storeName);
     try {
+      if (internalTopic.isEmpty()) {
+        return null;
+      }
       if (!isRunning.getAsBoolean() || Thread.currentThread().isInterrupted()) {
         throw new VeniceRetriableException("Admin worker was stopped before processing store " + storeName);
       }

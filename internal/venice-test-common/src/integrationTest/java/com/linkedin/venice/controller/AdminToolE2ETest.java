@@ -624,6 +624,8 @@ public class AdminToolE2ETest {
 
       long oldRecovery = parentClient.getAdminTopicMetadata(Optional.of(store)).getExecutionId();
       updateMetaFlag(parentClient, cluster, store, "--disable-meta-store", null);
+      verifyMarker(firstClient, store, true);
+      verifyMarker(secondClient, store, true);
       cleanupMetadata(parentAdmin(cluster).getVeniceHelixAdmin(), cluster, store);
       for (VeniceMultiClusterWrapper child: childDatacenters) {
         cleanupMetadata(child.getLeaderController(cluster).getVeniceHelixAdmin(), cluster, store);

@@ -16,6 +16,7 @@ import static com.linkedin.venice.meta.VersionStatus.PUSHED;
 import static com.linkedin.venice.meta.VersionStatus.ROLLED_BACK;
 import static com.linkedin.venice.meta.VersionStatus.STARTED;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyInt;
@@ -5543,8 +5544,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     assertTrue(metadata.getVersions().isEmpty());
   }
 
-  @Test
-  public void testMetadataSourceUsesClusterFallbackWithMultipleEnabledChildren() {
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testMetadataSourceUsesConfiguredRegionWithAvailableOrUnavailableSibling(boolean siblingAvailable) {
     String regularName = "metadata-source-fallback";
     String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(regularName);
     String preferredRegion = "configured-source";
@@ -5560,7 +5561,12 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     ControllerClient preferred = mock(ControllerClient.class);
     ControllerClient alternate = mock(ControllerClient.class);
     doReturn(childState).when(preferred).getStoreWithTimeout(eq(regularName), anyInt());
-    doReturn(childState).when(alternate).getStoreWithTimeout(eq(regularName), anyInt());
+    StoreResponse unavailable = new StoreResponse();
+    unavailable.setError("child is unavailable");
+    doAnswer(invocation -> {
+      assertTrue(invocation.<Integer>getArgument(1) <= 2500, "The probe must use less than the issue-lock timeout");
+      return siblingAvailable ? childState : unavailable;
+    }).when(alternate).getStoreWithTimeout(eq(regularName), anyInt());
     doReturn(Map.of("alternate-source", alternate, preferredRegion, preferred)).when(internalAdmin)
         .getControllerClientMap(clusterName);
     Version version = new VersionImpl(metaName, 1, "cluster-fallback");
@@ -5624,7 +5630,8 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
         eq(metadata),
         eq(Optional.empty()),
         eq(Optional.empty()),
-        anyString());
+        argThat(
+            regions -> regions.contains(preferredRegion) && regions.contains("alternate-source") == siblingAvailable));
   }
 
   @Test
@@ -5650,14 +5657,14 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
     ControllerClient child = getMockJobStatusQueryClient().get(ExecutionStatus.COMPLETED);
     StoreResponse childState = new StoreResponse();
     childState.setStore(StoreInfo.fromStore(TestUtils.createTestStore(regularName, "owner", 1L)));
-    doReturn(childState).when(child).getStore(regularName);
-    Admin.OfflinePushStatusInfo result = parentAdmin.getOffLineJobStatus(
-        clusterName,
-        Version.composeKafkaTopic(metaName, 1),
-        Collections.singletonMap("child", child));
+    doReturn(childState).when(child).getStoreWithTimeout(eq(regularName), anyInt());
+    doReturn(Collections.singletonMap("child", child)).when(internalAdmin).getControllerClientMap(clusterName);
+    Admin.OfflinePushStatusInfo result =
+        parentAdmin.getMetaStoreRepairPushStatus(clusterName, Version.composeKafkaTopic(metaName, 1)).get();
 
     ArgumentCaptor<Store> persisted = ArgumentCaptor.forClass(Store.class);
     verify(repository).updateStore(persisted.capture());
+    verify(child).getStoreWithTimeout(eq(regularName), anyInt());
     assertEquals(result.getExecutionStatus(), ExecutionStatus.COMPLETED);
     assertTrue(persisted.getValue().isStoreMetaSystemStoreExplicitlyDisabled());
     assertFalse(persisted.getValue().isStoreMetaSystemStoreEnabled());

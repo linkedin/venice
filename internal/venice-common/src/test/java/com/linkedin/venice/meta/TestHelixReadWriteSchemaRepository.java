@@ -4,7 +4,6 @@ import com.linkedin.venice.helix.HelixReadWriteSchemaRepository;
 import com.linkedin.venice.helix.HelixSchemaAccessor;
 import com.linkedin.venice.schema.GeneratedSchemaID;
 import com.linkedin.venice.schema.writecompute.DerivedSchemaEntry;
-import com.linkedin.venice.system.store.MetaStoreWriter;
 import java.util.Arrays;
 import java.util.Optional;
 import org.apache.avro.Schema;
@@ -18,12 +17,11 @@ public class TestHelixReadWriteSchemaRepository {
   private HelixReadWriteSchemaRepository helixReadWriteSchemaRepository;
   private final HelixSchemaAccessor accessor = Mockito.mock(HelixSchemaAccessor.class);
   private final ReadWriteStoreRepository storeRepository = Mockito.mock(ReadWriteStoreRepository.class);
-  private final MetaStoreWriter metaStoreWriter = Mockito.mock(MetaStoreWriter.class);
 
   @BeforeMethod
   void setUp() {
     this.helixReadWriteSchemaRepository =
-        new HelixReadWriteSchemaRepository(storeRepository, Optional.of(metaStoreWriter), accessor);
+        new HelixReadWriteSchemaRepository(storeRepository, Optional.empty(), accessor);
   }
 
   @Test

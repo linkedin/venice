@@ -6158,13 +6158,14 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    */
   @Override
   public void updateStore(String clusterName, String storeName, UpdateStoreQueryParams params) {
-    if (params.disableMetaStore().equals(Optional.of(false))) {
+    boolean enableMetadata = params.disableMetaStore().equals(Optional.of(false));
+    if (enableMetadata && getControllerConfig(clusterName).isMultiRegion()) {
       throw new VeniceHttpException(
           HttpStatus.SC_BAD_REQUEST,
           "Enable metadata through the parent controller so the update is ordered with older admin work",
           ErrorType.BAD_REQUEST);
     }
-    updateStoreWithLock(clusterName, storeName, params);
+    updateStoreWithLock(clusterName, storeName, params, enableMetadata);
   }
 
   /**
@@ -6178,13 +6179,29 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     if (!params.disableMetaStore().equals(Optional.of(false)) || params.getReplicateAllConfigs().orElse(false)) {
       throw new VeniceException("Expected an explicitly selected metadata recovery admin operation");
     }
-    updateStoreWithLock(clusterName, storeName, params);
+    updateStoreWithLock(clusterName, storeName, params, false);
   }
 
-  private void updateStoreWithLock(String clusterName, String storeName, UpdateStoreQueryParams params) {
+  private void updateStoreWithLock(
+      String clusterName,
+      String storeName,
+      UpdateStoreQueryParams params,
+      boolean validateStandaloneMetadataEnable) {
     checkControllerLeadershipFor(clusterName);
     HelixVeniceClusterResources resources = getHelixVeniceClusterResources(clusterName);
     try (AutoCloseableLock ignore = resources.getClusterLockManager().createStoreWriteLock(storeName)) {
+      if (validateStandaloneMetadataEnable) {
+        Store store = getStore(clusterName, storeName);
+        if (store == null) {
+          throw new VeniceNoStoreException(storeName, clusterName);
+        }
+        if (store.isSystemStore() || store.isMigrating() || params.getReplicateAllConfigs().orElse(false)) {
+          throw new VeniceHttpException(
+              HttpStatus.SC_BAD_REQUEST,
+              "--enable-meta-store requires a non-migrating regular store and cannot be combined with --replicate-all-configs",
+              ErrorType.BAD_REQUEST);
+        }
+      }
       StoreConfigUpdater.applyOnChild(this, clusterName, storeName, params);
     }
   }

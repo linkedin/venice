@@ -11,6 +11,7 @@ import com.linkedin.venice.utils.LatencyUtils;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -28,14 +29,15 @@ import org.apache.logging.log4j.Logger;
  * For each store, it sends a heartbeat timestamp to all child regions, then polls periodically until the heartbeat
  * is read back or a timeout is reached. A store that reads back a fresh heartbeat is marked HEALTHY; a store that
  * still returns a stale or unreachable heartbeat once the timeout elapses is marked UNHEALTHY. Stores that are
- * never polled before the check aborts (e.g., leadership loss or shutdown) are omitted from the result and
- * deferred to the next round, per the {@link SystemStoreHealthChecker} contract.
+ * never polled before the check aborts (e.g., leadership loss or shutdown), or whose required regions cannot
+ * be determined, are omitted from the result and deferred to the next round.
  */
 public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealthChecker {
   private static final Logger LOGGER = LogManager.getLogger(HeartbeatBasedSystemStoreHealthChecker.class);
   private static final int DEFAULT_HEARTBEAT_CHECK_INTERVAL_IN_SECONDS = 30;
   private static final int DEFAULT_PER_SYSTEM_STORE_HEARTBEAT_CHECK_INTERVAL_IN_MS = 100;
   private static final int DEFAULT_CHECK_LOGGING_COUNT = 100;
+  private static final int MAX_PENDING_META_STORES_FOR_POINT_READS = 4;
 
   private final VeniceParentHelixAdmin parentAdmin;
   private final int heartbeatWaitTimeInSeconds;
@@ -59,6 +61,7 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
 
     // Phase 1: Send heartbeats to all stores
     Map<String, Long> storeToHeartbeatTimestamp = new HashMap<>();
+    Map<String, ControllerClient> clients = null;
     Map<String, Map<String, StoreInfo>> storesByRegion = null;
     int count = 0;
     long startTimestamp = System.currentTimeMillis();
@@ -66,15 +69,27 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
       if (!shouldContinue(clusterName)) {
         return results;
       }
-      if (storesByRegion == null) {
-        storesByRegion = getRegularStoresByRegion(clusterName, systemStoreNames);
-      }
-      long currentTimestamp = System.currentTimeMillis();
+      boolean metadataStore = isMetaStore(storeName);
+      long currentTimestamp;
       try {
-        sendHeartbeatToSystemStore(clusterName, storeName, currentTimestamp, storesByRegion);
+        if (clients == null) {
+          clients = getControllerClientMap(clusterName);
+        }
+        if (metadataStore && storesByRegion == null) {
+          storesByRegion = SystemStoreRegionUtils.getRegularStoresByRegion(clusterName, clients);
+        }
+        currentTimestamp = System.currentTimeMillis();
+        sendHeartbeatToRegions(
+            storeName,
+            currentTimestamp,
+            getHeartbeatRegions(clusterName, storeName, clients, storesByRegion));
       } catch (VeniceException e) {
-        LOGGER.debug("Cannot establish regional metadata intent for {}", storeName, e);
-        results.put(storeName, HealthCheckResult.UNHEALTHY);
+        if (metadataStore) {
+          LOGGER.debug("Deferring heartbeat for {} because regional metadata intent is unknown", storeName, e);
+        } else {
+          LOGGER.debug("Cannot send heartbeat for {}", storeName, e);
+          results.put(storeName, HealthCheckResult.UNHEALTHY);
+        }
         continue;
       }
       storeToHeartbeatTimestamp.put(storeName, currentTimestamp);
@@ -98,27 +113,17 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
     return Collections.unmodifiableMap(results);
   }
 
-  void sendHeartbeatToSystemStore(String clusterName, String systemStoreName, long heartbeatTimestamp) {
-    sendHeartbeatToRegions(
-        systemStoreName,
-        heartbeatTimestamp,
-        SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, getControllerClientMap(clusterName)));
-  }
-
-  private void sendHeartbeatToSystemStore(
+  private static Map<String, ControllerClient> getHeartbeatRegions(
       String clusterName,
       String systemStoreName,
-      long heartbeatTimestamp,
+      Map<String, ControllerClient> clients,
       Map<String, Map<String, StoreInfo>> storesByRegion) {
-    if (storesByRegion.isEmpty()) {
-      sendHeartbeatToSystemStore(clusterName, systemStoreName, heartbeatTimestamp);
-    } else {
-      sendHeartbeatToRegions(
-          systemStoreName,
-          heartbeatTimestamp,
-          SystemStoreRegionUtils
-              .getEnabledRegions(systemStoreName, getControllerClientMap(clusterName), storesByRegion));
+    if (clients.isEmpty() && isMetaStore(systemStoreName)) {
+      throw new VeniceException("No configured child regions for " + systemStoreName + " in " + clusterName);
     }
+    return storesByRegion == null
+        ? SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, clients)
+        : SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, clients, storesByRegion);
   }
 
   private void sendHeartbeatToRegions(
@@ -138,31 +143,9 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
   }
 
   long getHeartbeatFromSystemStore(String clusterName, String systemStoreName) {
-    try {
-      return getHeartbeatFromRegions(
-          systemStoreName,
-          SystemStoreRegionUtils.getEnabledRegions(clusterName, systemStoreName, getControllerClientMap(clusterName)));
-    } catch (VeniceException e) {
-      LOGGER.debug("Cannot establish regional metadata intent for {}", systemStoreName, e);
-      return -1;
-    }
-  }
-
-  private long getHeartbeatFromSystemStore(
-      String clusterName,
-      String systemStoreName,
-      Map<String, Map<String, StoreInfo>> storesByRegion) {
-    try {
-      return storesByRegion.isEmpty()
-          ? getHeartbeatFromSystemStore(clusterName, systemStoreName)
-          : getHeartbeatFromRegions(
-              systemStoreName,
-              SystemStoreRegionUtils
-                  .getEnabledRegions(systemStoreName, getControllerClientMap(clusterName), storesByRegion));
-    } catch (VeniceException e) {
-      LOGGER.debug("Cannot establish regional metadata intent for {}", systemStoreName, e);
-      return -1;
-    }
+    return getHeartbeatFromRegions(
+        systemStoreName,
+        getHeartbeatRegions(clusterName, systemStoreName, getControllerClientMap(clusterName), null));
   }
 
   private long getHeartbeatFromRegions(String systemStoreName, Map<String, ControllerClient> clients) {
@@ -182,14 +165,8 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
     return oldestHeartbeatTimestamp;
   }
 
-  private Map<String, Map<String, StoreInfo>> getRegularStoresByRegion(
-      String clusterName,
-      Set<String> systemStoreNames) {
-    if (systemStoreNames.stream()
-        .noneMatch(name -> VeniceSystemStoreType.getSystemStoreType(name) == VeniceSystemStoreType.META_STORE)) {
-      return Collections.emptyMap();
-    }
-    return SystemStoreRegionUtils.getRegularStoresByRegion(clusterName, getControllerClientMap(clusterName));
+  private static boolean isMetaStore(String systemStoreName) {
+    return VeniceSystemStoreType.getSystemStoreType(systemStoreName) == VeniceSystemStoreType.META_STORE;
   }
 
   Map<String, ControllerClient> getControllerClientMap(String clusterName) {
@@ -200,12 +177,24 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
       String clusterName,
       Map<String, Long> storeToHeartbeatTimestamp,
       Map<String, HealthCheckResult> results) {
-    // Make a mutable copy for polling
+    if (storeToHeartbeatTimestamp.isEmpty()) {
+      return;
+    }
     Map<String, Long> pendingStores = new HashMap<>(storeToHeartbeatTimestamp);
+    Set<String> storesWithUnknownIntent = new HashSet<>();
 
     periodicCheckTask(clusterName, heartbeatWaitTimeInSeconds, getHeartbeatCheckIntervalInSeconds(), () -> {
+      // Refresh regional intent each poll so a new retirement can unblock a pending check. When only a few
+      // metadata stores remain, read just those stores instead of fetching the whole cluster again.
+      boolean useBulkLookup = pendingStores.keySet()
+          .stream()
+          .filter(HeartbeatBasedSystemStoreHealthChecker::isMetaStore)
+          .limit(MAX_PENDING_META_STORES_FOR_POINT_READS + 1L)
+          .count() > MAX_PENDING_META_STORES_FOR_POINT_READS;
+      Map<String, ControllerClient> clients = useBulkLookup ? getControllerClientMap(clusterName) : null;
       Map<String, Map<String, StoreInfo>> storesByRegion =
-          getRegularStoresByRegion(clusterName, pendingStores.keySet());
+          useBulkLookup ? SystemStoreRegionUtils.getRegularStoresByRegion(clusterName, clients) : null;
+
       List<String> listToRemove = new ArrayList<>();
       int checkCount = 0;
       long checkStartTimestamp = System.currentTimeMillis();
@@ -214,7 +203,21 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
           return true;
         }
 
-        long retrievedHeartbeatTimestamp = getHeartbeatFromSystemStore(clusterName, entry.getKey(), storesByRegion);
+        String storeName = entry.getKey();
+        long retrievedHeartbeatTimestamp;
+        try {
+          retrievedHeartbeatTimestamp = useBulkLookup
+              ? getHeartbeatFromRegions(storeName, getHeartbeatRegions(clusterName, storeName, clients, storesByRegion))
+              : getHeartbeatFromSystemStore(clusterName, storeName);
+          storesWithUnknownIntent.remove(storeName);
+        } catch (VeniceException e) {
+          if (isMetaStore(storeName)) {
+            LOGGER.debug("Cannot establish regional metadata intent for {}", storeName, e);
+            storesWithUnknownIntent.add(storeName);
+            continue;
+          }
+          retrievedHeartbeatTimestamp = -1;
+        }
         if (retrievedHeartbeatTimestamp >= entry.getValue()) {
           // Fresh heartbeat received
           listToRemove.add(entry.getKey());
@@ -251,13 +254,12 @@ public class HeartbeatBasedSystemStoreHealthChecker implements SystemStoreHealth
       return pendingStores.isEmpty();
     });
 
-    // Any store still pending never read back a fresh heartbeat. Only mark these UNHEALTHY when the check ran to
-    // completion (the wait window elapsed while still leader/running). If polling aborted early (leadership loss
-    // or shutdown), leave them out of the results so they are deferred to the next round, per the
-    // SystemStoreHealthChecker contract — a store is omitted only when no decision was reached for it.
+    // An unknown intent is not a failed heartbeat. Defer it just as we defer unfinished checks on abort.
     if (shouldContinue(clusterName)) {
       for (String pendingStore: pendingStores.keySet()) {
-        results.put(pendingStore, HealthCheckResult.UNHEALTHY);
+        if (!storesWithUnknownIntent.contains(pendingStore)) {
+          results.put(pendingStore, HealthCheckResult.UNHEALTHY);
+        }
       }
     }
   }

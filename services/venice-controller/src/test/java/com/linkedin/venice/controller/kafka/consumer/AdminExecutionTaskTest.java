@@ -337,6 +337,31 @@ public class AdminExecutionTaskTest {
     assertTrue(internalTopic.isEmpty(), "The internal topic queue should be empty after processing.");
   }
 
+  @Test
+  public void testEmptyQueueReleasesOwnershipWithoutRunningStartupChecks() {
+    AdminExecutionTask task = new AdminExecutionTask(
+        mockLogger,
+        clusterName,
+        storeName,
+        lastSucceededExecutionIdMap,
+        lastPersistedExecutionId,
+        new ConcurrentLinkedQueue<>(),
+        mockAdmin,
+        mockExecutionIdAccessor,
+        isParentController,
+        mockStats,
+        regionName,
+        inflightThreadsByStore,
+        StoreUpdateHandler.NO_OP,
+        () -> false,
+        true);
+
+    task.call();
+
+    assertTrue(inflightThreadsByStore.isEmpty());
+    verify(mockExecutionIdAccessor, never()).getLastSucceededExecutionIdMap(clusterName);
+  }
+
   /**
    * Test when there is a new store operation and no violation occurs in inflight counter. The task fails with an exception.
    */
