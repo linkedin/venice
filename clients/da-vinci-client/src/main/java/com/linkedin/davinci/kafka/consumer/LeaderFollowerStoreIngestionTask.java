@@ -541,12 +541,9 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         }
 
         /**
-         * 1. If leader(itself) was consuming from local VT previously, just set the state as STANDBY for this partition;
-         * 2. otherwise, leader would unsubscribe from the previous feed topic (real-time topic, reprocessing
-         *    transient topic or remote VT); then drain all the messages from the feed topic, which would produce the
-         *    corresponding result message to local VT; block on the callback of the final message that it needs to
-         *    produce; finally the new follower will switch back to consume from local VT using the latest VT offset
-         *    tracked by producer callback.
+         * A leader already consuming the local VT can become a follower without resubscribing.
+         * If it was consuming RT or a remote VT, unsubscribe and wait for queued records and the last forwarded write
+         * before resuming local VT consumption from the tracked position.
          */
         OffsetRecord offsetRecord = partitionConsumptionState.getOffsetRecord();
         PubSubTopic topic = message.getTopicPartition().getPubSubTopic();
@@ -631,9 +628,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
    * sleeping operations in this function in order to be efficient, but this function will be invoked again and again in
    * the main loop of the StoreIngestionTask to check whether some long-running actions can finish now.
    *
-   * The only drawback is that for regular batch push, leader flag is never on at least a few minutes after the leader
-   * consumes the last message (END_OF_PUSH), which is an acceptable trade-off for us in order to share and test the
-   * same code path between regular push job, hybrid store and reprocessing job.
+   * Batch-only and hybrid replicas share the same promotion logic. With time-based promotion, a batch-only replica
+   * can still wait for the configured inactivity period after END_OF_PUSH.
    */
   @Override
   protected void checkLongRunningTaskState() throws InterruptedException {
@@ -2136,9 +2132,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
      * If upstream offset is rewound and it's from a different producer, we encounter a split-brain
      * issue (multiple leaders producing to the same partition at the same time)
      *
-     * Since every SN enables pass-through mode for messages before EOP, leader will re-use the same GUID as the one
-     * passed from the upstream message. For reprocessing job, GUIDs of contiguous upstream messages might be different.
-     * Instead of comparing GUIDs, we compare leader host names to identify the split-brain issue.
+     * Before EOP, pass-through forwarding preserves upstream producer GUIDs, which can differ between consecutive
+     * records. Compare leader host names rather than GUIDs to detect competing leaders.
      */
     final KafkaMessageEnvelope kafkaValue = consumerRecord.getValue();
     if (kafkaValue.leaderMetadataFooter != null && partitionConsumptionState.getLeaderHostId() != null
@@ -2147,8 +2142,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
        * Check whether the data inside rewind message is the same the data inside storage engine; if so,
        * we don't consider it as lossy rewind; otherwise, report potentially lossy upstream rewind.
        *
-       * Fail the job if it's lossy and it's during the GF job (before END_OF_PUSH received);
-       * otherwise, don't fail the push job, it's streaming ingestion now so it's serving online traffic already.
+       * A lossy rewind fails the push before END_OF_PUSH. After END_OF_PUSH, report the loss without failing ingestion.
        */
       String logMsg = String.format(
           "Replica: %s received message at offset: %s with upstreamOffset: %s;"

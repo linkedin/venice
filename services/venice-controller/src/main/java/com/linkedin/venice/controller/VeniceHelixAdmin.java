@@ -4824,12 +4824,9 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
    * reasons to set it up after the job completes:
    * 1. For batch push jobs to batch-only store, there is no impact. There could still be duplicate entries because of
    * speculative executions in map-reduce job, but we are not planning to clean them up now.
-   * 2. For batch push jobs to hybrid/incremental stores, if the compaction is enabled at the beginning of the job,
-   * Kafka compaction could kick in during push job, and storage node could detect DIV error, such as missing messages,
-   * checksum mismatch, because speculative execution could produce duplicate entries, and we don't want to fail the push in this scenario
-   * and we still want to perform the strong DIV validation in batch push, so we could only enable compaction after the batch push completes.
-   * 3. For GF jobs to hybrid store, it is similar as #2, and it contains duplicate entries because there is no de-dedup
-   * happening anywhere.
+   * 2. For batch pushes to hybrid or incremental-push stores, writers can produce duplicate keys, for example during
+   * speculative execution. Compaction during the push can remove records and cause missing-message or checksum DIV
+   * errors. Enabling compaction only after the push completes preserves strict DIV checks during the batch push.
    *
    * With this way, when load rebalance happens for hybrid/incremental stores, DIV error could be detected during ingestion
    * at any phase since compaction might be enabled long-time ago. So in storage node, we need to add one more safeguard

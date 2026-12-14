@@ -823,7 +823,7 @@ public class CreateVersion extends AbstractRoute {
         if (!admin.whetherEnableBatchPushFromAdmin(clusterName, storeName)) {
           throw new VeniceUnsupportedOperationException(
               "EMPTY PUSH",
-              "Please push data to Venice Parent Colo instead or use Aggregate mode if you are running Samza GF Job.");
+              "Please request the empty push from the Venice parent controller.");
         }
 
         String pushJobId = request.queryParams(PUSH_JOB_ID);
