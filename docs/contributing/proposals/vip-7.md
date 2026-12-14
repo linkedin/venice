@@ -12,11 +12,12 @@ but it is only available on the JVM. LinkedIn has built a Rust implementation of
 wire protocol and needs no server change. LinkedIn services use it, and LinkedIn's Python and Go clients are built on
 it.
 
-This VIP proposes to contribute the client to this repository under `clients/venice-client-rust` and to publish it on
-crates.io as `venice-client`. The published crate covers everything an open source deployment needs: discovery through
-the D2 registry in ZooKeeper that routers and servers already announce into, TLS with any `rustls` configuration, and
-OpenTelemetry metrics named like the Java client's. LinkedIn-specific integrations stay in a thin internal wrapper that
-depends on the published crate, so there is a single implementation to maintain.
+This VIP proposes to contribute the client to this repository under `clients/venice-client-rust` and to publish it as
+`venice-client` to LinkedIn's JFrog Artifactory, where Venice's Java artifacts are published. The published crate covers
+everything an open source deployment needs: discovery through the D2 registry in ZooKeeper that routers and servers
+already announce into, TLS with any `rustls` configuration, and OpenTelemetry metrics named like the Java client's.
+LinkedIn-specific integrations stay in a thin internal wrapper that depends on the published crate, so there is a single
+implementation to maintain.
 
 ## Problem Statement
 
@@ -39,7 +40,7 @@ A non-JVM Fast Client is acceptable only if:
      fetching and refresh, schema evolution, and response decompression including ZSTD dictionaries.
    - Service discovery through the D2 registry in ZooKeeper, and through static host lists.
    - OpenTelemetry metrics.
-   - A Rust CI workflow in this repository and publishing to crates.io.
+   - A Rust CI workflow in this repository and publishing to LinkedIn's JFrog Artifactory.
 
 2. **What is out of scope?**
 
@@ -176,13 +177,16 @@ their own environment.
 
 ### Versioning and publishing
 
-The crate is versioned independently of Venice releases, with semantic versioning starting at `0.1.0`. A maintainer
-publishes a release by running a GitHub Actions workflow by hand, which checks that the version in `Cargo.toml` is new,
-runs the tests and publishes with crates.io trusted publishing, so no long-lived token is stored. crates.io accepts
-trusted publishing only for an existing crate, so a crate owner publishes `0.1.0` once by hand and registers the
-workflow as the crate's trusted publisher. Releases are not triggered by tags, because every tag pushed to this
-repository starts the Java release build. Cargo records the commit of each published version. Crate ownership on
-crates.io is held by a GitHub team of Venice maintainers.
+The crate is versioned independently of Venice releases, with semantic versioning starting at `0.1.0`. It is published
+to `venice-cargo`, a public Cargo repository on LinkedIn's JFrog Artifactory (`linkedin.jfrog.io`), where Venice's Java
+artifacts are published too. Users add the registry to their Cargo configuration and depend on the crate from it, as
+Java users add the JFrog Maven repository. A maintainer publishes a release by running a GitHub Actions workflow by
+hand, which checks that the version in `Cargo.toml` is not in the registry yet, runs the tests and publishes with the
+JFrog credentials that the Java release uses. Releases are not triggered by tags, because every tag pushed to this
+repository starts the Java release build. Cargo records the commit of each published version.
+
+Because the crate is not on crates.io, crates published on crates.io cannot depend on it, and docs.rs does not build its
+documentation. The Rust page in the read APIs documentation covers usage.
 
 ### Alternatives considered
 
@@ -197,6 +201,9 @@ crates.io is held by a GitHub team of Venice maintainers.
 4. **Publishing LinkedIn's crate as is.** It depends on LinkedIn-internal libraries for identity, service discovery,
    schema registry and request context, so it cannot build outside LinkedIn. Rejected in favor of the core and wrapper
    split described above.
+5. **Publishing on crates.io.** The default registry for Rust crates, with documentation on docs.rs, and the only
+   registry that crates on crates.io can depend on. It would need a crates.io account owned by LinkedIn, while JFrog
+   already hosts LinkedIn's open source build artifacts, including Venice's Java artifacts. Rejected in favor of JFrog.
 
 ### Security
 
@@ -209,7 +216,7 @@ checked by `cargo deny` (licenses and advisories) in CI.
 1. VIP accepted.
 2. Add the crate under `clients/venice-client-rust` with its CI workflow, including the end-to-end test against
    `venice-standalone` built from the same commit, and a Rust page in the read APIs documentation; not yet published.
-3. Publish `0.1.0` to crates.io. LinkedIn's internal wrapper switches to the published crate.
+3. Publish `0.1.0` to LinkedIn's JFrog Artifactory. LinkedIn's internal wrapper switches to the published crate.
 4. (Later, separate VIP) Python and Go bindings.
 
 ## Test Plan
@@ -230,5 +237,5 @@ checked by `cargo deny` (licenses and advisories) in CI.
 
 - [Fast Client](../../user-guide/read-apis/fast-client.md)
 - [VIP-3: Rust Server Read Path](vip-3.md)
-- [RFC 3691: Trusted Publishing for crates.io](https://github.com/rust-lang/rfcs/blob/main/text/3691-trusted-publishing-cratesio.md)
-- [rust-lang/crates-io-auth-action](https://github.com/rust-lang/crates-io-auth-action)
+- [Cargo: Registries](https://doc.rust-lang.org/cargo/reference/registries.html)
+- [JFrog Artifactory: Cargo Repositories](https://docs.jfrog.com/artifactory/docs/cargo-repositories)
