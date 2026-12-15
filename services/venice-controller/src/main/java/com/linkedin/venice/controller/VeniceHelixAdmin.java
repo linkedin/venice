@@ -8786,6 +8786,10 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
         "[log-compaction] Log compaction is not enabled for this cluster!");
     try {
       checkAndSetBackupVersionRetention(repushJobRequest);
+      Store store = getStore(repushJobRequest.getClusterName(), repushJobRequest.getStoreName());
+      if (store != null) {
+        repushJobRequest.setLargestUsedVersionNumber(store.getLargestUsedVersionNumber());
+      }
       RepushJobResponse response = getCompactionManager().repushStore(repushJobRequest);
       getLogCompactionStatsMap().get(repushJobRequest.getClusterName())
           .recordRepushStoreCall(

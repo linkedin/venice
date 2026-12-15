@@ -511,6 +511,12 @@ public class ConfigKeys {
   public static final String LOG_COMPACTION_INTERVAL_MS = "log.compaction.interval.ms";
 
   /**
+   * Delay before the first scheduled log compaction cycle after a controller becomes leader of a cluster. A non-zero
+   * delay avoids triggering repushes while leadership is still moving between controllers.
+   */
+  public static final String LOG_COMPACTION_INITIAL_DELAY_MS = "log.compaction.initial.delay.ms";
+
+  /**
    * Time since last log compaction before a store is considered for log compaction
    */
   public static final String LOG_COMPACTION_THRESHOLD_MS = "log.compaction.threshold.ms";
