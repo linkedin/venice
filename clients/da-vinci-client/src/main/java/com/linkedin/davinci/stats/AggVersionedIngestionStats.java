@@ -598,6 +598,14 @@ public class AggVersionedIngestionStats
     getIngestionOtelStats(storeName).recordActiveKeyCountInvalidation(version);
   }
 
+  public void recordGlobalRtDivSendSize(String storeName, int version, long sizeBytes) {
+    getIngestionOtelStats(storeName).recordGlobalRtDivSendSize(version, sizeBytes);
+  }
+
+  public void recordGlobalRtDivShutdownCheckpointAge(String storeName, int version, long ageMs) {
+    getIngestionOtelStats(storeName).recordGlobalRtDivShutdownCheckpointAge(version, ageMs);
+  }
+
   public void recordGlobalRtDivPersisted(String storeName, int version, ReplicaType replicaType) {
     getIngestionOtelStats(storeName).recordGlobalRtDivPersisted(version, replicaType);
   }

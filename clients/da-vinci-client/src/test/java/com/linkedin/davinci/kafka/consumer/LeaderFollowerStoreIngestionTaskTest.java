@@ -883,6 +883,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
               0L,
               0));
       verify(stats).recordGlobalRtDivError(storeName, version, VeniceGlobalRtDivErrorType.SEND);
+      verify(stats, never()).recordGlobalRtDivSendSize(eq(storeName), eq(version), anyLong());
       return;
     }
 
@@ -907,6 +908,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
 
     // Verify that GlobalRtDivState is correctly compressed and serialized from the VeniceWriter#put() call
     byte[] compressedBytes = valueBytesArgumentCaptor.getValue();
+    verify(stats, never()).recordGlobalRtDivSendSize(eq(storeName), eq(version), anyLong());
     if (sendResult != SnapshotSendResult.ACKNOWLEDGED) {
       switch (sendResult) {
         case FAILED:
@@ -916,16 +918,19 @@ public class LeaderFollowerStoreIngestionTaskTest {
           produceFuture.complete(null);
           break;
         case FAILED_CHUNK:
-          callbackArgumentCaptor.getValue().onCompletion(null, new VeniceException("chunk produce failed"));
-          produceFuture.complete(mock(PubSubProduceResult.class));
+          VeniceException chunkFailure = new VeniceException("chunk produce failed");
+          callbackArgumentCaptor.getValue().onCompletion(null, chunkFailure);
+          produceFuture.completeExceptionally(chunkFailure);
           break;
         default:
           throw new AssertionError(sendResult);
       }
       verify(stats).recordGlobalRtDivError(storeName, version, VeniceGlobalRtDivErrorType.SEND);
+      verify(stats, never()).recordGlobalRtDivSendSize(eq(storeName), eq(version), anyLong());
       return;
     }
     produceFuture.complete(mock(PubSubProduceResult.class));
+    verify(stats).recordGlobalRtDivSendSize(storeName, version, compressedBytes.length);
     verify(stats, never()).recordGlobalRtDivError(storeName, version, VeniceGlobalRtDivErrorType.SEND);
 
     VeniceCompressor compressor = leaderFollowerStoreIngestionTask.getCompressor().get();
@@ -975,6 +980,11 @@ public class LeaderFollowerStoreIngestionTaskTest {
 
     String brokerA = "brokerA:1234";
     String brokerB = "brokerB:1234";
+    Time mockTime = mock(Time.class);
+    doReturn(360_000L).when(mockTime).getMilliseconds();
+    leaderFollowerStoreIngestionTask.setTime(mockTime);
+    doReturn(60_000L).when(mockPartitionConsumptionState).getLastLeaderRtDivSyncMs(brokerA);
+    doReturn(Long.MIN_VALUE).when(mockPartitionConsumptionState).getLastLeaderRtDivSyncMs(brokerB);
     PubSubPosition lcrpA = InMemoryPubSubPosition.of(5L);
     PubSubPosition lcrpB = InMemoryPubSubPosition.of(9L);
     // A/A-style topology: multiple RT sources, each with its own per-URL LCRP. flushGlobalRtDivCheckpoint reads the
@@ -1025,6 +1035,12 @@ public class LeaderFollowerStoreIngestionTaskTest {
     // The leader awaits the produce-completion VT DIV sync via sendGlobalRtDivMessage's returned future, so it does NOT
     // enqueue a second redundant SyncGlobalRtDivNode.
     verify(mockStoreBufferService, never()).execSyncGlobalRtDivAsync(any(), any());
+    AggVersionedIngestionStats stats = leaderFollowerStoreIngestionTask.versionedIngestionStats;
+    verify(stats).recordGlobalRtDivShutdownCheckpointAge(
+        leaderFollowerStoreIngestionTask.getStoreName(),
+        leaderFollowerStoreIngestionTask.versionNumber,
+        300_000);
+    verify(stats, times(1)).recordGlobalRtDivShutdownCheckpointAge(anyString(), anyInt(), anyLong());
   }
 
   /**
@@ -3610,7 +3626,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
   @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
   public void testPutGlobalRtDivStateInMetadata(boolean globalRtDivEnabled) throws Exception {
     LeaderFollowerStoreIngestionTask ingestionTask = mock(LeaderFollowerStoreIngestionTask.class);
-    doCallRealMethod().when(ingestionTask).putGlobalRtDivStateInMetadata(any(), any(), any());
+    doCallRealMethod().when(ingestionTask).putGlobalRtDivStateInMetadata(any(), any(), any(), any());
     doReturn(globalRtDivEnabled).when(ingestionTask).isGlobalRtDivEnabled();
     PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
     doReturn(LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER).when(pcs).getLeaderFollowerState();
@@ -3634,7 +3650,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     byte[] rawKeyBytes =
         (StoreIngestionTask.GLOBAL_RT_DIV_KEY_PREFIX + "0." + brokerUrl).getBytes(StandardCharsets.UTF_8);
     byte[] suffixedKeyBytes = ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeNonChunkedKey(rawKeyBytes);
-    ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put);
+    ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put, brokerUrl);
 
     // Verify putGlobalRtDivMetadata was called with the suffixed key and value=[schemaId][payload].
     ArgumentCaptor<byte[]> valueCaptor = ArgumentCaptor.forClass(byte[].class);
@@ -3647,12 +3663,19 @@ public class LeaderFollowerStoreIngestionTaskTest {
     verify(mockIngestionStats, times(globalRtDivEnabled ? 1 : 0))
         .recordGlobalRtDivPersisted(any(), anyInt(), eq(ReplicaType.FOLLOWER));
 
+    put.schemaId = AvroProtocolDefinition.CHUNK.getCurrentProtocolVersion();
+    ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put, brokerUrl);
+    put.schemaId = AvroProtocolDefinition.CHUNKED_VALUE_MANIFEST.getCurrentProtocolVersion();
+    ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put, null);
+    ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put, brokerUrl);
+
     doThrow(new VeniceException("storage write failed")).when(mockStorageEngine).putGlobalRtDivMetadata(any(), any());
     Assert.assertThrows(
         VeniceException.class,
-        () -> ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put));
+        () -> ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put, brokerUrl));
     verify(mockIngestionStats, times(globalRtDivEnabled ? 1 : 0))
         .recordGlobalRtDivError(any(), anyInt(), eq(VeniceGlobalRtDivErrorType.PERSIST));
+    verify(pcs, times(globalRtDivEnabled ? 2 : 0)).recordLeaderRtDivSync(brokerUrl);
   }
 
   /**

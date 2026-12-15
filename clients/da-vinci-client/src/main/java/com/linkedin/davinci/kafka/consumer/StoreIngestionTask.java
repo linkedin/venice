@@ -4605,6 +4605,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
             consumerRecord,
             partitionConsumptionState,
             leaderProducedRecordContext,
+            kafkaUrl,
             currentTimeMs);
       }
       if (recordLevelMetricEnabled.get()) {
@@ -4946,7 +4947,11 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     executeStorageEngineRunnable(partition, () -> storageEngine.put(partition, keyBytes, put.putValue));
   }
 
-  protected void putGlobalRtDivStateInMetadata(PartitionConsumptionState pcs, byte[] keyBytes, Put put) {
+  protected void putGlobalRtDivStateInMetadata(
+      PartitionConsumptionState pcs,
+      byte[] keyBytes,
+      Put put,
+      String leaderSourceBroker) {
     try {
       storageEngine.putGlobalRtDivMetadata(
           keyBytes,
@@ -4958,6 +4963,10 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       throw e;
     }
     if (isGlobalRtDivEnabled()) {
+      // Only a complete snapshot or its manifest establishes a local RT checkpoint.
+      if (leaderSourceBroker != null && put.schemaId != CHUNK_SCHEMA_ID) {
+        pcs.recordLeaderRtDivSync(leaderSourceBroker);
+      }
       ReplicaType replicaType = getReplicaType(pcs);
       if (replicaType != null) {
         versionedIngestionStats.recordGlobalRtDivPersisted(storeName, versionNumber, replicaType);
@@ -5345,6 +5354,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       DefaultPubSubMessage consumerRecord,
       PartitionConsumptionState partitionConsumptionState,
       LeaderProducedRecordContext leaderProducedRecordContext,
+      String kafkaUrl,
       long currentTimeMs) {
     int keyLen = 0;
     int valueLen = 0;
@@ -5389,7 +5399,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
         writerSchemaId = put.getSchemaId();
         if (kafkaKey.isGlobalRtDiv()) {
-          putGlobalRtDivStateInMetadata(partitionConsumptionState, keyBytes, put);
+          String leaderSourceBroker = leaderProducedRecordContext == null ? null : kafkaUrl;
+          putGlobalRtDivStateInMetadata(partitionConsumptionState, keyBytes, put, leaderSourceBroker);
         } else if (recordTransformer != null && messageType == MessageType.PUT) {
           long recordTransformerStartTime = System.nanoTime();
           ByteBufferValueRecord<ByteBuffer> assembledRecord = chunkAssembler.bufferAndAssembleRecord(

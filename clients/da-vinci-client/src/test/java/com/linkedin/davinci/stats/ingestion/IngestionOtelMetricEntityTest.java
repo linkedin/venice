@@ -567,6 +567,22 @@ public class IngestionOtelMetricEntityTest {
 
     // Global RT DIV metrics
     map.put(
+        IngestionOtelMetricEntity.GLOBAL_RT_DIV_SEND_SIZE,
+        new MetricEntityExpectation(
+            "ingestion.global_rt_div.send_size",
+            MetricType.MIN_MAX_COUNT_SUM_AGGREGATIONS,
+            MetricUnit.BYTES,
+            "Serialized Global RT DIV payload bytes after compression, recorded once per acknowledged snapshot",
+            storeClusterVersion));
+    map.put(
+        IngestionOtelMetricEntity.GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE,
+        new MetricEntityExpectation(
+            "ingestion.global_rt_div.shutdown_checkpoint_age",
+            MetricType.HISTOGRAM,
+            MetricUnit.MILLISECOND,
+            "Age of the last known locally persisted leader RT checkpoint for each partition and RT source before its shutdown flush",
+            storeClusterVersion));
+    map.put(
         IngestionOtelMetricEntity.GLOBAL_RT_DIV_PERSIST_COUNT,
         new MetricEntityExpectation(
             "ingestion.global_rt_div.persist_count",

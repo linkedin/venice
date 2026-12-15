@@ -2578,6 +2578,14 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         if (PubSubSymbolicPosition.EARLIEST.equals(lcrp)) {
           continue;
         }
+        // Non-A/A uses one shared position, even if source discovery also returns a synthetic separate-RT alias.
+        if (isActiveActiveReplicationEnabled() || !Utils.isSeparateTopicRegion(brokerUrl)) {
+          long lastSyncMs = pcs.getLastLeaderRtDivSyncMs(brokerUrl);
+          if (lastSyncMs != Long.MIN_VALUE) {
+            long ageMs = Math.max(0, time.getMilliseconds() - lastSyncMs);
+            versionedIngestionStats.recordGlobalRtDivShutdownCheckpointAge(storeName, versionNumber, ageMs);
+          }
+        }
         // Resolve the cluster id from the canonical url->id reverse map (it also carries alias / _sep-topic url
         // variants that the forward id->url map lacks), matching how the steady-state RT consume path resolves it.
         int kafkaClusterId = getServerConfig().getKafkaClusterUrlToIdMap().getOrDefault(brokerUrl, -1);
@@ -4783,6 +4791,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     produceFuture.whenComplete((result, error) -> {
       if (error != null || result == null) {
         recordSendError.run();
+      } else {
+        versionedIngestionStats.recordGlobalRtDivSendSize(storeName, versionNumber, valueBytes.length);
       }
     });
     return vtDivSyncedFuture;

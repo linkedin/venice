@@ -272,6 +272,14 @@ public class NoOpIngestionOtelStats extends IngestionOtelStats {
   }
 
   @Override
+  public void recordGlobalRtDivSendSize(int version, long sizeBytes) {
+  }
+
+  @Override
+  public void recordGlobalRtDivShutdownCheckpointAge(int version, long ageMs) {
+  }
+
+  @Override
   public void recordGlobalRtDivPersisted(int version, ReplicaType replicaType) {
   }
 

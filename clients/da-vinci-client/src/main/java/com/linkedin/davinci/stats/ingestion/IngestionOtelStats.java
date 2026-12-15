@@ -23,6 +23,8 @@ import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DUP
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_ERROR_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_LOAD_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_PERSIST_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_SEND_SIZE;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_CONSUMED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_PRODUCED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_FAILURE_COUNT;
@@ -209,6 +211,8 @@ public class IngestionOtelStats {
   private final MetricEntityStateOneEnum<VersionRole> recordAssembledSizeRatioMetric;
 
   // Global RT DIV metrics
+  private final MetricEntityStateOneEnum<VersionRole> globalRtDivSendSizeMetric;
+  private final MetricEntityStateOneEnum<VersionRole> globalRtDivShutdownCheckpointAgeMetric;
   private final MetricEntityStateTwoEnums<VersionRole, ReplicaType> globalRtDivPersistCountMetric;
   private final MetricEntityStateTwoEnums<VersionRole, VeniceGlobalRtDivErrorType> globalRtDivErrorCountMetric;
   private final MetricEntityStateTwoEnums<VersionRole, VeniceGlobalRtDivLoadOutcome> globalRtDivLoadCountMetric;
@@ -286,6 +290,8 @@ public class IngestionOtelStats {
     this.recordValueSizeMetric = null;
     this.recordAssembledSizeMetric = null;
     this.recordAssembledSizeRatioMetric = null;
+    this.globalRtDivSendSizeMetric = null;
+    this.globalRtDivShutdownCheckpointAgeMetric = null;
     this.globalRtDivPersistCountMetric = null;
     this.globalRtDivErrorCountMetric = null;
     this.globalRtDivLoadCountMetric = null;
@@ -431,6 +437,9 @@ public class IngestionOtelStats {
     recordAssembledSizeRatioMetric = createOneEnumMetric(RECORD_ASSEMBLED_SIZE_RATIO.getMetricEntity());
 
     // Global RT DIV metrics
+    globalRtDivSendSizeMetric = createOneEnumMetric(GLOBAL_RT_DIV_SEND_SIZE.getMetricEntity());
+    globalRtDivShutdownCheckpointAgeMetric =
+        createOneEnumMetric(GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE.getMetricEntity());
     globalRtDivPersistCountMetric =
         createTwoEnumMetric(GLOBAL_RT_DIV_PERSIST_COUNT.getMetricEntity(), ReplicaType.class);
     globalRtDivErrorCountMetric =
@@ -861,6 +870,14 @@ public class IngestionOtelStats {
   }
 
   // Global RT DIV recording methods
+
+  public void recordGlobalRtDivSendSize(int version, long sizeBytes) {
+    globalRtDivSendSizeMetric.record(sizeBytes, classifyVersion(version, versionInfo));
+  }
+
+  public void recordGlobalRtDivShutdownCheckpointAge(int version, long ageMs) {
+    globalRtDivShutdownCheckpointAgeMetric.record(ageMs, classifyVersion(version, versionInfo));
+  }
 
   public void recordGlobalRtDivPersisted(int version, ReplicaType replicaType) {
     globalRtDivPersistCountMetric.record(1, classifyVersion(version, versionInfo), replicaType);

@@ -21,6 +21,8 @@ import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DUP
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_ERROR_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_LOAD_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_PERSIST_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_SEND_SIZE;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_CONSUMED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_PRODUCED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_FAILURE_COUNT;
@@ -71,6 +73,7 @@ import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENIC
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_SOURCE_REGION;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_VERSION_ROLE;
+import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateExponentialHistogramPointData;
 import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateHistogramPointData;
 import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateLongPointDataFromCounter;
 import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateObservableCounterValue;
@@ -523,6 +526,38 @@ public class IngestionOtelStatsTest {
   }
 
   // Global RT DIV metrics
+
+  @Test
+  public void testRecordGlobalRtDivSendSize() {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    ingestionOtelStats.recordGlobalRtDivSendSize(CURRENT_VERSION, 256);
+    ingestionOtelStats.recordGlobalRtDivSendSize(CURRENT_VERSION, 1024);
+    validateHistogramPointData(
+        inMemoryMetricReader,
+        256,
+        1024,
+        2,
+        1280,
+        buildAttributesWithVersionRole(VersionRole.CURRENT),
+        GLOBAL_RT_DIV_SEND_SIZE.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+  }
+
+  @Test
+  public void testRecordGlobalRtDivShutdownCheckpointAge() {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    ingestionOtelStats.recordGlobalRtDivShutdownCheckpointAge(FUTURE_VERSION, 30_000);
+    ingestionOtelStats.recordGlobalRtDivShutdownCheckpointAge(FUTURE_VERSION, 360_000);
+    validateExponentialHistogramPointData(
+        inMemoryMetricReader,
+        30_000,
+        360_000,
+        2,
+        390_000,
+        buildAttributesWithVersionRole(VersionRole.FUTURE),
+        GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+  }
 
   @Test
   public void testRecordGlobalRtDivPersisted() {

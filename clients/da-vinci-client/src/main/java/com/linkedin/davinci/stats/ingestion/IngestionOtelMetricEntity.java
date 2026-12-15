@@ -421,6 +421,18 @@ public enum IngestionOtelMetricEntity implements ModuleMetricEntityInterface {
       setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE)
   ),
 
+  GLOBAL_RT_DIV_SEND_SIZE(
+      "ingestion.global_rt_div.send_size", MetricType.MIN_MAX_COUNT_SUM_AGGREGATIONS, MetricUnit.BYTES,
+      "Serialized Global RT DIV payload bytes after compression, recorded once per acknowledged snapshot",
+      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE)
+  ),
+
+  GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE(
+      "ingestion.global_rt_div.shutdown_checkpoint_age", MetricType.HISTOGRAM, MetricUnit.MILLISECOND,
+      "Age of the last known locally persisted leader RT checkpoint for each partition and RT source before its shutdown flush",
+      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE)
+  ),
+
   GLOBAL_RT_DIV_PERSIST_COUNT(
       "ingestion.global_rt_div.persist_count", MetricType.COUNTER, MetricUnit.NUMBER,
       "Count of successful Global RT DIV metadata writes by the drainer, including chunk writes",
