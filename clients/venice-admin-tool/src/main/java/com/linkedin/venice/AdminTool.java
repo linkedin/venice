@@ -1490,6 +1490,11 @@ public class AdminTool {
         s -> s,
         p -> params.setBlobTransferInServerEnabled(ConfigCommonUtils.ActivationState.valueOf(p)),
         argSet);
+    integerParam(
+        cmd,
+        Arg.BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES,
+        params::setBlobTransferDisabledTimeLagThresholdInMinutes,
+        argSet);
     genericParam(
         cmd,
         Arg.BLOB_DB_ENABLED,

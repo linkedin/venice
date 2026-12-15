@@ -89,6 +89,57 @@ public class TestZKStore {
   }
 
   @Test
+  public void testBlobTransferDisabledTimeLagThresholdCopiesAndReadOnlyStore() {
+    Store store = TestUtils.createTestStore("blobTransferTimeLagStore", "owner", 1L);
+    assertEquals(store.getBlobTransferDisabledTimeLagThresholdInMinutes(), -1);
+    store.setBlobTransferDisabledTimeLagThresholdInMinutes(1440);
+
+    Store copy = store.cloneStore();
+    assertEquals(copy.getBlobTransferDisabledTimeLagThresholdInMinutes(), 1440);
+    assertEquals(copy, store);
+    assertEquals(StoreInfo.fromStore(store).getBlobTransferDisabledTimeLagThresholdInMinutes(), 1440);
+
+    ReadOnlyStore readOnly = new ReadOnlyStore(store);
+    assertEquals(readOnly.getBlobTransferDisabledTimeLagThresholdInMinutes(), 1440);
+    assertEquals(readOnly.cloneStoreProperties().blobTransferDisabledTimeLagThresholdInMinutes, 1440);
+    assertThrows(
+        UnsupportedOperationException.class,
+        () -> readOnly.setBlobTransferDisabledTimeLagThresholdInMinutes(60));
+    copy.setBlobTransferDisabledTimeLagThresholdInMinutes(60);
+    assertEquals(store.getBlobTransferDisabledTimeLagThresholdInMinutes(), 1440);
+    Assert.assertNotEquals(copy, store);
+
+    Store systemStore = new SystemStore(store, VeniceSystemStoreType.META_STORE, copy);
+    assertEquals(systemStore.getBlobTransferDisabledTimeLagThresholdInMinutes(), 1440);
+    assertThrows(VeniceException.class, () -> systemStore.setBlobTransferDisabledTimeLagThresholdInMinutes(30));
+  }
+
+  @Test
+  public void testBlobTransferDisabledTimeLagThresholdDefaultsForOlderAvroMetadata() throws Exception {
+    Schema oldSchema = Utils.getSchemaFromResource("avro/StoreMetaValue/v52/StoreMetaValue.avsc")
+        .getField("storeProperties")
+        .schema()
+        .getTypes()
+        .get(1);
+    GenericRecord oldStore = new GenericData.Record(oldSchema);
+    for (Schema.Field field: oldSchema.getFields()) {
+      if (AvroCompatibilityHelper.fieldHasDefault(field)) {
+        oldStore.put(
+            field.name(),
+            GenericData.get().deepCopy(field.schema(), AvroCompatibilityHelper.getGenericDefaultValue(field)));
+      }
+    }
+    oldStore.put("name", "legacyStore");
+    oldStore.put("owner", "owner");
+    oldStore.put("createdTime", 1L);
+    byte[] bytes = SerializerDeserializerFactory.getAvroGenericSerializer(oldSchema).serialize(oldStore);
+    StoreProperties properties =
+        SerializerDeserializerFactory.getAvroSpecificDeserializer(oldSchema, StoreProperties.class).deserialize(bytes);
+    assertEquals(properties.blobTransferDisabledTimeLagThresholdInMinutes, -1);
+    assertEquals(new ZKStore(properties).getBlobTransferDisabledTimeLagThresholdInMinutes(), -1);
+  }
+
+  @Test
   public void testVersionsAreAddedInOrdered() {
     Store s = TestUtils.createTestStore("s1", "owner", System.currentTimeMillis());
     s.addVersion(new VersionImpl(s.getName(), 4));

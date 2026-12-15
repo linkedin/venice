@@ -79,6 +79,8 @@ public class StoreInfo {
     storeInfo.setViewConfigs(store.getViewConfigs());
     storeInfo.setStorageNodeReadQuotaEnabled(store.isStorageNodeReadQuotaEnabled());
     storeInfo.setWriteQuotaEnabled(store.isWriteQuotaEnabled());
+    storeInfo
+        .setBlobTransferDisabledTimeLagThresholdInMinutes(store.getBlobTransferDisabledTimeLagThresholdInMinutes());
     storeInfo.setCompactionEnabled(store.isCompactionEnabled());
     storeInfo.setCompactionThreshold(store.getCompactionThresholdMilliseconds());
     storeInfo.setEncryptionEnabled(store.isEncryptionEnabled());
@@ -359,6 +361,11 @@ public class StoreInfo {
    */
   private boolean storageNodeReadQuotaEnabled;
   private boolean writeQuotaEnabled;
+
+  /**
+   * Store-level override of the server's blob transfer time lag threshold. Non-positive means use the server config.
+   */
+  private int blobTransferDisabledTimeLagThresholdInMinutes = -1;
 
   /**
    * Reasons for why or why not the store is dead
@@ -925,6 +932,14 @@ public class StoreInfo {
 
   public void setWriteQuotaEnabled(boolean writeQuotaEnabled) {
     this.writeQuotaEnabled = writeQuotaEnabled;
+  }
+
+  public int getBlobTransferDisabledTimeLagThresholdInMinutes() {
+    return blobTransferDisabledTimeLagThresholdInMinutes;
+  }
+
+  public void setBlobTransferDisabledTimeLagThresholdInMinutes(int blobTransferDisabledTimeLagThresholdInMinutes) {
+    this.blobTransferDisabledTimeLagThresholdInMinutes = blobTransferDisabledTimeLagThresholdInMinutes;
   }
 
   public void setStorageNodeReadQuotaEnabled(boolean storageNodeReadQuotaEnabled) {

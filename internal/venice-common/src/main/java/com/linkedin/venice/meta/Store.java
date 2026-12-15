@@ -363,6 +363,10 @@ public interface Store {
 
   void setWriteQuotaEnabled(boolean writeQuotaEnabled);
 
+  int getBlobTransferDisabledTimeLagThresholdInMinutes();
+
+  void setBlobTransferDisabledTimeLagThresholdInMinutes(int blobTransferDisabledTimeLagThresholdInMinutes);
+
   boolean isCompactionEnabled();
 
   void setCompactionEnabled(boolean compactionEnabled);

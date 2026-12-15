@@ -263,6 +263,8 @@ public class RecoverStoreMetadata {
             .setActiveActiveReplicationEnabled(deletedStore.isActiveActiveReplicationEnabled())
             .setStorageNodeReadQuotaEnabled(deletedStore.isStorageNodeReadQuotaEnabled())
             .setWriteQuotaEnabled(deletedStore.isWriteQuotaEnabled())
+            .setBlobTransferDisabledTimeLagThresholdInMinutes(
+                deletedStore.getBlobTransferDisabledTimeLagThresholdInMinutes())
             .setMinCompactionLagSeconds(deletedStore.getMinCompactionLagSeconds())
             .setMaxCompactionLagSeconds(deletedStore.getMaxCompactionLagSeconds())
             .setMaxRecordSizeBytes(deletedStore.getMaxRecordSizeBytes())
