@@ -6,9 +6,9 @@ use super::retry_manager_stats::RetryManagerStats;
 use crate::client::request_context::RequestType;
 use crate::meta::token_bucket::{Clock, SystemClock, TokenBucket};
 use crate::metrics::MetricsSettings;
+use log::warn;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use tracing::warn;
 
 /// Shared handle to the current token bucket, accessible by both
 /// `RetryManager` and `RetryManagerStats` observable gauge callbacks.
@@ -311,8 +311,7 @@ impl RetryManager {
             }
             if let Err(e) = mgr.update_retry_token_bucket() {
                 warn!(
-                    error = %e,
-                    "Caught exception when trying to update retry budget, retry budget will be disabled"
+                    "Caught exception when trying to update retry budget, retry budget will be disabled: {e}"
                 );
                 mgr.retry_budget_enabled.store(false, Ordering::Relaxed);
                 return;

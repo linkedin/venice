@@ -20,12 +20,12 @@ use crate::error::{VeniceError, VeniceResult};
 use crate::meta::retry_manager::{RequestRetryType, RetryManager};
 use crate::metrics::{AbandonSignal, ClientMetrics};
 use crate::transport::{CallContext, RequestExtension};
+use log::{debug, warn};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
-use tracing::{debug, warn};
 
 /// Parsed range-based retry thresholds for multi-key operations.
 ///
@@ -377,7 +377,7 @@ impl RetriableAvroGenericStoreClient {
                     Ok(t) if !t.is_empty() => Some(t),
                     Ok(_) => None,
                     Err(e) => {
-                        tracing::warn!(
+                        warn!(
                             "Failed to parse batch-get range-based retry threshold: {e}. \
                              Batch-get retry will be disabled."
                         );
@@ -397,7 +397,7 @@ impl RetriableAvroGenericStoreClient {
                 Ok(t) if !t.is_empty() => Some(t),
                 Ok(_) => None,
                 Err(e) => {
-                    tracing::warn!(
+                    warn!(
                         "Failed to parse compute range-based retry threshold: {e}. \
                          Compute retry will be disabled."
                     );

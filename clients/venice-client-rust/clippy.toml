@@ -1,0 +1,10 @@
+# The crate logs through `log`. `tracing` is only used for spans (`#[tracing::instrument]`), so an
+# event emitted through it would be lost in an application that installs only a `log` logger.
+disallowed-macros = [
+    { path = "tracing::event", reason = "log through the `log` crate" },
+    { path = "tracing::trace", reason = "log through the `log` crate" },
+    { path = "tracing::debug", reason = "log through the `log` crate" },
+    { path = "tracing::info", reason = "log through the `log` crate" },
+    { path = "tracing::warn", reason = "log through the `log` crate" },
+    { path = "tracing::error", reason = "log through the `log` crate" },
+]
