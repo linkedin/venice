@@ -2528,6 +2528,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
               }
             });
       } catch (InterruptedException e) {
+        versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.VT_SYNC);
         LOGGER.error("event=globalRtDiv Failed to async VT DIV OffsetRecord sync for replica: {}", topicPartition, e);
         Thread.currentThread().interrupt();
         vtDivSyncedFuture.completeExceptionally(e);
@@ -3889,6 +3890,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           record.getPosition(),
           vtDiv.getPartitionStates(PartitionTracker.VERSION_TOPIC).size());
     } catch (InterruptedException e) {
+      versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.VT_SYNC);
       LOGGER.error("event=globalRtDiv Unable to send OffsetRecord to update the latest consumed vt position", e);
       Thread.currentThread().interrupt();
     }
@@ -4989,6 +4991,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
    */
   void loadGlobalRtDiv(int partition, String brokerUrl) {
     PartitionConsumptionState pcs = getPartitionConsumptionState(partition);
+    boolean recordOutcome = getRealTimeDataSourceKafkaAddress(pcs).contains(brokerUrl);
     final PubSubTopic topic = pcs.getOffsetRecord().getLeaderTopic(getPubSubTopicRepository());
     final PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(topic, pcs.getPartition());
 
@@ -5001,7 +5004,9 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           topicPartition,
           new ChunkedValueManifestContainer());
     } catch (RuntimeException e) {
-      recordGlobalRtDivLoadFailure();
+      if (recordOutcome) {
+        recordGlobalRtDivLoadFailure();
+      }
       LOGGER.warn(
           "Unable to read Global RT DIV state for topic-partition: {}, brokerUrl: {}",
           topicPartition,
@@ -5011,8 +5016,10 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     }
 
     if (globalRtDivState == null) {
-      versionedIngestionStats
-          .recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.NOT_FOUND);
+      if (recordOutcome) {
+        versionedIngestionStats
+            .recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.NOT_FOUND);
+      }
       // If the GlobalRtDivState is not present, it could be acceptable if this could be the first leader to be elected
       // Object not existing could be problematic if this isn't the first leader (detected via nonzero leaderPosition)
       PubSubPosition leaderPosition = pcs.getLeaderPosition(brokerUrl, false);
@@ -5036,10 +5043,15 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       // Use the per-mode key that the leader-start path reads (non-A/A: NON_AA; A/A: broker URL).
       updateDivRtCheckpointPosition(pcs, brokerUrl, divRtCheckpointPosition);
     } catch (RuntimeException e) {
-      recordGlobalRtDivLoadFailure();
+      if (recordOutcome) {
+        recordGlobalRtDivLoadFailure();
+      }
       throw e;
     }
-    versionedIngestionStats.recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.FOUND);
+    if (recordOutcome) {
+      versionedIngestionStats
+          .recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.FOUND);
+    }
 
     producerStates.forEach((producer, pps) -> {
       // TODO: remove. this is a temporary log for debugging while the feature is in its infancy

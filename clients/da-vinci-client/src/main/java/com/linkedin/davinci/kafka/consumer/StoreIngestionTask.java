@@ -4952,12 +4952,16 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
           keyBytes,
           ByteUtils.prependIntHeaderToByteBuffer(put.putValue, put.schemaId, false).array());
     } catch (Exception e) {
-      versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.PERSIST);
+      if (isGlobalRtDivEnabled()) {
+        versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.PERSIST);
+      }
       throw e;
     }
-    ReplicaType replicaType = getReplicaType(pcs);
-    if (replicaType != null) {
-      versionedIngestionStats.recordGlobalRtDivPersisted(storeName, versionNumber, replicaType);
+    if (isGlobalRtDivEnabled()) {
+      ReplicaType replicaType = getReplicaType(pcs);
+      if (replicaType != null) {
+        versionedIngestionStats.recordGlobalRtDivPersisted(storeName, versionNumber, replicaType);
+      }
     }
   }
 
@@ -5562,7 +5566,10 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
           try {
             storageEngine.deleteGlobalRtDivMetadata(keyBytes);
           } catch (Exception e) {
-            versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.DELETE);
+            if (isGlobalRtDivEnabled()) {
+              versionedIngestionStats
+                  .recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.DELETE);
+            }
             throw e;
           }
         } else {

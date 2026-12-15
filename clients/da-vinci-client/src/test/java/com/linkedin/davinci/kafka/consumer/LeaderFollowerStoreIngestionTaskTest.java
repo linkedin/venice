@@ -1536,6 +1536,10 @@ public class LeaderFollowerStoreIngestionTaskTest {
     assertTrue(
         Thread.interrupted(), // also clears the flag for subsequent tests
         "Thread interrupt flag should be restored after InterruptedException is caught in the callback");
+    verify(leaderFollowerStoreIngestionTask.versionedIngestionStats).recordGlobalRtDivError(
+        leaderFollowerStoreIngestionTask.getStoreName(),
+        leaderFollowerStoreIngestionTask.versionNumber,
+        VeniceGlobalRtDivErrorType.VT_SYNC);
   }
 
   /**
@@ -1809,6 +1813,10 @@ public class LeaderFollowerStoreIngestionTaskTest {
     Thread.interrupted(); // clear any pre-existing flag
     invokeSendVtDivSnapshotIfNeeded(mockVtSnapshot(ApacheKafkaOffsetPosition.of(10L)));
     assertTrue(Thread.interrupted(), "Interrupt flag should be restored after InterruptedException"); // also clears
+    verify(leaderFollowerStoreIngestionTask.versionedIngestionStats).recordGlobalRtDivError(
+        leaderFollowerStoreIngestionTask.getStoreName(),
+        leaderFollowerStoreIngestionTask.versionNumber,
+        VeniceGlobalRtDivErrorType.VT_SYNC);
   }
 
   /**
@@ -3599,10 +3607,11 @@ public class LeaderFollowerStoreIngestionTaskTest {
    * The stored value must be {@code [schemaId (4 bytes)][payload bytes]}.
    * Production keys arrive already serialized with the non-chunk suffix from VeniceWriter.
    */
-  @Test
-  public void testPutGlobalRtDivStateInMetadata() throws Exception {
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testPutGlobalRtDivStateInMetadata(boolean globalRtDivEnabled) throws Exception {
     LeaderFollowerStoreIngestionTask ingestionTask = mock(LeaderFollowerStoreIngestionTask.class);
     doCallRealMethod().when(ingestionTask).putGlobalRtDivStateInMetadata(any(), any(), any());
+    doReturn(globalRtDivEnabled).when(ingestionTask).isGlobalRtDivEnabled();
     PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
     doReturn(LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER).when(pcs).getLeaderFollowerState();
 
@@ -3635,7 +3644,15 @@ public class LeaderFollowerStoreIngestionTaskTest {
     Assert.assertEquals(stored.length, ValueRecord.SCHEMA_HEADER_LENGTH + testValueBytes.length);
     Assert.assertEquals(ByteUtils.readInt(stored, 0), GLOBAL_RT_DIV_VERSION);
     Assert.assertEquals(Arrays.copyOfRange(stored, ValueRecord.SCHEMA_HEADER_LENGTH, stored.length), testValueBytes);
-    verify(mockIngestionStats).recordGlobalRtDivPersisted(any(), anyInt(), eq(ReplicaType.FOLLOWER));
+    verify(mockIngestionStats, times(globalRtDivEnabled ? 1 : 0))
+        .recordGlobalRtDivPersisted(any(), anyInt(), eq(ReplicaType.FOLLOWER));
+
+    doThrow(new VeniceException("storage write failed")).when(mockStorageEngine).putGlobalRtDivMetadata(any(), any());
+    Assert.assertThrows(
+        VeniceException.class,
+        () -> ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put));
+    verify(mockIngestionStats, times(globalRtDivEnabled ? 1 : 0))
+        .recordGlobalRtDivError(any(), anyInt(), eq(VeniceGlobalRtDivErrorType.PERSIST));
   }
 
   /**
@@ -3738,7 +3755,10 @@ public class LeaderFollowerStoreIngestionTaskTest {
     int version = task.versionNumber;
     String broker = "localhost:9092";
 
+    doReturn(Collections.singleton(broker)).when(task).getRealTimeDataSourceKafkaAddress(mockPartitionConsumptionState);
     doReturn(null).when(task).readGlobalRtDivState(any(), anyInt(), any(), any());
+    task.loadGlobalRtDiv(0, "localhost:9093");
+    verify(stats, never()).recordGlobalRtDivLoadOutcome(any(), anyInt(), any());
     task.loadGlobalRtDiv(0, broker);
     verify(stats).recordGlobalRtDivLoadOutcome(store, version, VeniceGlobalRtDivLoadOutcome.NOT_FOUND);
     verify(stats, never()).recordGlobalRtDivError(store, version, VeniceGlobalRtDivErrorType.LOAD);

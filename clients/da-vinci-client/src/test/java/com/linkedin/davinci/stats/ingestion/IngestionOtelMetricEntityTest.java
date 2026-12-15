@@ -588,7 +588,7 @@ public class IngestionOtelMetricEntityTest {
             "ingestion.global_rt_div.load_count",
             MetricType.COUNTER,
             MetricUnit.NUMBER,
-            "Count of Global RT DIV load outcomes on leader promotion: restored, missing, or failed",
+            "Count of Global RT DIV load outcomes per RT source broker lookup on leader promotion: restored, missing, or failed",
             storeClusterVersionGlobalRtDivLoadOutcome));
 
     return map;

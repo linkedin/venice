@@ -6662,6 +6662,7 @@ public abstract class StoreIngestionTaskTest {
     PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
     doReturn(offsetRecord).when(pcs).getOffsetRecord();
     doReturn(pcs).when(ingestionTask).getPartitionConsumptionState(PARTITION_FOO);
+    doReturn(Collections.singleton("localhost:1234")).when(ingestionTask).getRealTimeDataSourceKafkaAddress(pcs);
     doReturn(pubSubContext).when(ingestionTask).getPubSubContext();
 
     ingestionTask.restoreProducerStatesForLeaderConsumption(PARTITION_FOO);
@@ -6670,7 +6671,7 @@ public abstract class StoreIngestionTaskTest {
     brokerIdToUrlMap.forEach((brokerId, url) -> {
       verify(ingestionTask, times(1)).loadGlobalRtDiv(eq(PARTITION_FOO), eq(url));
     });
-    verify(mockVersionedStorageIngestionStats, times(brokerIdToUrlMap.size()))
+    verify(mockVersionedStorageIngestionStats, times(1))
         .recordGlobalRtDivLoadOutcome(null, 0, VeniceGlobalRtDivLoadOutcome.FOUND);
     ArgumentCaptor<PubSubPosition> positionCaptor = ArgumentCaptor.forClass(PubSubPosition.class);
     ArgumentCaptor<String> urlCaptor = ArgumentCaptor.forClass(String.class);
