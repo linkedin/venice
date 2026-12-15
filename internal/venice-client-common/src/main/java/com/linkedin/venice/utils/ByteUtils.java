@@ -202,10 +202,10 @@ public class ByteUtils {
     }
     int size = byteBuffer.remaining();
     byte[] ret = new byte[size];
-    if (byteBuffer.isDirect()) {
-      extractByteArray(byteBuffer, ret, 0, size);
+    if (byteBuffer.hasArray()) {
+      System.arraycopy(byteBuffer.array(), byteBuffer.arrayOffset() + byteBuffer.position(), ret, 0, size);
     } else {
-      System.arraycopy(byteBuffer.array(), byteBuffer.position(), ret, 0, size);
+      byteBuffer.duplicate().get(ret);
     }
     return ret;
   }
