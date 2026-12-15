@@ -15,7 +15,6 @@ import com.linkedin.venice.stats.metrics.MetricUnit;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
-import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.api.metrics.DoubleHistogram;
@@ -80,7 +79,6 @@ public class VeniceOpenTelemetryMetricsRepository {
   private final boolean emitOpenTelemetryMetrics;
   private final boolean emitTehutiMetrics;
   private final VeniceOpenTelemetryMetricNamingFormat metricFormat;
-  private final AttributeKey<String> metaStoreFilterKey;
   private Meter meter;
   private String metricPrefix;
   /**
@@ -96,9 +94,6 @@ public class VeniceOpenTelemetryMetricsRepository {
     emitOpenTelemetryMetrics = metricsConfig.emitOtelMetrics();
     emitTehutiMetrics = metricsConfig.emitTehutiMetrics();
     metricFormat = metricsConfig.getMetricNamingFormat();
-    metaStoreFilterKey = emitOpenTelemetryMetrics && !metricsConfig.emitMetaStoreMetrics()
-        ? AttributeKey.stringKey(getDimensionName(VeniceMetricsDimensions.VENICE_STORE_NAME))
-        : null;
     this.metricPrefix = metricsConfig.getMetricPrefix();
     validateMetricName(getMetricPrefix());
     if (!emitOpenTelemetryMetrics) {
@@ -138,7 +133,6 @@ public class VeniceOpenTelemetryMetricsRepository {
     this.emitOpenTelemetryMetrics = parent.emitOpenTelemetryMetrics;
     this.emitTehutiMetrics = parent.emitTehutiMetrics;
     this.metricFormat = parent.metricFormat;
-    this.metaStoreFilterKey = parent.metaStoreFilterKey;
     this.metricPrefix = newMetricPrefix;
     this.openTelemetry = parent.openTelemetry;
     this.sdkMeterProvider = null; // Child does not own the provider
@@ -471,7 +465,7 @@ public class VeniceOpenTelemetryMetricsRepository {
       return meter.counterBuilder(getFullMetricName(metricEntity))
           .setUnit(metricEntity.getUnit().name())
           .setDescription(getMetricDescription(metricEntity, metricsConfig))
-          .buildWithCallback(filterLongMeasurements(reportCallback));
+          .buildWithCallback(reportCallback);
     } catch (RuntimeException e) {
       throw new VeniceException(
           "Failed to register ObservableLongCounter for metric: " + metricEntity.getMetricName(),
@@ -512,7 +506,7 @@ public class VeniceOpenTelemetryMetricsRepository {
       return meter.upDownCounterBuilder(getFullMetricName(metricEntity))
           .setUnit(metricEntity.getUnit().name())
           .setDescription(getMetricDescription(metricEntity, metricsConfig))
-          .buildWithCallback(filterLongMeasurements(reportCallback));
+          .buildWithCallback(reportCallback);
     } catch (RuntimeException e) {
       throw new VeniceException(
           "Failed to register ObservableLongUpDownCounter for metric: " + metricEntity.getMetricName(),
@@ -557,7 +551,7 @@ public class VeniceOpenTelemetryMetricsRepository {
           .ofLongs()
           .setUnit(metricEntity.getUnit().name())
           .setDescription(getMetricDescription(metricEntity, metricsConfig))
-          .buildWithCallback(filterLongMeasurements(reportCallback));
+          .buildWithCallback(reportCallback);
     } catch (RuntimeException e) {
       throw new VeniceException(
           "Failed to register ObservableLongGauge for metric: " + metricEntity.getMetricName(),
@@ -586,7 +580,7 @@ public class VeniceOpenTelemetryMetricsRepository {
       return meter.gaugeBuilder(getFullMetricName(metricEntity))
           .setUnit(metricEntity.getUnit().name())
           .setDescription(getMetricDescription(metricEntity, metricsConfig))
-          .buildWithCallback(filterDoubleMeasurements(reportCallback));
+          .buildWithCallback(reportCallback);
     } catch (RuntimeException e) {
       throw new VeniceException(
           "Failed to register ObservableDoubleGauge for metric: " + metricEntity.getMetricName(),
@@ -594,43 +588,8 @@ public class VeniceOpenTelemetryMetricsRepository {
     }
   }
 
-  public boolean isMetaStoreMetricSuppressed(Attributes attributes) {
-    return metaStoreFilterKey != null && attributes != null
-        && VeniceMetricsConfig.isMetaStoreMetricResource(attributes.get(metaStoreFilterKey));
-  }
-
-  // Filter before SDK aggregation so callbacks also work with an application-owned OpenTelemetry provider.
-  private Consumer<ObservableLongMeasurement> filterLongMeasurements(Consumer<ObservableLongMeasurement> callback) {
-    return metaStoreFilterKey == null ? callback : measurement -> callback.accept(new ObservableLongMeasurement() {
-      @Override
-      public void record(long value) {
-        measurement.record(value);
-      }
-
-      @Override
-      public void record(long value, Attributes attributes) {
-        if (!isMetaStoreMetricSuppressed(attributes)) {
-          measurement.record(value, attributes);
-        }
-      }
-    });
-  }
-
-  private Consumer<ObservableDoubleMeasurement> filterDoubleMeasurements(
-      Consumer<ObservableDoubleMeasurement> callback) {
-    return metaStoreFilterKey == null ? callback : measurement -> callback.accept(new ObservableDoubleMeasurement() {
-      @Override
-      public void record(double value) {
-        measurement.record(value);
-      }
-
-      @Override
-      public void record(double value, Attributes attributes) {
-        if (!isMetaStoreMetricSuppressed(attributes)) {
-          measurement.record(value, attributes);
-        }
-      }
-    });
+  public boolean isStoreMetricsSuppressed(String storeName) {
+    return metricsConfig.isStoreMetricsSuppressed(storeName);
   }
 
   /**

@@ -59,7 +59,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.DoubleSupplier;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import org.mockito.Mockito;
 import org.testng.annotations.AfterMethod;
@@ -98,20 +100,20 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
   }
 
   @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
-  public void testMetaStoreOtelOptOutFiltersSyncAndObservableDataPoints(boolean reportMetaStore) {
+  public void testMetaStoreOtelOptOutSkipsRegistrationAndDynamicRecording(boolean reportMetaStore) {
     InMemoryMetricReader reader = InMemoryMetricReader.create();
     Set<VeniceMetricsDimensions> dimensions = Set.of(VENICE_STORE_NAME);
     MetricEntity counter = new MetricEntity("record_count", MetricType.COUNTER, MetricUnit.NUMBER, "Count", dimensions);
     MetricEntity histogram =
         new MetricEntity("latency", MetricType.HISTOGRAM, MetricUnit.MILLISECOND, "Latency", dimensions);
     MetricEntity longGauge = new MetricEntity("items", MetricType.ASYNC_GAUGE, MetricUnit.NUMBER, "Items", dimensions);
-    MetricEntity doubleGauge =
-        new MetricEntity("rate", MetricType.ASYNC_DOUBLE_GAUGE, MetricUnit.NUMBER, "Rate", dimensions);
+    MetricEntity aggregate =
+        MetricEntity.createWithNoDimensions("total_items", MetricType.ASYNC_GAUGE, MetricUnit.NUMBER, "Total items");
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(TEST_PREFIX)
         .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, Boolean.toString(reportMetaStore)))
         .setEmitOtelMetrics(true)
         .setMetricNamingFormat(PASCAL_CASE)
-        .setMetricEntities(Arrays.asList(counter, histogram, longGauge, doubleGauge))
+        .setMetricEntities(Arrays.asList(counter, histogram, longGauge, aggregate))
         .setOtelAdditionalMetricsReader(reader)
         .build();
     VeniceOpenTelemetryMetricsRepository repository = new VeniceOpenTelemetryMetricsRepository(config);
@@ -125,27 +127,29 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
           "venice_system_store_davinci_push_status_store_example");
       MetricEntityStateGeneric latencies =
           MetricEntityStateGeneric.create(histogram, repository, Collections.emptyMap());
+      AtomicInteger metaGaugeReads = new AtomicInteger();
       for (String store: stores) {
-        MetricEntityStateBase
-            .create(counter, repository, Map.of(VENICE_STORE_NAME, store), Attributes.of(storeKey, store))
-            .record(1L);
-        latencies.record(0.5, Map.of(VENICE_STORE_NAME, store));
+        Map<VeniceMetricsDimensions, String> storeDimensions = Map.of(VENICE_STORE_NAME, store);
+        Attributes storeAttributes = Attributes.of(storeKey, store);
+        MetricEntityStateBase countState =
+            MetricEntityStateBase.create(counter, repository, storeDimensions, storeAttributes);
+        assertEquals(countState.getAttributes(), reportMetaStore || !metaStore.equals(store) ? storeAttributes : null);
+        countState.record(1L);
+        latencies.record(0.5, storeDimensions);
+        AsyncMetricEntityStateBase
+            .create(longGauge, repository, storeDimensions, storeAttributes, (LongSupplier) () -> {
+              if (metaStore.equals(store)) {
+                metaGaugeReads.incrementAndGet();
+              }
+              return 1L;
+            });
       }
-      repository.registerObservableLongGauge(longGauge, measurement -> {
-        measurement.record(5);
-        stores.forEach(store -> measurement.record(1, Attributes.of(storeKey, store)));
-      });
-      repository.registerObservableDoubleGauge(doubleGauge, measurement -> {
-        measurement.record(1.5);
-        stores.forEach(store -> measurement.record(0.5, Attributes.of(storeKey, store)));
-      });
+      repository.registerObservableLongGauge(aggregate, measurement -> measurement.record(5L));
 
       Set<Attributes> expected = stores.stream()
           .filter(store -> reportMetaStore || !metaStore.equals(store))
           .map(store -> Attributes.of(storeKey, store))
           .collect(Collectors.toSet());
-      Set<Attributes> expectedWithTotals = new HashSet<>(expected);
-      expectedWithTotals.add(Attributes.empty());
       Map<String, Set<Attributes>> points = reader.collectAllMetrics()
           .stream()
           .collect(
@@ -158,8 +162,9 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
                       .collect(Collectors.toSet())));
       assertEquals(points.get(repository.getFullMetricName(counter)), expected);
       assertEquals(points.get(repository.getFullMetricName(histogram)), expected);
-      assertEquals(points.get(repository.getFullMetricName(longGauge)), expectedWithTotals);
-      assertEquals(points.get(repository.getFullMetricName(doubleGauge)), expectedWithTotals);
+      assertEquals(points.get(repository.getFullMetricName(longGauge)), expected);
+      assertEquals(points.get(repository.getFullMetricName(aggregate)), Set.of(Attributes.empty()));
+      assertEquals(metaGaugeReads.get() > 0, reportMetaStore, "A disabled gauge should not invoke its supplier");
     } finally {
       repository.close();
     }

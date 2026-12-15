@@ -42,7 +42,7 @@ public class VeniceMetricsConfig {
    */
   public static final String TEHUTI_VENICE_METRICS_ENABLED = "tehuti.venice.metrics.enabled";
 
-  /** Controls reporting of per-user meta-store metrics in Tehuti and OTel (default: true). */
+  /** Process-wide switch for dedicated metrics across all per-user meta stores (default: true). */
   public static final String VENICE_META_STORE_METRICS_ENABLED = "venice.meta.store.metrics.enabled";
 
   /**
@@ -607,13 +607,10 @@ public class VeniceMetricsConfig {
     return emitTehutiMetrics;
   }
 
-  boolean emitMetaStoreMetrics() {
-    return emitMetaStoreMetrics;
-  }
-
-  static boolean isMetaStoreMetricResource(String resource) {
+  boolean isStoreMetricsSuppressed(String resource) {
     // Tehuti adds a leading dot to the store (or store-version) namespace.
-    return resource != null && resource.startsWith(USER_META_STORE_PREFIX, resource.startsWith(".") ? 1 : 0);
+    return !emitMetaStoreMetrics && resource != null
+        && resource.startsWith(USER_META_STORE_PREFIX, resource.startsWith(".") ? 1 : 0);
   }
 
   public boolean useOpenTelemetryInitializedByApplication() {

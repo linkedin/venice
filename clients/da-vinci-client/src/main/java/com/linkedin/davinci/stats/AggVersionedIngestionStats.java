@@ -108,7 +108,7 @@ public class AggVersionedIngestionStats
    * The {@code get()} fast-path skips these calls when stats already exist.
    */
   private IngestionOtelStats getIngestionOtelStats(String storeName) {
-    if (!emitOtelIngestionStats) {
+    if (!emitOtelIngestionStats || isStoreMetricsSuppressed(storeName)) {
       return NoOpIngestionOtelStats.INSTANCE;
     }
     IngestionOtelStats existing = otelStatsMap.get(storeName);
@@ -146,6 +146,9 @@ public class AggVersionedIngestionStats
     String storeName = VeniceView.isViewTopic(storeVersionTopic)
         ? VeniceView.parseStoreAndViewFromViewTopic(storeVersionTopic)
         : Version.parseStoreFromKafkaTopicName(storeVersionTopic);
+    if (isStoreMetricsSuppressed(storeName)) {
+      return;
+    }
     int version = Version.parseVersionFromKafkaTopicName(storeVersionTopic);
     try {
       /**
@@ -284,6 +287,9 @@ public class AggVersionedIngestionStats
   }
 
   public void setIngestionTaskPushTimeoutGauge(String storeName, int version) {
+    if (isStoreMetricsSuppressed(storeName)) {
+      return;
+    }
     // Tehuti metrics
     getStats(storeName, version).setIngestionTaskPushTimeoutGauge(1);
     // OTel metrics
@@ -291,6 +297,9 @@ public class AggVersionedIngestionStats
   }
 
   public void resetIngestionTaskPushTimeoutGauge(String storeName, int version) {
+    if (isStoreMetricsSuppressed(storeName)) {
+      return;
+    }
     // Tehuti metrics
     getStats(storeName, version).setIngestionTaskPushTimeoutGauge(0);
     // OTel metrics
@@ -303,7 +312,9 @@ public class AggVersionedIngestionStats
    * so operators can see via dashboards whether the pause took effect across the fleet.
    */
   public void setStoreLevelPausedGauge(String storeName, int version, boolean paused) {
-    getStats(storeName, version).setStoreLevelPausedGauge(paused ? 1 : 0);
+    if (!isStoreMetricsSuppressed(storeName)) {
+      getStats(storeName, version).setStoreLevelPausedGauge(paused ? 1 : 0);
+    }
   }
 
   public void recordSubscribePrepLatency(String storeName, int version, double value) {
@@ -425,7 +436,7 @@ public class AggVersionedIngestionStats
 
   public void recordMaxIdleTime(String storeName, int version, long idleTimeMs, boolean emitTehuti) {
     getIngestionOtelStats(storeName).recordIdleTime(version, idleTimeMs);
-    if (emitTehuti) {
+    if (emitTehuti && !isStoreMetricsSuppressed(storeName)) {
       getStats(storeName, version).recordIdleTime(idleTimeMs);
     }
   }

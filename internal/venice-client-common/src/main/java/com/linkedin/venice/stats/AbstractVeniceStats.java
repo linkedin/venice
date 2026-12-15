@@ -81,7 +81,7 @@ public class AbstractVeniceStats {
   }
 
   protected void registerSensorAttributeGauge(String sensorName, String attributeName, AsyncGauge stat) {
-    if (!isTehutiMetricsEnabled) {
+    if (!isTehutiMetricsEnabled || VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, name)) {
       return;
     }
     String sensorFullName = getSensorFullName(getName(), sensorName);
@@ -131,6 +131,15 @@ public class AbstractVeniceStats {
       MeasurableStat... stats) {
     if (!isTehutiMetricsEnabled) {
       return noopSensor;
+    }
+    if (VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, sensorFullName)) {
+      if (parents == null || parents.length == 0) {
+        return metricsRepository.getNoopSensor(sensorFullName);
+      }
+      // Aggregate parents still account for the traffic; attach no per-store measurements.
+      return parents.length == 1
+          ? parents[0]
+          : sensors.computeIfAbsent(sensorFullName, key -> metricsRepository.sensor(sensorFullName, parents));
     }
     checkCompatibility(stats);
     return sensors.computeIfAbsent(sensorFullName, key -> {

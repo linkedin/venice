@@ -158,7 +158,7 @@ public abstract class MetricEntityState extends AsyncMetricEntityState {
    * {@link #record(double, MetricAttributesData)} API, which records to both OTel and Tehuti.
    */
   void recordOtelMetric(double value, MetricAttributesData holder) {
-    if (otelMetric != null && !otelRepository.isMetaStoreMetricSuppressed(holder.getAttributes())) {
+    if (otelMetric != null) {
       otelDoubleRecordingStrategy.accept(holder, value);
     }
   }
@@ -168,7 +168,7 @@ public abstract class MetricEntityState extends AsyncMetricEntityState {
    * {@link #record(long, MetricAttributesData)} API, which records to both OTel and Tehuti.
    */
   void recordOtelMetric(long value, MetricAttributesData holder) {
-    if (otelMetric != null && !otelRepository.isMetaStoreMetricSuppressed(holder.getAttributes())) {
+    if (otelMetric != null) {
       otelLongRecordingStrategy.accept(holder, value);
     }
   }

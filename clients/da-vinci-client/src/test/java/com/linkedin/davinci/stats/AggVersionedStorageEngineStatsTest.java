@@ -1,9 +1,11 @@
 package com.linkedin.davinci.stats;
 
 import static com.linkedin.davinci.stats.ServerMetricEntity.SERVER_METRIC_ENTITIES;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -31,11 +33,48 @@ import io.tehuti.metrics.MetricsRepository;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Map;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
 
 public class AggVersionedStorageEngineStatsTest {
+  @Test
+  public void testMetaStoreSkipsStorageEngineMetricRegistrationAndCollection() {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(OTEL_PREFIX)
+        .setMetricEntities(SERVER_METRIC_ENTITIES)
+        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .setEmitOtelMetrics(true)
+        .setOtelAdditionalMetricsReader(reader)
+        .build();
+    try (VeniceMetricsRepository metricsRepository = new VeniceMetricsRepository(config)) {
+      OtelTestContext context = createOtelTestContext(metricsRepository);
+      String metaName = "venice_system_store_meta_store_example";
+      Store metaStore = mock(Store.class);
+      when(metaStore.getName()).thenReturn(metaName);
+      when(metaStore.getVersions()).thenReturn(Collections.emptyList());
+      StorageEngine engine = mock(StorageEngine.class);
+      context.stats.handleStoreCreated(metaStore);
+      context.stats.handleStoreChanged(metaStore);
+      context.stats.setStorageEngine(metaName + "_v1", engine);
+      context.stats.recordRocksDBOpenFailure(metaName + "_v1");
+      context.stats.recordRocksDBOpenFailure(context.topicName);
+
+      Assert.assertNull(metricsRepository.getSensor("." + metaName + "--version_swap_disk_size_drop_alert"));
+      Assert
+          .assertFalse(metricsRepository.metrics().keySet().stream().anyMatch(name -> name.startsWith("." + metaName)));
+      assertEquals(context.stats.getStats(metaName, 1).getRocksDBOpenFailureCount(), 0);
+      OpenTelemetryDataTestUtils.validateLongPointDataFromCounter(
+          reader,
+          1,
+          buildVersionRoleAttributes(context.clusterName, context.storeName, VersionRole.BACKUP),
+          StorageEngineOtelMetricEntity.ROCKSDB_OPEN_FAILURE_COUNT.getMetricEntity().getMetricName(),
+          OTEL_PREFIX);
+      verifyNoInteractions(engine);
+    }
+  }
+
   @Test
   public void testVersionedStats() {
     String storeName = "testStore";

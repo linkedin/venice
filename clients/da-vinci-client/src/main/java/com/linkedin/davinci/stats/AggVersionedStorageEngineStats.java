@@ -101,6 +101,9 @@ public class AggVersionedStorageEngineStats extends
       return;
     }
     String storeName = Version.parseStoreFromKafkaTopicName(topicName);
+    if (isStoreMetricsSuppressed(storeName)) {
+      return;
+    }
     int version = Version.parseVersionFromKafkaTopicName(topicName);
     try {
       StorageEngineStatsWrapper wrapper = getStats(storeName, version);
@@ -117,6 +120,9 @@ public class AggVersionedStorageEngineStats extends
       return;
     }
     String storeName = Version.parseStoreFromKafkaTopicName(topicName);
+    if (isStoreMetricsSuppressed(storeName)) {
+      return;
+    }
     int version = Version.parseVersionFromKafkaTopicName(topicName);
     try {
       getStats(storeName, version).recordRocksDBOpenFailure();
@@ -204,6 +210,9 @@ public class AggVersionedStorageEngineStats extends
    */
   void checkAndRecordDiskSizeAlert(Store store) {
     String storeName = store.getName();
+    if (isStoreMetricsSuppressed(storeName)) {
+      return;
+    }
     int currentVersion = getCurrentVersion(storeName);
     int futureVersion = getFutureVersion(storeName);
 

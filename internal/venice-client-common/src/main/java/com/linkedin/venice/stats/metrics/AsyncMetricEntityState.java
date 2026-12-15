@@ -138,12 +138,19 @@ public abstract class AsyncMetricEntityState {
       TehutiMetricNameEnum tehutiMetricNameEnum,
       List<MeasurableStat> tehutiMetricStats) {
     this.metricEntity = metricEntity;
-    this.emitOpenTelemetryMetrics = otelRepository != null && otelRepository.emitOpenTelemetryMetrics();
+    this.emitOpenTelemetryMetrics = shouldRegisterOtelMetrics(otelRepository, baseDimensionsMap);
     this.emitTehutiMetrics =
         shouldEmitTehutiMetrics(otelRepository, registerTehutiSensorFn, tehutiMetricNameEnum, tehutiMetricStats);
     this.otelRepository = otelRepository;
     this.baseDimensionsMap = baseDimensionsMap;
     validateTehutiAsyncGaugeConsistency(tehutiMetricStats);
+  }
+
+  static boolean shouldRegisterOtelMetrics(
+      VeniceOpenTelemetryMetricsRepository otelRepository,
+      Map<VeniceMetricsDimensions, String> baseDimensions) {
+    return otelRepository != null && otelRepository.emitOpenTelemetryMetrics() && (baseDimensions == null
+        || !otelRepository.isStoreMetricsSuppressed(baseDimensions.get(VeniceMetricsDimensions.VENICE_STORE_NAME)));
   }
 
   /**

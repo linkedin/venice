@@ -1,5 +1,7 @@
 package com.linkedin.venice.stats;
 
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
+
 import com.linkedin.venice.utils.DaemonThreadFactory;
 import com.linkedin.venice.utils.SystemTime;
 import com.linkedin.venice.utils.TestMockTime;
@@ -7,6 +9,7 @@ import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Time;
 import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.tehuti.metrics.MetricsRepository;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -22,6 +25,27 @@ import org.testng.annotations.Test;
 
 
 public class ServerReadQuotaUsageStatsTest {
+  @Test
+  public void testMetaStoreDoesNotAccumulateVersionedQuotaRates() {
+    VeniceMetricsConfig config =
+        new VeniceMetricsConfig.Builder().extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+            .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      ServerReadQuotaUsageStats stats = new ServerReadQuotaUsageStats(
+          repository,
+          "venice_system_store_meta_store_example",
+          new TestMockTime(0),
+          null);
+      stats.updateVersionInfo(1, 0);
+      stats.setNodeQuotaResponsibility(1, 1000);
+      stats.recordAllowed(1, 100);
+      stats.recordRejected(1, 100);
+      Assert.assertEquals(stats.getVersionedRequestedQPS(1), 0d);
+      Assert.assertEquals(stats.getVersionedRequestedKPS(1), 0d);
+      Assert.assertEquals(stats.getReadQuotaUsageRatio(), Double.NaN);
+    }
+  }
+
   @DataProvider(name = "concurrentRateOperations")
   public Object[][] concurrentRateOperations() {
     return new Object[][] { { "recordAllowed", "recordRejected" }, { "recordAllowed", "kps" },

@@ -1,8 +1,11 @@
 package com.linkedin.davinci.stats;
 
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -15,6 +18,8 @@ import com.linkedin.davinci.stats.ingestion.IngestionOtelStats;
 import com.linkedin.davinci.stats.ingestion.NoOpIngestionOtelStats;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
+import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.stats.dimensions.VeniceDCROperation;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VenicePartialUpdateOperation;
@@ -56,12 +61,37 @@ public class AggVersionedIngestionStatsTest {
   }
 
   private AggVersionedIngestionStats createAggStats(boolean ingestionOtelStatsEnabled) {
+    return createAggStats(new MetricsRepository(), ingestionOtelStatsEnabled);
+  }
+
+  private AggVersionedIngestionStats createAggStats(
+      MetricsRepository metricsRepository,
+      boolean ingestionOtelStatsEnabled) {
     VeniceServerConfig config = mock(VeniceServerConfig.class);
     when(config.getClusterName()).thenReturn(CLUSTER_NAME);
     when(config.isUnregisterMetricForDeletedStoreEnabled()).thenReturn(true);
     when(config.isIngestionOtelStatsEnabled()).thenReturn(ingestionOtelStatsEnabled);
     doReturn(Int2ObjectMaps.emptyMap()).when(config).getKafkaClusterIdToAliasMap();
-    return new AggVersionedIngestionStats(new MetricsRepository(), storeRepository, config);
+    return new AggVersionedIngestionStats(metricsRepository, storeRepository, config);
+  }
+
+  @Test
+  public void testMetaStoreSkipsIngestionMetricRecording() {
+    String metaStore = "venice_system_store_meta_store_example";
+    VeniceMetricsConfig config =
+        new VeniceMetricsConfig.Builder().extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+            .build();
+    try (VeniceMetricsRepository metricsRepository = new VeniceMetricsRepository(config)) {
+      AggVersionedIngestionStats aggStats = createAggStats(metricsRepository, true);
+      aggStats.setIngestionTask(metaStore + "_v1", mock(StoreIngestionTask.class));
+      aggStats.recordLeaderConsumed(metaStore, VERSION_1, 10);
+      aggStats.recordMaxIdleTime(metaStore, VERSION_1, 100, true);
+      aggStats.setIngestionTaskPushTimeoutGauge(metaStore, VERSION_1);
+      verify(storeRepository, never()).getStoreOrThrow(metaStore);
+
+      aggStats.setIngestionTaskPushTimeoutGauge(STORE_NAME, VERSION_1);
+      assertEquals(aggStats.getStats(STORE_NAME, VERSION_1).getIngestionTaskPushTimeoutGauge(), 1);
+    }
   }
 
   @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
