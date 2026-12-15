@@ -193,7 +193,8 @@ pub struct ClientConfig {
     pub metadata_conn_warmup_timeout: Duration,
 
     // HAR (High Availability Routing) configuration
-    /// Set of HAR cluster names
+    /// Set of HAR cluster names. Not read: this client does not switch routing strategies per
+    /// cluster (see `ClientConfigBuilder::har_clusters`).
     pub har_clusters: HashSet<String>,
 
     // Routing configuration

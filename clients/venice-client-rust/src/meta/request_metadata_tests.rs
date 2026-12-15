@@ -55,6 +55,20 @@ async fn test_request_based_metadata_creation() {
     assert_eq!(metadata.get_batch_get_limit(), DEFAULT_BATCH_GET_LIMIT);
 }
 
+/// The refresh loop gets the configured interval unchanged: it used to be narrowed to an `i32`,
+/// where an interval of 2^32 + 5 seconds became 5.
+#[tokio::test]
+async fn test_refresh_interval_is_not_narrowed() {
+    let secs = (1u64 << 32) + 5;
+    let config = ClientConfig::test_builder()
+        .metadata_refresh_interval_secs(secs)
+        .build()
+        .unwrap();
+    let metadata =
+        RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+    assert_eq!(metadata.get_refresh_interval_secs(), secs);
+}
+
 struct MockDiscoveryHttpClient;
 
 #[async_trait]

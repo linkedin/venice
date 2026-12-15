@@ -44,7 +44,7 @@ use dashmap::DashMap;
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
@@ -199,7 +199,7 @@ pub struct RequestBasedMetadata {
 
     /// Refresh interval in seconds
     /// **Java**: `private long refreshIntervalInSeconds` (line 79)
-    refresh_interval_secs: Arc<AtomicI32>,
+    refresh_interval_secs: Arc<AtomicU64>,
 
     /// Routing strategy for replica selection
     /// **Java**: `protected volatile AbstractClientRoutingStrategy routingStrategy` (line 37)
@@ -314,7 +314,7 @@ impl RequestBasedMetadata {
         // Extract values from ClientConfig
         // **Java**: Lines 121-133
         let store_name = config.store_name.clone();
-        let refresh_interval_secs = config.metadata_refresh_interval.as_secs() as i32;
+        let refresh_interval_secs = config.metadata_refresh_interval.as_secs();
 
         // Create instance health monitor
         // **Java**: this.instanceHealthMonitor = clientConfig.getInstanceHealthMonitor(); (line 42)
@@ -367,7 +367,7 @@ impl RequestBasedMetadata {
             refresh_abort: Arc::new(std::sync::Mutex::new(None)),
             ready_notify: Arc::new(Notify::new()),
             update_cache_mutex: Arc::new(Mutex::new(())),
-            refresh_interval_secs: Arc::new(AtomicI32::new(refresh_interval_secs)),
+            refresh_interval_secs: Arc::new(AtomicU64::new(refresh_interval_secs)),
             routing_strategy,
             instance_health_monitor,
             metadata_transport_client: Arc::new(tokio::sync::OnceCell::new()),
@@ -406,7 +406,10 @@ impl RequestBasedMetadata {
                 if config.is_least_loaded_routing_strategy_for_helix_group_routing() {
                     // Java: new HelixLeastLoadedGroupRoutingStrategy(instanceHealthMonitor, metricsRepository, getStoreName())
                     // TODO: Implement HelixLeastLoadedGroupRoutingStrategy
-                    panic!("HelixLeastLoadedGroupRoutingStrategy not yet implemented.")
+                    panic!(
+                        "HelixLeastLoadedGroupRoutingStrategy is not implemented; \
+                         ClientConfigBuilder::build() rejects this configuration"
+                    )
                 } else {
                     // Java: new HelixGroupRoutingStrategy(instanceHealthMonitor, metricsRepository, getStoreName())
                     Arc::new(HelixGroupRoutingStrategy::with_metrics_settings(
@@ -1796,7 +1799,7 @@ impl RequestBasedMetadata {
                     if self.is_ready() {
                         self.refresh_interval_secs.load(Ordering::Acquire)
                     } else {
-                        INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS as i32
+                        INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
                     }
                 );
             }
@@ -2060,7 +2063,7 @@ impl RequestBasedMetadata {
             loop {
                 // Determine interval based on ready status
                 let interval_secs = if metadata_clone.is_ready() {
-                    metadata_clone.refresh_interval_secs.load(Ordering::Acquire) as u64
+                    metadata_clone.refresh_interval_secs.load(Ordering::Acquire)
                 } else {
                     INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
                 };
@@ -2197,7 +2200,7 @@ impl RequestBasedMetadata {
     /// **Java method**: `public void setRefreshIntervalInSeconds(long refreshIntervalInSeconds)`
     /// (RequestBasedMetadata.java lines 804-806)
     #[cfg(test)]
-    pub fn set_refresh_interval_secs(&self, secs: i32) {
+    pub fn set_refresh_interval_secs(&self, secs: u64) {
         self.refresh_interval_secs.store(secs, Ordering::Release);
     }
 
@@ -2206,7 +2209,7 @@ impl RequestBasedMetadata {
     /// **Java method**: `public long getRefreshIntervalInSeconds()`
     /// (RequestBasedMetadata.java lines 808-810)
     #[cfg(test)]
-    pub fn get_refresh_interval_secs(&self) -> i32 {
+    pub fn get_refresh_interval_secs(&self) -> u64 {
         self.refresh_interval_secs.load(Ordering::Acquire)
     }
 

@@ -140,13 +140,14 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the metadata refresh interval
+    /// Set the metadata refresh interval. It is kept in whole seconds, and `build()` rejects an
+    /// interval below one second.
     pub fn metadata_refresh_interval(mut self, interval: Duration) -> Self {
         self.metadata_refresh_interval = Some(interval);
         self
     }
 
-    /// Set the metadata refresh interval in seconds
+    /// Set the metadata refresh interval in seconds. `build()` rejects zero.
     pub fn metadata_refresh_interval_secs(mut self, seconds: u64) -> Self {
         self.metadata_refresh_interval = Some(Duration::from_secs(seconds));
         self
@@ -307,13 +308,15 @@ impl ClientConfigBuilder {
 
     // HAR configuration methods
 
-    /// Set the HAR clusters
+    /// Set the HAR clusters. The Java client switches to `HelixAssisted` routing when the store's
+    /// servers are in one of them. This client does not switch routing strategies, so the list
+    /// has no effect; with `HelixAssisted` routing, the default, that matches the Java client.
     pub fn har_clusters(mut self, clusters: HashSet<String>) -> Self {
         self.har_clusters = Some(clusters);
         self
     }
 
-    /// Add HAR clusters from comma-separated string
+    /// Set the HAR clusters from a comma-separated string. See [`Self::har_clusters`].
     pub fn har_clusters_from_string(mut self, clusters_str: &str) -> Self {
         let clusters = clusters_str
             .split(',')
@@ -359,7 +362,9 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Enable or disable least-loaded routing strategy for Helix group routing
+    /// Enable or disable least-loaded routing within Helix groups. That strategy is not
+    /// implemented, so `build()` rejects `true` with `HelixAssisted` routing, the default. With
+    /// `LeastLoaded` routing the setting is not read.
     pub fn least_loaded_routing_strategy_for_helix_group_routing(mut self, enabled: bool) -> Self {
         self.least_loaded_routing_strategy_for_helix_group_routing = Some(enabled);
         self
@@ -737,9 +742,9 @@ impl ClientConfigBuilder {
             }
         }
 
-        // Neither VSON stores nor a store-level load controller exist in this client, so
-        // enabling either would report a feature that is not there. The value checks above run
-        // first, so a bad value is still reported as such.
+        // VSON stores, a store-level load controller and least-loaded routing within Helix groups
+        // do not exist in this client, so enabling any of them would report a feature that is not
+        // there. The value checks above run first, so a bad value is still reported as such.
         if self.vson_store.unwrap_or(false) {
             return Err(ConfigError::InvalidConfig(
                 "vson_store(true) is not supported".to_string(),
@@ -752,16 +757,33 @@ impl ClientConfigBuilder {
                     .to_string(),
             ));
         }
-
-        // The heartbeat loop ticks on a `tokio::time::interval`, which panics on a zero period,
-        // and the interval is kept in whole seconds, so anything below one second would end the
-        // heartbeat task instead of failing here.
-        if let Some(interval) = self.heartbeat_interval
-            && interval < Duration::from_secs(1)
+        if self
+            .least_loaded_routing_strategy_for_helix_group_routing
+            .unwrap_or(false)
+            && self.client_routing_strategy_type.unwrap_or_default()
+                == ClientRoutingStrategyType::HelixAssisted
         {
-            return Err(ConfigError::InvalidConfig(format!(
-                "heartbeat_interval must be at least one second, got {interval:?}"
-            )));
+            return Err(ConfigError::InvalidConfig(
+                "least_loaded_routing_strategy_for_helix_group_routing(true) is not supported with \
+                 HelixAssisted routing: the client has no least-loaded Helix group strategy"
+                    .to_string(),
+            ));
+        }
+
+        // Both intervals are kept in whole seconds. The heartbeat loop ticks on a
+        // `tokio::time::interval`, which panics on a zero period, and the metadata refresh loop
+        // would fetch metadata continuously, so anything below one second fails here instead.
+        for (name, interval) in [
+            ("heartbeat_interval", self.heartbeat_interval),
+            ("metadata_refresh_interval", self.metadata_refresh_interval),
+        ] {
+            if let Some(interval) = interval
+                && interval < Duration::from_secs(1)
+            {
+                return Err(ConfigError::InvalidConfig(format!(
+                    "{name} must be at least one second, got {interval:?}"
+                )));
+            }
         }
 
         let defaults = InstanceHealthMonitorConfig::default();
@@ -1173,8 +1195,9 @@ mod tests {
         );
     }
 
-    /// VSON stores and a store-level load controller are not implemented, so enabling either
-    /// fails the build instead of reporting a feature that is not there.
+    /// VSON stores, a store-level load controller and least-loaded routing within Helix groups
+    /// are not implemented, so enabling any of them fails the build instead of reporting a
+    /// feature that is not there, or panicking when the client is created.
     #[test]
     fn test_unsupported_settings_are_rejected() {
         let err = ClientConfig::test_builder()
@@ -1198,6 +1221,29 @@ mod tests {
                 "ratio {ratio}: {err:?}"
             );
         }
+
+        // HelixAssisted is the default routing, so leaving it unset must be rejected too.
+        for routing in [None, Some(ClientRoutingStrategyType::HelixAssisted)] {
+            let mut builder = ClientConfig::test_builder()
+                .least_loaded_routing_strategy_for_helix_group_routing(true);
+            if let Some(routing) = routing {
+                builder = builder.client_routing_strategy_type(routing);
+            }
+            let err = builder
+                .build()
+                .expect_err("least-loaded routing within Helix groups is not implemented");
+            assert!(
+                matches!(err, ConfigError::InvalidConfig(ref m)
+                    if m.contains("least_loaded_routing_strategy_for_helix_group_routing")),
+                "{routing:?}: {err:?}"
+            );
+        }
+        // LeastLoaded routing never reads the setting.
+        ClientConfig::test_builder()
+            .client_routing_strategy_type(ClientRoutingStrategyType::LeastLoaded)
+            .least_loaded_routing_strategy_for_helix_group_routing(true)
+            .build()
+            .expect("LeastLoaded routing does not use the Helix group strategy");
     }
 
     #[test]
@@ -1283,27 +1329,41 @@ mod tests {
         );
     }
 
-    /// The heartbeat loop ticks on `tokio::time::interval`, which panics on a zero period, and
-    /// the interval is kept in whole seconds, so anything below one second is a build error
-    /// rather than a heartbeat task that dies after the client starts.
+    /// Both intervals are kept in whole seconds. Below one second the heartbeat loop's
+    /// `tokio::time::interval` panics on a zero period and the metadata refresh loop fetches
+    /// continuously, so either is a build error instead.
     #[test]
-    fn test_heartbeat_interval_below_one_second_is_rejected() {
-        for interval in [Duration::ZERO, Duration::from_millis(500)] {
-            let err = ClientConfig::test_builder()
-                .heartbeat_interval(interval)
-                .build()
-                .expect_err("an interval below one second must be rejected");
-            assert!(
-                matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("heartbeat_interval")),
-                "{interval:?}: {err:?}"
-            );
+    fn test_intervals_below_one_second_are_rejected() {
+        type Set = fn(ClientConfigBuilder, Duration) -> ClientConfigBuilder;
+        let settings: [(&str, Set); 2] = [
+            (
+                "heartbeat_interval",
+                ClientConfigBuilder::heartbeat_interval,
+            ),
+            (
+                "metadata_refresh_interval",
+                ClientConfigBuilder::metadata_refresh_interval,
+            ),
+        ];
+        for (name, set) in settings {
+            for interval in [Duration::ZERO, Duration::from_millis(500)] {
+                let err = set(ClientConfig::test_builder(), interval)
+                    .build()
+                    .expect_err("an interval below one second must be rejected");
+                assert!(
+                    matches!(err, ConfigError::InvalidConfig(ref m) if m.contains(name)),
+                    "{name} {interval:?}: {err:?}"
+                );
+            }
         }
 
         let config = ClientConfig::test_builder()
             .heartbeat_interval_secs(1)
+            .metadata_refresh_interval_secs(1)
             .build()
             .expect("one second is the shortest interval");
         assert_eq!(config.heartbeat_interval, Duration::from_secs(1));
+        assert_eq!(config.metadata_refresh_interval, Duration::from_secs(1));
     }
 
     #[test]
