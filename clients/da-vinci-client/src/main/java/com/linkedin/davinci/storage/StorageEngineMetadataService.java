@@ -10,6 +10,7 @@ import com.linkedin.venice.pubsub.PubSubContext;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
 import com.linkedin.venice.service.AbstractVeniceService;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -89,6 +90,21 @@ public class StorageEngineMetadataService extends AbstractVeniceService implemen
     } catch (VeniceException e) {
       return null;
     }
+  }
+
+  @Override
+  public void putGlobalRtDivMetadata(String topicName, byte[] keyBytes, byte[] valueWithHeader) {
+    getStorageEngineOrThrow(topicName).putGlobalRtDivMetadata(keyBytes, valueWithHeader);
+  }
+
+  @Override
+  public void forEachGlobalRtDivMetadata(String topicName, byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer) {
+    getStorageEngineOrThrow(topicName).forEachGlobalRtDivMetadata(keyPrefix, consumer);
+  }
+
+  @Override
+  public void deleteGlobalRtDivMetadata(String topicName, byte[] keyBytes) {
+    getStorageEngineOrThrow(topicName).deleteGlobalRtDivMetadata(keyBytes);
   }
 
   private StorageEngine<? extends AbstractStoragePartition> getStorageEngineOrThrow(String topicName) {

@@ -19,7 +19,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -34,6 +33,7 @@ import com.linkedin.davinci.stats.AggBlobTransferStats;
 import com.linkedin.davinci.stats.AggVersionedBlobTransferStats;
 import com.linkedin.davinci.storage.StorageEngineRepository;
 import com.linkedin.davinci.storage.StorageMetadataService;
+import com.linkedin.davinci.store.AbstractStoragePartition;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.venice.ConfigKeys;
 import com.linkedin.venice.acl.DynamicAccessController;
@@ -133,6 +133,7 @@ public class TestClientOriginServerBlobTransfer {
         AvroProtocolDefinition.PARTITION_STATE.getSerializer();
     OffsetRecord offsetRecord = new OffsetRecord(partitionStateSerializer, DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING);
     offsetRecord.setOffsetLag(1000L);
+    offsetRecord.endOfPushReceived();
     doReturn(offsetRecord).when(storageMetadataService).getLastOffset(any(), anyInt(), any());
 
     sslDir = Files.createTempDirectory("clientOriginSsl");
@@ -213,9 +214,9 @@ public class TestClientOriginServerBlobTransfer {
     StorageEngine storageEngine = mock(StorageEngine.class);
     doReturn(storageEngine).when(storageEngineRepository).getLocalStorageEngine(anyString());
     doReturn(true).when(storageEngine).containsPartition(anyInt());
+    doReturn(mock(AbstractStoragePartition.class)).when(storageEngine).getPartitionOrThrow(anyInt());
     BlobSnapshotManager blobSnapshotManager =
         spy(new BlobSnapshotManager(storageEngineRepository, storageMetadataService));
-    doNothing().when(blobSnapshotManager).createSnapshot(anyString(), anyInt());
 
     Optional<BlobTransferAclHandler> aclHandler =
         createAclHandler(aclConfigLoader(), Optional.of(accessController), acceptClientRequest);

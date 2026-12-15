@@ -2,9 +2,11 @@ package com.linkedin.davinci.blobtransfer.client;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
+import com.linkedin.davinci.blobtransfer.BlobTransferMetadataEntry;
 import com.linkedin.davinci.blobtransfer.BlobTransferPartitionMetadata;
 import com.linkedin.davinci.blobtransfer.BlobTransferPayload;
 import com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTableFormat;
+import com.linkedin.davinci.blobtransfer.GlobalRtDivBlobTransferUtils;
 import com.linkedin.davinci.notifier.VeniceNotifier;
 import com.linkedin.davinci.storage.StorageMetadataService;
 import com.linkedin.venice.exceptions.VeniceException;
@@ -16,6 +18,7 @@ import com.linkedin.venice.offsets.OffsetRecord;
 import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
+import com.linkedin.venice.utils.ByteUtils;
 import com.linkedin.venice.utils.ObjectMapperFactory;
 import com.linkedin.venice.utils.Utils;
 import io.netty.buffer.ByteBuf;
@@ -25,6 +28,7 @@ import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
@@ -45,6 +49,7 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
   private BlobTransferPartitionMetadata metadata;
   private StorageMetadataService storageMetadataService;
   private Supplier<VeniceNotifier> veniceNotifierSupplier;
+  private final boolean globalRtDivEnabled;
 
   public P2PMetadataTransferHandler(
       StorageMetadataService storageMetadataService,
@@ -53,9 +58,11 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
       int version,
       int partition,
       BlobTransferTableFormat tableFormat,
-      Supplier<VeniceNotifier> veniceNotifierSupplier) {
+      Supplier<VeniceNotifier> veniceNotifierSupplier,
+      boolean globalRtDivEnabled) {
     this.storageMetadataService = storageMetadataService;
     this.veniceNotifierSupplier = veniceNotifierSupplier;
+    this.globalRtDivEnabled = globalRtDivEnabled;
     this.payload = new BlobTransferPayload(baseDir, storeName, version, partition, tableFormat);
   }
 
@@ -96,8 +103,26 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
     if (transferredMetadata == null) {
       throw new VeniceException("No transferPartitionMetadata received for topic " + payload.getTopicName());
     }
+    // All metadata writes are keyed by the response's topic and partition, so it must be the requested replica's
+    if (!payload.getTopicName().equals(transferredMetadata.getTopicName())
+        || payload.getPartition() != transferredMetadata.getPartitionId()) {
+      throw new VeniceException(
+          "Received metadata for "
+              + Utils.getReplicaId(transferredMetadata.getTopicName(), transferredMetadata.getPartitionId())
+              + " but requested " + Utils.getReplicaId(payload.getTopicName(), payload.getPartition()));
+    }
 
     metadata = transferredMetadata;
+  }
+
+  /**
+   * Publishes the metadata received for this transfer. Called by {@link P2PFileTransferClientHandler} only after file
+   * checksums succeed and the transferred snapshot directory is installed.
+   */
+  void applyPendingMetadata() {
+    if (metadata == null) {
+      return;
+    }
     updateStorePartitionMetadata(storageMetadataService, metadata);
   }
 
@@ -109,18 +134,68 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
   public void updateStorePartitionMetadata(
       StorageMetadataService storageMetadataService,
       BlobTransferPartitionMetadata transferredPartitionMetadata) {
-    LOGGER.info(
-        "Start updating store partition metadata for {}",
-        Utils.getReplicaId(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId));
-    OffsetRecord transferredOffsetRecord =
-        new OffsetRecord(transferredPartitionMetadata.offsetRecord.array(), partitionStateSerializer, null);
+    final String topicName = transferredPartitionMetadata.getTopicName();
+    final int partitionId = transferredPartitionMetadata.getPartitionId();
+    final String replicaId = Utils.getReplicaId(topicName, partitionId);
+    LOGGER.info("Start updating store partition metadata for {}", replicaId);
+
+    final OffsetRecord offsetRecord =
+        new OffsetRecord(transferredPartitionMetadata.getOffsetRecord().array(), partitionStateSerializer, null);
+    final List<BlobTransferMetadataEntry> globalRtDivState = transferredPartitionMetadata.getGlobalRtDivState();
+
+    // 0. validate the donor's Global RT DIV records, then clear any state left by an earlier donor attempt
+    if (globalRtDivEnabled) {
+      if (globalRtDivState != null) {
+        GlobalRtDivBlobTransferUtils.validateEntries(globalRtDivState, partitionId);
+      }
+      GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, topicName, partitionId);
+    }
+
     // 1. update the offset incremental push job information
-    updateIncrementalPushInfoToStore(transferredOffsetRecord, transferredPartitionMetadata);
+    updateIncrementalPushInfoToStore(offsetRecord, transferredPartitionMetadata);
     // 2. update the offset record in storage service
-    storageMetadataService
-        .put(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId, transferredOffsetRecord);
-    // 3. update the metadata SVS
-    updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
+    storageMetadataService.put(topicName, partitionId, offsetRecord);
+    try {
+      // 3. install the donor's Global RT DIV state before the SVS update, which rollback cannot undo
+      if (globalRtDivEnabled) {
+        updateGlobalRtDivState(storageMetadataService, topicName, replicaId, globalRtDivState);
+      }
+      // 4. update the metadata SVS
+      updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
+    } catch (Exception e) {
+      // Attempt both cleanups even if clearing the offset fails.
+      try {
+        storageMetadataService.clearOffset(topicName, partitionId);
+      } catch (Exception cleanupException) {
+        e.addSuppressed(cleanupException);
+      }
+      if (globalRtDivEnabled) {
+        try {
+          GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, topicName, partitionId);
+        } catch (Exception cleanupException) {
+          e.addSuppressed(cleanupException);
+        }
+      }
+      throw e;
+    }
+  }
+
+  private void updateGlobalRtDivState(
+      StorageMetadataService storageMetadataService,
+      String topicName,
+      String replicaId,
+      List<BlobTransferMetadataEntry> entries) {
+    if (entries == null) {
+      LOGGER.info("Donor sent no Global RT DIV state for {}", replicaId);
+      return;
+    }
+    for (BlobTransferMetadataEntry entry: entries) {
+      storageMetadataService.putGlobalRtDivMetadata(
+          topicName,
+          ByteUtils.extractByteArray(entry.getKey()),
+          ByteUtils.extractByteArray(entry.getValue()));
+    }
+    LOGGER.info("Restored {} Global RT DIV records for {}", entries.size(), replicaId);
   }
 
   /**
@@ -224,6 +299,24 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
         return storeVersionState;
       }
     });
+  }
+
+  /**
+   * The per-host transfer future is owned by {@link P2PFileTransferClientHandler}, which precedes this handler in the
+   * pipeline and therefore never sees exceptions raised here; fail the transfer through it instead.
+   */
+  @Override
+  public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+    P2PFileTransferClientHandler fileTransferHandler = ctx.pipeline().get(P2PFileTransferClientHandler.class);
+    if (fileTransferHandler != null) {
+      fileTransferHandler.handleExceptionGracefully(cause);
+    } else {
+      LOGGER.error(
+          "Failed to process metadata for {}",
+          Utils.getReplicaId(payload.getTopicName(), payload.getPartition()),
+          cause);
+    }
+    ctx.close();
   }
 
   @VisibleForTesting

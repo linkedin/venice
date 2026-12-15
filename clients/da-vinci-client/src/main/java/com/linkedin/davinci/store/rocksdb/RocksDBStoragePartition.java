@@ -813,6 +813,8 @@ public class RocksDBStoragePartition extends AbstractStoragePartition {
             callback.onRecordReceived(iterator.key(), iterator.value());
             iterator.next();
           }
+          // An iterator also becomes invalid on a read error, which only its status reports
+          iterator.status();
         }
       });
     } finally {
