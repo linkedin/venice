@@ -9,6 +9,7 @@ import static com.linkedin.venice.client.stats.ClientMetricEntity.RETRY_RESPONSE
 import static com.linkedin.venice.read.RequestType.SINGLE_GET;
 import static com.linkedin.venice.stats.ClientType.DAVINCI_CLIENT;
 import static com.linkedin.venice.stats.ClientType.THIN_CLIENT;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceMetricsRepository.getVeniceMetricsRepository;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.HTTP_RESPONSE_STATUS_CODE;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.HTTP_RESPONSE_STATUS_CODE_CATEGORY;
@@ -33,6 +34,7 @@ import static org.testng.Assert.assertTrue;
 import com.linkedin.venice.client.store.ClientConfig;
 import com.linkedin.venice.stats.ClientType;
 import com.linkedin.venice.stats.OpenTelemetryMetricsSetup;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.stats.dimensions.HttpResponseStatusEnum;
 import com.linkedin.venice.stats.dimensions.RequestRetryType;
@@ -66,6 +68,40 @@ import org.testng.annotations.Test;
 
 
 public class BasicClientStatsTest {
+  @Test
+  public void testStatsPrefixDoesNotChangeMetaStoreOptOut() {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(THIN_CLIENT.getMetricsPrefix())
+        .setMetricEntities(CLIENT_METRIC_ENTITIES)
+        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .setEmitOtelMetrics(true)
+        .setOtelAdditionalMetricsReader(reader)
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      String metaStore = "venice_system_store_meta_store_example";
+      ClientConfig<?> metaConfig = new ClientConfig<>(metaStore).setStatsPrefix("test_prefix");
+      BasicClientStats.getClientStats(repository, metaStore, SINGLE_GET, metaConfig, THIN_CLIENT)
+          .emitHealthyRequestMetricsNonDavinciClient(90.0, 2, 2);
+      ClientStats.getClientStats(repository, metaStore, SINGLE_GET, metaConfig, THIN_CLIENT)
+          .emitHealthyRequestMetricsNonDavinciClient(90.0, 2, 2);
+      assertTrue(repository.metrics().isEmpty());
+      assertTrue(reader.collectAllMetrics().isEmpty());
+
+      String regularStore = "example";
+      ClientConfig<?> regularConfig = new ClientConfig<>(regularStore).setStatsPrefix(metaStore);
+      ClientStats.getClientStats(repository, regularStore, SINGLE_GET, regularConfig, THIN_CLIENT)
+          .emitHealthyRequestMetricsNonDavinciClient(90.0, 2, 2);
+      validateOtelMetrics(
+          reader,
+          metaStore + "." + regularStore,
+          HttpResponseStatusEnum.OK,
+          SUCCESS,
+          90.0,
+          THIN_CLIENT.getMetricsPrefix(),
+          2);
+    }
+  }
+
   @Test
   public void testMetricPrefix() {
     String storeName = "test_store";

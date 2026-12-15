@@ -4,6 +4,7 @@ import static com.linkedin.venice.read.RequestType.SINGLE_GET;
 import static com.linkedin.venice.stats.RetryManagerMetricEntity.RETRY_RATE_LIMIT_REJECTION_COUNT;
 import static com.linkedin.venice.stats.RetryManagerMetricEntity.RETRY_RATE_LIMIT_REMAINING_TOKENS;
 import static com.linkedin.venice.stats.RetryManagerMetricEntity.RETRY_RATE_LIMIT_TARGET_TOKENS;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceMetricsRepository.getVeniceMetricsRepository;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_METHOD;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_RETRY_TYPE;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.verify;
 
 import com.linkedin.venice.stats.ClientType;
 import com.linkedin.venice.stats.RetryManagerStats;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.stats.dimensions.RequestRetryType;
 import com.linkedin.venice.utils.TestUtils;
@@ -26,6 +28,7 @@ import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import io.tehuti.metrics.MetricsRepository;
 import java.time.Clock;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +44,26 @@ public class RetryManagerTest {
   @AfterClass
   public void cleanUp() {
     scheduler.shutdownNow();
+  }
+
+  @Test
+  public void testPrefixedRouterRetryMetricsUseOriginalStoreName() {
+    VeniceMetricsConfig config =
+        new VeniceMetricsConfig.Builder().extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+            .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      RetryManager retryManager = mock(RetryManager.class);
+      String metaStore = "venice_system_store_meta_store_example";
+      String regularStore = "example";
+      for (String prefix: new String[] { "single-key-long-tail-retry-manager-",
+          "multi-key-long-tail-retry-manager-" }) {
+        new RetryManagerStats(repository, prefix + metaStore, metaStore, null, retryManager);
+        new RetryManagerStats(repository, prefix + regularStore, regularStore, null, retryManager);
+        String gaugeSuffix = "--retry_limit_per_seconds.Gauge";
+        Assert.assertNull(repository.getMetric("." + prefix + metaStore + gaugeSuffix));
+        Assert.assertNotNull(repository.getMetric("." + prefix + regularStore + gaugeSuffix));
+      }
+    }
   }
 
   @Test(timeOut = TEST_TIMEOUT_IN_MS)

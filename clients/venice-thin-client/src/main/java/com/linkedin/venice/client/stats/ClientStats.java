@@ -74,7 +74,7 @@ public class ClientStats extends BasicClientStats {
       ClientType clientType) {
     String prefix = clientConfig == null ? null : clientConfig.getStatsPrefix();
     String metricName = prefix == null || prefix.isEmpty() ? storeName : prefix + "." + storeName;
-    return new ClientStats(metricsRepository, metricName, requestType, clientType);
+    return new ClientStats(metricsRepository, metricName, storeName, requestType, clientType);
   }
 
   protected ClientStats(
@@ -82,7 +82,16 @@ public class ClientStats extends BasicClientStats {
       String storeName,
       RequestType requestType,
       ClientType clientType) {
-    super(metricsRepository, storeName, requestType, clientType);
+    this(metricsRepository, storeName, storeName, requestType, clientType);
+  }
+
+  private ClientStats(
+      MetricsRepository metricsRepository,
+      String metricName,
+      String storeName,
+      RequestType requestType,
+      ClientType clientType) {
+    super(metricsRepository, metricName, storeName, requestType, clientType);
 
     buildClientOtelStats();
 

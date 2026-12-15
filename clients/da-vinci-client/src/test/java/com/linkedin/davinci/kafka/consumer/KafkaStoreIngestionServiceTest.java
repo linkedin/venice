@@ -1,6 +1,7 @@
 package com.linkedin.davinci.kafka.consumer;
 
 import static com.linkedin.venice.ConfigKeys.KAFKA_BOOTSTRAP_SERVERS;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -18,6 +19,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
 import com.linkedin.davinci.client.DaVinciRecordTransformerConfig;
@@ -72,6 +74,8 @@ import com.linkedin.venice.pubsub.api.PubSubTopicPartition;
 import com.linkedin.venice.schema.SchemaEntry;
 import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.service.ICProvider;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
+import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.tehuti.MockTehutiReporter;
 import com.linkedin.venice.utils.DaemonThreadFactory;
 import com.linkedin.venice.utils.LogContext;
@@ -250,8 +254,8 @@ public abstract class KafkaStoreIngestionServiceTest {
     doReturn(1).when(mockVeniceServerConfig).getStoreChangeNotifierThreadPoolSize();
     doReturn(
         LogContext.newBuilder().setComponentName(VeniceComponent.SERVER.name()).setRegionName("test-region").build())
-            .when(mockVeniceServerConfig)
-            .getLogContext();
+        .when(mockVeniceServerConfig)
+        .getLogContext();
 
     // Consumer related configs for preparing kafka consumer service.
     doReturn(dummyKafkaUrl).when(mockVeniceServerConfig).getKafkaBootstrapServers();
@@ -893,7 +897,11 @@ public abstract class KafkaStoreIngestionServiceTest {
      * Each branch of this test uses its own MetricsRepository (each provisions a dedicated
      * AsyncGaugeExecutor). Close all three in a finally block so the executors do not leak.
      */
-    MetricsRepository repo1 = MetricsRepositoryUtils.createSingleThreadedMetricsRepository();
+    MetricsRepository repo1 = new VeniceMetricsRepository(
+        new VeniceMetricsConfig.Builder()
+            .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+            .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+            .build());
     MetricsRepository repo2 = MetricsRepositoryUtils.createSingleThreadedMetricsRepository();
     MetricsRepository repo3 = MetricsRepositoryUtils.createSingleThreadedMetricsRepository();
     try {
@@ -906,6 +914,10 @@ public abstract class KafkaStoreIngestionServiceTest {
       assertNotNull(
           pct,
           "Participant consumption task should be initialized when participant message store is enabled and client config is present");
+      assertSame(
+          pct.getClientConfig().getMetricsRepository(),
+          repo1,
+          "Tehuti-only clients must keep the parent reporters");
 
       // Case 2: Participant consumption task should not be initialized when participant message store is disabled
       when(mockServerConfig.isParticipantMessageStoreEnabled()).thenReturn(false);
@@ -989,8 +1001,8 @@ public abstract class KafkaStoreIngestionServiceTest {
     doReturn(1).when(serverConfig).getStoreChangeNotifierThreadPoolSize();
     doReturn(
         LogContext.newBuilder().setComponentName(VeniceComponent.SERVER.name()).setRegionName("test-region").build())
-            .when(serverConfig)
-            .getLogContext();
+        .when(serverConfig)
+        .getLogContext();
     doReturn(dummyKafkaUrl).when(serverConfig).getKafkaBootstrapServers();
     Function<String, String> kafkaClusterUrlResolver = String::toString;
     doReturn(kafkaClusterUrlResolver).when(serverConfig).getKafkaClusterUrlResolver();

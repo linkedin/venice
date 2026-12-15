@@ -17,6 +17,7 @@ import io.tehuti.metrics.MetricConfig;
 import io.tehuti.metrics.Sensor;
 import io.tehuti.metrics.stats.AsyncGauge;
 import io.tehuti.metrics.stats.Count;
+import io.tehuti.metrics.stats.Gauge;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -41,7 +42,7 @@ public class VeniceMetricsRepositoryTest {
       AbstractVeniceStats metaStats =
           new AbstractVeniceStats(repository, "venice_system_store_meta_store_example_current");
       Sensor metadata = metaStats.registerSensor("requests", new Sensor[] { total }, new Count());
-      metaStats.registerSensorAttributeGauge("items", "value", new AsyncGauge((configArg, time) -> 1, "items"));
+      metaStats.registerSensorAttributeGauge("items", "value", new AsyncGauge(new Gauge(1), "items"));
       Sensor regular = new AbstractVeniceStats(repository, "example").registerSensor("requests", new Count());
       Sensor pushStatus = new AbstractVeniceStats(repository, "venice_system_store_davinci_push_status_store_example")
           .registerSensor("requests", new Count());

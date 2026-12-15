@@ -613,9 +613,9 @@ public class KafkaStoreIngestionService extends AbstractVeniceService implements
     }
 
     MetricsRepository participantStoreMetricsRepository;
-    if (metricsRepository instanceof VeniceMetricsRepository) {
-      // Use a child metrics repository with a different prefix for participant store client metrics
-      // to distinguish them from server metrics
+    if (metricsRepository instanceof VeniceMetricsRepository
+        && ((VeniceMetricsRepository) metricsRepository).getOpenTelemetryMetricsRepository() != null) {
+      // Only OTel needs a separate prefix. Keep Tehuti-only metrics in the repository with the reporters.
       participantStoreMetricsRepository = ((VeniceMetricsRepository) metricsRepository)
           .cloneWithNewMetricPrefix(PARTICIPANT_STORE_CLIENT_METRIC_PREFIX);
     } else {
