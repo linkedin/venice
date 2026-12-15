@@ -3139,8 +3139,6 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
     try {
       if (!transferSucceeded) {
-        // Clear any offset record and Global RT DIV state written by a failed donor attempt before deleting partition
-        // files and reinitializing the PCS for Kafka fallback. Any failure stops bootstrap via reportError below.
         if (isGlobalRtDivEnabled()) {
           GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, kafkaVersionTopic, partition);
         }

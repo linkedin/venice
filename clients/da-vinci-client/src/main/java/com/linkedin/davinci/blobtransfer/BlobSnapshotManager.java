@@ -232,10 +232,8 @@ public class BlobSnapshotManager {
     String topicName = blobTransferRequest.getTopicName();
     int partitionId = blobTransferRequest.getPartition();
     BlobTransferPartitionMetadata metadata = prepareMetadata(blobTransferRequest);
-    // The drainer persists each Global RT DIV state only after the version-topic records preceding it, so the
-    // snapshot's
-    // data is at least as new as the state captured here, and caching it on this metadata pins files, offset, and DIV
-    // to one snapshot.
+    // The drainer writes DIV state after its preceding VT records, so snapshot data is at least as new as this state.
+    // Caching it on this metadata pins files, offset, and DIV to one snapshot.
     if (isGlobalRtDivEnabledForTopic.test(topicName)) {
       metadata.setGlobalRtDivState(
           GlobalRtDivBlobTransferUtils.readEntries(storageMetadataService, topicName, partitionId));

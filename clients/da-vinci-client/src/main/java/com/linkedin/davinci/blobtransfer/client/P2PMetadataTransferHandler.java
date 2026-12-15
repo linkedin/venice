@@ -134,62 +134,46 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
   public void updateStorePartitionMetadata(
       StorageMetadataService storageMetadataService,
       BlobTransferPartitionMetadata transferredPartitionMetadata) {
-    LOGGER.info(
-        "Start updating store partition metadata for {}",
-        Utils.getReplicaId(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId));
-    OffsetRecord transferredOffsetRecord =
-        new OffsetRecord(transferredPartitionMetadata.offsetRecord.array(), partitionStateSerializer, null);
-    // 0. reject donor-supplied Global RT DIV records outside this partition's key space before writing anything, then
-    // drop state installed by an earlier donor attempt so it is never paired with this donor's offset record, even if
-    // a later step fails or this donor sends none
+    final String topicName = transferredPartitionMetadata.getTopicName();
+    final int partitionId = transferredPartitionMetadata.getPartitionId();
+    final String replicaId = Utils.getReplicaId(topicName, partitionId);
+    LOGGER.info("Start updating store partition metadata for {}", replicaId);
+
+    final OffsetRecord offsetRecord =
+        new OffsetRecord(transferredPartitionMetadata.getOffsetRecord().array(), partitionStateSerializer, null);
+    final List<BlobTransferMetadataEntry> globalRtDivState = transferredPartitionMetadata.getGlobalRtDivState();
+
+    // 0. validate the donor's Global RT DIV records, then clear any state left by an earlier donor attempt
     if (globalRtDivEnabled) {
-      if (transferredPartitionMetadata.getGlobalRtDivState() != null) {
-        GlobalRtDivBlobTransferUtils.validateEntries(
-            transferredPartitionMetadata.getGlobalRtDivState(),
-            transferredPartitionMetadata.partitionId);
+      if (globalRtDivState != null) {
+        GlobalRtDivBlobTransferUtils.validateEntries(globalRtDivState, partitionId);
       }
-      GlobalRtDivBlobTransferUtils.deleteState(
-          storageMetadataService,
-          transferredPartitionMetadata.topicName,
-          transferredPartitionMetadata.partitionId);
+      GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, topicName, partitionId);
     }
-    boolean offsetWritten = false;
+
+    // 1. update the offset incremental push job information
+    updateIncrementalPushInfoToStore(offsetRecord, transferredPartitionMetadata);
+    // 2. update the offset record in storage service
+    storageMetadataService.put(topicName, partitionId, offsetRecord);
     try {
-      // 1. update the offset incremental push job information
-      updateIncrementalPushInfoToStore(transferredOffsetRecord, transferredPartitionMetadata);
-      // 2. update the offset record in storage service
-      storageMetadataService.put(
-          transferredPartitionMetadata.topicName,
-          transferredPartitionMetadata.partitionId,
-          transferredOffsetRecord);
-      offsetWritten = true;
-      // 3. install the donor's Global RT DIV state so a later promotion pairs the restored data with matching producer
-      // state. Versions without Global RT DIV never use it. This precedes the version-wide SVS update, which rollback
-      // cannot undo, so a failed DIV write never publishes this donor's SVS.
+      // 3. install the donor's Global RT DIV state before the SVS update, which rollback cannot undo
       if (globalRtDivEnabled) {
-        updateGlobalRtDivState(storageMetadataService, transferredPartitionMetadata);
+        updateGlobalRtDivState(storageMetadataService, topicName, replicaId, globalRtDivState);
       }
       // 4. update the metadata SVS
       updateStorageVersionState(storageMetadataService, transferredPartitionMetadata);
     } catch (Exception e) {
-      // Roll back the offset and any partially written Global RT DIV state if a write fails after step 2, so a failed
-      // update never leaves this donor's offset or a partial Global RT DIV state behind.
-      if (offsetWritten) {
+      // Attempt both cleanups even if clearing the offset fails.
+      try {
+        storageMetadataService.clearOffset(topicName, partitionId);
+      } catch (Exception cleanupException) {
+        e.addSuppressed(cleanupException);
+      }
+      if (globalRtDivEnabled) {
         try {
-          storageMetadataService
-              .clearOffset(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId);
+          GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, topicName, partitionId);
         } catch (Exception cleanupException) {
           e.addSuppressed(cleanupException);
-        }
-        if (globalRtDivEnabled) {
-          try {
-            GlobalRtDivBlobTransferUtils.deleteState(
-                storageMetadataService,
-                transferredPartitionMetadata.topicName,
-                transferredPartitionMetadata.partitionId);
-          } catch (Exception cleanupException) {
-            e.addSuppressed(cleanupException);
-          }
         }
       }
       throw e;
@@ -198,17 +182,16 @@ public class P2PMetadataTransferHandler extends SimpleChannelInboundHandler<Full
 
   private void updateGlobalRtDivState(
       StorageMetadataService storageMetadataService,
-      BlobTransferPartitionMetadata transferredPartitionMetadata) {
-    List<BlobTransferMetadataEntry> entries = transferredPartitionMetadata.getGlobalRtDivState();
-    String replicaId =
-        Utils.getReplicaId(transferredPartitionMetadata.topicName, transferredPartitionMetadata.partitionId);
+      String topicName,
+      String replicaId,
+      List<BlobTransferMetadataEntry> entries) {
     if (entries == null) {
       LOGGER.info("Donor sent no Global RT DIV state for {}", replicaId);
       return;
     }
     for (BlobTransferMetadataEntry entry: entries) {
       storageMetadataService.putGlobalRtDivMetadata(
-          transferredPartitionMetadata.topicName,
+          topicName,
           ByteUtils.extractByteArray(entry.getKey()),
           ByteUtils.extractByteArray(entry.getValue()));
     }

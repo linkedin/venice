@@ -13,12 +13,12 @@ import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
 import com.linkedin.venice.offsets.OffsetRecord;
 import com.linkedin.venice.pubsub.PubSubContext;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
-import com.linkedin.venice.utils.ByteArray;
 import com.linkedin.venice.utils.LatencyUtils;
 import com.linkedin.venice.utils.SparseConcurrentList;
 import com.linkedin.venice.utils.Utils;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -802,7 +802,7 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
     partition.getByKeyPrefix(null, new BytesStreamingCallback() {
       @Override
       public void onRecordReceived(byte[] key, byte[] value) {
-        if (new ByteArray(key).startsWith(keyPrefix)) {
+        if (key.length >= keyPrefix.length && Arrays.equals(key, 0, keyPrefix.length, keyPrefix, 0, keyPrefix.length)) {
           consumer.accept(key, value);
         }
       }

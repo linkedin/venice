@@ -236,9 +236,6 @@ public class BlobTransferIngestionHelper {
     String replicaId = pcs.getReplicaId();
     LOGGER.info("Starting async blob transfer for replica: {}", replicaId);
 
-    // Global RT DIV state lives in the metadata partition and survives the partition drop below. It belongs to the
-    // replaced data, so it must not be paired with the restored data and offset record. It is deleted first so an
-    // interruption never leaves it behind without the data it describes.
     if (globalRtDivEnabled) {
       GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, kafkaVersionTopic, partition);
     }
