@@ -118,13 +118,11 @@ public class ServerReadQuotaUsageStats extends AbstractVeniceStats {
       new QuotaVersionInfo(Store.NON_EXISTING_VERSION, Store.NON_EXISTING_VERSION);
   private final Time time;
   private final MetricConfig metricConfig;
-  private final boolean metricsSuppressed;
 
   public ServerReadQuotaUsageStats(MetricsRepository metricsRepository, String name, Time time, String clusterName) {
     super(metricsRepository, name);
     this.time = time;
     this.metricConfig = new MetricConfig();
-    this.metricsSuppressed = VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, name);
 
     // Set up OTel. isTotalStats() is inherited from AbstractVeniceStats (detects "total" name prefix).
     OpenTelemetryMetricsSetup.OpenTelemetryMetricsSetupInfo otelSetup =
@@ -226,9 +224,6 @@ public class ServerReadQuotaUsageStats extends AbstractVeniceStats {
    * @param rcu The number of Read Capacity Units that the allowed request cost
    */
   public void recordAllowed(int version, long rcu) {
-    if (metricsSuppressed) {
-      return;
-    }
     getVersionedStats(version).recordReadQuotaRequested(rcu);
     recordOtelCounters(QuotaRequestOutcome.ALLOWED, version, rcu);
   }
@@ -237,9 +232,6 @@ public class ServerReadQuotaUsageStats extends AbstractVeniceStats {
    * @param rcu The number of Read Capacity Units that the rejected request would have cost
    */
   public void recordRejected(int version, long rcu) {
-    if (metricsSuppressed) {
-      return;
-    }
     getVersionedStats(version).recordReadQuotaRequested(rcu);
     // Tehuti: unversioned sensors
     rejectedQPSSensor.record();
@@ -259,9 +251,6 @@ public class ServerReadQuotaUsageStats extends AbstractVeniceStats {
    * @param rcu The number of Read Capacity Units that the request cost
    */
   public void recordAllowedUnintentionally(int version, long rcu) {
-    if (metricsSuppressed) {
-      return;
-    }
     allowedUnintentionallyKPSSensor.record(rcu);
     recordOtelCounters(QuotaRequestOutcome.ALLOWED_UNINTENTIONALLY, version, rcu);
   }
@@ -274,9 +263,8 @@ public class ServerReadQuotaUsageStats extends AbstractVeniceStats {
   }
 
   public void setNodeQuotaResponsibility(int version, long nodeKpsResponsibility) {
-    if (!metricsSuppressed) {
-      getVersionedStats(version).setNodeKpsResponsibility(nodeKpsResponsibility);
-    }
+    ServerReadQuotaVersionedStats stats = getVersionedStats(version);
+    stats.setNodeKpsResponsibility(nodeKpsResponsibility);
   }
 
   private ServerReadQuotaVersionedStats getVersionedStats(int version) {

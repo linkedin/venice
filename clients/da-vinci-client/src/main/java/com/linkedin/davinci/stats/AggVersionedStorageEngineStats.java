@@ -9,6 +9,7 @@ import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.meta.VersionStatus;
 import com.linkedin.venice.stats.AbstractVeniceStats;
 import com.linkedin.venice.stats.StatsErrorCode;
+import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import io.tehuti.metrics.MetricsRepository;
 import io.tehuti.metrics.Sensor;
@@ -101,9 +102,6 @@ public class AggVersionedStorageEngineStats extends
       return;
     }
     String storeName = Version.parseStoreFromKafkaTopicName(topicName);
-    if (isStoreMetricsSuppressed(storeName)) {
-      return;
-    }
     int version = Version.parseVersionFromKafkaTopicName(topicName);
     try {
       StorageEngineStatsWrapper wrapper = getStats(storeName, version);
@@ -120,9 +118,6 @@ public class AggVersionedStorageEngineStats extends
       return;
     }
     String storeName = Version.parseStoreFromKafkaTopicName(topicName);
-    if (isStoreMetricsSuppressed(storeName)) {
-      return;
-    }
     int version = Version.parseVersionFromKafkaTopicName(topicName);
     try {
       getStats(storeName, version).recordRocksDBOpenFailure();
@@ -210,7 +205,7 @@ public class AggVersionedStorageEngineStats extends
    */
   void checkAndRecordDiskSizeAlert(Store store) {
     String storeName = store.getName();
-    if (isStoreMetricsSuppressed(storeName)) {
+    if (VeniceMetricsRepository.isStoreMetricsSuppressed(getMetricsRepository(), storeName)) {
       return;
     }
     int currentVersion = getCurrentVersion(storeName);

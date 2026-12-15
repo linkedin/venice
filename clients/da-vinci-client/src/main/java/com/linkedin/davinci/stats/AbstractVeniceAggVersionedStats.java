@@ -7,7 +7,6 @@ import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreDataChangedListener;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.stats.StatsSupplier;
-import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import io.tehuti.metrics.MetricsRepository;
@@ -108,9 +107,6 @@ public abstract class AbstractVeniceAggVersionedStats<STATS, STATS_REPORTER exte
   }
 
   protected void recordVersionedAndTotalStat(String storeName, int version, Consumer<STATS> function) {
-    if (isStoreMetricsSuppressed(storeName)) {
-      return;
-    }
     VeniceVersionedStats<STATS, STATS_REPORTER> stats = getVersionedStats(storeName);
     Utils.computeIfNotNull(stats.getTotalStats(), function);
     Utils.computeIfNotNull(stats.getStats(version), function);
@@ -121,17 +117,10 @@ public abstract class AbstractVeniceAggVersionedStats<STATS, STATS_REPORTER exte
    * so unread values don't move from future to current on version swap.
    */
   protected void recordVersionedRoleAndTotalStat(String storeName, int version, Consumer<STATS> function) {
-    if (isStoreMetricsSuppressed(storeName)) {
-      return;
-    }
     VeniceVersionedStats<STATS, STATS_REPORTER> stats = getVersionedStats(storeName);
     Utils.computeIfNotNull(stats.getTotalStats(), function);
     Utils.computeIfNotNull(stats.getStats(version), function);
     Utils.computeIfNotNull(stats.getRoleStats(version), function);
-  }
-
-  protected final boolean isStoreMetricsSuppressed(String storeName) {
-    return VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, storeName);
   }
 
   protected STATS getTotalStats(String storeName) {

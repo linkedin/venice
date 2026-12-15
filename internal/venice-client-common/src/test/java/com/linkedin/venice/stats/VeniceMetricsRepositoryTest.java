@@ -22,7 +22,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.mockito.Mockito;
@@ -41,35 +40,23 @@ public class VeniceMetricsRepositoryTest {
       Sensor total = new AbstractVeniceStats(repository, "total").registerSensor("requests", new Count());
       AbstractVeniceStats metaStats =
           new AbstractVeniceStats(repository, "venice_system_store_meta_store_example_current");
-      Sensor metadata = metaStats.registerSensor("requests", new Sensor[] { total }, new Count());
+      metaStats.registerSensor("requests", new Sensor[] { total }, new Count()).record();
       metaStats.registerSensorAttributeGauge("items", "value", new AsyncGauge(new Gauge(1), "items"));
-      Sensor regular = new AbstractVeniceStats(repository, "example").registerSensor("requests", new Count());
-      Sensor pushStatus = new AbstractVeniceStats(repository, "venice_system_store_davinci_push_status_store_example")
-          .registerSensor("requests", new Count());
-      String metaRequestSensor = metaStats.getSensorFullName("requests");
-      String metaGaugeSensor = metaStats.getSensorFullName("items");
-      String metaMetric = metaRequestSensor + ".Count";
-      Set<String> expected =
-          new HashSet<>(List.of(total.name() + ".Count", regular.name() + ".Count", pushStatus.name() + ".Count"));
+      String request = metaStats.getSensorFullName("requests");
+      String items = metaStats.getSensorFullName("items");
+      String totalMetric = total.name() + ".Count";
+      assertEquals(
+          repository.metrics().keySet(),
+          reportMetaStore ? Set.of(totalMetric, request + ".Count", items + ".value") : Set.of(totalMetric));
       if (reportMetaStore) {
-        expected.add(metaMetric);
-        expected.add(metaGaugeSensor + ".value");
-      }
-
-      metadata.record();
-      if (reportMetaStore) {
-        assertEquals(repository.getMetric(metaMetric).value(), 1.0);
+        assertEquals(repository.getMetric(request + ".Count").value(), 1.0);
       } else {
-        assertNull(repository.getSensor(metaRequestSensor));
-        assertNull(repository.getSensor(metaGaugeSensor));
-        assertNull(repository.getMetric(metaMetric));
+        assertNull(repository.getSensor(request));
+        assertNull(repository.getSensor(items));
       }
-      assertEquals(repository.getMetric(total.name() + ".Count").value(), 1.0);
-      assertEquals(repository.metrics().keySet(), expected);
-
       metaStats.unregisterAllSensors();
-      assertNull(repository.getMetric(metaMetric));
-      assertEquals(repository.getMetric(total.name() + ".Count").value(), 1.0);
+      assertEquals(repository.metrics().keySet(), Set.of(totalMetric));
+      assertEquals(repository.getMetric(totalMetric).value(), 1.0);
     }
   }
 

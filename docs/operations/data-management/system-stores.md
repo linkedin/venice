@@ -62,9 +62,9 @@ These are stores created once per user store, and which do contain data. These i
 Set `venice.meta.store.metrics.enabled=false` in the emitting process's startup configuration to skip dedicated Tehuti
 and OpenTelemetry metrics for all per-user meta stores in that process. The default is `true`. There is no per-store
 setting, and changing the property requires restarting the process. Regular-store metrics, Da Vinci push-status metrics,
-and existing service and cluster totals are unchanged. Queries that sum per-store series omit the disabled series.
-Meta-store reads, writes, repair, and unused value-schema cleanup still run. Applications that supply their own metrics
-repository must pass the property to the `VeniceMetricsRepository` they create.
+service totals, and routing measurements used internally are unchanged. Queries that sum per-store series omit the
+disabled series. Meta-store reads, writes, repair, and unused value-schema cleanup still run. Applications that supply
+their own metrics repository must pass the property to the `VeniceMetricsRepository` they create.
 
 ## System Store List
 

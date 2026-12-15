@@ -71,9 +71,6 @@ public class HeartbeatVersionedStats extends AbstractVeniceAggVersionedStats<Hea
       VeniceChunkingStatus chunkingStatus,
       VeniceRegionLocality locality,
       VeniceReplicationMode replicationMode) {
-    if (isStoreMetricsSuppressed(storeName)) {
-      return;
-    }
     // Calculate current time and delay once for both Tehuti and OTel metrics
     long currentTime = currentTimeSupplier.get();
     long delay = currentTime - heartbeatTs;
@@ -104,9 +101,6 @@ public class HeartbeatVersionedStats extends AbstractVeniceAggVersionedStats<Hea
       VeniceChunkingStatus chunkingStatus,
       VeniceRegionLocality locality,
       VeniceReplicationMode replicationMode) {
-    if (isStoreMetricsSuppressed(storeName)) {
-      return;
-    }
     // Calculate current time and delay once for all metrics
     long currentTime = currentTimeSupplier.get();
     long delay = currentTime - heartbeatTs;
@@ -154,9 +148,6 @@ public class HeartbeatVersionedStats extends AbstractVeniceAggVersionedStats<Hea
       VeniceChunkingStatus chunkingStatus,
       VeniceRegionLocality locality,
       VeniceReplicationMode replicationMode) {
-    if (isStoreMetricsSuppressed(storeName)) {
-      return;
-    }
     long currentTime = currentTimeSupplier.get();
     long delay = currentTime - recordTs;
 
@@ -183,9 +174,6 @@ public class HeartbeatVersionedStats extends AbstractVeniceAggVersionedStats<Hea
       VeniceChunkingStatus chunkingStatus,
       VeniceRegionLocality locality,
       VeniceReplicationMode replicationMode) {
-    if (isStoreMetricsSuppressed(storeName)) {
-      return;
-    }
     long currentTime = currentTimeSupplier.get();
     long delay = currentTime - recordTs;
 

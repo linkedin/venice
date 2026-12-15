@@ -40,7 +40,7 @@ import org.testng.annotations.Test;
 
 public class AggVersionedStorageEngineStatsTest {
   @Test
-  public void testMetaStoreSkipsStorageEngineMetricRegistrationAndCollection() {
+  public void testMetaStoreStorageMetricsNoOpWithoutPollingTheEngine() {
     InMemoryMetricReader reader = InMemoryMetricReader.create();
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(OTEL_PREFIX)
         .setMetricEntities(SERVER_METRIC_ENTITIES)
@@ -48,29 +48,18 @@ public class AggVersionedStorageEngineStatsTest {
         .setEmitOtelMetrics(true)
         .setOtelAdditionalMetricsReader(reader)
         .build();
-    try (VeniceMetricsRepository metricsRepository = new VeniceMetricsRepository(config)) {
-      OtelTestContext context = createOtelTestContext(metricsRepository);
-      String metaName = "venice_system_store_meta_store_example";
-      Store metaStore = mock(Store.class);
-      when(metaStore.getName()).thenReturn(metaName);
-      when(metaStore.getVersions()).thenReturn(Collections.emptyList());
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      ReadOnlyStoreRepository stores = mock(ReadOnlyStoreRepository.class);
+      Store metaStore = createMockStore("venice_system_store_meta_store_example", stores);
+      String topic = metaStore.getName() + "_v1";
+      AggVersionedStorageEngineStats stats =
+          new AggVersionedStorageEngineStats(repository, stores, false, "test-cluster");
       StorageEngine engine = mock(StorageEngine.class);
-      context.stats.handleStoreCreated(metaStore);
-      context.stats.handleStoreChanged(metaStore);
-      context.stats.setStorageEngine(metaName + "_v1", engine);
-      context.stats.recordRocksDBOpenFailure(metaName + "_v1");
-      context.stats.recordRocksDBOpenFailure(context.topicName);
-
-      Assert.assertNull(metricsRepository.getSensor("." + metaName + "--version_swap_disk_size_drop_alert"));
-      Assert
-          .assertFalse(metricsRepository.metrics().keySet().stream().anyMatch(name -> name.startsWith("." + metaName)));
-      assertEquals(context.stats.getStats(metaName, 1).getRocksDBOpenFailureCount(), 0);
-      OpenTelemetryDataTestUtils.validateLongPointDataFromCounter(
-          reader,
-          1,
-          buildVersionRoleAttributes(context.clusterName, context.storeName, VersionRole.BACKUP),
-          StorageEngineOtelMetricEntity.ROCKSDB_OPEN_FAILURE_COUNT.getMetricEntity().getMetricName(),
-          OTEL_PREFIX);
+      stats.handleStoreChanged(metaStore);
+      stats.setStorageEngine(topic, engine);
+      stats.recordRocksDBOpenFailure(topic);
+      Assert.assertTrue(repository.metrics().isEmpty());
+      Assert.assertTrue(reader.collectAllMetrics().isEmpty());
       verifyNoInteractions(engine);
     }
   }
