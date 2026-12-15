@@ -59,6 +59,13 @@ These are stores created once per user store, and which do contain data. These i
 - Da Vinci Push Status Store
 - Meta Store
 
+Set `venice.meta.store.metrics.enabled=false` in the process configuration to suppress Tehuti and OpenTelemetry series
+for per-user meta stores. The default is `true`, and changing it requires restarting the emitting processes.
+Regular-store and Da Vinci push-status metrics still report, and meta-store activity still contributes to existing
+aggregate metrics. This setting leaves meta-store reads, writes, repair, and unused value-schema cleanup running.
+Applications that supply their own metrics repository must pass the property to the `VeniceMetricsRepository` they
+create.
+
 ## System Store List
 
 Below is a list of actual system stores, along with their type and function (excluding schema stores):

@@ -1,8 +1,11 @@
 package com.linkedin.venice.stats;
 
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
+import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.PASCAL_CASE;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.SNAKE_CASE;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.transformMetricName;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.validateMetricName;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
 import static java.util.Collections.singletonList;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -26,9 +29,11 @@ import com.linkedin.venice.stats.metrics.AsyncMetricEntityStateOneEnum;
 import com.linkedin.venice.stats.metrics.MetricAttributesData;
 import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.stats.metrics.MetricEntityStateBase;
+import com.linkedin.venice.stats.metrics.MetricEntityStateGeneric;
 import com.linkedin.venice.stats.metrics.MetricEntityStateThreeEnums;
 import com.linkedin.venice.stats.metrics.MetricType;
 import com.linkedin.venice.stats.metrics.MetricUnit;
+import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.OpenTelemetryDataTestUtils;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
@@ -41,6 +46,7 @@ import io.opentelemetry.api.metrics.ObservableDoubleGauge;
 import io.opentelemetry.api.metrics.ObservableLongGauge;
 import io.opentelemetry.sdk.metrics.data.LongPointData;
 import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.metrics.data.PointData;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import java.lang.reflect.Field;
@@ -54,6 +60,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.DoubleSupplier;
+import java.util.stream.Collectors;
 import org.mockito.Mockito;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -88,6 +95,74 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
   @AfterMethod
   public void tearDown() {
     metricsRepository.close();
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testMetaStoreOtelOptOutFiltersSyncAndObservableDataPoints(boolean reportMetaStore) {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    Set<VeniceMetricsDimensions> dimensions = Set.of(VENICE_STORE_NAME);
+    MetricEntity counter = new MetricEntity("record_count", MetricType.COUNTER, MetricUnit.NUMBER, "Count", dimensions);
+    MetricEntity histogram =
+        new MetricEntity("latency", MetricType.HISTOGRAM, MetricUnit.MILLISECOND, "Latency", dimensions);
+    MetricEntity longGauge = new MetricEntity("items", MetricType.ASYNC_GAUGE, MetricUnit.NUMBER, "Items", dimensions);
+    MetricEntity doubleGauge =
+        new MetricEntity("rate", MetricType.ASYNC_DOUBLE_GAUGE, MetricUnit.NUMBER, "Rate", dimensions);
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(TEST_PREFIX)
+        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, Boolean.toString(reportMetaStore)))
+        .setEmitOtelMetrics(true)
+        .setMetricNamingFormat(PASCAL_CASE)
+        .setMetricEntities(Arrays.asList(counter, histogram, longGauge, doubleGauge))
+        .setOtelAdditionalMetricsReader(reader)
+        .build();
+    VeniceOpenTelemetryMetricsRepository repository = new VeniceOpenTelemetryMetricsRepository(config);
+    try {
+      AttributeKey<String> storeKey = AttributeKey.stringKey(repository.getDimensionName(VENICE_STORE_NAME));
+      String metaStore = "venice_system_store_meta_store_example";
+      Set<String> stores = Set.of(
+          metaStore,
+          "example",
+          "venice_system_store_meta_store",
+          "venice_system_store_davinci_push_status_store_example");
+      MetricEntityStateGeneric latencies =
+          MetricEntityStateGeneric.create(histogram, repository, Collections.emptyMap());
+      for (String store: stores) {
+        MetricEntityStateBase
+            .create(counter, repository, Map.of(VENICE_STORE_NAME, store), Attributes.of(storeKey, store))
+            .record(1L);
+        latencies.record(0.5, Map.of(VENICE_STORE_NAME, store));
+      }
+      repository.registerObservableLongGauge(longGauge, measurement -> {
+        measurement.record(5);
+        stores.forEach(store -> measurement.record(1, Attributes.of(storeKey, store)));
+      });
+      repository.registerObservableDoubleGauge(doubleGauge, measurement -> {
+        measurement.record(1.5);
+        stores.forEach(store -> measurement.record(0.5, Attributes.of(storeKey, store)));
+      });
+
+      Set<Attributes> expected = stores.stream()
+          .filter(store -> reportMetaStore || !metaStore.equals(store))
+          .map(store -> Attributes.of(storeKey, store))
+          .collect(Collectors.toSet());
+      Set<Attributes> expectedWithTotals = new HashSet<>(expected);
+      expectedWithTotals.add(Attributes.empty());
+      Map<String, Set<Attributes>> points = reader.collectAllMetrics()
+          .stream()
+          .collect(
+              Collectors.toMap(
+                  MetricData::getName,
+                  data -> data.getData()
+                      .getPoints()
+                      .stream()
+                      .map(PointData::getAttributes)
+                      .collect(Collectors.toSet())));
+      assertEquals(points.get(repository.getFullMetricName(counter)), expected);
+      assertEquals(points.get(repository.getFullMetricName(histogram)), expected);
+      assertEquals(points.get(repository.getFullMetricName(longGauge)), expectedWithTotals);
+      assertEquals(points.get(repository.getFullMetricName(doubleGauge)), expectedWithTotals);
+    } finally {
+      repository.close();
+    }
   }
 
   @Test

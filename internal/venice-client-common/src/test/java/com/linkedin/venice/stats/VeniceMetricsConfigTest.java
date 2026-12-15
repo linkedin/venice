@@ -13,6 +13,7 @@ import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_VENICE_METRICS_
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_VENICE_METRICS_EXPORT_TO_LOG;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_VENICE_METRICS_NAMING_FORMAT;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.TEHUTI_VENICE_METRICS_ENABLED;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.SNAKE_CASE;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -36,6 +37,11 @@ import org.testng.annotations.Test;
  * Unit tests for {@link VeniceMetricsConfig}.
  */
 public class VeniceMetricsConfigTest {
+  @Test(expectedExceptions = IllegalArgumentException.class, expectedExceptionsMessageRegExp = ".*must be true or false")
+  public void testRejectInvalidMetaStoreMetricsSettingWithOtelDisabled() {
+    new Builder().extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "disabled"));
+  }
+
   @Test
   public void testDefaultValues() {
     new Builder().build();

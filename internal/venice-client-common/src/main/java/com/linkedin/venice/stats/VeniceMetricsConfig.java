@@ -1,5 +1,6 @@
 package com.linkedin.venice.stats;
 
+import static com.linkedin.venice.VeniceConstants.META_STORE_NAME_PREFIX;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.SNAKE_CASE;
 import static io.opentelemetry.sdk.metrics.InstrumentType.GAUGE;
 
@@ -29,6 +30,7 @@ import org.apache.logging.log4j.Logger;
  */
 public class VeniceMetricsConfig {
   private static final Logger LOGGER = LogManager.getLogger(VeniceMetricsConfig.class);
+  private static final String USER_META_STORE_PREFIX = META_STORE_NAME_PREFIX + "_";
 
   /**
    * Config to enable OpenTelemetry metrics
@@ -39,6 +41,9 @@ public class VeniceMetricsConfig {
    * Config to enable Tehuti metrics
    */
   public static final String TEHUTI_VENICE_METRICS_ENABLED = "tehuti.venice.metrics.enabled";
+
+  /** Controls reporting of per-user meta-store metrics in Tehuti and OTel (default: true). */
+  public static final String VENICE_META_STORE_METRICS_ENABLED = "venice.meta.store.metrics.enabled";
 
   /**
    * Configuration to reuse the {@link io.opentelemetry.api.OpenTelemetry} instance
@@ -190,6 +195,8 @@ public class VeniceMetricsConfig {
   /** Feature flag to emit Tehuti metrics or not */
   private final boolean emitTehutiMetrics;
 
+  private final boolean emitMetaStoreMetrics;
+
   /**
    * Feature flag to use OpenTelemetry initialized by the application or not.
    * If true, it will use the GlobalOpenTelemetry instance. It could be initialized
@@ -251,6 +258,7 @@ public class VeniceMetricsConfig {
     this.metricEntities = builder.metricEntities;
     this.emitOTelMetrics = builder.emitOtelMetrics;
     this.emitTehutiMetrics = builder.emitTehutiMetrics;
+    this.emitMetaStoreMetrics = builder.emitMetaStoreMetrics;
     this.useOpenTelemetryInitializedByApplication = builder.useOpenTelemetryInitializedByApplication;
     this.otelCustomDescriptionForHistogramMetrics = builder.otelCustomDescriptionForHistogramMetrics;
     this.exportOtelMetricsToEndpoint = builder.exportOtelMetricsToEndpoint;
@@ -276,6 +284,7 @@ public class VeniceMetricsConfig {
     private Collection<MetricEntity> metricEntities = new ArrayList<>();
     private boolean emitOtelMetrics = false;
     private boolean emitTehutiMetrics = true;
+    private boolean emitMetaStoreMetrics = true;
     private boolean useOpenTelemetryInitializedByApplication = false;
     private String otelCustomDescriptionForHistogramMetrics = null;
     private boolean exportOtelMetricsToEndpoint = false;
@@ -413,6 +422,14 @@ public class VeniceMetricsConfig {
 
       if ((configValue = configs.get(TEHUTI_VENICE_METRICS_ENABLED)) != null) {
         emitTehutiMetrics(Boolean.parseBoolean(configValue));
+      }
+
+      if ((configValue = configs.get(VENICE_META_STORE_METRICS_ENABLED)) != null) {
+        configValue = configValue.trim();
+        if (!"true".equalsIgnoreCase(configValue) && !"false".equalsIgnoreCase(configValue)) {
+          throw new IllegalArgumentException(VENICE_META_STORE_METRICS_ENABLED + " must be true or false");
+        }
+        emitMetaStoreMetrics = Boolean.parseBoolean(configValue);
       }
 
       if (!emitOtelMetrics) {
@@ -590,6 +607,15 @@ public class VeniceMetricsConfig {
     return emitTehutiMetrics;
   }
 
+  boolean emitMetaStoreMetrics() {
+    return emitMetaStoreMetrics;
+  }
+
+  static boolean isMetaStoreMetricResource(String resource) {
+    // Tehuti adds a leading dot to the store (or store-version) namespace.
+    return resource != null && resource.startsWith(USER_META_STORE_PREFIX, resource.startsWith(".") ? 1 : 0);
+  }
+
   public boolean useOpenTelemetryInitializedByApplication() {
     return useOpenTelemetryInitializedByApplication;
   }
@@ -673,7 +699,7 @@ public class VeniceMetricsConfig {
         + otelAggregationTemporalitySelector + ", useOtelExponentialHistogram=" + useOtelExponentialHistogram
         + ", otelExponentialHistogramMaxScale=" + otelExponentialHistogramMaxScale
         + ", otelExponentialHistogramMaxBuckets=" + otelExponentialHistogramMaxBuckets + ", tehutiMetricConfig="
-        + tehutiMetricConfig + '}';
+        + tehutiMetricConfig + ", emitMetaStoreMetrics=" + emitMetaStoreMetrics + '}';
   }
 
   /**

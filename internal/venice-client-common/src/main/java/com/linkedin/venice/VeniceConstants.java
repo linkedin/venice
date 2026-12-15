@@ -10,6 +10,8 @@ public class VeniceConstants {
   /** Used as the owner property of system stores which are internal to Venice. */
   public static final String SYSTEM_STORE_OWNER = "venice-internal";
 
+  public static final String META_STORE_NAME_PREFIX = "venice_system_store_meta_store";
+
   /**
    * Default per router max read quota; notice that this value is used in controller;
    * the actual per router max read quota is defined as a router config "max.read.capacity".

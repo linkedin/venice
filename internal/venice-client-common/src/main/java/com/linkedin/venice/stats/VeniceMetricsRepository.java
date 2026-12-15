@@ -3,11 +3,19 @@ package com.linkedin.venice.stats;
 import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.opentelemetry.sdk.metrics.export.MetricReader;
+import io.tehuti.Metric;
 import io.tehuti.metrics.JmxReporter;
+import io.tehuti.metrics.MetricsReporter;
 import io.tehuti.metrics.MetricsRepository;
+import io.tehuti.metrics.TehutiMetric;
 import java.io.Closeable;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Collectors;
 
 
 /**
@@ -48,6 +56,75 @@ public class VeniceMetricsRepository extends MetricsRepository implements Closea
 
   public VeniceMetricsConfig getVeniceMetricsConfig() {
     return veniceMetricsConfig;
+  }
+
+  @Override
+  public void addReporter(MetricsReporter reporter) {
+    super.addReporter(veniceMetricsConfig.emitMetaStoreMetrics() ? reporter : new MetaStoreFilteringReporter(reporter));
+  }
+
+  @Override
+  public Map<String, ? extends Metric> metrics() {
+    Map<String, ? extends Metric> allMetrics = super.metrics();
+    if (veniceMetricsConfig.emitMetaStoreMetrics()) {
+      return allMetrics;
+    }
+    // Keep local sensors and their parent totals intact, including for collectors that poll the repository.
+    Map<String, Metric> reportedMetrics = new HashMap<>();
+    allMetrics.forEach((name, metric) -> {
+      if (!VeniceMetricsConfig.isMetaStoreMetricResource(name)) {
+        reportedMetrics.put(name, metric);
+      }
+    });
+    return Collections.unmodifiableMap(reportedMetrics);
+  }
+
+  private static final class MetaStoreFilteringReporter implements MetricsReporter {
+    private final MetricsReporter delegate;
+
+    private MetaStoreFilteringReporter(MetricsReporter delegate) {
+      this.delegate = Objects.requireNonNull(delegate);
+    }
+
+    @Override
+    public void configure(Map<String, ?> config) {
+      delegate.configure(config);
+    }
+
+    @Override
+    public void init(List<TehutiMetric> metrics) {
+      delegate.init(metrics.stream().filter(MetaStoreFilteringReporter::shouldReport).collect(Collectors.toList()));
+    }
+
+    @Override
+    public void metricChange(TehutiMetric metric) {
+      if (shouldReport(metric)) {
+        delegate.metricChange(metric);
+      }
+    }
+
+    @Override
+    public void addMetric(TehutiMetric metric) {
+      if (shouldReport(metric)) {
+        delegate.addMetric(metric);
+      }
+    }
+
+    @Override
+    public void removeMetric(TehutiMetric metric) {
+      if (shouldReport(metric)) {
+        delegate.removeMetric(metric);
+      }
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
+    }
+
+    private static boolean shouldReport(TehutiMetric metric) {
+      return !VeniceMetricsConfig.isMetaStoreMetricResource(metric.name());
+    }
   }
 
   /**
