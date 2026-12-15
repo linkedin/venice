@@ -1,0 +1,94 @@
+name: Rust Fast Client E2E
+
+# End-to-end test of the Rust Fast Client crate (clients/venice-client-rust, see VIP-7) against venice-standalone built
+# from the same commit. Besides the crate and its protocol schema sources, it runs when the server or router code that
+# the client talks to changes, or the standalone cluster it starts, so a change that breaks the client's read path shows
+# a failing check on its own pull request.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'clients/venice-client-rust/**'
+      - 'internal/venice-common/src/main/resources/avro/**'
+      - 'internal/venice-client-common/src/main/resources/avro/**'
+      - 'services/venice-server/src/main/**'
+      - 'services/venice-router/src/main/**'
+      - 'services/venice-standalone/**'
+      - 'docker/venice-client/sample-data/**'
+      - '.github/workflows/rust-fast-client-e2e.yml'
+  pull_request:
+    paths:
+      - 'clients/venice-client-rust/**'
+      - 'internal/venice-common/src/main/resources/avro/**'
+      - 'internal/venice-client-common/src/main/resources/avro/**'
+      - 'services/venice-server/src/main/**'
+      - 'services/venice-router/src/main/**'
+      - 'services/venice-standalone/**'
+      - 'docker/venice-client/sample-data/**'
+      - '.github/workflows/rust-fast-client-e2e.yml'
+  # Daily on main, for changes elsewhere, such as the storage engine or shared code, that the paths above do not cover.
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-fast-client-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    working-directory: clients/venice-client-rust
+
+jobs:
+  e2e:
+    name: End-to-end test against venice-standalone
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VENICE_E2E_DIR: ${{ github.workspace }}/clients/venice-client-rust/target/e2e
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK and Gradle
+        uses: ./.github/actions/gradle-test-setup
+        with:
+          java-version: 17
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # Builds venice-standalone, the admin tool and the push job from this commit, starts ZooKeeper, Kafka and
+      # venice-standalone with D2 announcements, and pushes the test stores.
+      - name: Start a single-node Venice cluster
+        run: ./scripts/standalone-cluster.sh start
+
+      - name: Run the end-to-end test
+        run: |
+          source "${VENICE_E2E_DIR}/env"
+          # The test skips itself without these variables; make sure it runs.
+          test -n "${VENICE_TEST_E2E_ZOOKEEPER}" && test -n "${VENICE_TEST_E2E_STORES}"
+          cargo test --locked --all-features --test e2e
+
+      - name: Stop the cluster
+        if: always()
+        run: ./scripts/standalone-cluster.sh stop
+
+      - name: Upload the cluster logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: rust-fast-client-e2e-logs
+          path: clients/venice-client-rust/target/e2e/logs
+          if-no-files-found: ignore
