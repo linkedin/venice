@@ -18,6 +18,7 @@ import com.linkedin.venice.utils.SparseConcurrentList;
 import com.linkedin.venice.utils.Utils;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -28,6 +29,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
@@ -781,6 +783,34 @@ public abstract class AbstractStorageEngine<Partition extends AbstractStoragePar
       return;
     }
     metadataPartition.delete(keyBytes);
+  }
+
+  /**
+   * Scans the whole metadata partition and filters by key, because RocksDB PlainTable partitions reject prefix scans.
+   * The partition guards the scan against a concurrent close, so the engine monitor, which offset and Global RT DIV
+   * writes for every partition need, is not held for its duration.
+   */
+  @Override
+  public void forEachGlobalRtDivMetadata(byte[] keyPrefix, BiConsumer<byte[], byte[]> consumer) {
+    Partition partition;
+    synchronized (this) {
+      partition = metadataPartition;
+    }
+    if (partition == null) {
+      return;
+    }
+    partition.getByKeyPrefix(null, new BytesStreamingCallback() {
+      @Override
+      public void onRecordReceived(byte[] key, byte[] value) {
+        if (key.length >= keyPrefix.length && Arrays.equals(key, 0, keyPrefix.length, keyPrefix, 0, keyPrefix.length)) {
+          consumer.accept(key, value);
+        }
+      }
+
+      @Override
+      public void onCompletion() {
+      }
+    });
   }
 
   /**

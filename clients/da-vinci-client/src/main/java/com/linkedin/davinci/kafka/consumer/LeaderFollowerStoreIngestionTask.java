@@ -4703,14 +4703,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     // Read the old manifest (if any) so VeniceWriter can delete orphaned old chunks in Kafka.
     ChunkedValueManifestContainer valueManifestContainer = new ChunkedValueManifestContainer();
     byte[] manifestKey = ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeNonChunkedKey(keyBytes);
-    byte[] oldRaw = storageEngine.getGlobalRtDivMetadata(manifestKey);
-    if (oldRaw != null && oldRaw.length >= ValueRecord.SCHEMA_HEADER_LENGTH) {
-      int schemaId = ValueRecord.parseSchemaId(oldRaw);
-      if (schemaId == AvroProtocolDefinition.CHUNKED_VALUE_MANIFEST.getCurrentProtocolVersion()) {
-        valueManifestContainer
-            .setManifest(ChunkingUtils.CHUNKED_VALUE_MANIFEST_SERIALIZER.deserialize(oldRaw, schemaId));
-      }
-    }
+    valueManifestContainer
+        .setManifest(ChunkingUtils.getManifestIfChunked(storageEngine.getGlobalRtDivMetadata(manifestKey)));
 
     // TODO: remove. this is a temporary log for debugging while the feature is in its infancy
     LOGGER.info(

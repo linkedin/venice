@@ -23,6 +23,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.linkedin.davinci.blobtransfer.GlobalRtDivBlobTransferUtils;
 import com.linkedin.davinci.client.DaVinciRecordTransformer;
 import com.linkedin.davinci.client.DaVinciRecordTransformerConfig;
 import com.linkedin.davinci.client.DaVinciRecordTransformerRecordMetadata;
@@ -2728,7 +2729,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
               storeName,
               versionNumber,
               storeVersionConfig,
-              kafkaVersionTopic);
+              kafkaVersionTopic,
+              isGlobalRtDivEnabled());
           break;
         }
 
@@ -3136,13 +3138,21 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     }
 
     try {
+      if (!transferSucceeded) {
+        if (isGlobalRtDivEnabled()) {
+          GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, kafkaVersionTopic, partition);
+        }
+        storageMetadataService.clearOffset(kafkaVersionTopic, partition);
+      }
+
       // Post-transfer directory validation
       blobTransferHelper
           .validateDirectoriesAfterBlobTransfer(storeName, versionNumber, partition, transferSucceeded, replicaId);
 
       // Adjust storage partition: drop the blob-transfer-in-progress partition and create a new one
       // with default options (RocksDB open, read/write enabled).
-      blobTransferHelper.adjustStoragePartitionWhenBlobTransferComplete(storageEngine, partition, replicaId);
+      blobTransferHelper
+          .adjustStoragePartitionWhenBlobTransferComplete(storageEngine, partition, replicaId, isGlobalRtDivEnabled());
 
       // Clear blob transfer tracking so isBlobTransferInProgress() returns false.
       pcs.setPendingBlobTransfer(null);
