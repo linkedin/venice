@@ -18,6 +18,7 @@ import static com.linkedin.venice.utils.Utils.closeQuietlyWithErrorLogged;
 import static com.linkedin.venice.utils.Utils.getReplicaId;
 import static com.linkedin.venice.utils.Utils.isFutureVersionReady;
 import static java.util.Comparator.comparingInt;
+import static java.util.Comparator.comparingLong;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -164,6 +165,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -2165,7 +2167,18 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       LOGGER.error("{}: batch unsubscribe failed, proceeding with per-partition checkpoint", ingestionTaskName, e);
     }
 
-    List<CompletableFuture<Void>> shutdownFutures = new ArrayList<>(getPartitionConsumptionStateMap().size());
+    Map<Integer, PartitionConsumptionState> partitionStates = getPartitionConsumptionStateMap();
+    Collection<Integer> partitionIds = partitionStates.keySet();
+    if (isGlobalRtDivEnabled() && getServerConfig().isServerIngestionCheckpointDuringGracefulShutdownEnabled()) {
+      Map<Integer, Long> syncTimes = new HashMap<>(partitionStates.size());
+      for (Map.Entry<Integer, PartitionConsumptionState> entry: partitionStates.entrySet()) {
+        syncTimes.put(entry.getKey(), getOldestRtDivSyncMs(entry.getValue()));
+      }
+      List<Integer> orderedPartitionIds = new ArrayList<>(syncTimes.keySet());
+      orderedPartitionIds.sort(comparingLong((Integer id) -> syncTimes.get(id)).thenComparingInt(Integer::intValue));
+      partitionIds = orderedPartitionIds;
+    }
+    List<CompletableFuture<Void>> shutdownFutures = new ArrayList<>(partitionIds.size());
 
     /**
      * Speed shutdown by closing partitions concurrently. For Server it is controlled by server config, for DaVinci
@@ -2179,7 +2192,12 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
         : null;
 
     try {
-      for (Map.Entry<Integer, PartitionConsumptionState> entry: getPartitionConsumptionStateMap().entrySet()) {
+      // The fixed pool admits its first workers in submission order and queues the rest FIFO.
+      for (int partitionId: partitionIds) {
+        PartitionConsumptionState pcs = partitionStates.get(partitionId);
+        if (pcs == null) {
+          continue;
+        }
         /**
          * Now, there are two threads, which could potentially trigger {@link #syncOffset(String, PartitionConsumptionState)}:
          * 1. {@link #processConsumerRecord} that will sync offset based on the consumed byte size.
@@ -2192,7 +2210,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
          * offset and checksum, since the checksum could change in another thread, but the corresponding offset change
          * hasn't been applied yet, when checkpointing happens in current thread.
          */
-        executeShutdownRunnable(entry.getValue(), shutdownFutures, shutdownExecutor);
+        executeShutdownRunnable(pcs, shutdownFutures, shutdownExecutor);
       }
       if (enableParallelShutdown) {
         // Configurable timeout to cap the total per-partition checkpoint time and avoid infinite wait.
@@ -3626,6 +3644,10 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     return CompletableFuture.completedFuture(null);
   }
 
+  long getOldestRtDivSyncMs(PartitionConsumptionState pcs) {
+    return Long.MAX_VALUE;
+  }
+
   /**
    * Update the offset metadata in OffsetRecord in the following cases:
    * 1. A ControlMessage other than Start_of_Segment and End_of_Segment is processed
@@ -4599,6 +4621,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
             consumerRecord,
             partitionConsumptionState,
             leaderProducedRecordContext,
+            kafkaUrl,
             currentTimeMs);
       }
       if (recordLevelMetricEnabled.get()) {
@@ -4940,10 +4963,18 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     executeStorageEngineRunnable(partition, () -> storageEngine.put(partition, keyBytes, put.putValue));
   }
 
-  protected void putGlobalRtDivStateInMetadata(int partition, byte[] keyBytes, Put put) {
+  protected void putGlobalRtDivStateInMetadata(
+      PartitionConsumptionState pcs,
+      byte[] keyBytes,
+      Put put,
+      String leaderSourceBroker) {
     storageEngine.putGlobalRtDivMetadata(
         keyBytes,
         ByteUtils.prependIntHeaderToByteBuffer(put.putValue, put.schemaId, false).array());
+    // A chunked checkpoint is usable only after its manifest is written.
+    if (leaderSourceBroker != null && put.schemaId != CHUNK_SCHEMA_ID) {
+      pcs.recordLeaderRtDivSync(leaderSourceBroker);
+    }
   }
 
   protected void removeFromStorageEngine(int partition, byte[] keyBytes, Delete delete) {
@@ -5326,6 +5357,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       DefaultPubSubMessage consumerRecord,
       PartitionConsumptionState partitionConsumptionState,
       LeaderProducedRecordContext leaderProducedRecordContext,
+      String kafkaUrl,
       long currentTimeMs) {
     int keyLen = 0;
     int valueLen = 0;
@@ -5370,7 +5402,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
         writerSchemaId = put.getSchemaId();
         if (kafkaKey.isGlobalRtDiv()) {
-          putGlobalRtDivStateInMetadata(producedPartition, keyBytes, put);
+          String leaderSourceBroker = leaderProducedRecordContext == null ? null : kafkaUrl;
+          putGlobalRtDivStateInMetadata(partitionConsumptionState, keyBytes, put, leaderSourceBroker);
         } else if (recordTransformer != null && messageType == MessageType.PUT) {
           long recordTransformerStartTime = System.nanoTime();
           ByteBufferValueRecord<ByteBuffer> assembledRecord = chunkAssembler.bufferAndAssembleRecord(

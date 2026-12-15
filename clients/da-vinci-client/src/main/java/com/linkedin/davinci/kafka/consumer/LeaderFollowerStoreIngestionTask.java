@@ -2533,6 +2533,20 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     return vtDivSyncedFuture;
   }
 
+  @Override
+  long getOldestRtDivSyncMs(PartitionConsumptionState pcs) {
+    long oldestSyncMs = Long.MAX_VALUE;
+    if (pcs.getLeaderFollowerState() == LEADER) {
+      for (String brokerUrl: getRealTimeDataSourceKafkaAddress(pcs)) {
+        if (!PubSubSymbolicPosition.EARLIEST
+            .equals(getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(pcs, brokerUrl))) {
+          oldestSyncMs = Math.min(oldestSyncMs, pcs.getLastLeaderRtDivSyncMs(brokerUrl));
+        }
+      }
+    }
+    return oldestSyncMs;
+  }
+
   /**
    * On-demand flush of both the RT and VT DIV state, invoked at graceful shutdown (see
    * {@link StoreIngestionTask#executeShutdownRunnable}). Decoupled from the byte-threshold triggers.

@@ -262,6 +262,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -3580,8 +3581,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopicCached(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopicCached(any());
@@ -3822,8 +3823,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -3973,8 +3974,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -4187,8 +4188,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());
@@ -6504,8 +6505,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(isDaVinci)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());
@@ -7164,6 +7165,64 @@ public abstract class StoreIngestionTaskTest {
 
     verify(task).executeShutdownRunnable(eq(pcs), anyList(), any(ExecutorService.class));
     verify(serverConfig).getParallelShutdownThreadPoolSize();
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testShutdownStartsStalestRtDivCheckpointsFirst(boolean timeOut) throws Exception {
+    LeaderFollowerStoreIngestionTask task = mock(LeaderFollowerStoreIngestionTask.class);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(task.getServerConfig()).thenReturn(serverConfig);
+    when(task.isGlobalRtDivEnabled()).thenReturn(true);
+    when(serverConfig.isServerIngestionCheckpointDuringGracefulShutdownEnabled()).thenReturn(true);
+    when(serverConfig.isParallelResourceShutdownEnabled()).thenReturn(true);
+    when(serverConfig.getParallelShutdownThreadPoolSize()).thenReturn(1);
+    when(serverConfig.getShutdownSyncOffsetTimeoutMs()).thenReturn(30_000L);
+    doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
+    doCallRealMethod().when(task).executeShutdownRunnable(any(), anyList(), any());
+    doCallRealMethod().when(task).getOldestRtDivSyncMs(any());
+
+    String brokerA = "broker-a";
+    String brokerB = "broker-b";
+    PubSubTopic vt = new PubSubTopicImpl("test_topic_v1");
+    PubSubPosition progressed = InMemoryPubSubPosition.of(1);
+    Map<Integer, PartitionConsumptionState> partitions = new LinkedHashMap<>();
+    for (int id = 0; id < 4; id++) {
+      PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+      when(pcs.getPartition()).thenReturn(id);
+      when(pcs.getReplicaTopicPartition()).thenReturn(new PubSubTopicPartitionImpl(vt, id));
+      when(pcs.getLeaderFollowerState())
+          .thenReturn(id == 0 ? LeaderFollowerStateType.STANDBY : LeaderFollowerStateType.LEADER);
+      when(task.getRealTimeDataSourceKafkaAddress(pcs)).thenReturn(Set.of(brokerA, brokerB));
+      when(task.getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(pcs, brokerA)).thenReturn(progressed);
+      when(task.getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(pcs, brokerB))
+          .thenReturn(id == 1 ? PubSubSymbolicPosition.EARLIEST : progressed);
+      when(pcs.getLastLeaderRtDivSyncMs(brokerA)).thenReturn(30L);
+      when(pcs.getLastLeaderRtDivSyncMs(brokerB)).thenReturn(id == 2 ? 10L : Long.MIN_VALUE);
+      partitions.put(id, pcs);
+    }
+    when(task.getPartitionConsumptionStateMap()).thenReturn(partitions);
+
+    Queue<Integer> started = new ConcurrentLinkedQueue<>();
+    CountDownLatch firstTwoStarted = new CountDownLatch(2);
+    when(task.flushGlobalRtDivCheckpoint(any())).thenAnswer(invocation -> {
+      PartitionConsumptionState pcs = invocation.getArgument(0);
+      started.add(pcs.getPartition());
+      firstTwoStarted.countDown();
+      return timeOut && firstTwoStarted.getCount() == 0
+          ? new CompletableFuture<>()
+          : CompletableFuture.completedFuture(null);
+    });
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenAnswer(invocation -> {
+      if (timeOut) {
+        assertTrue(firstTwoStarted.await(5, TimeUnit.SECONDS), "Two partition checkpoints should have started");
+        return 0L;
+      }
+      return 5_000L;
+    });
+
+    task.shutdownPartitionConsumptionStates();
+
+    assertEquals(new ArrayList<>(started), timeOut ? List.of(3, 2) : List.of(3, 2, 1, 0));
   }
 
   @Test

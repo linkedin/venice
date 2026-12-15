@@ -3534,11 +3534,8 @@ public class LeaderFollowerStoreIngestionTaskTest {
    */
   @Test
   public void testPutGlobalRtDivStateInMetadata() throws Exception {
-    LeaderFollowerStoreIngestionTask ingestionTask = mock(LeaderFollowerStoreIngestionTask.class);
-    doCallRealMethod().when(ingestionTask).putGlobalRtDivStateInMetadata(anyInt(), any(), any());
-
-    DelegatingStorageEngine<?> mockStorageEngine = mock(DelegatingStorageEngine.class);
-    injectField(ingestionTask, StoreIngestionTask.class, "storageEngine", mockStorageEngine);
+    setUp();
+    StorageEngine mockStorageEngine = leaderFollowerStoreIngestionTask.getStorageEngine();
 
     byte[] testValueBytes = "test-value".getBytes(StandardCharsets.UTF_8);
     Put put = new Put();
@@ -3554,16 +3551,38 @@ public class LeaderFollowerStoreIngestionTaskTest {
     byte[] rawKeyBytes =
         (StoreIngestionTask.GLOBAL_RT_DIV_KEY_PREFIX + "0." + brokerUrl).getBytes(StandardCharsets.UTF_8);
     byte[] suffixedKeyBytes = ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeNonChunkedKey(rawKeyBytes);
-    ingestionTask.putGlobalRtDivStateInMetadata(0, suffixedKeyBytes, put);
+    leaderFollowerStoreIngestionTask
+        .putGlobalRtDivStateInMetadata(mockPartitionConsumptionState, suffixedKeyBytes, put, brokerUrl);
 
     // Verify putGlobalRtDivMetadata was called with the suffixed key and value=[schemaId][payload].
     ArgumentCaptor<byte[]> valueCaptor = ArgumentCaptor.forClass(byte[].class);
-    verify(mockStorageEngine, times(1))
+    InOrder checkpointOrder = inOrder(mockStorageEngine, mockPartitionConsumptionState);
+    checkpointOrder.verify(mockStorageEngine)
         .putGlobalRtDivMetadata(argThat(k -> Arrays.equals(k, suffixedKeyBytes)), valueCaptor.capture());
+    checkpointOrder.verify(mockPartitionConsumptionState).recordLeaderRtDivSync(brokerUrl);
     byte[] stored = valueCaptor.getValue();
     Assert.assertEquals(stored.length, ValueRecord.SCHEMA_HEADER_LENGTH + testValueBytes.length);
     Assert.assertEquals(ByteUtils.readInt(stored, 0), GLOBAL_RT_DIV_VERSION);
     Assert.assertEquals(Arrays.copyOfRange(stored, ValueRecord.SCHEMA_HEADER_LENGTH, stored.length), testValueBytes);
+
+    String chunkedBroker = "localhost:9093";
+    put.schemaId = StoreIngestionTask.CHUNK_SCHEMA_ID;
+    leaderFollowerStoreIngestionTask
+        .putGlobalRtDivStateInMetadata(mockPartitionConsumptionState, suffixedKeyBytes, put, chunkedBroker);
+    verify(mockPartitionConsumptionState, never()).recordLeaderRtDivSync(chunkedBroker);
+
+    put.schemaId = StoreIngestionTask.CHUNK_MANIFEST_SCHEMA_ID;
+    doThrow(new VeniceException("write failed")).doNothing()
+        .when(mockStorageEngine)
+        .putGlobalRtDivMetadata(any(), any());
+    Assert.assertThrows(
+        VeniceException.class,
+        () -> leaderFollowerStoreIngestionTask
+            .putGlobalRtDivStateInMetadata(mockPartitionConsumptionState, suffixedKeyBytes, put, chunkedBroker));
+    verify(mockPartitionConsumptionState, never()).recordLeaderRtDivSync(chunkedBroker);
+    leaderFollowerStoreIngestionTask
+        .putGlobalRtDivStateInMetadata(mockPartitionConsumptionState, suffixedKeyBytes, put, chunkedBroker);
+    verify(mockPartitionConsumptionState).recordLeaderRtDivSync(chunkedBroker);
   }
 
   /**
