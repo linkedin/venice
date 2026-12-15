@@ -658,6 +658,10 @@ impl<K> MultiKeyRequestContext<K> {
                 (received - sent) as f64 / 1_000_000.0,
             );
         }
+
+        // Run what was registered to fire when the request completes, such as the Helix group
+        // routing strategy's latency recording. The `completed` guard keeps this to one run.
+        self.base.complete_request();
     }
 
     /// Copy state needed to construct a retry request context.
@@ -953,6 +957,23 @@ mod tests {
     // -----------------------------------------------------------------------
     // complete() — timing rollup & idempotence
     // -----------------------------------------------------------------------
+
+    /// A batch request finishes through `complete()`, and the Helix group routing strategy
+    /// records its latency in a callback on the base context, so `complete()` runs the
+    /// callbacks, once.
+    #[test]
+    fn test_complete_runs_the_completion_callbacks_once() {
+        let mut ctx = MultiKeyRequestContext::<Vec<u8>>::new(1, false);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        ctx.base().when_complete(Box::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        ctx.complete();
+        ctx.complete();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 
     // -----------------------------------------------------------------------
     // decompression_ns_accumulator — shared atomic for handler closure
