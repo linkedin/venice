@@ -32,6 +32,7 @@ import static com.linkedin.venice.ConfigKeys.SERVER_REMOTE_CONSUMER_CONFIG_PREFI
 import static com.linkedin.venice.ConfigKeys.SERVER_RESET_ERROR_REPLICA_ENABLED;
 import static com.linkedin.venice.ConfigKeys.SERVER_RESUBSCRIPTION_CHECK_INTERVAL_IN_SECONDS;
 import static com.linkedin.venice.ConfigKeys.SERVER_RESUBSCRIPTION_TRIGGERED_BY_VERSION_INGESTION_CONTEXT_CHANGE_ENABLED;
+import static com.linkedin.venice.ConfigKeys.SERVER_UNIQUE_INGESTED_KEY_COUNT_HLL_ENABLED;
 import static com.linkedin.venice.ConfigKeys.SERVER_UNSUB_AFTER_BATCHPUSH;
 import static com.linkedin.venice.ConfigKeys.ZOOKEEPER_ADDRESS;
 import static com.linkedin.venice.pubsub.mock.adapter.producer.MockInMemoryProducerAdapter.getPosition;
@@ -131,6 +132,7 @@ import com.linkedin.venice.exceptions.validation.FatalDataValidationException;
 import com.linkedin.venice.exceptions.validation.MissingDataException;
 import com.linkedin.venice.guid.GuidUtils;
 import com.linkedin.venice.kafka.protocol.ControlMessage;
+import com.linkedin.venice.kafka.protocol.Delete;
 import com.linkedin.venice.kafka.protocol.KafkaMessageEnvelope;
 import com.linkedin.venice.kafka.protocol.LeaderMetadata;
 import com.linkedin.venice.kafka.protocol.ProducerMetadata;
@@ -5807,6 +5809,69 @@ public abstract class StoreIngestionTaskTest {
         .recordDeleteError(eq(storeNameWithoutVersionInfo), anyInt(), anyLong());
     verify(mockDaVinciRecordTransformerStats, never())
         .recordDeleteLatency(eq(storeNameWithoutVersionInfo), anyInt(), anyDouble(), anyLong());
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testChunkDeletesBypassRecordTransformer(boolean storeRecords) throws Exception {
+    byte[] divKey = LeaderFollowerStoreIngestionTask.getGlobalRtDivKeyName(PARTITION_FOO, "broker:1234")
+        .getBytes(StandardCharsets.UTF_8);
+    byte[] chunkKey = Arrays.copyOf(putKeyFoo, putKeyFoo.length + 1);
+    int chunkSchemaId = AvroProtocolDefinition.CHUNK.getCurrentProtocolVersion();
+    when(mockSchemaRepo.getKeySchema(storeNameWithoutVersionInfo))
+        .thenReturn(new SchemaEntry(SCHEMA_ID, Schema.create(Schema.Type.INT)));
+    when(mockSchemaRepo.getSupersetOrLatestValueSchema(storeNameWithoutVersionInfo))
+        .thenReturn(new SchemaEntry(SCHEMA_ID, Schema.create(Schema.Type.STRING)));
+    DaVinciRecordTransformerConfig transformerConfig =
+        new DaVinciRecordTransformerConfig.Builder().setRecordTransformerFunction(TestStringRecordTransformer::new)
+            .setStoreRecordsInDaVinci(storeRecords)
+            .build();
+
+    StoreIngestionTaskTestConfig config = new StoreIngestionTaskTestConfig(Collections.singleton(PARTITION_FOO), () -> {
+      TestUtils.waitForNonDeterministicAssertion(
+          5,
+          TimeUnit.SECONDS,
+          () -> assertTrue(inMemoryLocalKafkaConsumer.hasSubscription(fooTopicPartition)));
+      KafkaKey divKafkaKey = new KafkaKey(MessageType.GLOBAL_RT_DIV, divKey);
+      processDataRecord(
+          divKafkaKey,
+          MessageType.PUT,
+          new Put(
+              ByteBuffer.wrap(new byte[] { 1 }),
+              AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion(),
+              -1,
+              VeniceWriter.EMPTY_BYTE_BUFFER),
+          10);
+      processDeleteRecord(divKafkaKey, chunkSchemaId, 11);
+      processDeleteRecord(new KafkaKey(MessageType.DELETE, chunkKey), chunkSchemaId, 12);
+      processDeleteRecord(new KafkaKey(MessageType.DELETE, putKeyFoo), SCHEMA_ID, 13);
+
+      verify(mockAbstractStorageEngine).deleteGlobalRtDivMetadata(divKey);
+      verify(mockAbstractStorageEngine, times(storeRecords ? 1 : 0)).delete(PARTITION_FOO, chunkKey);
+      verify(mockDaVinciRecordTransformerStats)
+          .recordDeleteLatency(eq(storeNameWithoutVersionInfo), anyInt(), anyDouble(), anyLong());
+      assertEquals(
+          storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO).getEstimatedUniqueIngestedKeyCount(),
+          storeRecords ? 1L : 0L);
+    }, AA_OFF);
+    runTest(
+        config.setRecordTransformerConfig(transformerConfig)
+            .setExtraServerProperties(Collections.singletonMap(SERVER_UNIQUE_INGESTED_KEY_COUNT_HLL_ENABLED, true))
+            .setChunkingEnabled(true)
+            .setDaVinci(true)
+            .setBeforeStartingConsumption(() -> storeIngestionTaskUnderTest.setDaVinciClientCustomLifecycleEnabled()));
+  }
+
+  private void processDeleteRecord(KafkaKey key, int schemaId, long offset) {
+    processDataRecord(key, MessageType.DELETE, new Delete(schemaId, -1, VeniceWriter.EMPTY_BYTE_BUFFER), offset);
+  }
+
+  private void processDataRecord(KafkaKey key, MessageType messageType, Object payload, long offset) {
+    KafkaMessageEnvelope envelope =
+        new KafkaMessageEnvelope(messageType.getValue(), new ProducerMetadata(), payload, null);
+    DefaultPubSubMessage message =
+        new ImmutablePubSubMessage(key, envelope, fooTopicPartition, InMemoryPubSubPosition.of(offset), 0, 0);
+    storeIngestionTaskUnderTest
+        .processConsumerRecord(message, null, PARTITION_FOO, localKafkaConsumerService.kafkaUrl, System.nanoTime());
   }
 
   @Test(dataProvider = "aaConfigProvider")
