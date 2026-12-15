@@ -95,6 +95,8 @@ import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
 import com.linkedin.venice.serializer.RecordDeserializer;
 import com.linkedin.venice.stats.StatsErrorCode;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivLoadOutcome;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VenicePartialUpdateOperation;
 import com.linkedin.venice.stats.dimensions.VeniceRegionLocality;
@@ -137,6 +139,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -4662,6 +4665,37 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       String brokerUrl,
       long beforeProcessingRecordTimestampNs,
       int kafkaClusterId) {
+    AtomicBoolean sendErrorRecorded = new AtomicBoolean();
+    Runnable recordSendError = () -> {
+      if (sendErrorRecorded.compareAndSet(false, true)) {
+        versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.SEND);
+      }
+    };
+    try {
+      return produceGlobalRtDivSnapshot(
+          previousPosition,
+          topicPartition,
+          pcs,
+          partition,
+          brokerUrl,
+          beforeProcessingRecordTimestampNs,
+          kafkaClusterId,
+          recordSendError);
+    } catch (RuntimeException e) {
+      recordSendError.run();
+      throw e;
+    }
+  }
+
+  private CompletableFuture<Void> produceGlobalRtDivSnapshot(
+      PubSubPosition previousPosition,
+      PubSubTopicPartition topicPartition,
+      PartitionConsumptionState pcs,
+      int partition,
+      String brokerUrl,
+      long beforeProcessingRecordTimestampNs,
+      int kafkaClusterId,
+      Runnable recordSendError) {
     final byte[] keyBytes = getGlobalRtDivKeyBytes(partition, brokerUrl);
     TopicType realTimeTopicType = TopicType.of(REALTIME_TOPIC_TYPE, brokerUrl);
     LeaderMetadataWrapper leaderMetadataWrapper =
@@ -4676,7 +4710,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
 
     // Create GlobalRtDivState (RT DIV + LCRP) and serialize into a byte array. Try compression.
     final byte[] valueBytes =
-        createGlobalRtDivValueBytes(previousPosition, topicPartition, brokerUrl, rtDivPartitionStates);
+        createGlobalRtDivValueBytes(previousPosition, topicPartition, brokerUrl, rtDivPartitionStates, recordSendError);
 
     final LeaderProducerCallback divCallback = createGlobalRtDivCallback(
         previousPosition,
@@ -4688,6 +4722,12 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         keyBytes,
         valueBytes,
         topicPartition);
+    // Chunk failures reach the callback even if the manifest future succeeds.
+    divCallback.setOnCompletionFunction(result -> {
+      if (result == null) {
+        recordSendError.run();
+      }
+    });
 
     // Install the produce-completion callback that sends the VT DIV + LCVP to the drainer after producing to VT
     // successfully. Must be set before the produce below so the callback is registered before the produce can complete.
@@ -4724,7 +4764,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
 
     // Produce to local VT for the Global RT DIV + latest RT position (GlobalRtDivState)
     // Internally, VeniceWriter.put() will schedule DELETEs for the old chunks in the old manifest after the new PUTs
-    getVeniceWriter(pcs).get()
+    CompletableFuture<PubSubProduceResult> produceFuture = getVeniceWriter(pcs).get()
         .put(
             keyBytes,
             valueBytes,
@@ -4737,8 +4777,12 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
             valueManifestContainer.getManifest(),
             null,
             true);
-
     pcs.resetConsumedBytesSinceLastGlobalRtDivSync(brokerUrl);
+    produceFuture.whenComplete((result, error) -> {
+      if (error != null || result == null) {
+        recordSendError.run();
+      }
+    });
     return vtDivSyncedFuture;
   }
 
@@ -4746,13 +4790,15 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       PubSubPosition previousPosition,
       PubSubTopicPartition topicPartition,
       String brokerUrl,
-      Map<CharSequence, ProducerPartitionState> rtDivPartitionStates) {
+      Map<CharSequence, ProducerPartitionState> rtDivPartitionStates,
+      Runnable recordSendError) {
     GlobalRtDivState globalRtDiv =
         new GlobalRtDivState(brokerUrl, rtDivPartitionStates, previousPosition.toWireFormatBuffer());
     byte[] valueBytes = ByteUtils.extractByteArray(globalRtDivStateSerializer.serialize(globalRtDiv));
     try {
       valueBytes = compressor.get().compress(valueBytes);
     } catch (IOException e) {
+      recordSendError.run();
       LOGGER.error(
           "Failed to compress GlobalRtDivState for replica: {}. Will proceed without {} compression.",
           topicPartition,
@@ -4819,62 +4865,31 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     if (!key.startsWith(GLOBAL_RT_DIV_KEY_PREFIX)) {
       return null;
     }
-    final int partitionId = topicPartition.getPartitionNumber();
-    // Extract brokerUrl for logging (key format: GLOBAL_RT_DIV_KEY.{partitionId}.{brokerUrl})
-    final String afterPrefix = key.substring(GLOBAL_RT_DIV_KEY_PREFIX.length());
-    final int dotIdx = afterPrefix.indexOf('.');
-    final String brokerUrl = dotIdx >= 0 ? afterPrefix.substring(dotIdx + 1) : afterPrefix;
-
-    final BiFunction<Integer, ByteBuffer, byte[]> metadataGetter =
-        (part, keyBuf) -> storageEngine.getGlobalRtDivMetadata(ByteUtils.extractByteArray(keyBuf));
-    ByteBuffer assembledBytes;
-    try {
-      assembledBytes = RawBytesChunkingAdapter.INSTANCE.get(
-          metadataGetter,
-          storageEngine.getStoreVersionName(),
-          partitionId,
-          ByteBuffer.wrap(keyBytes),
-          true, // must be true because Global RT DIV could always be large and require chunking
-          null,
-          null,
-          NoOpReadResponseStats.SINGLETON,
-          readerValueSchemaID,
-          RawBytesStoreDeserializerCache.getInstance(),
-          compressor.get(),
-          manifestContainer);
-    } catch (Exception e) {
-      // GlobalRtDivState loading is best-effort. Any failure (e.g. storage not initialized,
-      // compressor dictionary not yet available before SOP is consumed on secondary-fabric leaders)
-      // should not propagate and kill ingestion.
-      LOGGER.warn(
-          "Unable to read Global RT DIV state for topic-partition: {}, brokerUrl: {}",
-          topicPartition,
-          brokerUrl,
-          e);
+    byte[] rootKey = ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeNonChunkedKey(keyBytes);
+    byte[] rootValue = storageEngine.getGlobalRtDivMetadata(rootKey);
+    if (rootValue == null) {
       return null;
     }
-    if (assembledBytes == null) {
-      return null;
-    }
-    return deserializeGlobalRtDivState(ByteUtils.extractByteArray(assembledBytes), keyBytes, topicPartition);
-  }
-
-  private GlobalRtDivState deserializeGlobalRtDivState(
-      byte[] serializedValueBytes,
-      byte[] keyBytes,
-      PubSubTopicPartition topicPartition) {
-    try {
-      return globalRtDivStateSerializer
-          .deserialize(serializedValueBytes, AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion());
-    } catch (Exception e) {
-      // TODO: evaluate whether these logs can be set to debug
-      LOGGER.error(
-          "Unable to deserialize stored value bytes for key: {}, topic-partition: {}",
-          new String(keyBytes, StandardCharsets.UTF_8),
-          topicPartition,
-          e);
-      return null;
-    }
+    ByteBuffer rootKeyBuffer = ByteBuffer.wrap(rootKey);
+    final BiFunction<Integer, ByteBuffer, byte[]> metadataGetter = (part, keyBuf) -> rootKeyBuffer.equals(keyBuf)
+        ? rootValue
+        : storageEngine.getGlobalRtDivMetadata(ByteUtils.extractByteArray(keyBuf));
+    ByteBuffer assembledBytes = RawBytesChunkingAdapter.INSTANCE.get(
+        metadataGetter,
+        storageEngine.getStoreVersionName(),
+        topicPartition.getPartitionNumber(),
+        rootKeyBuffer,
+        false, // The key already has its chunking suffix.
+        null,
+        null,
+        NoOpReadResponseStats.SINGLETON,
+        readerValueSchemaID,
+        RawBytesStoreDeserializerCache.getInstance(),
+        compressor.get(),
+        manifestContainer);
+    return assembledBytes == null
+        ? null
+        : globalRtDivStateSerializer.deserialize(ByteUtils.extractByteArray(assembledBytes), readerValueSchemaID);
   }
 
   /**
@@ -4978,13 +4993,26 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     final PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(topic, pcs.getPartition());
 
     byte[] keyBytes = getGlobalRtDivKeyBytes(partition, brokerUrl);
-    GlobalRtDivState globalRtDivState = readGlobalRtDivState(
-        keyBytes,
-        AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion(),
-        topicPartition,
-        new ChunkedValueManifestContainer());
+    GlobalRtDivState globalRtDivState;
+    try {
+      globalRtDivState = readGlobalRtDivState(
+          keyBytes,
+          AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion(),
+          topicPartition,
+          new ChunkedValueManifestContainer());
+    } catch (RuntimeException e) {
+      recordGlobalRtDivLoadFailure();
+      LOGGER.warn(
+          "Unable to read Global RT DIV state for topic-partition: {}, brokerUrl: {}",
+          topicPartition,
+          brokerUrl,
+          e);
+      return;
+    }
 
     if (globalRtDivState == null) {
+      versionedIngestionStats
+          .recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.NOT_FOUND);
       // If the GlobalRtDivState is not present, it could be acceptable if this could be the first leader to be elected
       // Object not existing could be problematic if this isn't the first leader (detected via nonzero leaderPosition)
       PubSubPosition leaderPosition = pcs.getLeaderPosition(brokerUrl, false);
@@ -4999,15 +5027,19 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     }
 
     final Map<CharSequence, ProducerPartitionState> producerStates = globalRtDivState.getProducerStates();
-    PartitionTracker.TopicType realTimeTopicType = PartitionTracker.TopicType.of(REALTIME_TOPIC_TYPE, brokerUrl);
-    getConsumerDiv().setPartitionState(realTimeTopicType, pcs.getPartition(), producerStates);
-    ByteBuffer checkpointBytes = globalRtDivState.getLatestPubSubPosition(); // LCRP
-    PubSubPosition divRtCheckpointPosition =
-        getPubSubContext().getPubSubPositionDeserializer().toPosition(checkpointBytes);
-    // Store under the per-mode key the leader-start path reads back (non-A/A: NON_AA key; A/A: broker URL). A direct
-    // setDivRtCheckpointPosition(brokerUrl, ...) would never be read for non-A/A, so the F->L resume would fall back to
-    // a rewind-based start instead of the persisted checkpoint.
-    updateDivRtCheckpointPosition(pcs, brokerUrl, divRtCheckpointPosition);
+    final PubSubPosition divRtCheckpointPosition;
+    try {
+      PartitionTracker.TopicType realTimeTopicType = PartitionTracker.TopicType.of(REALTIME_TOPIC_TYPE, brokerUrl);
+      getConsumerDiv().setPartitionState(realTimeTopicType, pcs.getPartition(), producerStates);
+      divRtCheckpointPosition =
+          getPubSubContext().getPubSubPositionDeserializer().toPosition(globalRtDivState.getLatestPubSubPosition());
+      // Use the per-mode key that the leader-start path reads (non-A/A: NON_AA; A/A: broker URL).
+      updateDivRtCheckpointPosition(pcs, brokerUrl, divRtCheckpointPosition);
+    } catch (RuntimeException e) {
+      recordGlobalRtDivLoadFailure();
+      throw e;
+    }
+    versionedIngestionStats.recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.FOUND);
 
     producerStates.forEach((producer, pps) -> {
       // TODO: remove. this is a temporary log for debugging while the feature is in its infancy
@@ -5019,6 +5051,11 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           divRtCheckpointPosition,
           pps);
     });
+  }
+
+  private void recordGlobalRtDivLoadFailure() {
+    versionedIngestionStats.recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.ERROR);
+    versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.LOAD);
   }
 
   /**

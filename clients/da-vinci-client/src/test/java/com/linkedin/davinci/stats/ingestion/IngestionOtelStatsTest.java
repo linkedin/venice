@@ -18,6 +18,9 @@ import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_MERGE_TIME;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_TOTAL_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DUPLICATE_KEY_UPDATE_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_ERROR_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_LOAD_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_PERSIST_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_CONSUMED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_PRODUCED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_FAILURE_COUNT;
@@ -56,6 +59,8 @@ import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENIC
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DCR_EVENT;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DCR_OPERATION;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DESTINATION_REGION;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_GLOBAL_RT_DIV_ERROR_TYPE;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_GLOBAL_RT_DIV_LOAD_OUTCOME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_DESTINATION_COMPONENT;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_FAILURE_REASON;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_SOURCE_COMPONENT;
@@ -88,6 +93,8 @@ import com.linkedin.venice.stats.dimensions.ReplicaType;
 import com.linkedin.venice.stats.dimensions.VeniceDCREvent;
 import com.linkedin.venice.stats.dimensions.VeniceDCROperation;
 import com.linkedin.venice.stats.dimensions.VeniceDimensionInterface;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivLoadOutcome;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionDestinationComponent;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionSourceComponent;
@@ -513,6 +520,61 @@ public class IngestionOtelStatsTest {
         buildAttributesWithVersionRole(VersionRole.CURRENT),
         BATCH_PROCESSING_REQUEST_ERROR_COUNT.getMetricEntity().getMetricName(),
         TEST_PREFIX);
+  }
+
+  // Global RT DIV metrics
+
+  @Test
+  public void testRecordGlobalRtDivPersisted() {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    ingestionOtelStats.recordGlobalRtDivPersisted(CURRENT_VERSION, ReplicaType.LEADER);
+    ingestionOtelStats.recordGlobalRtDivPersisted(CURRENT_VERSION, ReplicaType.FOLLOWER);
+    ingestionOtelStats.recordGlobalRtDivPersisted(CURRENT_VERSION, ReplicaType.FOLLOWER);
+    validateLongPointDataFromCounter(
+        inMemoryMetricReader,
+        1,
+        buildAttributesWithVersionRoleAndReplicaType(VersionRole.CURRENT, ReplicaType.LEADER),
+        GLOBAL_RT_DIV_PERSIST_COUNT.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+    validateLongPointDataFromCounter(
+        inMemoryMetricReader,
+        2,
+        buildAttributesWithVersionRoleAndReplicaType(VersionRole.CURRENT, ReplicaType.FOLLOWER),
+        GLOBAL_RT_DIV_PERSIST_COUNT.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+  }
+
+  @DataProvider(name = "globalRtDivErrorTypeProvider")
+  public Object[][] globalRtDivErrorTypeProvider() {
+    return new Object[][] { { VeniceGlobalRtDivErrorType.SEND }, { VeniceGlobalRtDivErrorType.PERSIST },
+        { VeniceGlobalRtDivErrorType.VT_SYNC }, { VeniceGlobalRtDivErrorType.DELETE },
+        { VeniceGlobalRtDivErrorType.LOAD } };
+  }
+
+  @Test(dataProvider = "globalRtDivErrorTypeProvider")
+  public void testAllGlobalRtDivErrorTypes(VeniceGlobalRtDivErrorType errorType) {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    ingestionOtelStats.recordGlobalRtDivError(CURRENT_VERSION, errorType);
+    validateLongPointDataFromCounter(
+        inMemoryMetricReader,
+        1,
+        buildAttributesWithVersionRoleAndSecondEnum(VersionRole.CURRENT, VENICE_GLOBAL_RT_DIV_ERROR_TYPE, errorType),
+        GLOBAL_RT_DIV_ERROR_COUNT.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+  }
+
+  @Test
+  public void testRecordGlobalRtDivLoadOutcomesSeparately() {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    for (VeniceGlobalRtDivLoadOutcome outcome: VeniceGlobalRtDivLoadOutcome.values()) {
+      ingestionOtelStats.recordGlobalRtDivLoadOutcome(CURRENT_VERSION, outcome);
+      validateLongPointDataFromCounter(
+          inMemoryMetricReader,
+          1,
+          buildAttributesWithVersionRoleAndSecondEnum(VersionRole.CURRENT, VENICE_GLOBAL_RT_DIV_LOAD_OUTCOME, outcome),
+          GLOBAL_RT_DIV_LOAD_COUNT.getMetricEntity().getMetricName(),
+          TEST_PREFIX);
+    }
   }
 
   @Test

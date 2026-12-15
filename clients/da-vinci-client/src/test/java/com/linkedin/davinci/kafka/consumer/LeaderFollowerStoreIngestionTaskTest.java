@@ -118,6 +118,9 @@ import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.ChunkedValueManifestSerializer;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
 import com.linkedin.venice.server.VersionRole;
+import com.linkedin.venice.stats.dimensions.ReplicaType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivLoadOutcome;
 import com.linkedin.venice.stats.dimensions.VeniceRecordType;
 import com.linkedin.venice.storage.protocol.ChunkId;
 import com.linkedin.venice.storage.protocol.ChunkedKeySuffix;
@@ -808,8 +811,17 @@ public class LeaderFollowerStoreIngestionTaskTest {
     verify(mockTopicManager, times(1)).getIngestionProgressPercentage(any(), any());
   }
 
-  @Test
-  public void testSendGlobalRtDivMessage() throws InterruptedException, IOException {
+  private enum SnapshotSendResult {
+    ACKNOWLEDGED, FAILED, CLOSED_WRITER, FAILED_CHUNK, PREPARATION_FAILED
+  }
+
+  @DataProvider
+  public Object[][] snapshotSendResults() {
+    return Arrays.stream(SnapshotSendResult.values()).map(result -> new Object[] { result }).toArray(Object[][]::new);
+  }
+
+  @Test(dataProvider = "snapshotSendResults")
+  public void testSendGlobalRtDivMessage(SnapshotSendResult sendResult) throws InterruptedException, IOException {
     setUp();
     int partition = 1;
     long offset = 3L;
@@ -833,12 +845,46 @@ public class LeaderFollowerStoreIngestionTaskTest {
     String brokerUrl = "localhost:1234";
     byte[] keyBytes =
         LeaderFollowerStoreIngestionTask.getGlobalRtDivKeyName(partition, brokerUrl).getBytes(StandardCharsets.UTF_8);
+    CompletableFuture<PubSubProduceResult> produceFuture = new CompletableFuture<>();
+    doReturn(produceFuture).when(mockWriter)
+        .put(
+            eq(keyBytes),
+            any(byte[].class),
+            eq(partition),
+            anyInt(),
+            any(),
+            any(),
+            anyLong(),
+            any(),
+            any(),
+            any(),
+            eq(true));
 
     OffsetRecord mockOffsetRecord = mock(OffsetRecord.class);
     PubSubTopic mockLeaderRtTopic = mock(PubSubTopic.class);
     doReturn(true).when(mockLeaderRtTopic).isRealTime();
     doReturn(mockLeaderRtTopic).when(mockOffsetRecord).getLeaderTopic(any());
     doReturn(mockOffsetRecord).when(mockPartitionConsumptionState).getOffsetRecord();
+
+    AggVersionedIngestionStats stats = leaderFollowerStoreIngestionTask.versionedIngestionStats;
+    String storeName = leaderFollowerStoreIngestionTask.getStoreName();
+    int version = leaderFollowerStoreIngestionTask.versionNumber;
+    if (sendResult == SnapshotSendResult.PREPARATION_FAILED) {
+      StorageEngine<?> storageEngine = leaderFollowerStoreIngestionTask.getStorageEngine();
+      doThrow(new VeniceException("manifest read failed")).when(storageEngine).getGlobalRtDivMetadata(any());
+      Assert.assertThrows(
+          VeniceException.class,
+          () -> leaderFollowerStoreIngestionTask.sendGlobalRtDivMessage(
+              p3,
+              mockTopicPartition,
+              mockPartitionConsumptionState,
+              partition,
+              brokerUrl,
+              0L,
+              0));
+      verify(stats).recordGlobalRtDivError(storeName, version, VeniceGlobalRtDivErrorType.SEND);
+      return;
+    }
 
     leaderFollowerStoreIngestionTask
         .sendGlobalRtDivMessage(p3, mockTopicPartition, mockPartitionConsumptionState, partition, brokerUrl, 0L, 0);
@@ -861,6 +907,27 @@ public class LeaderFollowerStoreIngestionTaskTest {
 
     // Verify that GlobalRtDivState is correctly compressed and serialized from the VeniceWriter#put() call
     byte[] compressedBytes = valueBytesArgumentCaptor.getValue();
+    if (sendResult != SnapshotSendResult.ACKNOWLEDGED) {
+      switch (sendResult) {
+        case FAILED:
+          produceFuture.completeExceptionally(new VeniceException("produce failed"));
+          break;
+        case CLOSED_WRITER:
+          produceFuture.complete(null);
+          break;
+        case FAILED_CHUNK:
+          callbackArgumentCaptor.getValue().onCompletion(null, new VeniceException("chunk produce failed"));
+          produceFuture.complete(mock(PubSubProduceResult.class));
+          break;
+        default:
+          throw new AssertionError(sendResult);
+      }
+      verify(stats).recordGlobalRtDivError(storeName, version, VeniceGlobalRtDivErrorType.SEND);
+      return;
+    }
+    produceFuture.complete(mock(PubSubProduceResult.class));
+    verify(stats, never()).recordGlobalRtDivError(storeName, version, VeniceGlobalRtDivErrorType.SEND);
+
     VeniceCompressor compressor = leaderFollowerStoreIngestionTask.getCompressor().get();
     byte[] valueBytes = ByteUtils.extractByteArray(compressor.decompress(ByteBuffer.wrap(compressedBytes)));
     InternalAvroSpecificSerializer<GlobalRtDivState> serializer =
@@ -3535,10 +3602,14 @@ public class LeaderFollowerStoreIngestionTaskTest {
   @Test
   public void testPutGlobalRtDivStateInMetadata() throws Exception {
     LeaderFollowerStoreIngestionTask ingestionTask = mock(LeaderFollowerStoreIngestionTask.class);
-    doCallRealMethod().when(ingestionTask).putGlobalRtDivStateInMetadata(anyInt(), any(), any());
+    doCallRealMethod().when(ingestionTask).putGlobalRtDivStateInMetadata(any(), any(), any());
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    doReturn(LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER).when(pcs).getLeaderFollowerState();
 
     DelegatingStorageEngine<?> mockStorageEngine = mock(DelegatingStorageEngine.class);
     injectField(ingestionTask, StoreIngestionTask.class, "storageEngine", mockStorageEngine);
+    AggVersionedIngestionStats mockIngestionStats = mock(AggVersionedIngestionStats.class);
+    injectField(ingestionTask, StoreIngestionTask.class, "versionedIngestionStats", mockIngestionStats);
 
     byte[] testValueBytes = "test-value".getBytes(StandardCharsets.UTF_8);
     Put put = new Put();
@@ -3554,7 +3625,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     byte[] rawKeyBytes =
         (StoreIngestionTask.GLOBAL_RT_DIV_KEY_PREFIX + "0." + brokerUrl).getBytes(StandardCharsets.UTF_8);
     byte[] suffixedKeyBytes = ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeNonChunkedKey(rawKeyBytes);
-    ingestionTask.putGlobalRtDivStateInMetadata(0, suffixedKeyBytes, put);
+    ingestionTask.putGlobalRtDivStateInMetadata(pcs, suffixedKeyBytes, put);
 
     // Verify putGlobalRtDivMetadata was called with the suffixed key and value=[schemaId][payload].
     ArgumentCaptor<byte[]> valueCaptor = ArgumentCaptor.forClass(byte[].class);
@@ -3564,6 +3635,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
     Assert.assertEquals(stored.length, ValueRecord.SCHEMA_HEADER_LENGTH + testValueBytes.length);
     Assert.assertEquals(ByteUtils.readInt(stored, 0), GLOBAL_RT_DIV_VERSION);
     Assert.assertEquals(Arrays.copyOfRange(stored, ValueRecord.SCHEMA_HEADER_LENGTH, stored.length), testValueBytes);
+    verify(mockIngestionStats).recordGlobalRtDivPersisted(any(), anyInt(), eq(ReplicaType.FOLLOWER));
   }
 
   /**
@@ -3571,7 +3643,7 @@ public class LeaderFollowerStoreIngestionTaskTest {
    * - When storage has a non-chunked value, it is returned deserialized.
    * - When storage returns null, null is returned.
    * - When the key does not start with the GLOBAL_RT_DIV_KEY_PREFIX, null is returned immediately.
-   * - When storage throws VeniceException, null is returned without propagating.
+   * - When storage or decoding fails, the exception reaches the caller.
    */
   @Test
   public void testReadGlobalRtDivStateMetadataPath() throws Exception {
@@ -3609,7 +3681,6 @@ public class LeaderFollowerStoreIngestionTaskTest {
     injectField(ingestionTask, StoreIngestionTask.class, "storageEngine", mockStorageEngine);
     injectField(ingestionTask, StoreIngestionTask.class, "kafkaVersionTopic", versionTopic);
     injectField(ingestionTask, StoreIngestionTask.class, "compressor", Lazy.of(() -> new NoopCompressor()));
-
     // Case 1: non-chunked value present → returns deserialized state
     doReturn(storedNonChunked).when(mockStorageEngine)
         .getGlobalRtDivMetadata(argThat(k -> Arrays.equals(k, manifestKey)));
@@ -3632,20 +3703,63 @@ public class LeaderFollowerStoreIngestionTaskTest {
     Assert.assertNull(nonPrefixResult);
     verify(mockStorageEngine, never()).getGlobalRtDivMetadata(any());
 
-    // Case 4: any exception during read → returns null without propagating (loading is best-effort)
+    // Read failures must reach the caller so they are not classified as missing state.
     doThrow(new VeniceException("storage not initialized")).when(mockStorageEngine).getGlobalRtDivMetadata(any());
-    Assert.assertNull(
-        ingestionTask.readGlobalRtDivState(keyBytes, GLOBAL_RT_DIV_VERSION, topicPartition, manifestContainer));
+    Assert.assertThrows(
+        VeniceException.class,
+        () -> ingestionTask.readGlobalRtDivState(keyBytes, GLOBAL_RT_DIV_VERSION, topicPartition, manifestContainer));
 
     // Case 5: compressor.get() throws IllegalStateException (dictionary not yet available on
-    // secondary-fabric leader before SOP is consumed) → returns null without propagating
+    // secondary-fabric leader before SOP is consumed).
     doReturn(storedNonChunked).when(mockStorageEngine)
         .getGlobalRtDivMetadata(argThat(k -> Arrays.equals(k, manifestKey)));
     injectField(ingestionTask, StoreIngestionTask.class, "compressor", Lazy.of(() -> {
       throw new IllegalStateException("Got a null dictionary for: " + versionTopic);
     }));
+    Assert.assertThrows(
+        IllegalStateException.class,
+        () -> ingestionTask.readGlobalRtDivState(keyBytes, GLOBAL_RT_DIV_VERSION, topicPartition, manifestContainer));
+    doReturn(null).when(mockStorageEngine).getGlobalRtDivMetadata(any());
     Assert.assertNull(
         ingestionTask.readGlobalRtDivState(keyBytes, GLOBAL_RT_DIV_VERSION, topicPartition, manifestContainer));
+  }
+
+  @Test
+  public void testGlobalRtDivLoadRecordsMissingAndFailedRestoreOutcomes() throws InterruptedException {
+    setUp();
+    LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
+    OffsetRecord offsetRecord = mock(OffsetRecord.class);
+    doReturn(task.getVersionTopic()).when(offsetRecord).getLeaderTopic(any());
+    doReturn(offsetRecord).when(mockPartitionConsumptionState).getOffsetRecord();
+    doReturn(PubSubSymbolicPosition.EARLIEST).when(mockPartitionConsumptionState)
+        .getLeaderPosition(anyString(), eq(false));
+    AggVersionedIngestionStats stats = task.versionedIngestionStats;
+    String store = task.getStoreName();
+    int version = task.versionNumber;
+    String broker = "localhost:9092";
+
+    doReturn(null).when(task).readGlobalRtDivState(any(), anyInt(), any(), any());
+    task.loadGlobalRtDiv(0, broker);
+    verify(stats).recordGlobalRtDivLoadOutcome(store, version, VeniceGlobalRtDivLoadOutcome.NOT_FOUND);
+    verify(stats, never()).recordGlobalRtDivError(store, version, VeniceGlobalRtDivErrorType.LOAD);
+
+    doThrow(new VeniceException("storage not initialized")).when(task)
+        .readGlobalRtDivState(any(), anyInt(), any(), any());
+    task.loadGlobalRtDiv(0, broker);
+    verify(stats).recordGlobalRtDivLoadOutcome(store, version, VeniceGlobalRtDivLoadOutcome.ERROR);
+    verify(stats).recordGlobalRtDivError(store, version, VeniceGlobalRtDivErrorType.LOAD);
+
+    GlobalRtDivState state =
+        new GlobalRtDivState(broker, Collections.emptyMap(), InMemoryPubSubPosition.of(5).toWireFormatBuffer());
+    doReturn(state).when(task).readGlobalRtDivState(any(), anyInt(), any(), any());
+    doReturn(TestUtils.DEFAULT_PUBSUB_CONTEXT_FOR_UNIT_TESTING).when(task).getPubSubContext();
+    doThrow(new VeniceException("checkpoint rejected")).when(task)
+        .updateDivRtCheckpointPosition(any(), anyString(), any());
+    Assert.assertThrows(VeniceException.class, () -> task.loadGlobalRtDiv(0, broker));
+    verify(stats, times(2)).recordGlobalRtDivLoadOutcome(store, version, VeniceGlobalRtDivLoadOutcome.ERROR);
+    verify(stats, times(2)).recordGlobalRtDivError(store, version, VeniceGlobalRtDivErrorType.LOAD);
+    verify(stats, times(1)).recordGlobalRtDivLoadOutcome(store, version, VeniceGlobalRtDivLoadOutcome.NOT_FOUND);
+    verify(stats, never()).recordGlobalRtDivLoadOutcome(store, version, VeniceGlobalRtDivLoadOutcome.FOUND);
   }
 
   /**

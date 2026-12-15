@@ -20,6 +20,9 @@ import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_TOTAL_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DISK_QUOTA_USED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DUPLICATE_KEY_UPDATE_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_ERROR_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_LOAD_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_PERSIST_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_CONSUMED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_PRODUCED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_FAILURE_COUNT;
@@ -72,6 +75,8 @@ import com.linkedin.venice.stats.dimensions.ReplicaType;
 import com.linkedin.venice.stats.dimensions.VeniceDCREvent;
 import com.linkedin.venice.stats.dimensions.VeniceDCROperation;
 import com.linkedin.venice.stats.dimensions.VeniceDimensionInterface;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivLoadOutcome;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionDestinationComponent;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionSourceComponent;
@@ -203,6 +208,11 @@ public class IngestionOtelStats {
   private final MetricEntityStateTwoEnums<VersionRole, VeniceRecordType> recordAssembledSizeMetric;
   private final MetricEntityStateOneEnum<VersionRole> recordAssembledSizeRatioMetric;
 
+  // Global RT DIV metrics
+  private final MetricEntityStateTwoEnums<VersionRole, ReplicaType> globalRtDivPersistCountMetric;
+  private final MetricEntityStateTwoEnums<VersionRole, VeniceGlobalRtDivErrorType> globalRtDivErrorCountMetric;
+  private final MetricEntityStateTwoEnums<VersionRole, VeniceGlobalRtDivLoadOutcome> globalRtDivLoadCountMetric;
+
   // Async gauge metrics
   private final AsyncMetricEntityStateOneEnum<VersionRole> ingestionTaskCountByRole;
   private final AsyncMetricEntityStateTwoEnums<VersionRole, ReplicaType> activeKeyCountByRoleAndReplicaType;
@@ -276,6 +286,9 @@ public class IngestionOtelStats {
     this.recordValueSizeMetric = null;
     this.recordAssembledSizeMetric = null;
     this.recordAssembledSizeRatioMetric = null;
+    this.globalRtDivPersistCountMetric = null;
+    this.globalRtDivErrorCountMetric = null;
+    this.globalRtDivLoadCountMetric = null;
     this.ingestionTaskCountByRole = null;
     this.activeKeyCountByRoleAndReplicaType = null;
     this.uniqueIngestedKeyCountByRoleAndReplicaType = null;
@@ -416,6 +429,14 @@ public class IngestionOtelStats {
     recordValueSizeMetric = createOneEnumMetric(RECORD_VALUE_SIZE.getMetricEntity());
     recordAssembledSizeMetric = createTwoEnumMetric(RECORD_ASSEMBLED_SIZE.getMetricEntity(), VeniceRecordType.class);
     recordAssembledSizeRatioMetric = createOneEnumMetric(RECORD_ASSEMBLED_SIZE_RATIO.getMetricEntity());
+
+    // Global RT DIV metrics
+    globalRtDivPersistCountMetric =
+        createTwoEnumMetric(GLOBAL_RT_DIV_PERSIST_COUNT.getMetricEntity(), ReplicaType.class);
+    globalRtDivErrorCountMetric =
+        createTwoEnumMetric(GLOBAL_RT_DIV_ERROR_COUNT.getMetricEntity(), VeniceGlobalRtDivErrorType.class);
+    globalRtDivLoadCountMetric =
+        createTwoEnumMetric(GLOBAL_RT_DIV_LOAD_COUNT.getMetricEntity(), VeniceGlobalRtDivLoadOutcome.class);
 
     ingestionTaskCountByRole =
         createAsyncByRole(INGESTION_TASK_COUNT.getMetricEntity(), this::getTaskForRole, (task, role) -> 1L);
@@ -837,6 +858,20 @@ public class IngestionOtelStats {
 
   public void recordPartialUpdateLargeRecordSkippedCount(int version, long value) {
     partialUpdateLargeRecordSkippedCountMetric.record(value, classifyVersion(version, versionInfo));
+  }
+
+  // Global RT DIV recording methods
+
+  public void recordGlobalRtDivPersisted(int version, ReplicaType replicaType) {
+    globalRtDivPersistCountMetric.record(1, classifyVersion(version, versionInfo), replicaType);
+  }
+
+  public void recordGlobalRtDivError(int version, VeniceGlobalRtDivErrorType errorType) {
+    globalRtDivErrorCountMetric.record(1, classifyVersion(version, versionInfo), errorType);
+  }
+
+  public void recordGlobalRtDivLoadOutcome(int version, VeniceGlobalRtDivLoadOutcome outcome) {
+    globalRtDivLoadCountMetric.record(1, classifyVersion(version, versionInfo), outcome);
   }
 
   public void recordActiveKeyCountInvalidation(int version) {

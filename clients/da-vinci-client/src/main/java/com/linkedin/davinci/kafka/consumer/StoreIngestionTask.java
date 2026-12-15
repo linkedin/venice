@@ -129,6 +129,7 @@ import com.linkedin.venice.serializer.FastSerializerDeserializerFactory;
 import com.linkedin.venice.serializer.RecordDeserializer;
 import com.linkedin.venice.server.VersionRole;
 import com.linkedin.venice.stats.dimensions.ReplicaType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VeniceRecordType;
 import com.linkedin.venice.storage.protocol.ChunkedValueManifest;
@@ -2333,9 +2334,14 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       LOGGER.warn("event=globalRtDiv Skipping offset checkpoint for errored replica: {}", pcs.getReplicaId());
       return;
     }
-    vtDivSnapshot.updateOffsetRecord(PartitionTracker.VERSION_TOPIC, pcs.getOffsetRecord());
-    updateOffsetMetadataInOffsetRecord(pcs);
-    syncOffset(pcs);
+    try {
+      vtDivSnapshot.updateOffsetRecord(PartitionTracker.VERSION_TOPIC, pcs.getOffsetRecord());
+      updateOffsetMetadataInOffsetRecord(pcs);
+      syncOffset(pcs);
+    } catch (Exception e) {
+      versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.VT_SYNC);
+      throw e;
+    }
   }
 
   /**
@@ -4940,10 +4946,19 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     executeStorageEngineRunnable(partition, () -> storageEngine.put(partition, keyBytes, put.putValue));
   }
 
-  protected void putGlobalRtDivStateInMetadata(int partition, byte[] keyBytes, Put put) {
-    storageEngine.putGlobalRtDivMetadata(
-        keyBytes,
-        ByteUtils.prependIntHeaderToByteBuffer(put.putValue, put.schemaId, false).array());
+  protected void putGlobalRtDivStateInMetadata(PartitionConsumptionState pcs, byte[] keyBytes, Put put) {
+    try {
+      storageEngine.putGlobalRtDivMetadata(
+          keyBytes,
+          ByteUtils.prependIntHeaderToByteBuffer(put.putValue, put.schemaId, false).array());
+    } catch (Exception e) {
+      versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.PERSIST);
+      throw e;
+    }
+    ReplicaType replicaType = getReplicaType(pcs);
+    if (replicaType != null) {
+      versionedIngestionStats.recordGlobalRtDivPersisted(storeName, versionNumber, replicaType);
+    }
   }
 
   protected void removeFromStorageEngine(int partition, byte[] keyBytes, Delete delete) {
@@ -5370,7 +5385,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
         writerSchemaId = put.getSchemaId();
         if (kafkaKey.isGlobalRtDiv()) {
-          putGlobalRtDivStateInMetadata(producedPartition, keyBytes, put);
+          putGlobalRtDivStateInMetadata(partitionConsumptionState, keyBytes, put);
         } else if (recordTransformer != null && messageType == MessageType.PUT) {
           long recordTransformerStartTime = System.nanoTime();
           ByteBufferValueRecord<ByteBuffer> assembledRecord = chunkAssembler.bufferAndAssembleRecord(
@@ -5544,7 +5559,12 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
         keyLen = keyBytes.length;
         if (kafkaKey.isGlobalRtDiv()) {
-          storageEngine.deleteGlobalRtDivMetadata(keyBytes);
+          try {
+            storageEngine.deleteGlobalRtDivMetadata(keyBytes);
+          } catch (Exception e) {
+            versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.DELETE);
+            throw e;
+          }
         } else {
           deleteFromStorageEngine(producedPartition, keyBytes, delete);
         }
@@ -6451,18 +6471,23 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
    * values fall to {@code default: false} and are caught by
    * {@code StoreIngestionTaskAggregationTest#testEveryLfstStateIsBucketedExactlyOnce}.
    */
-  private static boolean matchesReplicaType(PartitionConsumptionState pcs, ReplicaType replicaType) {
+  private static ReplicaType getReplicaType(PartitionConsumptionState pcs) {
     LeaderFollowerStateType state = pcs.getLeaderFollowerState();
     switch (state) {
       case LEADER:
-        return replicaType == ReplicaType.LEADER;
+        return ReplicaType.LEADER;
       case STANDBY:
       case IN_TRANSITION_FROM_STANDBY_TO_LEADER:
       case PAUSE_TRANSITION_FROM_STANDBY_TO_LEADER:
-        return replicaType == ReplicaType.FOLLOWER;
+        return ReplicaType.FOLLOWER;
       default:
-        return false;
+        LOGGER.warn("No replica type for state {} on replica {}", state, pcs.getReplicaId());
+        return null;
     }
+  }
+
+  private static boolean matchesReplicaType(PartitionConsumptionState pcs, ReplicaType replicaType) {
+    return getReplicaType(pcs) == replicaType;
   }
 
   @VisibleForTesting

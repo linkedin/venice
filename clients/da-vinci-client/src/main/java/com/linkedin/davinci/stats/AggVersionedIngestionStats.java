@@ -9,6 +9,8 @@ import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.stats.dimensions.ReplicaType;
 import com.linkedin.venice.stats.dimensions.VeniceDCREvent;
 import com.linkedin.venice.stats.dimensions.VeniceDCROperation;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivLoadOutcome;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionDestinationComponent;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionSourceComponent;
@@ -594,5 +596,17 @@ public class AggVersionedIngestionStats
 
   public void recordActiveKeyCountInvalidation(String storeName, int version) {
     getIngestionOtelStats(storeName).recordActiveKeyCountInvalidation(version);
+  }
+
+  public void recordGlobalRtDivPersisted(String storeName, int version, ReplicaType replicaType) {
+    getIngestionOtelStats(storeName).recordGlobalRtDivPersisted(version, replicaType);
+  }
+
+  public void recordGlobalRtDivError(String storeName, int version, VeniceGlobalRtDivErrorType errorType) {
+    getIngestionOtelStats(storeName).recordGlobalRtDivError(version, errorType);
+  }
+
+  public void recordGlobalRtDivLoadOutcome(String storeName, int version, VeniceGlobalRtDivLoadOutcome outcome) {
+    getIngestionOtelStats(storeName).recordGlobalRtDivLoadOutcome(version, outcome);
   }
 }
