@@ -54,6 +54,8 @@ public class OffsetRecord {
   private final PubSubContext pubSubContext;
   private final PubSubPositionDeserializer pubSubPositionDeserializer;
 
+  // Publish the drainer's EOP state to ingestion-thread readers without changing the persisted schema.
+  private volatile boolean endOfPushReceived;
   private PubSubTopic leaderPubSubTopic;
 
   public OffsetRecord(
@@ -61,6 +63,7 @@ public class OffsetRecord {
       InternalAvroSpecificSerializer<PartitionState> serializer,
       PubSubContext pubSubContext) {
     this.partitionState = partitionState;
+    this.endOfPushReceived = partitionState.endOfPush;
     this.serializer = serializer;
     this.pubSubContext = pubSubContext;
     this.pubSubPositionDeserializer = pubSubContext.getPubSubPositionDeserializer();
@@ -79,6 +82,7 @@ public class OffsetRecord {
       PubSubContext pubSubContext) {
     this.serializer = serializer;
     this.partitionState = deserializePartitionState(bytes);
+    this.endOfPushReceived = partitionState.endOfPush;
     this.pubSubContext = pubSubContext;
     if (pubSubContext != null) {
       this.pubSubPositionDeserializer = pubSubContext.getPubSubPositionDeserializer();
@@ -204,10 +208,11 @@ public class OffsetRecord {
 
   public void endOfPushReceived() {
     this.partitionState.endOfPush = true;
+    this.endOfPushReceived = true;
   }
 
   public boolean isEndOfPushReceived() {
-    return this.partitionState.endOfPush;
+    return this.endOfPushReceived;
   }
 
   public synchronized void setProducerPartitionState(GUID producerGuid, ProducerPartitionState state) {
