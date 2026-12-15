@@ -34,7 +34,7 @@ import org.apache.logging.log4j.Logger;
 public class AggVersionedStorageEngineStats extends
     AbstractVeniceAggVersionedStats<AggVersionedStorageEngineStats.StorageEngineStatsWrapper, AggVersionedStorageEngineStats.StorageEngineStatsReporter> {
   private static final Logger LOGGER = LogManager.getLogger(AggVersionedStorageEngineStats.class);
-  private static final double DEFAULT_DISK_SIZE_DROP_ALERT_THRESHOLD = 0.5;
+  public static final double DEFAULT_DISK_SIZE_DROP_ALERT_THRESHOLD = 0.5;
   private static final String DISK_SIZE_DROP_ALERT_METRIC = "version_swap_disk_size_drop_alert";
 
   private final double diskSizeDropAlertThreshold;
@@ -67,12 +67,30 @@ public class AggVersionedStorageEngineStats extends
       boolean unregisterMetricForDeletedStoreEnabled,
       double diskSizeDropAlertThreshold,
       String clusterName) {
+    this(
+        metricsRepository,
+        metadataRepository,
+        unregisterMetricForDeletedStoreEnabled,
+        false,
+        diskSizeDropAlertThreshold,
+        clusterName);
+  }
+
+  public AggVersionedStorageEngineStats(
+      MetricsRepository metricsRepository,
+      ReadOnlyStoreRepository metadataRepository,
+      boolean unregisterMetricForDeletedStoreEnabled,
+      boolean unregisterMetricForAbsentFutureVersionEnabled,
+      double diskSizeDropAlertThreshold,
+      String clusterName) {
     super(
         metricsRepository,
         metadataRepository,
         StorageEngineStatsWrapper::new,
         StorageEngineStatsReporter::new,
-        unregisterMetricForDeletedStoreEnabled);
+        unregisterMetricForDeletedStoreEnabled,
+        false,
+        unregisterMetricForAbsentFutureVersionEnabled);
     this.diskSizeDropAlertThreshold = diskSizeDropAlertThreshold;
     this.clusterName = clusterName;
   }

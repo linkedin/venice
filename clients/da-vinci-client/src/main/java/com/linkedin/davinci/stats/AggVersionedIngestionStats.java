@@ -55,7 +55,8 @@ public class AggVersionedIngestionStats
         () -> new IngestionStats(serverConfig),
         IngestionStatsReporter::new,
         serverConfig.isUnregisterMetricForDeletedStoreEnabled(),
-        true);
+        true,
+        serverConfig.isUnregisterMetricForAbsentFutureVersionEnabled());
     this.clusterName = serverConfig.getClusterName();
     this.localRegionName = RegionUtils.normalizeRegionName(serverConfig.getRegionName());
     this.emitOtelIngestionStats = serverConfig.isIngestionOtelStatsEnabled();

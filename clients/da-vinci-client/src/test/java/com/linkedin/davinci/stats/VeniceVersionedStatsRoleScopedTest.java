@@ -37,20 +37,38 @@ public class VeniceVersionedStatsRoleScopedTest {
   static class CounterStatsReporter extends AbstractVeniceStatsReporter<CounterStats> {
     CounterStatsReporter(MetricsRepository metricsRepository, String storeName, String clusterName) {
       super(metricsRepository, storeName);
+      // Like HeartbeatStatReporter, which registers in its constructor.
+      registerSensor(gauge("constructor_count"));
     }
 
     @Override
     protected void registerStats() {
-      registerSensor(new AsyncGauge((ignored, ignored2) -> {
+      registerSensor(gauge("count"));
+    }
+
+    @Override
+    protected void registerConditionalStats() {
+      // Like IngestionStatsReporter's A/A sensors, which need the linked stats.
+      if (getStats() != null) {
+        registerSensor(gauge("conditional_count"));
+      }
+    }
+
+    private AsyncGauge gauge(String name) {
+      return new AsyncGauge((ignored, ignored2) -> {
         CounterStats stats = getRoleStats() != null ? getRoleStats() : getStats();
         return stats == null ? -1 : stats.count;
-      }, "count"));
+      }, name);
     }
   }
 
   static class CounterAggStats extends AbstractVeniceAggVersionedStats<CounterStats, CounterStatsReporter> {
     CounterAggStats(MetricsRepository metricsRepository, ReadOnlyStoreRepository repo, boolean roleScoped) {
-      super(metricsRepository, repo, CounterStats::new, CounterStatsReporter::new, true, roleScoped);
+      this(metricsRepository, repo, roleScoped, false);
+    }
+
+    CounterAggStats(MetricsRepository metrics, ReadOnlyStoreRepository repo, boolean roleScoped, boolean lazyFuture) {
+      super(metrics, repo, CounterStats::new, CounterStatsReporter::new, true, roleScoped, lazyFuture);
     }
 
     void record(String storeName, int version) {
@@ -118,6 +136,45 @@ public class VeniceVersionedStatsRoleScopedTest {
     assertEquals(gauge(STORE_NAME + "_current"), 5.0);
     assertEquals(gauge(STORE_NAME + "_future"), 5.0);
     assertEquals(gauge(STORE_NAME + "_total"), 14.0);
+  }
+
+  @Test
+  public void testFutureReporterRegisteredOnlyWhileFutureVersionExists() {
+    CounterAggStats aggStats = new CounterAggStats(metricsRepository, storeRepository, true, true);
+    aggStats.handleStoreCreated(store(STORE_NAME, 1, version(1, VersionStatus.ONLINE)));
+    assertNull(metricsRepository.getMetric("." + STORE_NAME + "_future--count.Gauge"));
+
+    aggStats
+        .handleStoreChanged(store(STORE_NAME, 1, version(1, VersionStatus.ONLINE), version(2, VersionStatus.STARTED)));
+    record(aggStats, STORE_NAME, 2, 1);
+    aggStats
+        .handleStoreChanged(store(STORE_NAME, 2, version(1, VersionStatus.ONLINE), version(2, VersionStatus.ONLINE)));
+    assertNull(metricsRepository.getMetric("." + STORE_NAME + "_future--constructor_count.Gauge"));
+
+    // Hybrid stats registered while there is no future version apply to the next one.
+    aggStats.registerConditionalStats(STORE_NAME);
+    aggStats.handleStoreChanged(
+        store(
+            STORE_NAME,
+            2,
+            version(1, VersionStatus.ONLINE),
+            version(2, VersionStatus.ONLINE),
+            version(3, VersionStatus.STARTED)));
+    record(aggStats, STORE_NAME, 3, 1);
+    // The future role stats hold v2's pre-swap record and v3's.
+    assertEquals(gauge(STORE_NAME + "_future"), 2.0);
+    assertEquals(metricsRepository.getMetric("." + STORE_NAME + "_future--constructor_count.Gauge").value(), 2.0);
+    assertEquals(metricsRepository.getMetric("." + STORE_NAME + "_future--conditional_count.Gauge").value(), 2.0);
+
+    // Nothing registers again after the store was deleted.
+    VeniceVersionedStatsReporter<CounterStats, CounterStatsReporter> deleted =
+        new VeniceVersionedStatsReporter<>(metricsRepository, "deleted", CounterStatsReporter::new, true);
+    deleted.setCurrentStats(1, new CounterStats());
+    deleted.unregisterStats();
+    deleted.setFutureStats(2, new CounterStats());
+    deleted.registerConditionalStats();
+    assertNull(metricsRepository.getMetric(".deleted_future--count.Gauge"));
+    assertNull(metricsRepository.getMetric(".deleted_current--conditional_count.Gauge"));
   }
 
   @Test

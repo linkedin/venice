@@ -32,6 +32,7 @@ public abstract class AbstractVeniceAggVersionedStats<STATS, STATS_REPORTER exte
   private final Map<String, VeniceVersionedStats<STATS, STATS_REPORTER>> aggStats;
   private final boolean unregisterMetricForDeletedStoreEnabled;
   private final boolean roleScopedStatsEnabled;
+  private final boolean unregisterMetricForAbsentFutureVersionEnabled;
 
   protected MetricsRepository getMetricsRepository() {
     return metricsRepository;
@@ -63,6 +64,28 @@ public abstract class AbstractVeniceAggVersionedStats<STATS, STATS_REPORTER exte
       StatsSupplier<STATS_REPORTER> reporterSupplier,
       boolean unregisterMetricForDeletedStoreEnabled,
       boolean roleScopedStatsEnabled) {
+    this(
+        metricsRepository,
+        metadataRepository,
+        statsInitiator,
+        reporterSupplier,
+        unregisterMetricForDeletedStoreEnabled,
+        roleScopedStatsEnabled,
+        false);
+  }
+
+  /**
+   * @param unregisterMetricForAbsentFutureVersionEnabled register a store's {@code <store>_future} reporter only while
+   *                                                      the store has a future version
+   */
+  public AbstractVeniceAggVersionedStats(
+      MetricsRepository metricsRepository,
+      ReadOnlyStoreRepository metadataRepository,
+      Supplier<STATS> statsInitiator,
+      StatsSupplier<STATS_REPORTER> reporterSupplier,
+      boolean unregisterMetricForDeletedStoreEnabled,
+      boolean roleScopedStatsEnabled,
+      boolean unregisterMetricForAbsentFutureVersionEnabled) {
     this.metadataRepository = metadataRepository;
     this.metricsRepository = metricsRepository;
     this.statsInitiator = statsInitiator;
@@ -71,6 +94,7 @@ public abstract class AbstractVeniceAggVersionedStats<STATS, STATS_REPORTER exte
     this.aggStats = new VeniceConcurrentHashMap<>();
     this.unregisterMetricForDeletedStoreEnabled = unregisterMetricForDeletedStoreEnabled;
     this.roleScopedStatsEnabled = roleScopedStatsEnabled;
+    this.unregisterMetricForAbsentFutureVersionEnabled = unregisterMetricForAbsentFutureVersionEnabled;
     metadataRepository.registerStoreDataChangedListener(this);
     loadAllStats();
   }
@@ -173,8 +197,13 @@ public abstract class AbstractVeniceAggVersionedStats<STATS, STATS_REPORTER exte
    */
   protected VeniceVersionedStats<STATS, STATS_REPORTER> addStore(Store store) {
     return aggStats.computeIfAbsent(store.getName(), s -> {
-      VeniceVersionedStats<STATS, STATS_REPORTER> newStats =
-          new VeniceVersionedStats<>(metricsRepository, s, statsInitiator, reporterSupplier, roleScopedStatsEnabled);
+      VeniceVersionedStats<STATS, STATS_REPORTER> newStats = new VeniceVersionedStats<>(
+          metricsRepository,
+          s,
+          statsInitiator,
+          reporterSupplier,
+          roleScopedStatsEnabled,
+          unregisterMetricForAbsentFutureVersionEnabled);
       applyVersionInfo(newStats, store.getName(), store.getVersions(), store.getCurrentVersion());
       return newStats;
     });

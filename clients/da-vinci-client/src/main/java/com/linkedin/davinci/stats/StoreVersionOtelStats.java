@@ -1,6 +1,7 @@
 package com.linkedin.davinci.stats;
 
 import static com.linkedin.davinci.stats.VeniceVersionedStatsOtelMetricEntity.STORE_VERSION;
+import static com.linkedin.venice.meta.Store.NON_EXISTING_VERSION;
 
 import com.linkedin.davinci.stats.OtelVersionedStatsUtils.VersionInfo;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
@@ -10,15 +11,13 @@ import com.linkedin.venice.server.VersionRole;
 import com.linkedin.venice.stats.OpenTelemetryMetricsSetup;
 import com.linkedin.venice.stats.VeniceOpenTelemetryMetricsRepository;
 import com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions;
-import com.linkedin.venice.stats.metrics.AsyncMetricEntityStateBase;
+import com.linkedin.venice.stats.metrics.AsyncMetricEntityStateOneEnum;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
-import io.opentelemetry.api.common.Attributes;
 import io.tehuti.metrics.MetricsRepository;
 import java.io.Closeable;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongSupplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -28,7 +27,8 @@ import org.apache.logging.log4j.Logger;
  *
  * <p>Metric: {@code store.version} with dimensions {@code CLUSTER_NAME}, {@code STORE_NAME},
  * and {@code VERSION_ROLE}. Only {@link VersionRole#CURRENT CURRENT} and {@link VersionRole#FUTURE FUTURE}
- * are emitted — backup version number is not tracked.
+ * are emitted — backup version number is not tracked. With {@code omitAbsentFutureVersion}, FUTURE is not
+ * emitted while the store has no future version.
  *
  * <p>This class implements {@link StoreDataChangedListener} and should be registered once per process
  * on the metadata repository via {@link #register(ReadOnlyStoreRepository)}. Per-store state is
@@ -37,7 +37,7 @@ import org.apache.logging.log4j.Logger;
  *
  * <p><b>Cleanup limitation:</b> the OTel SDK does support per-instrument deregistration via
  * {@code ObservableLongGauge.close()}, but the current Venice wrapper
- * ({@link AsyncMetricEntityStateBase}) doesn't surface the SDK instrument handle, so callbacks
+ * ({@link AsyncMetricEntityStateOneEnum}) doesn't surface the SDK instrument handle, so callbacks
  * remain registered until the {@link MetricsRepository} is closed. On store deletion, version
  * info is reset to {@link VersionInfo#NON_EXISTING} rather than removed — see
  * {@link #handleStoreDeleted} for why removing the map entry is unsafe given the current wrapper.
@@ -46,6 +46,7 @@ public class StoreVersionOtelStats implements StoreDataChangedListener, Closeabl
   private static final Logger LOGGER = LogManager.getLogger(StoreVersionOtelStats.class);
   private final VeniceOpenTelemetryMetricsRepository otelRepository;
   private final Map<VeniceMetricsDimensions, String> baseDimensionsMap;
+  private final boolean omitAbsentFutureVersion;
 
   /** Per-store version info. Written by metadata-change thread, read by OTel collection thread. */
   private final Map<String, AtomicReference<VersionInfo>> perStoreVersions = new VeniceConcurrentHashMap<>();
@@ -66,16 +67,33 @@ public class StoreVersionOtelStats implements StoreDataChangedListener, Closeabl
       MetricsRepository metricsRepository,
       String clusterName,
       ReadOnlyStoreRepository metadataRepository) {
-    StoreVersionOtelStats stats = new StoreVersionOtelStats(metricsRepository, clusterName);
+    return create(metricsRepository, clusterName, metadataRepository, false);
+  }
+
+  /**
+   * @param omitAbsentFutureVersion skip the FUTURE data point while the store has no future version, instead of
+   *                                reporting {@link Store#NON_EXISTING_VERSION}
+   */
+  public static StoreVersionOtelStats create(
+      MetricsRepository metricsRepository,
+      String clusterName,
+      ReadOnlyStoreRepository metadataRepository,
+      boolean omitAbsentFutureVersion) {
+    StoreVersionOtelStats stats = new StoreVersionOtelStats(metricsRepository, clusterName, omitAbsentFutureVersion);
     stats.register(metadataRepository);
     return stats;
   }
 
   StoreVersionOtelStats(MetricsRepository metricsRepository, String clusterName) {
+    this(metricsRepository, clusterName, false);
+  }
+
+  StoreVersionOtelStats(MetricsRepository metricsRepository, String clusterName, boolean omitAbsentFutureVersion) {
     OpenTelemetryMetricsSetup.OpenTelemetryMetricsSetupInfo otelData =
         OpenTelemetryMetricsSetup.builder(metricsRepository).setClusterName(clusterName).build();
     this.otelRepository = otelData.getOtelRepository();
     this.baseDimensionsMap = otelData.getBaseDimensionsMap();
+    this.omitAbsentFutureVersion = omitAbsentFutureVersion;
   }
 
   /**
@@ -167,23 +185,32 @@ public class StoreVersionOtelStats implements StoreDataChangedListener, Closeabl
   }
 
   /**
-   * Registers two ASYNC_GAUGE callbacks: one for CURRENT and one for FUTURE.
+   * Registers one ASYNC_GAUGE callback that emits CURRENT and FUTURE.
    * Only these two roles are tracked — backup version number is not tracked.
    */
   private void registerOtelGauge(String storeName, AtomicReference<VersionInfo> versionInfoRef) {
     Map<VeniceMetricsDimensions, String> storeDims = new HashMap<>(baseDimensionsMap);
     storeDims.put(VeniceMetricsDimensions.VENICE_STORE_NAME, OpenTelemetryMetricsSetup.sanitizeStoreName(storeName));
-    registerRoleGauge(storeDims, VersionRole.CURRENT, () -> versionInfoRef.get().getCurrentVersion());
-    registerRoleGauge(storeDims, VersionRole.FUTURE, () -> versionInfoRef.get().getFutureVersion());
+    AsyncMetricEntityStateOneEnum.create(
+        STORE_VERSION.getMetricEntity(),
+        otelRepository,
+        storeDims,
+        VersionRole.class,
+        role -> getVersionInfoToEmit(role, versionInfoRef.get()),
+        (versionInfo, role) -> role == VersionRole.CURRENT
+            ? versionInfo.getCurrentVersion()
+            : versionInfo.getFutureVersion());
   }
 
-  private void registerRoleGauge(
-      Map<VeniceMetricsDimensions, String> storeDims,
-      VersionRole role,
-      LongSupplier callback) {
-    Map<VeniceMetricsDimensions, String> dims = new HashMap<>(storeDims);
-    dims.put(VeniceMetricsDimensions.VENICE_VERSION_ROLE, role.getDimensionValue());
-    Attributes attrs = otelRepository.createAttributes(STORE_VERSION.getMetricEntity(), dims);
-    AsyncMetricEntityStateBase.create(STORE_VERSION.getMetricEntity(), otelRepository, dims, attrs, callback);
+  /** Returns null to skip the role in this collection. */
+  private VersionInfo getVersionInfoToEmit(VersionRole role, VersionInfo versionInfo) {
+    switch (role) {
+      case CURRENT:
+        return versionInfo;
+      case FUTURE:
+        return omitAbsentFutureVersion && versionInfo.getFutureVersion() == NON_EXISTING_VERSION ? null : versionInfo;
+      default:
+        return null;
+    }
   }
 }

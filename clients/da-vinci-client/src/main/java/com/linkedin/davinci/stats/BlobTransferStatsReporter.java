@@ -93,6 +93,21 @@ public class BlobTransferStatsReporter extends AbstractVeniceStatsReporter<BlobT
             BlobTransferStats.BLOB_TRANSFER_BYTES_SENT));
   }
 
+  /**
+   * Registers no sensor, so a store gets no Tehuti blob transfer metrics. Used when
+   * {@link com.linkedin.davinci.config.VeniceServerConfig#isBlobTransferTehutiMetricsEnabled()} is false.
+   */
+  static class NoOpBlobTransferStatsReporter extends BlobTransferStatsReporter {
+    NoOpBlobTransferStatsReporter(MetricsRepository metricsRepository, String storeName, String clusterName) {
+      super(metricsRepository, storeName, clusterName);
+    }
+
+    @Override
+    protected void registerStats() {
+      // NoOp
+    }
+  }
+
   protected static class IngestionStatsGauge extends AsyncGauge {
     IngestionStatsGauge(AbstractVeniceStatsReporter reporter, DoubleSupplier supplier, String metricName) {
       this(reporter, supplier, NULL_INGESTION_STATS.code, metricName);
