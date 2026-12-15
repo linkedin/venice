@@ -7169,10 +7169,11 @@ public abstract class StoreIngestionTaskTest {
 
   @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
   public void testShutdownStartsStalestRtDivCheckpointsFirst(boolean timeOut) throws Exception {
-    LeaderFollowerStoreIngestionTask task = mock(LeaderFollowerStoreIngestionTask.class);
+    ActiveActiveStoreIngestionTask task = mock(ActiveActiveStoreIngestionTask.class);
     VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
     when(task.getServerConfig()).thenReturn(serverConfig);
     when(task.isGlobalRtDivEnabled()).thenReturn(true);
+    when(task.isActiveActiveReplicationEnabled()).thenReturn(true);
     when(serverConfig.isServerIngestionCheckpointDuringGracefulShutdownEnabled()).thenReturn(true);
     when(serverConfig.isParallelResourceShutdownEnabled()).thenReturn(true);
     when(serverConfig.getParallelShutdownThreadPoolSize()).thenReturn(1);
@@ -7183,9 +7184,10 @@ public abstract class StoreIngestionTaskTest {
     doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
     doCallRealMethod().when(task).executeShutdownRunnable(any(), anyList(), any());
     doCallRealMethod().when(task).getOldestRtDivSyncMs(any());
+    doCallRealMethod().when(task).getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(any(), anyString());
 
     String brokerA = "broker-a";
-    String brokerB = "broker-b";
+    String brokerB = brokerA + Utils.SEPARATE_TOPIC_SUFFIX;
     PubSubTopic vt = new PubSubTopicImpl("test_topic_v1");
     PubSubPosition progressed = InMemoryPubSubPosition.of(1);
     Map<Integer, PartitionConsumptionState> partitions = new LinkedHashMap<>();
@@ -7197,9 +7199,8 @@ public abstract class StoreIngestionTaskTest {
       when(pcs.getLeaderFollowerState())
           .thenReturn(id == 0 ? LeaderFollowerStateType.STANDBY : LeaderFollowerStateType.LEADER);
       when(task.getRealTimeDataSourceKafkaAddress(pcs)).thenReturn(Set.of(brokerA, brokerB));
-      when(task.getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(pcs, brokerA)).thenReturn(progressed);
-      when(task.getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(pcs, brokerB))
-          .thenReturn(id == 1 ? PubSubSymbolicPosition.EARLIEST : progressed);
+      when(pcs.getLatestConsumedRtPosition(brokerA)).thenReturn(progressed);
+      when(pcs.getLatestConsumedRtPosition(brokerB)).thenReturn(id == 1 ? PubSubSymbolicPosition.EARLIEST : progressed);
       when(pcs.getLastLeaderRtDivSyncMs(brokerA)).thenReturn(30L);
       when(pcs.getLastLeaderRtDivSyncMs(brokerB)).thenReturn(id == 2 ? 10L : Long.MIN_VALUE);
       partitions.put(id, pcs);
@@ -7229,6 +7230,24 @@ public abstract class StoreIngestionTaskTest {
     assertEquals(
         new ArrayList<>(started),
         timeOut ? List.of(3, 2) : List.of(3, 2, 1, 0, failedPartition, errorReportedPartition));
+  }
+
+  @Test
+  public void testShutdownIgnoresSeparateRtAliasForNonAaLeader() {
+    LeaderFollowerStoreIngestionTask task = mock(LeaderFollowerStoreIngestionTask.class);
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    String broker = "broker";
+    String separateBroker = broker + Utils.SEPARATE_TOPIC_SUFFIX;
+    when(pcs.getLeaderFollowerState()).thenReturn(LeaderFollowerStateType.LEADER);
+    when(task.getRealTimeDataSourceKafkaAddress(pcs)).thenReturn(Set.of(broker, separateBroker));
+    doCallRealMethod().when(task).getOldestRtDivSyncMs(pcs);
+    doCallRealMethod().when(task).getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(eq(pcs), anyString());
+    when(pcs.getLatestConsumedRtPosition(OffsetRecord.NON_AA_REPLICATION_UPSTREAM_OFFSET_MAP_KEY))
+        .thenReturn(InMemoryPubSubPosition.of(1));
+    when(pcs.getLastLeaderRtDivSyncMs(broker)).thenReturn(30L);
+    when(pcs.getLastLeaderRtDivSyncMs(separateBroker)).thenReturn(Long.MIN_VALUE);
+
+    assertEquals(task.getOldestRtDivSyncMs(pcs), 30L);
   }
 
   @Test

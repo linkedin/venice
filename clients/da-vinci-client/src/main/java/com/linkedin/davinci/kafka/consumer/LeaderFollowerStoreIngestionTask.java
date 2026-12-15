@@ -2541,6 +2541,11 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     long oldestSyncMs = Long.MAX_VALUE;
     if (pcs.getLeaderFollowerState() == LEADER) {
       for (String brokerUrl: getRealTimeDataSourceKafkaAddress(pcs)) {
+        // Topic-switch source discovery can add a _sep alias, but L/F subscribes to only one source.
+        // Its shared RT position belongs to the primary broker, not the synthetic alias.
+        if (!isActiveActiveReplicationEnabled() && Utils.isSeparateTopicRegion(brokerUrl)) {
+          continue;
+        }
         if (!PubSubSymbolicPosition.EARLIEST
             .equals(getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(pcs, brokerUrl))) {
           oldestSyncMs = Math.min(oldestSyncMs, pcs.getLastLeaderRtDivSyncMs(brokerUrl));
