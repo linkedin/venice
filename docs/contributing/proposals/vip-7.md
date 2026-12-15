@@ -127,7 +127,8 @@ Applications with their own service discovery implement the trait.
 Routers name the server service in their discovery response from `cluster.to.server.d2`, which must map the store's
 cluster to the servers' `server.d2.service.name`. The single-datacenter Docker quickstart sets this and both
 announcement settings; the multi-datacenter quickstart sets none of them. The store also needs storage-node read quota
-enabled: servers refuse metadata requests for a store without it, and the client never becomes ready.
+enabled: servers refuse metadata requests for a store without it, and the client's `start()` then fails with a
+configuration error, as the Java client's does.
 
 The built-in announcers publish `http://` URIs, and the service records they write list only `http` in
 `prioritizedSchemes`, so the client reaches routers and servers found through them over plain HTTP. For TLS, hosts have
