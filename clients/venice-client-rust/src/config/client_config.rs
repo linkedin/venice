@@ -540,13 +540,11 @@ mod tests {
     #[test]
     fn test_client_config_builder() {
         let config = ClientConfig::test_builder()
-            .vson_store(true)
             .long_tail_retry_enabled_for_single_get(true)
             .build()
             .expect("Failed to build config");
 
         assert_eq!(config.store_name(), "test_store");
-        assert!(config.is_vson_store());
         assert!(config.is_long_tail_retry_enabled_for_single_get());
     }
 
@@ -595,9 +593,7 @@ mod tests {
             .metadata_refresh_interval_secs(30)
             .long_tail_retry_enabled_for_single_get(false)
             .long_tail_retry_enabled_for_batch_get(false)
-            .vson_store(true)
             .is_metadata_conn_warmup_enabled(true)
-            .store_load_controller_enabled(true)
             .build()
             .expect("Failed to build config");
 
@@ -606,7 +602,6 @@ mod tests {
         assert_eq!(config.metadata_refresh_interval, Duration::from_secs(30));
         assert!(!config.long_tail_retry_enabled_for_single_get);
         assert!(!config.long_tail_retry_enabled_for_batch_get);
-        assert!(config.vson_store);
     }
 
     #[test]
@@ -651,11 +646,9 @@ mod tests {
         clusters.insert("cluster1".to_string());
 
         let config = ClientConfig::test_builder()
-            .vson_store(true)
             .long_tail_retry_enabled_for_single_get(true)
             .long_tail_retry_enabled_for_batch_get(false)
             .is_metadata_conn_warmup_enabled(true)
-            .store_load_controller_enabled(true)
             .har_clusters(clusters.clone())
             .least_loaded_routing_strategy_for_helix_group_routing(false)
             .store_metadata_fetch_mode(StoreMetadataFetchMode::DaVinciBased)
@@ -664,11 +657,11 @@ mod tests {
 
         // Test all getter methods
         assert_eq!(config.store_name(), "test_store");
-        assert!(config.is_vson_store());
+        assert!(!config.is_vson_store());
         assert!(config.is_long_tail_retry_enabled_for_single_get());
         assert!(!config.is_long_tail_retry_enabled_for_batch_get());
         assert!(config.is_metadata_conn_warmup_enabled());
-        assert!(config.is_store_load_controller_enabled());
+        assert!(!config.is_store_load_controller_enabled());
         assert_eq!(config.har_clusters(), &clusters);
         assert!(!config.is_least_loaded_routing_strategy_for_helix_group_routing());
         assert_eq!(
@@ -711,13 +704,13 @@ mod tests {
     #[test]
     fn test_config_clone() {
         let config = ClientConfig::test_builder()
-            .vson_store(true)
+            .long_tail_retry_enabled_for_single_get(true)
             .build()
             .expect("Failed to build config");
 
         let cloned = config.clone();
         assert_eq!(cloned.store_name(), config.store_name());
-        assert_eq!(cloned.is_vson_store(), config.is_vson_store());
+        assert!(cloned.is_long_tail_retry_enabled_for_single_get());
     }
 
     #[test]

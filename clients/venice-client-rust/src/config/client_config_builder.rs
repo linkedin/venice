@@ -152,7 +152,8 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set whether this is a VSON format store
+    /// Set whether this is a VSON store. VSON stores are not supported, so `build()` rejects
+    /// `true`.
     pub fn vson_store(mut self, is_vson: bool) -> Self {
         self.vson_store = Some(is_vson);
         self
@@ -393,7 +394,8 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Enable or disable store load controller
+    /// Enable or disable the store-level load controller. The client does not have one yet, so
+    /// `build()` rejects `true`; the per-instance controller is `load_controller_enabled`.
     pub fn store_load_controller_enabled(mut self, enabled: bool) -> Self {
         self.store_load_controller_enabled = Some(enabled);
         self
@@ -485,13 +487,14 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the heartbeat interval
+    /// Set the heartbeat interval. It is kept in whole seconds, and `build()` rejects an interval
+    /// below one second.
     pub fn heartbeat_interval(mut self, interval: Duration) -> Self {
         self.heartbeat_interval = Some(interval);
         self
     }
 
-    /// Set the heartbeat interval in seconds
+    /// Set the heartbeat interval in seconds. `build()` rejects zero.
     pub fn heartbeat_interval_secs(mut self, seconds: u64) -> Self {
         self.heartbeat_interval = Some(Duration::from_secs(seconds));
         self
@@ -732,6 +735,33 @@ impl ClientConfigBuilder {
                      window size ({window}s)"
                 )));
             }
+        }
+
+        // Neither VSON stores nor a store-level load controller exist in this client, so
+        // enabling either would report a feature that is not there. The value checks above run
+        // first, so a bad value is still reported as such.
+        if self.vson_store.unwrap_or(false) {
+            return Err(ConfigError::InvalidConfig(
+                "vson_store(true) is not supported".to_string(),
+            ));
+        }
+        if self.store_load_controller_enabled.unwrap_or(false) {
+            return Err(ConfigError::InvalidConfig(
+                "store_load_controller_enabled(true) is not supported: the client has no \
+                 store-level load controller"
+                    .to_string(),
+            ));
+        }
+
+        // The heartbeat loop ticks on a `tokio::time::interval`, which panics on a zero period,
+        // and the interval is kept in whole seconds, so anything below one second would end the
+        // heartbeat task instead of failing here.
+        if let Some(interval) = self.heartbeat_interval
+            && interval < Duration::from_secs(1)
+        {
+            return Err(ConfigError::InvalidConfig(format!(
+                "heartbeat_interval must be at least one second, got {interval:?}"
+            )));
         }
 
         let defaults = InstanceHealthMonitorConfig::default();
@@ -988,23 +1018,21 @@ mod tests {
 
         let config = ClientConfig::test_builder()
             .metadata_refresh_interval_secs(120)
-            .vson_store(true)
             .long_tail_retry_enabled_for_single_get(false)
             .har_clusters(har_clusters.clone())
-            .store_load_controller_enabled(true)
             .store_load_controller_max_rejection_ratio(0.8)
             .build()
             .expect("Failed to build config");
 
         assert_eq!(config.store_name, "test_store");
         assert_eq!(config.metadata_refresh_interval, Duration::from_secs(120));
-        assert!(config.vson_store);
         assert!(!config.long_tail_retry_enabled_for_single_get);
         assert_eq!(config.har_clusters, har_clusters);
-        assert!(config.store_load_controller_enabled);
         assert_eq!(config.store_load_controller_max_rejection_ratio, 0.8);
     }
 
+    /// An out-of-range ratio is reported as such even with the unsupported store-level
+    /// controller enabled, because the value checks run before the unsupported-setting check.
     #[test]
     fn test_builder_invalid_rejection_ratio() {
         let result = ClientConfig::test_builder()
@@ -1012,8 +1040,10 @@ mod tests {
             .store_load_controller_max_rejection_ratio(1.5)
             .build();
 
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), ConfigError::InvalidConfig(_)));
+        assert!(
+            matches!(result, Err(ConfigError::InvalidConfig(ref m)) if m.contains("store_load_controller_max_rejection_ratio")),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1143,35 +1173,31 @@ mod tests {
         );
     }
 
+    /// VSON stores and a store-level load controller are not implemented, so enabling either
+    /// fails the build instead of reporting a feature that is not there.
     #[test]
-    fn test_rejection_ratio_boundary_values() {
-        // Test 0.0 (valid)
-        let config = ClientConfig::test_builder()
-            .store_load_controller_enabled(true)
-            .store_load_controller_max_rejection_ratio(0.0)
-            .build();
-        assert!(config.is_ok());
+    fn test_unsupported_settings_are_rejected() {
+        let err = ClientConfig::test_builder()
+            .vson_store(true)
+            .build()
+            .expect_err("VSON stores are not supported");
+        assert!(
+            matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("vson_store")),
+            "{err:?}"
+        );
 
-        // Test 1.0 (valid)
-        let config = ClientConfig::test_builder()
-            .store_load_controller_enabled(true)
-            .store_load_controller_max_rejection_ratio(1.0)
-            .build();
-        assert!(config.is_ok());
-
-        // Test -0.1 (invalid)
-        let result = ClientConfig::test_builder()
-            .store_load_controller_enabled(true)
-            .store_load_controller_max_rejection_ratio(-0.1)
-            .build();
-        assert!(result.is_err());
-
-        // Test 1.1 (invalid)
-        let result = ClientConfig::test_builder()
-            .store_load_controller_enabled(true)
-            .store_load_controller_max_rejection_ratio(1.1)
-            .build();
-        assert!(result.is_err());
+        // Valid ceilings, so the only thing left to reject is the controller itself.
+        for ratio in [0.0, 1.0] {
+            let err = ClientConfig::test_builder()
+                .store_load_controller_enabled(true)
+                .store_load_controller_max_rejection_ratio(ratio)
+                .build()
+                .expect_err("the store-level load controller is not implemented");
+            assert!(
+                matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("store_load_controller_enabled")),
+                "ratio {ratio}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1222,7 +1248,6 @@ mod tests {
     #[test]
     fn test_all_load_controller_methods() {
         let config = ClientConfig::test_builder()
-            .store_load_controller_enabled(true)
             .store_load_controller_window_size(Duration::from_secs(60))
             .store_load_controller_rejection_ratio_update_interval(Duration::from_secs(10))
             .store_load_controller_max_rejection_ratio(0.85)
@@ -1230,7 +1255,7 @@ mod tests {
             .build()
             .expect("Failed to build config");
 
-        assert!(config.store_load_controller_enabled);
+        assert!(!config.store_load_controller_enabled);
         assert_eq!(
             config.store_load_controller_window_size,
             Duration::from_secs(60)
@@ -1256,6 +1281,29 @@ mod tests {
             config.heartbeat_request_timeout,
             Duration::from_millis(15000)
         );
+    }
+
+    /// The heartbeat loop ticks on `tokio::time::interval`, which panics on a zero period, and
+    /// the interval is kept in whole seconds, so anything below one second is a build error
+    /// rather than a heartbeat task that dies after the client starts.
+    #[test]
+    fn test_heartbeat_interval_below_one_second_is_rejected() {
+        for interval in [Duration::ZERO, Duration::from_millis(500)] {
+            let err = ClientConfig::test_builder()
+                .heartbeat_interval(interval)
+                .build()
+                .expect_err("an interval below one second must be rejected");
+            assert!(
+                matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("heartbeat_interval")),
+                "{interval:?}: {err:?}"
+            );
+        }
+
+        let config = ClientConfig::test_builder()
+            .heartbeat_interval_secs(1)
+            .build()
+            .expect("one second is the shortest interval");
+        assert_eq!(config.heartbeat_interval, Duration::from_secs(1));
     }
 
     #[test]
