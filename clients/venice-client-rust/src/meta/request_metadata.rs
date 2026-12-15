@@ -988,8 +988,15 @@ impl RequestBasedMetadata {
         self.discover_d2_service().await?;
 
         // 2. Initial metadata fetch
-        // Java: refresh() (line 202)
-        self.refresh_internal().await;
+        // Java: refresh() (line 202). A configuration error ends start() instead of waiting for
+        // metadata that will not come, as Java's start() throws a ConfigurationException when
+        // the servers refuse the store's metadata (HTTP 403). The loop below retries any other
+        // failure.
+        match self.refresh_internal().await {
+            Err(e @ VeniceError::ConfigError(_)) => return Err(e),
+            Err(e) => self.log_refresh_failure(&e),
+            Ok(()) => {}
+        }
 
         // 3. Start periodic refresh in background BEFORE waiting for ready.
         // If the initial refresh_internal() failed (e.g. dictionary fetch 404),
@@ -1783,27 +1790,26 @@ impl RequestBasedMetadata {
     ///
     /// **Java method**: `private void refresh()`
     /// (RequestBasedMetadata.java lines 624-649)
-    async fn refresh_internal(&self) {
-        match self.update_cache(false).await {
-            Ok(_) => {
-                if !self.is_ready() {
-                    self.is_ready.store(true, Ordering::Release);
-                    self.ready_notify.notify_waiters();
-                }
-            }
-            Err(e) => {
-                error!(
-                    "Metadata refresh for store {} failed: {}. Will retry in {} seconds",
-                    self.store_name,
-                    e,
-                    if self.is_ready() {
-                        self.refresh_interval_secs.load(Ordering::Acquire)
-                    } else {
-                        INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
-                    }
-                );
-            }
+    async fn refresh_internal(&self) -> VeniceResult<()> {
+        self.update_cache(false).await?;
+        if !self.is_ready() {
+            self.is_ready.store(true, Ordering::Release);
+            self.ready_notify.notify_waiters();
         }
+        Ok(())
+    }
+
+    fn log_refresh_failure(&self, e: &VeniceError) {
+        error!(
+            "Metadata refresh for store {} failed: {}. Will retry in {} seconds",
+            self.store_name,
+            e,
+            if self.is_ready() {
+                self.refresh_interval_secs.load(Ordering::Acquire)
+            } else {
+                INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
+            }
+        );
     }
 
     /// Get the transport client for metadata/dictionary fetches.
@@ -1845,6 +1851,14 @@ impl RequestBasedMetadata {
             .map_err(|e| match e {
                 VeniceError::KeyNotFound => VeniceError::MetadataError(format!(
                     "Metadata not found for store '{}' at path '{}'",
+                    self.store_name, path
+                )),
+                // Servers refuse metadata for a store without storage-node read quota. Java's
+                // `start()` reports that as a `ConfigurationException`, so it is a configuration
+                // error here too, which `start()` returns instead of retrying.
+                VeniceError::HttpStatus { status: 403, .. } => VeniceError::ConfigError(format!(
+                    "servers refused metadata for store '{}' (HTTP 403 for '{}'); they do this \
+                     when the store does not have storage-node read quota enabled",
                     self.store_name, path
                 )),
                 other => VeniceError::MetadataError(format!(
@@ -2069,7 +2083,9 @@ impl RequestBasedMetadata {
                 };
 
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-                metadata_clone.refresh_internal().await;
+                if let Err(e) = metadata_clone.refresh_internal().await {
+                    metadata_clone.log_refresh_failure(&e);
+                }
             }
         });
 

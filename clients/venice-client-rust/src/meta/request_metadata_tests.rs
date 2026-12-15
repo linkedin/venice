@@ -2584,6 +2584,74 @@ impl TransportClient for MockDictFailThenSucceedClient {
     }
 }
 
+/// Serves discovery like [`MockMetadataHttpClient`] and answers every metadata request with
+/// `status`, counting them.
+struct MockMetadataStatusClient {
+    status: u16,
+    metadata_requests: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl TransportClient for MockMetadataStatusClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/metadata/") {
+            self.metadata_requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(VeniceError::HttpStatus {
+                status: self.status,
+                request_path: request_path.to_string(),
+            });
+        }
+        MockMetadataHttpClient {
+            return_discovery: true,
+        }
+        .get(request_path)
+        .await
+    }
+}
+
+/// Servers refuse metadata for a store without storage-node read quota (HTTP 403). As in Java,
+/// `start()` then returns a configuration error, after the one retry with rediscovery, and
+/// leaves no refresh loop behind. Any other failure is retried until the metadata arrives.
+#[tokio::test(start_paused = true)]
+async fn test_start_fails_when_servers_refuse_metadata() {
+    let wait = Duration::from_secs(INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS * 3);
+    for status in [403u16, 500] {
+        let client = Arc::new(MockMetadataStatusClient {
+            status,
+            metadata_requests: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+            ClientConfig::for_test_no_warmup(),
+            Arc::clone(&client) as Arc<dyn TransportClient>,
+        );
+        metadata.set_metadata_transport_client(Arc::clone(&client) as Arc<dyn TransportClient>);
+        let requests = || {
+            client
+                .metadata_requests
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+
+        let result = tokio::time::timeout(wait, metadata.start()).await;
+        if status == 403 {
+            assert!(
+                matches!(result, Ok(Err(VeniceError::ConfigError(ref m))) if m.contains("read quota")),
+                "{result:?}"
+            );
+            tokio::time::sleep(wait).await;
+            assert_eq!(requests(), 2, "no refresh loop may run after start() fails");
+        } else {
+            assert!(
+                result.is_err(),
+                "status {status}: start() must keep waiting, got {result:?}"
+            );
+            assert!(requests() > 2, "the refresh loop must keep retrying");
+        }
+        assert!(!metadata.is_ready());
+        metadata.close().await;
+    }
+}
+
 /// Regression test: `start()` must not deadlock when the initial
 /// `refresh_internal()` fails due to a dictionary 404. The background
 /// refresh loop should retry and eventually unblock `start()` once

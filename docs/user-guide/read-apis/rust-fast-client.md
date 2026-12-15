@@ -36,8 +36,8 @@ and `server.d2.announce.enabled` are set, and routers name each cluster's server
 `server.d2.service.name`, in `cluster.to.server.d2`. The single-datacenter Docker quickstart sets all three.
 
 The store also needs storage-node read quota enabled, for example with the admin tool's `--update-store` and
-`--storage-node-read-quota-enabled true`. Servers refuse metadata requests for a store without it, and `start()` keeps
-retrying and does not return.
+`--storage-node-read-quota-enabled true`. Servers refuse metadata requests for a store without it, and `start()` then
+fails with a configuration error.
 
 ```rust
 use std::sync::Arc;
