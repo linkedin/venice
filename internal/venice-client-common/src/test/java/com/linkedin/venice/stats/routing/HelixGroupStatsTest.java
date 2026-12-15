@@ -1,6 +1,7 @@
 package com.linkedin.venice.stats.routing;
 
 import static com.linkedin.venice.stats.ClientType.FAST_CLIENT;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceMetricsRepository.getVeniceMetricsRepository;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_HELIX_GROUP_ID;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
@@ -11,6 +12,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 
 import com.linkedin.venice.client.stats.BasicClientStats;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.opentelemetry.api.common.Attributes;
@@ -22,6 +24,33 @@ import org.testng.annotations.Test;
 
 
 public class HelixGroupStatsTest {
+  @Test
+  public void testMetaStoreKeepsRoutingSignalsWithoutExportingMetrics() {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(FAST_CLIENT.getMetricsPrefix())
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .setMetricEntities(BasicClientStats.CLIENT_METRIC_ENTITIES)
+        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .setEmitOtelMetrics(true)
+        .setOtelAdditionalMetricsReader(reader)
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      HelixGroupStats stats = new HelixGroupStats(repository, "venice_system_store_meta_store_example");
+      stats.recordGroupNum(3);
+      stats.recordGroupRequest(1);
+      stats.recordGroupPendingRequest(1, 2);
+      stats.recordGroupResponseWaitingTime(1, 10.0);
+      stats.recordGroupResponseWaitingTime(1, 20.0);
+      stats.recordRoutingLatency(1, 6, 30.0);
+      stats.recordRoutingLatency(1, 6, 50.0);
+      assertEquals(stats.getGroupResponseWaitingTimeAvg(1), 15.0);
+      assertEquals(stats.getRoutingLatencyAvg(1, 6), 40.0);
+      assertEquals(stats.getRoutingLatencySampleCount(1, 6), 2L);
+      assertTrue(repository.metrics().isEmpty());
+      assertTrue(reader.collectAllMetrics().isEmpty());
+    }
+  }
+
   @Test
   public void testMetrics() {
     MetricsRepository metricsRepository = MetricsRepositoryUtils.createSingleThreadedMetricsRepository();

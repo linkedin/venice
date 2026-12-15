@@ -10,8 +10,10 @@ import static com.linkedin.venice.offsets.OffsetRecord.ACTIVE_KEY_COUNT_NOT_TRAC
 import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.kafka.consumer.PartitionConsumptionState;
 import com.linkedin.davinci.kafka.consumer.StoreIngestionTask;
+import com.linkedin.davinci.store.StorageEngineStats;
 import com.linkedin.venice.stats.AbstractVeniceStats;
 import com.linkedin.venice.stats.LongAdderRateGauge;
+import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.RegionUtils;
 import com.linkedin.venice.utils.Time;
 import io.tehuti.metrics.Measurable;
@@ -293,21 +295,21 @@ public class HostLevelIngestionStats extends AbstractVeniceStats {
     final boolean isTotalStats = isTotalStats();
     registerSensor(
         new AsyncGauge(
-            measurable(
+            diskUsage(
                 ingestionTaskMap,
                 storeName,
-                t -> t.getStorageEngine().getStats().getCachedStoreSizeInBytes(),
-                t -> t.getStorageEngine().getStats().getStoreSizeInBytes()),
+                StorageEngineStats::getCachedStoreSizeInBytes,
+                StorageEngineStats::getStoreSizeInBytes),
             "disk_usage_in_bytes"));
 
     // Register an aggregate metric for rmd_disk_usage_in_bytes metric
     registerSensor(
         new AsyncGauge(
-            measurable(
+            diskUsage(
                 ingestionTaskMap,
                 storeName,
-                t -> t.getStorageEngine().getStats().getCachedRMDSizeInBytes(),
-                t -> t.getStorageEngine().getStats().getRMDSizeInBytes()),
+                StorageEngineStats::getCachedRMDSizeInBytes,
+                StorageEngineStats::getRMDSizeInBytes),
             "rmd_disk_usage_in_bytes"));
     // Register a metric that records the size of ingestion tasks count
     if (isTotalStats) {
@@ -543,13 +545,19 @@ public class HostLevelIngestionStats extends AbstractVeniceStats {
         avgAndMax());
   }
 
-  private Measurable measurable(
+  private Measurable diskUsage(
       Map<String, StoreIngestionTask> sitMap,
       String storeName,
-      ToLongFunction<StoreIngestionTask> total,
-      ToLongFunction<StoreIngestionTask> individual) {
+      ToLongFunction<StorageEngineStats> cachedSize,
+      ToLongFunction<StorageEngineStats> refreshSize) {
     if (isTotalStats()) {
-      return (i1, i2) -> sitMap.values().stream().mapToLong(total).sum();
+      return (i1, i2) -> sitMap.values().stream().mapToLong(task -> {
+        StorageEngineStats stats = task.getStorageEngine().getStats();
+        // Suppressed stores have no per-store gauges to refresh these caches.
+        return VeniceMetricsRepository.isStoreMetricsSuppressed(getMetricsRepository(), task.getStoreName())
+            ? refreshSize.applyAsLong(stats)
+            : cachedSize.applyAsLong(stats);
+      }).sum();
     }
 
     return (i1, i2) -> {
@@ -562,7 +570,7 @@ public class HostLevelIngestionStats extends AbstractVeniceStats {
          */
         return 0;
       }
-      return individual.applyAsLong(sit);
+      return refreshSize.applyAsLong(sit.getStorageEngine().getStats());
     };
   }
 

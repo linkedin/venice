@@ -7,6 +7,7 @@ import static com.linkedin.venice.stats.routing.RoutingMetricEntity.HELIX_GROUP_
 
 import com.linkedin.venice.stats.AbstractVeniceStats;
 import com.linkedin.venice.stats.OpenTelemetryMetricsSetup;
+import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.stats.VeniceOpenTelemetryMetricsRepository;
 import com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions;
 import com.linkedin.venice.stats.metrics.MetricEntityStateBase;
@@ -44,7 +45,7 @@ public class HelixGroupStats extends AbstractVeniceStats {
    * Dedicated per-(group, key-count bucket) routing-latency signal that the latency-adaptive group selector reads
    * back when it is configured. Kept entirely separate from the shared {@code groupResponseWaitingTime*} metric
    * above so that bucketizing the routing signal perturbs neither least-loaded routing nor the existing per-group
-   * dashboards. Tehuti-only (exported to InGraphs/RRD like the other per-group metrics, with no OTel dimension),
+   * dashboards. Tehuti-only (not exported when store metrics are suppressed),
    * keyed first by group id, then by the bucket's inclusive lower key-count bound as produced by
    * {@link LatencyAdaptiveGroupSelector#bucketKeyForKeyCount(int)}. Each inner map grows lazily and is bounded by the
    * number of configured routing buckets (a handful); entries are never evicted. The sensor map holds the Tehuti
@@ -57,6 +58,7 @@ public class HelixGroupStats extends AbstractVeniceStats {
   private final VeniceConcurrentHashMap<Integer, VeniceConcurrentHashMap<Integer, Metric>> routingLatencyCountMap =
       new VeniceConcurrentHashMap<>();
   private final String storeName;
+  private final MetricsRepository routingMetricsRepository;
 
   // OTel metrics
   private final MetricEntityStateBase helixGroupCount;
@@ -71,10 +73,17 @@ public class HelixGroupStats extends AbstractVeniceStats {
   }
 
   public HelixGroupStats(MetricsRepository metricsRepository, String prefix) {
-    super(metricsRepository, prefix.isEmpty() ? "HelixGroupStats" : prefix + "_HelixGroupStats");
+    super(
+        metricsRepository,
+        prefix.isEmpty() ? "HelixGroupStats" : prefix + "_HelixGroupStats",
+        VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, prefix));
     this.storeName = prefix;
-    // When storeName is empty, it means the stats is used for Venice Router.
-    if (storeName.isEmpty()) {
+    // The selectors still need their latency measurements when the public store metrics are disabled.
+    this.routingMetricsRepository = isStoreMetricsSuppressed()
+        ? new MetricsRepository(
+            ((VeniceMetricsRepository) metricsRepository).getVeniceMetricsConfig().getTehutiMetricConfig())
+        : metricsRepository;
+    if (storeName.isEmpty() || isStoreMetricsSuppressed()) {
       this.otelRepository = null;
       this.baseDimensionsMap = null;
       this.baseAttributes = null;
@@ -145,7 +154,7 @@ public class HelixGroupStats extends AbstractVeniceStats {
     return MetricEntityStateBase.create(
         HELIX_GROUP_CALL_TIME.getMetricEntity(),
         otelSetup.otelRepository,
-        (sensorName, stats) -> registerSensor(sensorName, stats),
+        this::registerRoutingSensor,
         HelixGroupTehutiMetricDynamicName.of(HelixGroupTehutiMetricName.GROUP_RESPONSE_WAITING_TIME, groupId),
         Collections.singletonList(avgStat),
         otelSetup.baseDimensionsMap,
@@ -157,7 +166,7 @@ public class HelixGroupStats extends AbstractVeniceStats {
       MeasurableStat avgStat = new Avg();
       MetricEntityStateBase waitTime = buildHelixGroupResponseWaitingTime(groupId, avgStat);
       groupResponseWaitingTimeAvgMap
-          .put(groupId, getMetricsRepository().getMetric(getMetricFullName(waitTime.getTehutiSensor(), avgStat)));
+          .put(groupId, routingMetricsRepository.getMetric(getMetricFullName(waitTime.getTehutiSensor(), avgStat)));
       return waitTime;
     });
     groupResponseWaitingTime.record(responseWaitingTime);
@@ -183,14 +192,25 @@ public class HelixGroupStats extends AbstractVeniceStats {
   private Sensor buildRoutingLatencySensor(int groupId, int keyCountBucket) {
     MeasurableStat avgStat = new Avg();
     MeasurableStat countStat = new Count();
-    Sensor sensor = registerSensor(
+    Sensor sensor = registerRoutingSensor(
         "group_" + groupId + "_bucket_" + keyCountBucket + "_routing_response_waiting_time",
         avgStat,
         countStat);
     routingLatencyAvgMap.computeIfAbsent(groupId, id -> new VeniceConcurrentHashMap<>())
-        .put(keyCountBucket, getMetricsRepository().getMetric(getMetricFullName(sensor, avgStat)));
+        .put(keyCountBucket, routingMetricsRepository.getMetric(getMetricFullName(sensor, avgStat)));
     routingLatencyCountMap.computeIfAbsent(groupId, id -> new VeniceConcurrentHashMap<>())
-        .put(keyCountBucket, getMetricsRepository().getMetric(getMetricFullName(sensor, countStat)));
+        .put(keyCountBucket, routingMetricsRepository.getMetric(getMetricFullName(sensor, countStat)));
+    return sensor;
+  }
+
+  private Sensor registerRoutingSensor(String sensorName, MeasurableStat... stats) {
+    if (!isStoreMetricsSuppressed()) {
+      return registerSensor(sensorName, stats);
+    }
+    Sensor sensor = routingMetricsRepository.sensor(getSensorFullName(sensorName));
+    for (MeasurableStat stat: stats) {
+      sensor.add(getMetricFullName(sensor, stat), stat);
+    }
     return sensor;
   }
 
@@ -267,10 +287,10 @@ public class HelixGroupStats extends AbstractVeniceStats {
 
   /**
    * Builds OpenTelemetry setup data for a specific helix group.
-   * Returns null values if storeName is empty (Router mode).
+   * Router mode and suppressed stores do not publish OTel routing metrics.
    */
   private OtelSetupData buildOtelSetupForGroup(int groupId) {
-    if (storeName.isEmpty()) {
+    if (storeName.isEmpty() || isStoreMetricsSuppressed()) {
       return new OtelSetupData(null, null, null);
     }
 
