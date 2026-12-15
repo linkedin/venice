@@ -1,5 +1,6 @@
 package com.linkedin.venice.controllerapi;
 
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.DISABLE_META_STORE;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.ENABLE_STORE_MIGRATION;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.ETL_INITIAL_GRANT_ACL_USERS;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.STORE_MIGRATION;
@@ -25,6 +26,26 @@ import org.testng.annotations.Test;
 
 
 public class UpdateStoreQueryParamsTest {
+  @Test
+  public void testMetaStoreDisablePresenceAndCopyPreservation() {
+    assertEquals(new UpdateStoreQueryParams().disableMetaStore(), Optional.empty());
+    assertEquals(new UpdateStoreQueryParams().setDisableMetaStore().disableMetaStore(), Optional.of(true));
+    UpdateStoreQueryParams recovery = new UpdateStoreQueryParams().setDisableMetaStore(false);
+    assertEquals(new UpdateStoreQueryParams(toWireMap(recovery)).disableMetaStore(), Optional.of(false));
+    UpdateStoreQueryParams selected = new UpdateStoreQueryParams();
+    selected.cloneConfig(DISABLE_META_STORE, recovery);
+    assertEquals(selected.disableMetaStore(), Optional.of(false));
+
+    StoreInfo source = new StoreInfo();
+    for (boolean migrating: new boolean[] { true, false }) {
+      assertEquals(new UpdateStoreQueryParams(source, migrating).disableMetaStore(), Optional.empty());
+    }
+    source.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    for (boolean migrating: new boolean[] { true, false }) {
+      assertEquals(new UpdateStoreQueryParams(source, migrating).disableMetaStore(), Optional.of(true));
+    }
+  }
+
   @DataProvider(name = "writeQuotaEnabledValues")
   public Object[][] writeQuotaEnabledValues() {
     return new Object[][] { { true }, { false } };

@@ -20,6 +20,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 
 import com.linkedin.venice.acl.VeniceComponent;
 import com.linkedin.venice.common.VeniceSystemStoreType;
@@ -31,17 +33,22 @@ import com.linkedin.venice.controller.VeniceHelixAdmin;
 import com.linkedin.venice.controller.VeniceParentHelixAdmin;
 import com.linkedin.venice.controller.stats.SystemStoreHealthCheckStats;
 import com.linkedin.venice.controller.systemstore.SystemStoreHealthChecker.HealthCheckResult;
+import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.MultiStoreInfoResponse;
+import com.linkedin.venice.controllerapi.StoreResponse;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.Store;
+import com.linkedin.venice.meta.StoreInfo;
 import com.linkedin.venice.meta.SystemStoreAttributesImpl;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.pushmonitor.ExecutionStatus;
 import com.linkedin.venice.stats.AbstractVeniceStats;
 import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
-import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.OpenTelemetryDataTestUtils;
+import com.linkedin.venice.utils.TestUtils;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import java.util.Arrays;
@@ -50,15 +57,94 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
 public class SystemStoreRepairTaskTest {
+  private static VeniceParentHelixAdmin mockParentWithLocalAdmin() {
+    VeniceParentHelixAdmin parent = mock(VeniceParentHelixAdmin.class);
+    doReturn(mock(VeniceHelixAdmin.class)).when(parent).getVeniceHelixAdmin();
+    return parent;
+  }
+
+  @DataProvider(name = "childMetadataIntent")
+  public Object[][] childMetadataIntent() {
+    return new Object[][] { { "disabled" }, { "enabled" }, { "unknown" }, { "becomes-unavailable" } };
+  }
+
+  @Test(dataProvider = "childMetadataIntent")
+  public void testParentDisableDoesNotHideEnabledOrUnavailableChildFailures(String childIntent) {
+    String cluster = "cluster";
+    String storeName = "parent-only-disabled";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    Store regular = TestUtils.createTestStore(storeName, "owner", 1L);
+    regular.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    regular.setDaVinciPushStatusStoreEnabled(true);
+    StoreInfo childStore = StoreInfo.fromStore(regular);
+    childStore.setStoreMetaSystemStoreExplicitlyDisabled(childIntent.equals("disabled"));
+    ControllerClient child = mock(ControllerClient.class);
+    MultiStoreInfoResponse batch = new MultiStoreInfoResponse();
+    StoreResponse single = new StoreResponse();
+    if (childIntent.equals("unknown")) {
+      batch.setError("unavailable authoritative state");
+      single.setError("unavailable authoritative state");
+    } else {
+      batch.setStoreInfoList(Collections.singletonList(childStore));
+      single.setStore(childStore);
+    }
+    when(child.getClusterStoresWithTimeout(eq(cluster), anyInt())).thenReturn(batch);
+    boolean becomesUnavailable = childIntent.equals("becomes-unavailable");
+    if (becomesUnavailable) {
+      StoreResponse unavailable = new StoreResponse();
+      unavailable.setError("unavailable authoritative state");
+      when(child.getStoreWithTimeout(eq(storeName), anyInt())).thenReturn(single, unavailable);
+    } else {
+      when(child.getStoreWithTimeout(eq(storeName), anyInt())).thenReturn(single);
+    }
+    VeniceParentHelixAdmin parent = mockParentWithLocalAdmin();
+    VeniceHelixAdmin local = parent.getVeniceHelixAdmin();
+    when(local.getControllerClientMap(cluster)).thenReturn(Collections.singletonMap("child", child));
+    VeniceControllerMultiClusterConfig multi = mock(VeniceControllerMultiClusterConfig.class);
+    VeniceControllerClusterConfig config = mock(VeniceControllerClusterConfig.class);
+    when(config.isAutoMaterializeMetaSystemStoreEnabled()).thenReturn(true);
+    when(multi.getControllerConfig(cluster)).thenReturn(config);
+    when(local.getMultiClusterConfigs()).thenReturn(multi);
+    when(parent.getAllStores(cluster)).thenReturn(Collections.singletonList(regular));
+    when(parent.getStore(cluster, storeName)).thenReturn(regular);
+    SystemStoreRepairTask task = mock(SystemStoreRepairTask.class);
+    when(task.getParentAdmin()).thenReturn(parent);
+    when(task.shouldContinue(cluster)).thenReturn(true);
+    when(task.getMaxRepairPerRound()).thenReturn(-1);
+    doCallRealMethod().when(task).preFilterSystemStores(eq(cluster), anySet());
+    doCallRealMethod().when(task).repairBadSystemStore(eq(cluster), anySet());
+    doThrow(new MetaSystemStoreDisabledException(metaName)).when(task).getNewSystemStoreVersion(any(), any(), any());
+    Set<String> unhealthy = new HashSet<>();
+
+    Set<String> candidates = task.preFilterSystemStores(cluster, unhealthy);
+    assertEquals(candidates.contains(metaName), !childIntent.equals("disabled"));
+    assertTrue(unhealthy.isEmpty());
+    if (!childIntent.equals("disabled")) {
+      unhealthy.add(metaName);
+      task.repairBadSystemStore(cluster, unhealthy);
+      assertTrue(
+          unhealthy.contains(metaName),
+          "a parent veto cannot turn an enabled/unknown sibling failure into success");
+      verify(task).pollSystemStorePushStatus(eq(cluster), anyMap(), eq(unhealthy), anyInt());
+    }
+    verify(task, childIntent.equals("enabled") || becomesUnavailable ? times(1) : never())
+        .getNewSystemStoreVersion(any(), any(), any());
+    verify(child).getClusterStoresWithTimeout(eq(cluster), anyInt());
+    verify(child, never()).getClusterStores(cluster);
+  }
+
   @Test
   public void testFilterDisabledCluster() {
     SystemStoreRepairTask systemStoreRepairTask = mock(SystemStoreRepairTask.class);
@@ -68,7 +154,7 @@ public class SystemStoreRepairTaskTest {
     systemStoreHealthCheckStatsMap.put("venice-3", mock(SystemStoreHealthCheckStats.class));
     doReturn(systemStoreHealthCheckStatsMap).when(systemStoreRepairTask).getClusterToSystemStoreHealthCheckStatsMap();
 
-    VeniceParentHelixAdmin parentHelixAdmin = mock(VeniceParentHelixAdmin.class);
+    VeniceParentHelixAdmin parentHelixAdmin = mockParentWithLocalAdmin();
     List<String> leaderClusterList = Arrays.asList("venice-1", "venice-3");
     doReturn(leaderClusterList).when(parentHelixAdmin).getClustersLeaderOf();
     doReturn(
@@ -89,8 +175,13 @@ public class SystemStoreRepairTaskTest {
     verify(systemStoreRepairTask).checkSystemStoresHealth(eq("venice-3"), anySet());
   }
 
-  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
-  public void testPreFilterSystemStores(boolean autoMaterializeMetaSystemStore) {
+  @DataProvider(name = "repairSnapshotStates")
+  public Object[][] repairSnapshotStates() {
+    return new Object[][] { { true, false }, { true, true }, { false, false }, { false, true } };
+  }
+
+  @Test(dataProvider = "repairSnapshotStates")
+  public void testPreFilterSystemStores(boolean autoMaterializeMetaSystemStore, boolean staleSyntheticVersions) {
     Version staleVersion = mock(Version.class);
     doReturn(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(100)).when(staleVersion).getCreatedTime();
     Version newVersion = mock(Version.class);
@@ -127,6 +218,11 @@ public class SystemStoreRepairTaskTest {
     when(userStore3.getName()).thenReturn(testStore3);
     when(userStore3.isStoreMetaSystemStoreEnabled()).thenReturn(false);
     when(userStore3.isDaVinciPushStatusStoreEnabled()).thenReturn(false);
+    SystemStoreAttributesImpl failedBootstrapHistory = new SystemStoreAttributesImpl();
+    failedBootstrapHistory.setLargestUsedVersionNumber(1);
+    failedBootstrapHistory.setVersions(Collections.emptyList());
+    when(userStore3.getSystemStores())
+        .thenReturn(Collections.singletonMap(VeniceSystemStoreType.META_STORE.getPrefix(), failedBootstrapHistory));
 
     String testStore4 = "test_store_4";
     Store userStore4 = mock(Store.class);
@@ -148,15 +244,26 @@ public class SystemStoreRepairTaskTest {
     Store retiredStore = mock(Store.class);
     when(retiredStore.getName()).thenReturn(retiredStoreName);
     when(retiredStore.isStoreMetaSystemStoreEnabled()).thenReturn(false);
+    when(retiredStore.isStoreMetaSystemStoreExplicitlyDisabled()).thenReturn(true);
     when(retiredStore.isDaVinciPushStatusStoreEnabled()).thenReturn(true);
     SystemStoreAttributesImpl metaStoreHistory = new SystemStoreAttributesImpl();
-    metaStoreHistory.setLargestUsedVersionNumber(3);
+    metaStoreHistory.setLargestUsedVersionNumber(491);
     when(retiredStore.getSystemStores())
         .thenReturn(Collections.singletonMap(VeniceSystemStoreType.META_STORE.getPrefix(), metaStoreHistory));
+    Store retiredSyntheticStore = mock(Store.class);
+    when(retiredSyntheticStore.getName())
+        .thenReturn(VeniceSystemStoreType.META_STORE.getSystemStoreName(retiredStoreName));
+    when(retiredSyntheticStore.getVersions())
+        .thenReturn(staleSyntheticVersions ? Collections.singletonList(staleVersion) : Collections.emptyList());
+    when(retiredSyntheticStore.getLargestUsedVersionNumber()).thenReturn(491);
+    Store retiredBeforeAllocation = mock(Store.class);
+    when(retiredBeforeAllocation.getName()).thenReturn("disabled_before_allocation");
+    when(retiredBeforeAllocation.isStoreMetaSystemStoreExplicitlyDisabled()).thenReturn(true);
+    when(retiredBeforeAllocation.isDaVinciPushStatusStoreEnabled()).thenReturn(true);
 
     String cluster = "venice";
 
-    VeniceParentHelixAdmin veniceParentHelixAdmin = mock(VeniceParentHelixAdmin.class);
+    VeniceParentHelixAdmin veniceParentHelixAdmin = mockParentWithLocalAdmin();
     VeniceHelixAdmin helixAdmin = mock(VeniceHelixAdmin.class);
     VeniceControllerMultiClusterConfig multiClusterConfig = mock(VeniceControllerMultiClusterConfig.class);
     VeniceControllerClusterConfig clusterConfig = mock(VeniceControllerClusterConfig.class);
@@ -176,7 +283,9 @@ public class SystemStoreRepairTaskTest {
             userStore4,
             metaStore4,
             pushStatusStore4,
-            retiredStore));
+            retiredStore,
+            retiredSyntheticStore,
+            retiredBeforeAllocation));
     AtomicBoolean isRunning = new AtomicBoolean(false);
 
     SystemStoreRepairTask systemStoreRepairTask = mock(SystemStoreRepairTask.class);
@@ -201,6 +310,9 @@ public class SystemStoreRepairTaskTest {
     Assert.assertFalse(
         unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(retiredStoreName)),
         "a disabled metadata store with prior version history must not be recreated");
+    Assert.assertFalse(candidates.contains(retiredSyntheticStore.getName()));
+    Assert.assertFalse(
+        unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(retiredBeforeAllocation.getName())));
     Assert.assertEquals(unhealthySet.size(), autoMaterializeMetaSystemStore ? 4 : 3);
     Assert.assertEquals(
         unhealthySet.contains(VeniceSystemStoreType.META_STORE.getSystemStoreName(testStore3)),
@@ -420,6 +532,45 @@ public class SystemStoreRepairTaskTest {
   }
 
   @Test
+  public void testPollUsesSingleStatusCheckAndOnlyRetiresConfirmedMetadataTargets() {
+    String cluster = "cluster";
+    String retiredMeta = VeniceSystemStoreType.META_STORE.getSystemStoreName("retired");
+    String unknownMeta = VeniceSystemStoreType.META_STORE.getSystemStoreName("unknown");
+    String pushStatusStore = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName("user");
+    String retiredTopic = Version.composeKafkaTopic(retiredMeta, 1);
+    String unknownTopic = Version.composeKafkaTopic(unknownMeta, 1);
+    String pushStatusTopic = Version.composeKafkaTopic(pushStatusStore, 1);
+    Map<String, Integer> pending = new HashMap<>();
+    pending.put(retiredMeta, 1);
+    pending.put(unknownMeta, 1);
+    pending.put(pushStatusStore, 1);
+    Set<String> unhealthy = new HashSet<>(pending.keySet());
+    VeniceParentHelixAdmin parent = mock(VeniceParentHelixAdmin.class);
+    when(parent.getMetaStoreRepairPushStatus(cluster, retiredTopic)).thenReturn(Optional.empty());
+    when(parent.getMetaStoreRepairPushStatus(cluster, unknownTopic)).thenThrow(new VeniceException("Unknown intent"));
+    when(parent.getOffLinePushStatus(cluster, pushStatusTopic))
+        .thenReturn(new Admin.OfflinePushStatusInfo(ExecutionStatus.COMPLETED));
+    SystemStoreRepairTask task = mock(SystemStoreRepairTask.class);
+    when(task.getParentAdmin()).thenReturn(parent);
+    doCallRealMethod().when(task).pollSystemStorePushStatus(eq(cluster), anyMap(), anySet(), anyInt());
+    doAnswer(invocation -> {
+      invocation.getArgument(3, BooleanSupplier.class).getAsBoolean();
+      return null;
+    }).when(task).periodicCheckTask(eq(cluster), anyInt(), anyInt(), any());
+
+    task.pollSystemStorePushStatus(cluster, pending, unhealthy, 0);
+
+    assertEquals(pending, Collections.singletonMap(unknownMeta, 1));
+    assertEquals(unhealthy, Collections.singleton(unknownMeta));
+    verify(parent).getMetaStoreRepairPushStatus(cluster, retiredTopic);
+    verify(parent).getMetaStoreRepairPushStatus(cluster, unknownTopic);
+    verify(parent).getOffLinePushStatus(cluster, pushStatusTopic);
+    verify(parent, never()).getOffLinePushStatus(cluster, retiredTopic);
+    verify(parent, never()).getOffLinePushStatus(cluster, unknownTopic);
+    verify(parent, never()).getVeniceHelixAdmin();
+  }
+
+  @Test
   public void testRepairSystemStore() {
     String clusterName = "test-cluster";
     SystemStoreRepairTask systemStoreRepairTask = mock(SystemStoreRepairTask.class);
@@ -428,7 +579,7 @@ public class SystemStoreRepairTaskTest {
     doReturn(true).when(systemStoreRepairTask).shouldContinue(anyString());
     doCallRealMethod().when(systemStoreRepairTask).periodicCheckTask(anyString(), anyInt(), anyInt(), any());
 
-    VeniceParentHelixAdmin parentHelixAdmin = mock(VeniceParentHelixAdmin.class);
+    VeniceParentHelixAdmin parentHelixAdmin = mockParentWithLocalAdmin();
     doReturn(parentHelixAdmin).when(systemStoreRepairTask).getParentAdmin();
 
     doReturn(1).when(systemStoreRepairTask).getRepairJobCheckIntervalInSeconds();
@@ -472,22 +623,22 @@ public class SystemStoreRepairTaskTest {
     doReturn(ExecutionStatus.ERROR).when(errorPushStatus).getExecutionStatus();
 
     // Push Failed.
-    when(parentHelixAdmin.getOffLinePushStatus(clusterName, Version.composeKafkaTopic(systemStore, 5)))
-        .thenReturn(midPushStatus)
-        .thenReturn(errorPushStatus);
+    when(parentHelixAdmin.getMetaStoreRepairPushStatus(clusterName, Version.composeKafkaTopic(systemStore, 5)))
+        .thenReturn(Optional.of(midPushStatus))
+        .thenReturn(Optional.of(errorPushStatus));
     systemStoreRepairTask.repairBadSystemStore(clusterName, unhealthySystemStoreSet);
     Assert.assertFalse(unhealthySystemStoreSet.isEmpty());
 
     // Push Timeout.
-    when(parentHelixAdmin.getOffLinePushStatus(clusterName, Version.composeKafkaTopic(systemStore, 5)))
-        .thenReturn(midPushStatus);
+    when(parentHelixAdmin.getMetaStoreRepairPushStatus(clusterName, Version.composeKafkaTopic(systemStore, 5)))
+        .thenReturn(Optional.of(midPushStatus));
     systemStoreRepairTask.repairBadSystemStore(clusterName, unhealthySystemStoreSet);
     Assert.assertFalse(unhealthySystemStoreSet.isEmpty());
 
     // Push Completed.
-    when(parentHelixAdmin.getOffLinePushStatus(clusterName, Version.composeKafkaTopic(systemStore, 5)))
-        .thenReturn(midPushStatus)
-        .thenReturn(goodPushStatus);
+    when(parentHelixAdmin.getMetaStoreRepairPushStatus(clusterName, Version.composeKafkaTopic(systemStore, 5)))
+        .thenReturn(Optional.of(midPushStatus))
+        .thenReturn(Optional.of(goodPushStatus));
     systemStoreRepairTask.repairBadSystemStore(clusterName, unhealthySystemStoreSet);
     Assert.assertTrue(unhealthySystemStoreSet.isEmpty());
 
@@ -497,7 +648,7 @@ public class SystemStoreRepairTaskTest {
     // Poll throws exception, should be caught inside.
     unhealthySystemStoreSet.add(systemStore);
     doThrow(VeniceException.class).when(parentHelixAdmin)
-        .getOffLinePushStatus(clusterName, Version.composeKafkaTopic(systemStore, 5));
+        .getMetaStoreRepairPushStatus(clusterName, Version.composeKafkaTopic(systemStore, 5));
     systemStoreRepairTask.repairBadSystemStore(clusterName, unhealthySystemStoreSet);
     Assert.assertFalse(unhealthySystemStoreSet.isEmpty());
 
@@ -584,7 +735,7 @@ public class SystemStoreRepairTaskTest {
     doReturn(true).when(systemStoreRepairTask).shouldContinue(anyString());
     doCallRealMethod().when(systemStoreRepairTask).periodicCheckTask(anyString(), anyInt(), anyInt(), any());
 
-    VeniceParentHelixAdmin parentHelixAdmin = mock(VeniceParentHelixAdmin.class);
+    VeniceParentHelixAdmin parentHelixAdmin = mockParentWithLocalAdmin();
     doReturn(parentHelixAdmin).when(systemStoreRepairTask).getParentAdmin();
 
     doReturn(1).when(systemStoreRepairTask).getRepairJobCheckIntervalInSeconds();
@@ -606,7 +757,8 @@ public class SystemStoreRepairTaskTest {
 
     Admin.OfflinePushStatusInfo goodPushStatus = mock(Admin.OfflinePushStatusInfo.class);
     doReturn(ExecutionStatus.COMPLETED).when(goodPushStatus).getExecutionStatus();
-    when(parentHelixAdmin.getOffLinePushStatus(anyString(), anyString())).thenReturn(goodPushStatus);
+    when(parentHelixAdmin.getMetaStoreRepairPushStatus(anyString(), anyString()))
+        .thenReturn(Optional.of(goodPushStatus));
 
     systemStoreRepairTask.repairBadSystemStore(clusterName, unhealthySystemStoreSet);
     // Only 1 store should have been repaired (removed from unhealthy set), 2 remain. The repaired store is
@@ -638,7 +790,7 @@ public class SystemStoreRepairTaskTest {
     doReturn(true).when(systemStoreRepairTask).shouldContinue(anyString());
     doCallRealMethod().when(systemStoreRepairTask).periodicCheckTask(anyString(), anyInt(), anyInt(), any());
 
-    VeniceParentHelixAdmin parentHelixAdmin = mock(VeniceParentHelixAdmin.class);
+    VeniceParentHelixAdmin parentHelixAdmin = mockParentWithLocalAdmin();
     doReturn(parentHelixAdmin).when(systemStoreRepairTask).getParentAdmin();
     doReturn(1).when(systemStoreRepairTask).getRepairJobCheckIntervalInSeconds();
     doReturn(3).when(systemStoreRepairTask).getRepairJobCheckTimeoutInSeconds();
@@ -683,7 +835,7 @@ public class SystemStoreRepairTaskTest {
     doReturn(true).when(systemStoreRepairTask).shouldContinue(anyString());
     doCallRealMethod().when(systemStoreRepairTask).periodicCheckTask(anyString(), anyInt(), anyInt(), any());
 
-    VeniceParentHelixAdmin parentHelixAdmin = mock(VeniceParentHelixAdmin.class);
+    VeniceParentHelixAdmin parentHelixAdmin = mockParentWithLocalAdmin();
     doReturn(parentHelixAdmin).when(systemStoreRepairTask).getParentAdmin();
     doReturn(1).when(systemStoreRepairTask).getRepairJobCheckIntervalInSeconds();
     doReturn(3).when(systemStoreRepairTask).getRepairJobCheckTimeoutInSeconds();
@@ -701,7 +853,8 @@ public class SystemStoreRepairTaskTest {
 
     Admin.OfflinePushStatusInfo goodPushStatus = mock(Admin.OfflinePushStatusInfo.class);
     doReturn(ExecutionStatus.COMPLETED).when(goodPushStatus).getExecutionStatus();
-    when(parentHelixAdmin.getOffLinePushStatus(anyString(), anyString())).thenReturn(goodPushStatus);
+    when(parentHelixAdmin.getMetaStoreRepairPushStatus(anyString(), anyString()))
+        .thenReturn(Optional.of(goodPushStatus));
 
     systemStoreRepairTask.repairBadSystemStore(clusterName, unhealthySystemStoreSet);
 

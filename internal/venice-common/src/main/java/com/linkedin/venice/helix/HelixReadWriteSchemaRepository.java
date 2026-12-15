@@ -20,6 +20,8 @@ import com.linkedin.venice.schema.rmd.RmdSchemaEntry;
 import com.linkedin.venice.schema.writecompute.DerivedSchemaEntry;
 import com.linkedin.venice.system.store.MetaStoreWriter;
 import com.linkedin.venice.utils.AvroSchemaUtils;
+import com.linkedin.venice.utils.locks.AutoCloseableLock;
+import com.linkedin.venice.utils.locks.ClusterLockManager;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -78,6 +80,7 @@ public class HelixReadWriteSchemaRepository implements ReadWriteSchemaRepository
   private final ReadWriteStoreRepository storeRepository;
 
   private final Optional<MetaStoreWriter> metaStoreWriter;
+  private final ClusterLockManager clusterLockManager;
 
   private final Set<ValueSchemaCreatedListener> valueSchemaCreatedListeners = new CopyOnWriteArraySet<>();
 
@@ -85,21 +88,35 @@ public class HelixReadWriteSchemaRepository implements ReadWriteSchemaRepository
       ReadWriteStoreRepository storeRepository,
       Optional<MetaStoreWriter> metaStoreWriter,
       HelixSchemaAccessor accessor) {
-    this.storeRepository = storeRepository;
-    this.metaStoreWriter = metaStoreWriter;
-    this.accessor = accessor;
+    this(storeRepository, metaStoreWriter, accessor, null);
   }
 
   public HelixReadWriteSchemaRepository(
       ReadWriteStoreRepository storeRepository,
+      Optional<MetaStoreWriter> metaStoreWriter,
+      HelixSchemaAccessor accessor,
+      ClusterLockManager clusterLockManager) {
+    if (metaStoreWriter.isPresent() && clusterLockManager == null) {
+      throw new IllegalArgumentException("Metadata schema writers require the regular-store lock manager");
+    }
+    this.storeRepository = storeRepository;
+    this.metaStoreWriter = metaStoreWriter;
+    this.accessor = accessor;
+    this.clusterLockManager = clusterLockManager;
+  }
+
+  public HelixReadWriteSchemaRepository(
+      HelixReadWriteStoreRepository storeRepository,
       ZkClient zkClient,
       HelixAdapterSerializer adapter,
       String clusterName,
       Optional<MetaStoreWriter> metaStoreWriter,
       int refreshAttemptsForZkReconnect) {
-    this.storeRepository = storeRepository;
-    this.accessor = new HelixSchemaAccessor(zkClient, adapter, clusterName, refreshAttemptsForZkReconnect);
-    this.metaStoreWriter = metaStoreWriter;
+    this(
+        storeRepository,
+        metaStoreWriter,
+        new HelixSchemaAccessor(zkClient, adapter, clusterName, refreshAttemptsForZkReconnect),
+        storeRepository.clusterLockManager);
   }
 
   /**
@@ -278,17 +295,26 @@ public class HelixReadWriteSchemaRepository implements ReadWriteSchemaRepository
    * @return schema entry if the schema is successfully added or already exists.
    */
   @Override
-  public synchronized SchemaEntry addValueSchema(
+  public SchemaEntry addValueSchema(
       String storeName,
       String schemaStr,
       DirectionalSchemaCompatibilityType expectedCompatibilityType) {
-    int schemaId = preCheckValueSchemaAndGetNextAvailableId(storeName, schemaStr, expectedCompatibilityType);
-    return addValueSchemaLocked(storeName, schemaStr, schemaId);
+    // Store creation already takes the store lock before calling into this repository.
+    try (AutoCloseableLock ignored = lockMetadataSchemaWrites(storeName)) {
+      synchronized (this) {
+        int schemaId = preCheckValueSchemaAndGetNextAvailableId(storeName, schemaStr, expectedCompatibilityType);
+        return addValueSchemaLocked(storeName, schemaStr, schemaId);
+      }
+    }
   }
 
   @Override
-  public synchronized SchemaEntry addValueSchema(String storeName, String schemaStr, int schemaId) {
-    return addValueSchemaLocked(storeName, schemaStr, schemaId);
+  public SchemaEntry addValueSchema(String storeName, String schemaStr, int schemaId) {
+    try (AutoCloseableLock ignored = lockMetadataSchemaWrites(storeName)) {
+      synchronized (this) {
+        return addValueSchemaLocked(storeName, schemaStr, schemaId);
+      }
+    }
   }
 
   /**
@@ -317,12 +343,7 @@ public class HelixReadWriteSchemaRepository implements ReadWriteSchemaRepository
     } else {
       created = accessor.addValueSchemaIfAbsent(storeName, newValueSchemaEntry);
     }
-    // Check whether meta system store is enabled or not
-    Store store = storeRepository.getStoreOrThrow(storeName);
-    if (store.isStoreMetaSystemStoreEnabled() && metaStoreWriter.isPresent()) {
-      Collection<SchemaEntry> valueSchemas = getValueSchemas(storeName);
-      metaStoreWriter.get().writeStoreValueSchemas(storeName, valueSchemas);
-    }
+    publishValueSchemaSnapshot(storeName);
     if (created) {
       maybeNotifyValueSchemaCreated(storeName, storeRepository.getStore(storeName), newValueSchemaEntry);
     }
@@ -553,18 +574,27 @@ public class HelixReadWriteSchemaRepository implements ReadWriteSchemaRepository
 
   @Override
   public void removeValueSchema(String storeName, int valueSchemaId) {
-    preCheckStoreCondition(storeName);
-    if (getSupersetOrLatestValueSchema(storeName).getId() == valueSchemaId) {
-      logger.error("Should not remove latest schema id {} for store {}", valueSchemaId, storeName);
-      return;
+    try (AutoCloseableLock ignored = lockMetadataSchemaWrites(storeName)) {
+      preCheckStoreCondition(storeName);
+      if (getSupersetOrLatestValueSchema(storeName).getId() == valueSchemaId) {
+        logger.error("Should not remove latest schema id {} for store {}", valueSchemaId, storeName);
+        return;
+      }
+      accessor.removeValueSchema(storeName, valueSchemaId);
+      publishValueSchemaSnapshot(storeName);
     }
-    accessor.removeValueSchema(storeName, valueSchemaId);
-    Store store = storeRepository.getStoreOrThrow(storeName);
-    if (store.isStoreMetaSystemStoreEnabled() && metaStoreWriter.isPresent()) {
-      Collection<SchemaEntry> valueSchemas = getValueSchemas(storeName);
-      metaStoreWriter.get().writeStoreValueSchemas(storeName, valueSchemas);
-    }
+  }
 
+  private AutoCloseableLock lockMetadataSchemaWrites(String storeName) {
+    return metaStoreWriter.isPresent() ? clusterLockManager.createStoreWriteLock(storeName) : null;
+  }
+
+  private void publishValueSchemaSnapshot(String storeName) {
+    Store store = storeRepository.getStoreOrThrow(storeName);
+    if (store.isStoreMetaSystemStoreEnabled() && !store.isStoreMetaSystemStoreExplicitlyDisabled()
+        && metaStoreWriter.isPresent()) {
+      metaStoreWriter.get().writeStoreValueSchemas(storeName, getValueSchemas(storeName));
+    }
   }
 
   // test only

@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -106,17 +107,20 @@ public class StoreMigrationHelperTest {
   }
 
   @Test
-  public void testClonePreservesSourceIdsAndSuperset() {
+  public void testClonePreservesSourceIdsSupersetAndRegionalMetadataIntent() {
     List<SchemaEntry> schemas = Arrays.asList(new SchemaEntry(274, "\"string\""), new SchemaEntry(315, "\"string\""));
     ControllerClient destination = destinationController();
-    StoreInfo source = StoreInfo.fromStore(TestUtils.createTestStore(STORE_NAME, "owner", 1L));
-    source.setLatestSuperSetValueSchemaId(315);
+    Store regular = TestUtils.createTestStore(STORE_NAME, "owner", 1L);
+    regular.setLatestSuperSetValueSchemaId(315);
+    StoreInfo source = StoreInfo.fromStore(regular);
+    source.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    StoreInfo child = StoreInfo.fromStore(regular);
     StoreMigrationHelper.cloneDestinationStoreAndSyncConfigs(
         destination,
         source,
         "\"string\"",
         schemas,
-        Collections.singletonMap(STORE_NAME, Collections.emptyMap()),
+        Collections.singletonMap(STORE_NAME, Collections.singletonMap("child-region", child)),
         DEST_CLUSTER,
         STORE_NAME,
         "region",
@@ -126,8 +130,15 @@ public class StoreMigrationHelperTest {
       verify(destination).addValueSchema(STORE_NAME, "\"string\"", schema.getId());
     }
     ArgumentCaptor<UpdateStoreQueryParams> configs = ArgumentCaptor.forClass(UpdateStoreQueryParams.class);
-    verify(destination).updateStore(eq(STORE_NAME), configs.capture());
-    assertEquals(configs.getValue().getLatestSupersetSchemaId(), Optional.of(315));
+    verify(destination, times(2)).updateStore(eq(STORE_NAME), configs.capture());
+    UpdateStoreQueryParams childConfig = configs.getAllValues().get(0);
+    assertEquals(childConfig.getRegionsFilter(), Optional.of("child-region"));
+    assertEquals(childConfig.disableMetaStore(), Optional.empty());
+    assertEquals(childConfig.getLatestSupersetSchemaId(), Optional.of(315));
+    UpdateStoreQueryParams parentConfig = configs.getAllValues().get(1);
+    assertEquals(parentConfig.getRegionsFilter(), Optional.of("region"));
+    assertEquals(parentConfig.disableMetaStore(), Optional.of(true));
+    assertEquals(parentConfig.getLatestSupersetSchemaId(), Optional.of(315));
   }
 
   @Test

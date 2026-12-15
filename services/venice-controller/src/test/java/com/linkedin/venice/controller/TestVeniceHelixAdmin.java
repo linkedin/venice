@@ -47,6 +47,7 @@ import com.linkedin.venice.controllerapi.ControllerClient;
 import com.linkedin.venice.controllerapi.ControllerTransport;
 import com.linkedin.venice.controllerapi.RepushJobResponse;
 import com.linkedin.venice.exceptions.ErrorType;
+import com.linkedin.venice.exceptions.MetaSystemStoreDisabledException;
 import com.linkedin.venice.exceptions.StoreDisabledException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceNoStoreException;
@@ -55,6 +56,7 @@ import com.linkedin.venice.helix.HelixExternalViewRepository;
 import com.linkedin.venice.helix.HelixStoreGraveyard;
 import com.linkedin.venice.helix.SafeHelixDataAccessor;
 import com.linkedin.venice.helix.SafeHelixManager;
+import com.linkedin.venice.helix.ZkStoreConfigAccessor;
 import com.linkedin.venice.ingestion.control.RealTimeTopicSwitcher;
 import com.linkedin.venice.meta.HybridStoreConfig;
 import com.linkedin.venice.meta.Instance;
@@ -84,6 +86,7 @@ import com.linkedin.venice.pushmonitor.PushMonitorDelegator;
 import com.linkedin.venice.pushstatushelper.PushStatusStoreWriter;
 import com.linkedin.venice.stats.dimensions.StoreRepushTriggerSource;
 import com.linkedin.venice.stats.dimensions.VeniceResponseStatusCategory;
+import com.linkedin.venice.system.store.MetaStoreReader;
 import com.linkedin.venice.system.store.MetaStoreWriter;
 import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.HelixUtils;
@@ -92,6 +95,7 @@ import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Time;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.VeniceProperties;
+import com.linkedin.venice.utils.locks.AutoCloseableLock;
 import com.linkedin.venice.utils.locks.ClusterLockManager;
 import com.linkedin.venice.views.MaterializedView;
 import com.linkedin.venice.views.ViewUtils;
@@ -105,8 +109,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.apache.helix.PropertyKey;
 import org.apache.helix.constants.InstanceConstants;
@@ -549,27 +560,199 @@ public class TestVeniceHelixAdmin {
    */
   @Test
   public void enforceRealTimeTopicCreationBeforeWritingToMetaSystemStore() {
-    VeniceHelixAdmin veniceHelixAdmin = mock(VeniceHelixAdmin.class);
-    doNothing().when(veniceHelixAdmin).ensureRealTimeTopicExistsForUserSystemStores(anyString(), anyString());
-    doCallRealMethod().when(veniceHelixAdmin).setUpMetaStoreAndMayProduceSnapshot(anyString(), anyString());
-
+    MetaStoreFixture fixture = new MetaStoreFixture();
+    VeniceHelixAdmin veniceHelixAdmin = fixture.admin;
     InOrder inorder = inOrder(veniceHelixAdmin);
-
-    HelixVeniceClusterResources veniceClusterResources = mock(HelixVeniceClusterResources.class);
-    ReadWriteStoreRepository repo = mock(ReadWriteStoreRepository.class);
-    Store store = mock(Store.class);
-
-    doReturn(veniceClusterResources).when(veniceHelixAdmin).getHelixVeniceClusterResources(anyString());
-    doReturn(repo).when(veniceClusterResources).getStoreMetadataRepository();
-    doReturn(store).when(repo).getStore(anyString());
-    doReturn(Boolean.FALSE).when(store).isDaVinciPushStatusStoreEnabled();
-
-    veniceHelixAdmin.setUpMetaStoreAndMayProduceSnapshot(anyString(), anyString());
+    veniceHelixAdmin.setUpMetaStoreAndMayProduceSnapshot(clusterName, storeName);
 
     // Enforce that ensureRealTimeTopicExistsForUserSystemStores happens before storeMetadataUpdate. See the above
     // comments for the reasons.
     inorder.verify(veniceHelixAdmin).ensureRealTimeTopicExistsForUserSystemStores(anyString(), anyString());
     inorder.verify(veniceHelixAdmin).storeMetadataUpdate(anyString(), anyString(), any());
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class, timeOut = 30_000)
+  public void testMetaStoreDisableSerializesWithSnapshot(boolean materializationWins) throws Exception {
+    MetaStoreFixture fixture = new MetaStoreFixture();
+    ExecutorService workers = Executors.newFixedThreadPool(2);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      if (materializationWins) {
+        CountDownLatch creatingTopic = new CountDownLatch(1);
+        fixture.pauseTopicCreation(creatingTopic, release);
+        Future<?> materialize =
+            workers.submit(() -> fixture.admin.setUpMetaStoreAndMayProduceSnapshot(clusterName, storeName));
+        assertTrue(creatingTopic.await(10, TimeUnit.SECONDS));
+        CountDownLatch disabling = new CountDownLatch(1);
+        Future<?> disable = workers.submit(() -> {
+          disabling.countDown();
+          fixture.admin.disableMetaSystemStore(clusterName, storeName);
+        });
+        assertTrue(disabling.await(10, TimeUnit.SECONDS));
+        release.countDown();
+        materialize.get(10, TimeUnit.SECONDS);
+        disable.get(10, TimeUnit.SECONDS);
+        assertEquals(fixture.topicCreations.get(), 1);
+        assertEquals(fixture.snapshots.get(), 1);
+      } else {
+        CountDownLatch selected = new CountDownLatch(1);
+        Future<?> materialize;
+        try (AutoCloseableLock ignored = fixture.locks.createStoreWriteLock(storeName)) {
+          materialize = workers.submit(() -> {
+            selected.countDown();
+            expectThrows(
+                MetaSystemStoreDisabledException.class,
+                () -> fixture.admin.setUpMetaStoreAndMayProduceSnapshot(clusterName, storeName));
+          });
+          assertTrue(selected.await(10, TimeUnit.SECONDS));
+          fixture.admin.disableMetaSystemStore(clusterName, storeName);
+        }
+        materialize.get(10, TimeUnit.SECONDS);
+        assertEquals(fixture.topicCreations.get(), 0);
+        assertEquals(fixture.snapshots.get(), 0);
+      }
+
+      assertTrue(fixture.store.isStoreMetaSystemStoreExplicitlyDisabled());
+      assertEquals(fixture.store.isStoreMetaSystemStoreEnabled(), false);
+      fixture.topicExists.set(false); // Separate operator cleanup after disable has acquired the mutation lock.
+      expectThrows(
+          MetaSystemStoreDisabledException.class,
+          () -> fixture.admin.setUpMetaStoreAndMayProduceSnapshot(clusterName, storeName));
+      assertEquals(fixture.topicExists.get(), false);
+      assertEquals(fixture.topicCreations.get(), materializationWins ? 1 : 0);
+      assertEquals(fixture.snapshots.get(), materializationWins ? 1 : 0);
+    } finally {
+      release.countDown();
+      workers.shutdownNow();
+      assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  public void testExplicitMetaStoreDisableRejectsDirectResourceMutationsBeforeAllocation() {
+    MetaStoreFixture fixture = new MetaStoreFixture();
+    fixture.admin.disableMetaSystemStore(clusterName, storeName);
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    Version version = new VersionImpl(metaName, 1, "direct-metadata-push");
+    doCallRealMethod().when(fixture.admin).createSpecificVersionTopic(clusterName, metaName, version);
+    doCallRealMethod().when(fixture.admin).createHelixResourceAndStartMonitoring(clusterName, metaName, version);
+    doCallRealMethod().when(fixture.admin).addSpecificVersion(clusterName, metaName, version);
+    doCallRealMethod().when(fixture.admin).writeEndOfPush(eq(clusterName), eq(metaName), eq(1), eq(true), any());
+    for (Runnable mutation: Arrays.<Runnable>asList(
+        () -> fixture.admin.setUpMetaStoreAndMayProduceSnapshot(clusterName, storeName),
+        () -> fixture.admin.ensureRealTimeTopicExistsForUserSystemStores(clusterName, metaName),
+        () -> fixture.admin.createSpecificVersionTopic(clusterName, metaName, version),
+        () -> fixture.admin.createHelixResourceAndStartMonitoring(clusterName, metaName, version),
+        () -> fixture.admin.addSpecificVersion(clusterName, metaName, version),
+        () -> fixture.admin.writeEndOfPush(clusterName, metaName, 1, true, Collections.emptyMap()))) {
+      assertEquals(
+          expectThrows(MetaSystemStoreDisabledException.class, mutation::run).getErrorType(),
+          ErrorType.STORE_DISABLED);
+    }
+    assertEquals(fixture.topicCreations.get(), 0);
+    assertEquals(fixture.snapshots.get(), 0);
+    assertTrue(fixture.store.getSystemStores().isEmpty());
+    assertEquals(fixture.store.isStoreMetaSystemStoreEnabled(), false);
+  }
+
+  private static final class MetaStoreFixture {
+    final VeniceHelixAdmin admin = mock(VeniceHelixAdmin.class);
+    final ClusterLockManager locks = new ClusterLockManager(clusterName);
+    final Store store = TestUtils.createTestStore(storeName, "owner", 1L);
+    final AtomicBoolean topicExists = new AtomicBoolean();
+    final AtomicInteger topicCreations = new AtomicInteger();
+    final AtomicInteger snapshots = new AtomicInteger();
+    final TopicManager topics = mock(TopicManager.class);
+
+    MetaStoreFixture() {
+      HelixVeniceClusterResources resources = mock(HelixVeniceClusterResources.class);
+      ReadWriteStoreRepository repository = mock(ReadWriteStoreRepository.class);
+      MetaStoreWriter writer = mock(MetaStoreWriter.class);
+      String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+      Store metaStore = TestUtils.createTestStore(metaName, "owner", 1L);
+      metaStore.setPartitionCount(1);
+      doReturn(resources).when(admin).getHelixVeniceClusterResources(clusterName);
+      doReturn(repository).when(resources).getStoreMetadataRepository();
+      doReturn(mock(ZkStoreConfigAccessor.class)).when(resources).getStoreConfigAccessor();
+      doReturn(locks).when(resources).getClusterLockManager();
+      doReturn(Optional.of(writer)).when(resources).getMetaStoreWriter();
+      doReturn(store).when(repository).getStore(storeName);
+      doReturn(metaStore).when(admin).getStore(clusterName, metaName);
+      doReturn(new PubSubTopicRepository()).when(admin).getPubSubTopicRepository();
+      doReturn(topics).when(admin).getTopicManager();
+      doReturn(mock(VeniceControllerClusterConfig.class)).when(admin).getControllerConfig(clusterName);
+      doAnswer(invocation -> topicExists.get()).when(topics).containsTopic(any());
+      pauseTopicCreation(null, null);
+      doAnswer(invocation -> {
+        assertTrue(!store.isStoreMetaSystemStoreExplicitlyDisabled());
+        snapshots.incrementAndGet();
+        return null;
+      }).when(writer).writeStoreProperties(eq(clusterName), any());
+      doCallRealMethod().when(admin).setUpMetaStoreAndMayProduceSnapshot(clusterName, storeName);
+      doCallRealMethod().when(admin).ensureRealTimeTopicExistsForUserSystemStores(clusterName, metaName);
+      doCallRealMethod().when(admin).checkMetaSystemStoreNotExplicitlyDisabled(clusterName, metaName);
+      doCallRealMethod().when(admin).disableMetaSystemStore(clusterName, storeName);
+      doCallRealMethod().when(admin).storeMetadataUpdate(eq(clusterName), eq(storeName), any());
+    }
+
+    void pauseTopicCreation(CountDownLatch entered, CountDownLatch release) {
+      doAnswer(invocation -> {
+        if (entered != null) {
+          entered.countDown();
+          assertTrue(release.await(10, TimeUnit.SECONDS));
+        }
+        topicCreations.incrementAndGet();
+        topicExists.set(true);
+        return null;
+      }).when(topics).createTopic(any(), anyInt(), anyInt(), anyLong(), anyBoolean(), any(), anyBoolean());
+    }
+  }
+
+  @Test
+  public void testDisabledMetadataVersionReplayIsRejectedBeforeIdempotentReturn() {
+    MetaStoreFixture fixture = new MetaStoreFixture();
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    Store metadata = fixture.admin.getStore(clusterName, metaName);
+    String pushId = "initial-bootstrap";
+    metadata.addVersion(new VersionImpl(metaName, 1, pushId));
+    doCallRealMethod().when(fixture.admin)
+        .addVersionAndStartIngestion(
+            anyString(),
+            anyString(),
+            anyString(),
+            anyInt(),
+            anyInt(),
+            any(),
+            any(),
+            anyLong(),
+            anyLong(),
+            anyInt(),
+            anyBoolean(),
+            any(),
+            anyInt(),
+            anyInt(),
+            anyInt());
+    Runnable retry = () -> fixture.admin.addVersionAndStartIngestion(
+        clusterName,
+        metaName,
+        pushId,
+        1,
+        1,
+        Version.PushType.BATCH,
+        null,
+        -1,
+        -1,
+        0,
+        false,
+        null,
+        -1,
+        Version.DEFAULT_RT_VERSION_NUMBER,
+        -1);
+
+    fixture.admin.disableMetaSystemStore(clusterName, storeName);
+    expectThrows(MetaSystemStoreDisabledException.class, retry::run);
+    assertEquals(metadata.getLargestUsedVersionNumber(), 1);
+    assertEquals(fixture.topicCreations.get(), 0);
   }
 
   @Test
@@ -1911,6 +2094,13 @@ public class TestVeniceHelixAdmin {
     doCallRealMethod().when(admin).sendHeartbeatToSystemStore(anyString(), anyString(), anyLong());
     String userStore = "test-store";
     long timestamp = 12345L;
+    HelixVeniceClusterResources resources = mock(HelixVeniceClusterResources.class);
+    ReadWriteStoreRepository repository = mock(ReadWriteStoreRepository.class);
+    doReturn(resources).when(admin).getHelixVeniceClusterResources("clusterA");
+    doReturn(new ClusterLockManager("clusterA")).when(resources).getClusterLockManager();
+    doReturn(repository).when(resources).getStoreMetadataRepository();
+    doReturn(TestUtils.createTestStore(userStore, "owner", 1L)).when(repository).getStore(userStore);
+    doCallRealMethod().when(admin).checkMetaSystemStoreNotExplicitlyDisabled(anyString(), anyString());
 
     admin.sendHeartbeatToSystemStore(
         "clusterA",
@@ -1924,6 +2114,28 @@ public class TestVeniceHelixAdmin {
       verify(mockPushWriter).writeHeartbeat(eq(userStore), eq(timestamp));
       verify(mockMetaWriter).writeHeartbeat(eq(userStore), eq(timestamp));
     }
+  }
+
+  @Test
+  public void testDisabledOrUnmaterializedMetadataDoesNotReadRetainedHeartbeat() {
+    String regularName = "heartbeat-read-control";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(regularName);
+    VeniceHelixAdmin admin = mock(VeniceHelixAdmin.class);
+    Store regular = TestUtils.createTestStore(regularName, "owner", 1L);
+    MetaStoreReader reader = mock(MetaStoreReader.class);
+    doReturn(regular).when(admin).getStore(clusterName, regularName);
+    doReturn(reader).when(admin).getMetaStoreReader();
+    doReturn(123L).when(reader).getHeartbeat(regularName);
+    doCallRealMethod().when(admin).getHeartbeatFromSystemStore(clusterName, metaName);
+
+    regular.setStoreMetaSystemStoreEnabled(true);
+    assertEquals(admin.getHeartbeatFromSystemStore(clusterName, metaName), 123L);
+    regular.setStoreMetaSystemStoreEnabled(false);
+    assertEquals(admin.getHeartbeatFromSystemStore(clusterName, metaName), -1L);
+    regular.setStoreMetaSystemStoreEnabled(true);
+    regular.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    assertEquals(admin.getHeartbeatFromSystemStore(clusterName, metaName), -1L);
+    verify(reader).getHeartbeat(regularName);
   }
 
   /**

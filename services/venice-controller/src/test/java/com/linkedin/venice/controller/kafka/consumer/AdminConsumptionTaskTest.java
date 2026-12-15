@@ -31,6 +31,7 @@ import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyDouble;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.anyLong;
+import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.argThat;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
@@ -51,6 +52,7 @@ import com.linkedin.venice.common.VeniceSystemStoreType;
 import com.linkedin.venice.controller.AdminTopicMetadataAccessor;
 import com.linkedin.venice.controller.ExecutionIdAccessor;
 import com.linkedin.venice.controller.HelixVeniceClusterResources;
+import com.linkedin.venice.controller.StoreUpdateHandler;
 import com.linkedin.venice.controller.VeniceHelixAdmin;
 import com.linkedin.venice.controller.kafka.AdminTopicUtils;
 import com.linkedin.venice.controller.kafka.protocol.admin.AddVersion;
@@ -130,12 +132,15 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.mockito.AdditionalAnswers;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
@@ -176,6 +181,7 @@ public class AdminConsumptionTaskTest {
   private InMemoryPubSubBroker inMemoryPubSubBroker;
   private VeniceWriter veniceWriter;
   private ExecutionIdAccessor executionIdAccessor;
+  private ConcurrentHashMap<String, AtomicInteger> inflightThreadsByStore;
 
   @BeforeMethod
   public void methodSetup() {
@@ -187,6 +193,7 @@ public class AdminConsumptionTaskTest {
     inMemoryPubSubBroker.createTopic(topicName, AdminTopicUtils.PARTITION_NUM_FOR_ADMIN_TOPIC);
     veniceWriter = getVeniceWriter(inMemoryPubSubBroker);
     executionIdAccessor = new InMemoryExecutionIdAccessor();
+    inflightThreadsByStore = new ConcurrentHashMap<>();
 
     mockKafkaConsumer = mock(PubSubConsumerAdapter.class);
 
@@ -289,7 +296,9 @@ public class AdminConsumptionTaskTest {
         adminConsumptionCycleTimeoutMs,
         maxWorkerThreadPoolSize,
         pubSubTopicRepository,
-        "dc-0");
+        "dc-0",
+        StoreUpdateHandler.NO_OP,
+        inflightThreadsByStore);
   }
 
   private MockInMemoryPartitionPosition getTopicPartitionOffsetPair(PubSubProduceResult produceResult) {
@@ -2059,6 +2068,111 @@ public class AdminConsumptionTaskTest {
 
     verify(admin, atLeastOnce()).createStore(clusterName, storeName1, owner, keySchema, valueSchema, false);
     verify(admin, times(1)).createStore(clusterName, storeName2, owner, keySchema, valueSchema, false);
+  }
+
+  @Test(timeOut = 30_000)
+  public void testStorePrefixReadinessWaitsForItsOwnerButNotAnUnrelatedBlockedStore() throws Exception {
+    String healthyStore = "healthy-store";
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      if (storeName.equals(invocation.getArgument(1))) {
+        entered.countDown();
+        boolean interrupted = false;
+        while (true) {
+          try {
+            Assert.assertTrue(release.await(20, TimeUnit.SECONDS));
+            break;
+          } catch (InterruptedException e) {
+            interrupted = true;
+          }
+        }
+        if (interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return null;
+    }).when(admin).createStore(anyString(), anyString(), anyString(), anyString(), anyString(), anyBoolean());
+    AdminConsumptionTask task =
+        getAdminConsumptionTask(new RandomPollStrategy(), false, mock(AdminConsumptionStats.class), 1000);
+    Assert.assertFalse(task.hasProcessedStoreAdminOperations(storeName, 2));
+    veniceWriter.put(
+        emptyKeyBytes,
+        getStoreCreationMessage(clusterName, storeName, owner, keySchema, valueSchema, 1),
+        AdminOperationSerializer.LATEST_SCHEMA_ID_FOR_ADMIN_OPERATION);
+    veniceWriter.put(
+        emptyKeyBytes,
+        getStoreCreationMessage(clusterName, healthyStore, owner, keySchema, valueSchema, 2),
+        AdminOperationSerializer.LATEST_SCHEMA_ID_FOR_ADMIN_OPERATION);
+    Future<?> running = executor.submit(task);
+    try {
+      Assert.assertTrue(entered.await(10, TimeUnit.SECONDS));
+      TestUtils.waitForNonDeterministicAssertion(20, TimeUnit.SECONDS, () -> {
+        Assert.assertEquals(
+            executionIdAccessor.getLastSucceededExecutionIdMap(clusterName).get(healthyStore),
+            Long.valueOf(2));
+        Assert.assertTrue(task.hasProcessedStoreAdminOperations(healthyStore, 2));
+      });
+      Assert.assertFalse(task.hasProcessedStoreAdminOperations(storeName, 2));
+      Assert.assertFalse(
+          task.hasProcessedStoreAdminOperations(VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName), 2));
+      release.countDown();
+      TestUtils.waitForNonDeterministicAssertion(10, TimeUnit.SECONDS, () -> {
+        Assert.assertEquals(
+            executionIdAccessor.getLastSucceededExecutionIdMap(clusterName).get(storeName),
+            Long.valueOf(1));
+        Assert.assertNull(
+            task.getLastExceptionForStore(storeName),
+            "a drained cancelled worker must not leave the store wedged");
+        Assert.assertTrue(task.hasProcessedStoreAdminOperations(storeName, 2));
+        Assert.assertTrue(
+            task.hasProcessedStoreAdminOperations(VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName), 2));
+      });
+      Assert.assertFalse(task.hasProcessedStoreAdminOperations(storeName, 3));
+    } finally {
+      release.countDown();
+      task.close();
+      running.get(10, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test(timeOut = TIMEOUT)
+  public void testGlobalCheckpointWaitsForQueueWhenOlderOwnerReleasesDuringScheduling() throws Exception {
+    inflightThreadsByStore = Mockito.spy(inflightThreadsByStore);
+    inflightThreadsByStore.put(storeName, new AtomicInteger(1));
+    // The failed owner releases just after the scheduler decides to skip its store.
+    doAnswer(invocation -> inflightThreadsByStore.remove(storeName) != null).when(inflightThreadsByStore)
+        .containsKey(storeName);
+    CountDownLatch retryEntered = new CountDownLatch(1);
+    CountDownLatch releaseRetry = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      retryEntered.countDown();
+      Assert.assertTrue(releaseRetry.await(10, TimeUnit.SECONDS));
+      return null;
+    }).when(admin).createStore(clusterName, storeName, owner, keySchema, valueSchema, false);
+    long initialExecutionId = getLastExecutionId(clusterName);
+    PubSubPosition initialPosition = getLastPosition(clusterName);
+    Future<PubSubProduceResult> produceResult = veniceWriter.put(
+        emptyKeyBytes,
+        getStoreCreationMessage(clusterName, storeName, owner, keySchema, valueSchema, 1),
+        AdminOperationSerializer.LATEST_SCHEMA_ID_FOR_ADMIN_OPERATION);
+    PubSubPosition messagePosition = produceResult.get().getPubSubPosition();
+    AdminConsumptionTask task = getAdminConsumptionTask(new RandomPollStrategy(), false);
+    Future<?> running = executor.submit(task);
+    try {
+      Assert.assertTrue(retryEntered.await(10, TimeUnit.SECONDS));
+      Assert.assertEquals(getLastExecutionId(clusterName), initialExecutionId);
+      Assert.assertEquals(getLastPosition(clusterName), initialPosition);
+      releaseRetry.countDown();
+      TestUtils.waitForNonDeterministicAssertion(5, TimeUnit.SECONDS, () -> {
+        Assert.assertEquals(getLastExecutionId(clusterName), 1L);
+        Assert.assertEquals(getLastPosition(clusterName), messagePosition);
+      });
+    } finally {
+      releaseRetry.countDown();
+      task.close();
+      running.get(5, TimeUnit.SECONDS);
+    }
   }
 
   @Test(timeOut = TIMEOUT)

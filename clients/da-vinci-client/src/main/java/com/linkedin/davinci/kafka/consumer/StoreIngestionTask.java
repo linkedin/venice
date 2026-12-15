@@ -5746,7 +5746,12 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
           String metaStoreName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
           PubSubTopic metaStoreRT = pubSubTopicRepository.getTopic(Utils.composeRealTimeTopic(metaStoreName));
           if (getTopicManager(localKafkaServer).containsTopicWithRetries(metaStoreRT, 5)) {
-            metaStoreWriter.writeInUseValueSchema(storeName, versionNumber, schemaId);
+            Store store = storeRepository.getStore(storeName);
+            if (store == null) {
+              LOGGER.warn("Skipping in-use schema metadata for {} because the store is unavailable", storeName);
+            } else if (!store.isStoreMetaSystemStoreExplicitlyDisabled()) {
+              metaStoreWriter.writeInUseValueSchema(storeName, versionNumber, schemaId);
+            }
           }
         }
         return;

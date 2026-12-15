@@ -1,11 +1,18 @@
 package com.linkedin.venice.controller.systemstore;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -14,18 +21,151 @@ import com.linkedin.venice.controller.VeniceHelixAdmin;
 import com.linkedin.venice.controller.VeniceParentHelixAdmin;
 import com.linkedin.venice.controller.systemstore.SystemStoreHealthChecker.HealthCheckResult;
 import com.linkedin.venice.controllerapi.ControllerClient;
+import com.linkedin.venice.controllerapi.MultiStoreInfoResponse;
+import com.linkedin.venice.controllerapi.StoreResponse;
 import com.linkedin.venice.controllerapi.SystemStoreHeartbeatResponse;
+import com.linkedin.venice.meta.StoreInfo;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import org.mockito.ArgumentMatchers;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
 
 public class HeartbeatBasedSystemStoreHealthCheckerTest {
+  @Test
+  public void testSmallPollsRefreshIntentAndStopReadingNewlyRetiredChild() {
+    String cluster = "cluster";
+    String storeName = "regional-store";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    ControllerClient retiring = mock(ControllerClient.class);
+    ControllerClient sibling = mock(ControllerClient.class);
+    StoreResponse enabled = storeResponse(storeName, false);
+    StoreResponse disabled = storeResponse(storeName, true);
+    MultiStoreInfoResponse bulk = bulkResponse(enabled.getStore());
+    when(retiring.getClusterStoresWithTimeout(eq(cluster), anyInt())).thenReturn(bulk);
+    when(sibling.getClusterStoresWithTimeout(eq(cluster), anyInt())).thenReturn(bulk);
+    when(retiring.getStoreWithTimeout(eq(storeName), anyInt())).thenReturn(enabled, disabled);
+    when(sibling.getStoreWithTimeout(eq(storeName), anyInt())).thenReturn(enabled);
+    when(retiring.getHeartbeatFromSystemStore(metaName)).thenReturn(heartbeatResponse(0L));
+    when(sibling.getHeartbeatFromSystemStore(metaName)).thenReturn(heartbeatResponse(Long.MAX_VALUE));
+    Map<String, ControllerClient> clients = new HashMap<>();
+    clients.put("retiring", retiring);
+    clients.put("enabled-sibling", sibling);
+    HeartbeatBasedSystemStoreHealthChecker checker = checkerWithPolls(cluster, clients, 2);
+
+    Assert.assertEquals(
+        checker.checkHealth(cluster, Collections.singleton(metaName)),
+        Collections.singletonMap(metaName, HealthCheckResult.HEALTHY));
+
+    verify(retiring).sendHeartbeatToSystemStore(eq(metaName), anyLong());
+    verify(retiring).getHeartbeatFromSystemStore(metaName);
+    verify(sibling, times(2)).getHeartbeatFromSystemStore(metaName);
+    verify(retiring, times(2)).getStoreWithTimeout(eq(storeName), anyInt());
+    verify(sibling, times(2)).getStoreWithTimeout(eq(storeName), anyInt());
+    verify(retiring).getClusterStoresWithTimeout(eq(cluster), anyInt());
+    verify(sibling).getClusterStoresWithTimeout(eq(cluster), anyInt());
+  }
+
+  @Test
+  public void testUnknownBulkIntentDefersMetaStoreWithoutAffectingPushStatusStore() {
+    String cluster = "cluster";
+    String storeName = "regional-store";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    String pushStatusName = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName(storeName);
+    ControllerClient child = mock(ControllerClient.class);
+    MultiStoreInfoResponse unavailable = new MultiStoreInfoResponse();
+    unavailable.setError("unavailable");
+    when(child.getClusterStoresWithTimeout(eq(cluster), anyInt())).thenReturn(unavailable);
+    when(child.getHeartbeatFromSystemStore(pushStatusName)).thenReturn(heartbeatResponse(Long.MAX_VALUE));
+    HeartbeatBasedSystemStoreHealthChecker checker =
+        checkerWithPolls(cluster, Collections.singletonMap("child", child), 1);
+
+    Assert.assertEquals(
+        checker.checkHealth(cluster, new HashSet<>(Arrays.asList(metaName, pushStatusName))),
+        Collections.singletonMap(pushStatusName, HealthCheckResult.HEALTHY));
+    verify(child, never()).sendHeartbeatToSystemStore(eq(metaName), anyLong());
+    verify(child, never()).getHeartbeatFromSystemStore(metaName);
+    verify(child, never()).getStoreWithTimeout(anyString(), anyInt());
+  }
+
+  @Test
+  public void testUnknownIntentOnLastPollDefersPreviouslyStaleMetaStore() {
+    String cluster = "cluster";
+    String storeName = "regional-store";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName(storeName);
+    ControllerClient child = mock(ControllerClient.class);
+    StoreResponse enabled = storeResponse(storeName, false);
+    StoreResponse unavailable = new StoreResponse();
+    unavailable.setError("unavailable");
+    when(child.getClusterStoresWithTimeout(eq(cluster), anyInt())).thenReturn(bulkResponse(enabled.getStore()));
+    when(child.getStoreWithTimeout(eq(storeName), anyInt())).thenReturn(enabled, unavailable);
+    when(child.getHeartbeatFromSystemStore(metaName))
+        .thenReturn(heartbeatResponse(0L), heartbeatResponse(Long.MAX_VALUE));
+    HeartbeatBasedSystemStoreHealthChecker checker =
+        checkerWithPolls(cluster, Collections.singletonMap("child", child), 2);
+
+    Assert.assertTrue(checker.checkHealth(cluster, Collections.singleton(metaName)).isEmpty());
+    verify(child).getHeartbeatFromSystemStore(metaName);
+    verify(child, times(2)).getStoreWithTimeout(eq(storeName), anyInt());
+  }
+
+  @Test
+  public void testNoConfiguredChildrenDoesNotLookLikeExplicitRetirement() {
+    String cluster = "cluster";
+    String metaName = VeniceSystemStoreType.META_STORE.getSystemStoreName("regional-store");
+    HeartbeatBasedSystemStoreHealthChecker checker = checkerWithPolls(cluster, Collections.emptyMap(), 1);
+
+    Assert.assertTrue(checker.checkHealth(cluster, Collections.singleton(metaName)).isEmpty());
+  }
+
+  private static HeartbeatBasedSystemStoreHealthChecker checkerWithPolls(
+      String cluster,
+      Map<String, ControllerClient> clients,
+      int pollCount) {
+    HeartbeatBasedSystemStoreHealthChecker checker =
+        spy(new HeartbeatBasedSystemStoreHealthChecker(mock(VeniceParentHelixAdmin.class), 0, new AtomicBoolean(true)));
+    doReturn(true).when(checker).shouldContinue(cluster);
+    doReturn(clients).when(checker).getControllerClientMap(cluster);
+    doAnswer(invocation -> {
+      BooleanSupplier poll = invocation.getArgument(3);
+      for (int i = 0; i < pollCount; i++) {
+        if (poll.getAsBoolean()) {
+          break;
+        }
+      }
+      return null;
+    }).when(checker).periodicCheckTask(eq(cluster), anyInt(), anyInt(), any());
+    return checker;
+  }
+
+  private static StoreResponse storeResponse(String storeName, boolean disabled) {
+    StoreInfo store = new StoreInfo();
+    store.setName(storeName);
+    store.setStoreMetaSystemStoreExplicitlyDisabled(disabled);
+    StoreResponse response = new StoreResponse();
+    response.setStore(store);
+    return response;
+  }
+
+  private static MultiStoreInfoResponse bulkResponse(StoreInfo store) {
+    MultiStoreInfoResponse response = new MultiStoreInfoResponse();
+    response.setStoreInfoList(Collections.singletonList(store));
+    return response;
+  }
+
+  private static SystemStoreHeartbeatResponse heartbeatResponse(long timestamp) {
+    SystemStoreHeartbeatResponse response = new SystemStoreHeartbeatResponse();
+    response.setHeartbeatTimestamp(timestamp);
+    return response;
+  }
+
   @Test
   public void testGetHeartbeatFromSystemStore() {
     String clusterName = "venice";
@@ -62,6 +202,10 @@ public class HeartbeatBasedSystemStoreHealthCheckerTest {
     controllerClientMap.put("region1", client1);
     controllerClientMap.put("region2", client2);
     when(checker.getControllerClientMap(clusterName)).thenReturn(controllerClientMap);
+    StoreResponse regular = new StoreResponse();
+    regular.setStore(new StoreInfo());
+    when(client1.getStoreWithTimeout(anyString(), anyInt())).thenReturn(regular);
+    when(client2.getStoreWithTimeout(anyString(), anyInt())).thenReturn(regular);
 
     Assert.assertEquals(checker.getHeartbeatFromSystemStore(clusterName, metaStoreName1), 10L);
     Assert.assertEquals(checker.getHeartbeatFromSystemStore(clusterName, pushStatusStoreName1), -1L);
@@ -72,8 +216,8 @@ public class HeartbeatBasedSystemStoreHealthCheckerTest {
   @Test
   public void testCheckHealthReturnsCorrectResults() {
     String clusterName = "venice";
-    String storeName1 = VeniceSystemStoreType.META_STORE.getSystemStoreName("testStore1");
-    String storeName2 = VeniceSystemStoreType.META_STORE.getSystemStoreName("testStore2");
+    String storeName1 = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName("testStore1");
+    String storeName2 = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName("testStore2");
 
     HeartbeatBasedSystemStoreHealthChecker checker = mock(HeartbeatBasedSystemStoreHealthChecker.class);
     doCallRealMethod().when(checker).checkHealth(anyString(), ArgumentMatchers.<Set<String>>any());
@@ -112,7 +256,7 @@ public class HeartbeatBasedSystemStoreHealthCheckerTest {
     // completion block in checkHeartbeatFromSystemStores. This pins that terminal path directly, decoupled from any
     // healthy sibling store.
     String clusterName = "venice";
-    String storeName = VeniceSystemStoreType.META_STORE.getSystemStoreName("testStore1");
+    String storeName = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName("testStore1");
 
     HeartbeatBasedSystemStoreHealthChecker checker = mock(HeartbeatBasedSystemStoreHealthChecker.class);
     doCallRealMethod().when(checker).checkHealth(anyString(), ArgumentMatchers.<Set<String>>any());
@@ -146,7 +290,7 @@ public class HeartbeatBasedSystemStoreHealthCheckerTest {
     // A store that is stale on the first poll but reads back a fresh heartbeat on a later polling iteration must
     // end up HEALTHY. This exercises the multi-iteration polling loop (the core retry-and-recover behavior).
     String clusterName = "venice";
-    String storeName = VeniceSystemStoreType.META_STORE.getSystemStoreName("testStore1");
+    String storeName = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName("testStore1");
 
     // Wait time is large enough for >= 2 polling iterations; the check interval is 0 so the test runs fast.
     HeartbeatBasedSystemStoreHealthChecker checker = spy(
@@ -186,8 +330,8 @@ public class HeartbeatBasedSystemStoreHealthCheckerTest {
     // Verify the contract that stores never polled (because the periodic check aborted before reaching them)
     // are omitted from results, not pre-initialized as UNHEALTHY.
     String clusterName = "venice";
-    String storeName1 = VeniceSystemStoreType.META_STORE.getSystemStoreName("testStore1");
-    String storeName2 = VeniceSystemStoreType.META_STORE.getSystemStoreName("testStore2");
+    String storeName1 = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName("testStore1");
+    String storeName2 = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName("testStore2");
 
     HeartbeatBasedSystemStoreHealthChecker checker = mock(HeartbeatBasedSystemStoreHealthChecker.class);
     doCallRealMethod().when(checker).checkHealth(anyString(), ArgumentMatchers.<Set<String>>any());
@@ -221,7 +365,7 @@ public class HeartbeatBasedSystemStoreHealthCheckerTest {
     // elapses — no final decision was reached, so it must be deferred (omitted) per the contract. This differs
     // from the never-polled case: here the store IS polled (and read stale) before the abort.
     String clusterName = "venice";
-    String storeName = VeniceSystemStoreType.META_STORE.getSystemStoreName("testStore1");
+    String storeName = VeniceSystemStoreType.DAVINCI_PUSH_STATUS_STORE.getSystemStoreName("testStore1");
 
     HeartbeatBasedSystemStoreHealthChecker checker = spy(
         new HeartbeatBasedSystemStoreHealthChecker(mock(VeniceParentHelixAdmin.class), 60, new AtomicBoolean(true)));

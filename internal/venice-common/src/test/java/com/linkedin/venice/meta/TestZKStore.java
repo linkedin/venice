@@ -65,7 +65,38 @@ public class TestZKStore {
 
   @Test
   public void testWriteQuotaEnabledDefaultsFalseForOlderAvroMetadata() throws Exception {
-    Schema oldSchema = Utils.getSchemaFromResource("avro/StoreMetaValue/v49/StoreMetaValue.avsc")
+    StoreProperties properties = readOldStoreProperties(49);
+    assertFalse(properties.writeQuotaEnabled);
+    assertFalse(new ZKStore(properties).isWriteQuotaEnabled());
+  }
+
+  @Test
+  public void testMetaStoreDisableIntentSurvivesCopiesAndVersionDeletion() throws Exception {
+    Store store = TestUtils.createTestStore("disabledMetaStore", "owner", 1L);
+    assertFalse(store.isStoreMetaSystemStoreExplicitlyDisabled());
+    store.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    store.addVersion(new VersionImpl(store.getName(), 1));
+    store.deleteVersion(1);
+
+    Store copy = store.cloneStore();
+    assertTrue(copy.isStoreMetaSystemStoreExplicitlyDisabled());
+    assertTrue(new ZKStore(store).isStoreMetaSystemStoreExplicitlyDisabled());
+    assertTrue(StoreInfo.fromStore(store).isStoreMetaSystemStoreExplicitlyDisabled());
+    ReadOnlyStore readOnly = new ReadOnlyStore(store);
+    assertTrue(readOnly.isStoreMetaSystemStoreExplicitlyDisabled());
+    assertTrue(readOnly.cloneStoreProperties().storeMetaSystemStoreExplicitlyDisabled);
+    assertThrows(UnsupportedOperationException.class, () -> readOnly.setStoreMetaSystemStoreExplicitlyDisabled(false));
+    copy.setStoreMetaSystemStoreExplicitlyDisabled(false);
+    assertTrue(store.isStoreMetaSystemStoreExplicitlyDisabled());
+    Assert.assertNotEquals(copy, store);
+
+    StoreProperties oldProperties = readOldStoreProperties(51);
+    assertFalse(oldProperties.storeMetaSystemStoreExplicitlyDisabled);
+    assertFalse(new ZKStore(oldProperties).isStoreMetaSystemStoreExplicitlyDisabled());
+  }
+
+  private static StoreProperties readOldStoreProperties(int schemaVersion) throws Exception {
+    Schema oldSchema = Utils.getSchemaFromResource("avro/StoreMetaValue/v" + schemaVersion + "/StoreMetaValue.avsc")
         .getField("storeProperties")
         .schema()
         .getTypes()
@@ -82,10 +113,8 @@ public class TestZKStore {
     oldStore.put("owner", "owner");
     oldStore.put("createdTime", 1L);
     byte[] bytes = SerializerDeserializerFactory.getAvroGenericSerializer(oldSchema).serialize(oldStore);
-    StoreProperties properties =
-        SerializerDeserializerFactory.getAvroSpecificDeserializer(oldSchema, StoreProperties.class).deserialize(bytes);
-    assertFalse(properties.writeQuotaEnabled);
-    assertFalse(new ZKStore(properties).isWriteQuotaEnabled());
+    return SerializerDeserializerFactory.getAvroSpecificDeserializer(oldSchema, StoreProperties.class)
+        .deserialize(bytes);
   }
 
   @Test

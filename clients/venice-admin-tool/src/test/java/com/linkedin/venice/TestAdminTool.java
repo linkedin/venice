@@ -237,6 +237,26 @@ public class TestAdminTool {
   }
 
   @Test
+  public void testMetaStoreDisableAndRecoveryArguments() throws Exception {
+    for (String flag: new String[] { "--disable-meta-store", "--enable-meta-store" }) {
+      String[] args = { "--update-store", "--url", "http://localhost:7036", "--cluster", "test-cluster", "--store",
+          "testStore", flag, "--regions-filter", "dc-0" };
+      UpdateStoreQueryParams params = AdminTool.getUpdateStoreQueryParams(AdminTool.getCommandLine(args));
+      assertEquals(params.disableMetaStore(), Optional.of(flag.equals("--disable-meta-store")));
+      assertEquals(params.getRegionsFilter(), Optional.of("dc-0"));
+    }
+    for (String conflict: new String[] { "--disable-meta-store", "--replicate-all-configs" }) {
+      String[] args = { "--update-store", "--url", "http://localhost:7036", "--store", "testStore",
+          "--enable-meta-store", conflict };
+      expectThrows(VeniceException.class, () -> AdminTool.getUpdateStoreQueryParams(AdminTool.getCommandLine(args)));
+    }
+    String[] args = { "--update-store", "--url", "http://localhost:7036", "--store", "testStore" };
+    assertEquals(
+        AdminTool.getUpdateStoreQueryParams(AdminTool.getCommandLine(args)).disableMetaStore(),
+        Optional.empty());
+  }
+
+  @Test
   public void testAdminUpdateStoreRejectsEncryptionArgument() {
     String[] args = { "--update-store", "--url", "http://localhost:7036", "--cluster", "test-cluster", "--store",
         "testStore", "--enable-encryption", "true" };

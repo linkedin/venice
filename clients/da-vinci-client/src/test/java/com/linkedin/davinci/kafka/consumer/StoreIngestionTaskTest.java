@@ -215,6 +215,7 @@ import com.linkedin.venice.serialization.avro.VeniceAvroKafkaSerializer;
 import com.linkedin.venice.serializer.FastSerializerDeserializerFactory;
 import com.linkedin.venice.serializer.RecordSerializer;
 import com.linkedin.venice.server.VersionRole;
+import com.linkedin.venice.system.store.MetaStoreWriter;
 import com.linkedin.venice.throttle.EventThrottler;
 import com.linkedin.venice.unit.matchers.ExceptionClassMatcher;
 import com.linkedin.venice.unit.matchers.NonEmptyStringMatcher;
@@ -403,6 +404,7 @@ public abstract class StoreIngestionTaskTest {
   private KafkaClusterBasedRecordThrottler kafkaClusterBasedRecordThrottler;
   private ReadOnlySchemaRepository mockSchemaRepo;
   private ReadOnlyStoreRepository mockMetadataRepo;
+  private MetaStoreWriter mockMetaStoreWriter;
   /** N.B.: This mock can be used to verify() calls, but not to return arbitrary things. */
   private PubSubConsumerAdapter mockLocalKafkaConsumer;
   private PubSubConsumerAdapter mockRemoteKafkaConsumer;
@@ -550,6 +552,7 @@ public abstract class StoreIngestionTaskTest {
 
   @BeforeMethod(alwaysRun = true)
   public void methodSetUp() throws Exception {
+    mockMetaStoreWriter = null;
     // Create a fresh executor per test so a slow SIT shutdown cannot block the next test's SIT.
     taskPollingService = Executors.newFixedThreadPool(1, new DaemonThreadFactory("SIT"));
     aggKafkaConsumerService = mock(AggKafkaConsumerService.class);
@@ -1299,6 +1302,7 @@ public abstract class StoreIngestionTaskTest {
         .setLeaderFollowerNotifiersQueue(leaderFollowerNotifiers)
         .setSchemaRepository(mockSchemaRepo)
         .setMetadataRepository(mockMetadataRepo)
+        .setMetaStoreWriter(mockMetaStoreWriter)
         .setPubSubContext(pubSubContext)
         .setHostLevelIngestionStats(mockAggStoreIngestionStats)
         .setVersionedDIVStats(mockVersionedDIVStats)
@@ -1744,6 +1748,30 @@ public abstract class StoreIngestionTaskTest {
           TestUtils.getOffsetRecord(InMemoryPubSubPosition.of(currentOffset), Optional.empty(), pubSubContext);
       verify(mockStorageMetadataService, timeout(TEST_TIMEOUT_MS)).put(topic, PARTITION_FOO, expected);
     }, aaConfig);
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testInUseSchemaMetadataHonorsExplicitDisableOnRetainedTopic(boolean disabled) throws Exception {
+    mockMetaStoreWriter = mock(MetaStoreWriter.class);
+    doReturn(true).when(mockTopicManager).containsTopicWithRetries(any(PubSubTopic.class), eq(5));
+    doReturn(true).when(mockSchemaRepo).hasValueSchema(storeNameWithoutVersionInfo, EXISTING_SCHEMA_ID);
+    localVeniceWriter.broadcastStartOfPush(new HashMap<>());
+    localVeniceWriter.put(putKeyFoo, putValue, EXISTING_SCHEMA_ID).get();
+    StoreIngestionTaskTestConfig config = new StoreIngestionTaskTestConfig(
+        Utils.setOf(PARTITION_FOO),
+        () -> verify(mockAbstractStorageEngine, timeout(TEST_TIMEOUT_MS)).put(
+            PARTITION_FOO,
+            putKeyFoo,
+            ByteBuffer.wrap(ValueRecord.create(EXISTING_SCHEMA_ID, putValue).serialize())),
+        AA_OFF);
+    config.setBeforeStartingConsumption(
+        () -> doReturn(disabled).when(storeAndVersionConfigsUnderTest.store)
+            .isStoreMetaSystemStoreExplicitlyDisabled());
+
+    runTest(config);
+
+    verify(mockMetaStoreWriter, times(disabled ? 0 : 1))
+        .writeInUseValueSchema(storeNameWithoutVersionInfo, 1, EXISTING_SCHEMA_ID);
   }
 
   /**
@@ -3580,8 +3608,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopicCached(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopicCached(any());
@@ -3822,8 +3850,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -3973,8 +4001,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -4187,8 +4215,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());
@@ -6504,8 +6532,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(isDaVinci)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());

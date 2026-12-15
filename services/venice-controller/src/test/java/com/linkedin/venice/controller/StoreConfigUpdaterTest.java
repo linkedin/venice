@@ -8,6 +8,7 @@ import static com.linkedin.venice.controllerapi.ControllerApiConstants.BATCH_GET
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BOOTSTRAP_TO_ONLINE_TIMEOUT_IN_HOURS;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.CLIENT_DECOMPRESSION_ENABLED;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.COMPRESSION_STRATEGY;
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.DISABLE_META_STORE;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.ENABLE_READS;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.ENABLE_WRITES;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.HYBRID_STORE_DISK_QUOTA_ENABLED;
@@ -82,6 +83,7 @@ import com.linkedin.venice.utils.ConfigCommonUtils;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Utils;
 import com.linkedin.venice.utils.VeniceProperties;
+import com.linkedin.venice.utils.locks.ClusterLockManager;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -150,6 +152,104 @@ import org.testng.annotations.Test;
  * </ul>
  */
 public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
+  @Test(dataProvider = "metaStoreControlValues")
+  public void testMetaStoreControlPreservesExplicitValueAndRegionInAdminMessage(boolean disable) {
+    String storeName = "metadata-control";
+    doReturn(TestUtils.createTestStore(storeName, "owner", 1L)).when(internalAdmin).getStore(clusterName, storeName);
+    doReturn("parent-region").when(internalAdmin).getRegionName();
+    parentAdmin.initStorageCluster(clusterName);
+    parentAdmin.updateStore(
+        clusterName,
+        storeName,
+        new UpdateStoreQueryParams().setDisableMetaStore(disable).setRegionsFilter(regionName));
+
+    UpdateStore message = captureLastUpdateStore();
+    assertEquals(message.disableMetaStore, disable);
+    assertEquals(message.regionsFilter.toString(), regionName);
+    assertTrue(message.updatedConfigsList.stream().anyMatch(DISABLE_META_STORE::contentEquals));
+    assertFalse(message.replicateAllConfigs);
+    verify(veniceWriter)
+        .put(any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void testMetadataEnableRejectsUnknownRegionsAndRequiresDisabledParentInScope() {
+    String storeName = "disabled-metadata";
+    Store regular = TestUtils.createTestStore(storeName, "owner", 1L);
+    regular.setStoreMetaSystemStoreExplicitlyDisabled(true);
+    doReturn(regular).when(internalAdmin).getStore(clusterName, storeName);
+    doReturn("parent-region").when(internalAdmin).getRegionName();
+    parentAdmin.initStorageCluster(clusterName);
+
+    UpdateStoreQueryParams params = new UpdateStoreQueryParams().setDisableMetaStore(false);
+    assertTrue(
+        expectThrows(
+            VeniceHttpException.class,
+            () -> parentAdmin.updateStore(clusterName, storeName, params.setRegionsFilter("unknown-region")))
+            .getMessage()
+            .contains("Unknown or empty metadata enable regions"));
+    assertTrue(
+        expectThrows(
+            VeniceHttpException.class,
+            () -> parentAdmin.updateStore(clusterName, storeName, params.setRegionsFilter(regionName))).getMessage()
+            .contains("Include parent region"));
+    verify(veniceWriter, never())
+        .put(any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any(), anyLong(), any(), any(), any(), any());
+  }
+
+  @DataProvider(name = "metaStoreControlValues")
+  public Object[][] metaStoreControlValues() {
+    return new Object[][] { { true }, { false } };
+  }
+
+  @Test(dataProvider = "metaStoreControlValues")
+  public void testDirectMetadataEnableRequiresAStandaloneController(boolean multiRegion) {
+    String name = "standalone-metadata";
+    VeniceHelixAdmin admin = newChildAdminMock(name);
+    HelixVeniceClusterResources resources = admin.getHelixVeniceClusterResources(clusterName);
+    VeniceControllerClusterConfig config = resources.getConfig();
+    doReturn(config).when(admin).getControllerConfig(clusterName);
+    doReturn(multiRegion).when(config).isMultiRegion();
+    doReturn(new ClusterLockManager(clusterName)).when(resources).getClusterLockManager();
+    doCallRealMethod().when(admin).updateStore(eq(clusterName), eq(name), any());
+
+    UpdateStoreQueryParams enable = new UpdateStoreQueryParams().setDisableMetaStore(false);
+    if (multiRegion) {
+      expectThrows(VeniceHttpException.class, () -> admin.updateStore(clusterName, name, enable));
+    } else {
+      admin.updateStore(clusterName, name, enable);
+    }
+    verify(admin, times(multiRegion ? 0 : 1)).clearMetaSystemStoreExplicitDisable(clusterName, name);
+  }
+
+  @Test(dataProvider = "metaStoreControlValues")
+  public void testMetaStoreControlChangesOnlyMatchingRegionAndUnrelatedUpdatePreservesIntent(boolean disable) {
+    String storeName = "regional-metadata-control";
+    VeniceHelixAdmin admin = newChildAdminMock(storeName);
+    Store store = admin.getStore(clusterName, storeName);
+    store.setStoreMetaSystemStoreExplicitlyDisabled(!disable);
+    store.setStoreMetaSystemStoreEnabled(disable);
+    VeniceControllerMultiClusterConfig multi = admin.getMultiClusterConfigs();
+    doReturn("selected-child").when(multi).getRegionName();
+    doAnswer(invocation -> {
+      invocation.getArgument(2, VeniceHelixAdmin.StoreMetadataOperation.class).update(store, null);
+      return null;
+    }).when(admin).storeMetadataUpdate(eq(clusterName), eq(storeName), any());
+    doCallRealMethod().when(admin).disableMetaSystemStore(clusterName, storeName);
+    doCallRealMethod().when(admin).clearMetaSystemStoreExplicitDisable(clusterName, storeName);
+    UpdateStoreQueryParams params =
+        new UpdateStoreQueryParams().setDisableMetaStore(disable).setRegionsFilter("other-child");
+
+    StoreConfigUpdater.applyOnChild(admin, clusterName, storeName, params);
+    assertEquals(store.isStoreMetaSystemStoreExplicitlyDisabled(), !disable);
+    params.setRegionsFilter("selected-child");
+    StoreConfigUpdater.applyOnChild(admin, clusterName, storeName, params);
+    assertEquals(store.isStoreMetaSystemStoreExplicitlyDisabled(), disable);
+    assertFalse(store.isStoreMetaSystemStoreEnabled(), "clearing intent must not enable metadata before RT setup");
+    StoreConfigUpdater.applyOnChild(admin, clusterName, storeName, new UpdateStoreQueryParams().setOwner("new-owner"));
+    assertEquals(store.isStoreMetaSystemStoreExplicitlyDisabled(), disable);
+  }
+
   @Test
   public void testMigrationComputeReusesImportedSuperset() {
     String storeName = "migration-compute";
@@ -189,8 +289,9 @@ public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
         Arrays.asList(
             new SchemaEntry(1, first),
             new SchemaEntry(274, first),
-            new SchemaEntry(315, first.replace("\"a\"", "\"b\"")))).when(internalAdmin)
-                .getValueSchemas(clusterName, storeName);
+            new SchemaEntry(315, first.replace("\"a\"", "\"b\""))))
+        .when(internalAdmin)
+        .getValueSchemas(clusterName, storeName);
     parentAdmin.initStorageCluster(clusterName);
     VeniceException exception = expectThrows(
         VeniceException.class,
