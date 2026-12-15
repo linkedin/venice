@@ -50,6 +50,8 @@ A non-JVM Fast Client is acceptable only if:
    - Writes, Da Vinci and the thin client.
    - Python and Go bindings. They are built on this crate at LinkedIn and could follow in a later VIP.
    - Tehuti metrics. The client records only the Java Fast Client's OpenTelemetry metrics.
+   - VSON stores, the store-level load controller and least-loaded routing within Helix groups, which the client's
+     config builder rejects, and the Java client's switch to Helix-assisted routing for the clusters in `harClusters`.
    - Any change to servers, routers or controllers.
 
 ## Project Justification
@@ -124,7 +126,8 @@ Applications with their own service discovery implement the trait.
 
 Routers name the server service in their discovery response from `cluster.to.server.d2`, which must map the store's
 cluster to the servers' `server.d2.service.name`. The single-datacenter Docker quickstart sets this and both
-announcement settings; the multi-datacenter quickstart sets none of them.
+announcement settings; the multi-datacenter quickstart sets none of them. The store also needs storage-node read quota
+enabled: servers refuse metadata requests for a store without it, and the client never becomes ready.
 
 The built-in announcers publish `http://` URIs, and the service records they write list only `http` in
 `prioritizedSchemes`, so the client reaches routers and servers found through them over plain HTTP. For TLS, hosts have
@@ -165,10 +168,11 @@ and discovery, can then move into a shared crate in a Cargo workspace; the publi
 when its directory does.
 
 The crate is not part of the Gradle build. Its CI workflow runs when files under `clients/venice-client-rust/` or the
-protocol schemas under `internal/` change, and once a day on `main` to catch server changes that break the client. The
-existing Java workflows keep running on every pull request, because they report the checks that `main` requires;
-skipping their jobs for Rust-only changes is a possible follow-up, done at the job level so that the required checks
-still report.
+protocol schemas under `internal/` change. The end-to-end test has a workflow of its own, which also runs when the main
+code of the server or the router changes, so a server or router change that breaks the client fails a check on its own
+pull request. It also runs once a day on `main`, for changes elsewhere such as the storage engine. The existing Java
+workflows keep running on every pull request, because they report the checks that `main` requires; skipping their jobs
+for Rust-only changes is a possible follow-up, done at the job level so that the required checks still report.
 
 Protocol schemas (`MetadataResponseRecord`, `MultiGetResponseRecordV1`, the compute request and response records, and so
 on) are embedded in the crate, because a published crate cannot reference files outside its directory. A CI check
@@ -238,7 +242,7 @@ checked by `cargo deny` (licenses and advisories) in CI.
 ## Development Milestones
 
 1. VIP accepted.
-2. Add the crate under `clients/venice-client-rust` with its CI workflow, including the end-to-end test against
+2. Add the crate under `clients/venice-client-rust` with its CI workflows, including the end-to-end test against
    `venice-standalone` built from the same commit, and a Rust page in the read APIs documentation; not yet published.
 3. Publish `0.1.0` to LinkedIn's JFrog Artifactory. LinkedIn's internal wrapper switches to the published crate.
 4. (Later, separate VIP) Python and Go bindings.
@@ -254,7 +258,8 @@ checked by `cargo deny` (licenses and advisories) in CI.
 4. **End-to-end tests** against `venice-standalone` built from the same commit, with ZooKeeper and Kafka: push an
    uncompressed store and a `ZSTD_WITH_DICT` store with VPJ, then read them with single gets, batch gets and streaming
    batch gets and compare every value with what was pushed. Building the servers from the same commit, not a released
-   image, is what catches a protocol change before it ships.
+   image, is what lets the test catch a protocol change: on its own pull request when it changes the server's or the
+   router's main code, and otherwise in the daily run on `main`.
 5. **Validation at LinkedIn**, where the internal wrapper runs on the published crate.
 
 ## References
