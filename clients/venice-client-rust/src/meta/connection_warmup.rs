@@ -144,9 +144,9 @@ pub async fn warmup_connection_to_instances(
     // Java lines 324-344: Spawn parallel health-check GETs via r2TransportClient
     let success_count = Arc::new(AtomicU32::new(0));
     let failure_count = Arc::new(AtomicU32::new(0));
-    // Shared notify so spawned tasks wake us immediately on completion,
-    // instead of polling with an arbitrary sleep interval.
-    let notify = Arc::new(tokio::sync::Notify::new());
+    // Every task holds a sender until it ends, finished or aborted by a later refresh, so the
+    // channel closes exactly when none of this call's warmup tasks is left. Nothing is sent.
+    let (task_running, mut all_tasks_ended) = tokio::sync::mpsc::channel::<()>(1);
 
     for replica in &new_replicas {
         // Java line 327: url = replica + "/" + QueryAction.HEALTH.toString().toLowerCase()
@@ -156,11 +156,12 @@ pub async fn warmup_connection_to_instances(
         let replica_clone = replica.clone();
         let success_counter = Arc::clone(&success_count);
         let failure_counter = Arc::clone(&failure_count);
-        let task_notify = Arc::clone(&notify);
+        let running = task_running.clone();
         let succeeded = Arc::new(AtomicBool::new(false));
         let succeeded_clone = Arc::clone(&succeeded);
 
         let handle = tokio::spawn(async move {
+            let _running = running;
             match tokio::time::timeout(warmup_timeout, client.get(&url)).await {
                 Ok(Ok(_)) => {
                     succeeded_clone.store(true, Ordering::Relaxed);
@@ -181,30 +182,15 @@ pub async fn warmup_connection_to_instances(
                     );
                 }
             }
-            task_notify.notify_one();
         });
 
         warmup_futures.insert(replica.clone(), WarmupEntry { handle, succeeded });
     }
+    drop(task_running);
 
     // Java lines 346-349: CompletableFuture.allOf(...).get(timeout, SECONDS)
     // Entries stay in the map so concurrent refreshes see them as in-progress.
-    // Each task signals `notify` on completion so we wake immediately.
-    let wait_all_finished = async {
-        loop {
-            let all_done = new_replicas.iter().all(|r| {
-                warmup_futures
-                    .get(r)
-                    .is_none_or(|entry| entry.value().handle.is_finished())
-            });
-            if all_done {
-                break;
-            }
-            notify.notified().await;
-        }
-    };
-
-    let timed_out = tokio::time::timeout(warmup_timeout, wait_all_finished)
+    let timed_out = tokio::time::timeout(warmup_timeout, all_tasks_ended.recv())
         .await
         .is_err();
 
@@ -559,5 +545,48 @@ mod tests {
         assert!(warmup_futures.contains_key("https://slow-host:8080"));
         let entry = warmup_futures.get("https://slow-host:8080").unwrap();
         assert!(!entry.succeeded.load(Ordering::Relaxed));
+    }
+
+    /// A refresh whose metadata no longer lists a replica aborts that replica's in-flight
+    /// warmup task, and an aborted task never reports back. The waiter has to notice that the
+    /// tasks ended instead of sitting out the warmup timeout.
+    #[tokio::test(start_paused = true)]
+    async fn test_warmup_returns_when_its_tasks_are_aborted() {
+        let warmup_futures: Arc<DashMap<String, WarmupEntry>> = Arc::new(DashMap::new());
+        let client: Arc<dyn TransportClient> = Arc::new(SlowTransportClient);
+
+        let registered = Arc::clone(&warmup_futures);
+        let refresh = tokio::spawn(async move {
+            while registered.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            for entry in registered.iter() {
+                entry.value().handle.abort();
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        warmup_connection_to_instances(
+            "test_store",
+            1,
+            1,
+            &warmup_futures,
+            &client,
+            Duration::from_secs(20),
+            &|_version, _partition| {
+                vec![
+                    "https://host-a:8080".to_string(),
+                    "https://host-b:8080".to_string(),
+                ]
+            },
+        )
+        .await
+        .unwrap();
+        refresh.await.unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the warmup waited out its timeout after its tasks were aborted"
+        );
     }
 }
