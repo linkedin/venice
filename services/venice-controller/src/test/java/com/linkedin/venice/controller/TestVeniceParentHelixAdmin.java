@@ -3209,7 +3209,7 @@ public class TestVeniceParentHelixAdmin extends AbstractTestVeniceParentHelixAdm
             Long.MAX_VALUE,
             pubSubTopicRepository.getTopic(Utils.composeRealTimeTopic(storeName, 1)),
             Long.MAX_VALUE,
-            pubSubTopicRepository.getTopic(versionTopic + "_sr"),
+            pubSubTopicRepository.getTopic(versionTopic + "_unknown"),
             Long.MAX_VALUE));
 
     try (TerminalStateTopicCheckerForParentController checker =

@@ -18,9 +18,6 @@ manually trigger a Repush, without involving the user.
 | Repush           | A full push whose input is an existing store version (`source.kafka = true`) instead of an upstream dataset, typically operator-driven. |
 | Empty push       | A new version with no batch records. A hybrid store then contains only replayed RT history, so it is a data-loss-accepting option.      |
 
-The native `STREAM_REPROCESSING` push type was removed. Use a full batch push to load historical data into a new
-version.
-
 Which mechanisms fit a store is covered in [Batch-only](batch-only-stores.md), [Hybrid](hybrid-stores.md), and
 [Streaming-only](streaming-only-stores.md) stores.
 

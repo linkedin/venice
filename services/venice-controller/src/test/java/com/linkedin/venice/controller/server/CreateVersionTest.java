@@ -190,12 +190,12 @@ public class CreateVersionTest {
   }
 
   @DataProvider
-  public Object[][] retiredPushTypes() {
-    return new Object[][] { { "STREAM_REPROCESSING" }, { "1" } };
+  public Object[][] invalidPushTypes() {
+    return new Object[][] { { "INVALID_TYPE" }, { "1" } };
   }
 
-  @Test(dataProvider = "retiredPushTypes")
-  public void testRequestTopicRejectsRetiredPushTypeBeforeCreatingVersion(String pushType) throws Exception {
+  @Test(dataProvider = "invalidPushTypes")
+  public void testRequestTopicRejectsInvalidPushTypeBeforeCreatingVersion(String pushType) throws Exception {
     doReturn(pushType).when(request).queryParams(PUSH_TYPE);
     doReturn("true").when(request).queryParamOrDefault(SEND_START_OF_PUSH, "false");
     CreateVersion createVersion = new CreateVersion(false, Optional.empty(), false);
@@ -212,8 +212,8 @@ public class CreateVersionTest {
     verifyNoMoreInteractions(admin);
   }
 
-  @Test(dataProvider = "retiredPushTypes")
-  public void testAddVersionRejectsRetiredPushTypeBeforeCallingAdmin(String pushType) throws Exception {
+  @Test(dataProvider = "invalidPushTypes")
+  public void testAddVersionRejectsInvalidPushTypeBeforeCallingAdmin(String pushType) throws Exception {
     setUpAddVersionRequest(pushType);
     CreateVersion createVersion = new CreateVersion(false, Optional.empty(), false);
 

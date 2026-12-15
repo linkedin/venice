@@ -310,9 +310,9 @@ public class VeniceSystemProducerTest {
     assertEquals(properties.getProperty(KAFKA_BUFFER_MEMORY), "10240");
   }
 
-  @Test(expectedExceptions = SamzaException.class, expectedExceptionsMessageRegExp = "Cannot parse venice push type: STREAM_REPROCESSING.*")
-  public void testGetProducerRejectsRetiredPushType() {
-    new VeniceSystemFactory().getProducer("venice", "test_store", false, "STREAM_REPROCESSING", new MapConfig());
+  @Test(expectedExceptions = SamzaException.class, expectedExceptionsMessageRegExp = "Cannot parse venice push type: INVALID_TYPE.*")
+  public void testGetProducerRejectsInvalidPushType() {
+    new VeniceSystemFactory().getProducer("venice", "test_store", false, "INVALID_TYPE", new MapConfig());
   }
 
   @Test

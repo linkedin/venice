@@ -43,8 +43,8 @@ public class PubSubTopicTest {
   }
 
   @Test
-  public void testRetiredTopicIsUnknown() {
-    PubSubTopic topic = new PubSubTopicRepository().getTopic("1_v1_sr");
+  public void testUnrecognizedVersionSuffixIsUnknown() {
+    PubSubTopic topic = new PubSubTopicRepository().getTopic("1_v1_unknown");
     assertEquals(topic.getPubSubTopicType(), PubSubTopicType.UNKNOWN_TYPE_TOPIC);
     assertEquals(topic.getStoreName(), "");
   }

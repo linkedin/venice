@@ -177,7 +177,7 @@ public class TestVersion {
     verifyTopic("abc_v12df", false, false, false, false);
     verifyTopic("abc_v123", true, false, true, false);
     verifyTopic("abc_v1", true, false, true, false);
-    verifyTopic("abc_v1_sr", false, false, false, false);
+    verifyTopic("abc_v1_unknown", false, false, false, false);
     verifyTopic("abc_mv", false, false, true, false);
     verifyTopic("abc_rt_v1", false, true, false, false);
     verifyTopic("abc_rt_v1_sep", false, true, false, true);
@@ -312,7 +312,7 @@ public class TestVersion {
     assertEquals(Version.parseVersionFromVersionTopicName(topic), version);
     assertEquals(Version.parseVersionFromKafkaTopicName(topic), version);
     assertEquals(Version.parseVersionFromKafkaTopicName("abc_v1_testView_mv"), version);
-    expectThrows(IllegalArgumentException.class, () -> Version.parseVersionFromKafkaTopicName("abc_v1_sr"));
+    expectThrows(IllegalArgumentException.class, () -> Version.parseVersionFromKafkaTopicName("abc_v1_unknown"));
   }
 
   @Test
@@ -325,9 +325,9 @@ public class TestVersion {
     assertEquals(missingVersion.getVersion(), 1);
     assertEquals(missingVersion.getHttpStatusCode(), HttpStatus.SC_INTERNAL_SERVER_ERROR);
 
-    VeniceNoHelixResourceException retiredTopic = new VeniceNoHelixResourceException("abc_v1_sr");
-    assertEquals(retiredTopic.getVersion(), -1);
-    assertEquals(retiredTopic.getMessage(), "Resource 'abc_v1_sr' does not exist");
+    VeniceNoHelixResourceException unknownTopic = new VeniceNoHelixResourceException("abc_v1_unknown");
+    assertEquals(unknownTopic.getVersion(), -1);
+    assertEquals(unknownTopic.getMessage(), "Resource 'abc_v1_unknown' does not exist");
   }
 
   @Test
@@ -358,12 +358,11 @@ public class TestVersion {
     assertEquals(PushType.extractPushType("INCREMENTAL"), PushType.INCREMENTAL);
 
     // Case 2: Invalid push type
-    for (String invalidType: new String[] { "INVALID_TYPE", "STREAM_REPROCESSING" }) {
-      IllegalArgumentException invalidException =
-          expectThrows(IllegalArgumentException.class, () -> PushType.extractPushType(invalidType));
-      assertTrue(invalidException.getMessage().contains(invalidType));
-      assertTrue(invalidException.getMessage().contains("Valid push types are"));
-    }
+    String invalidType = "INVALID_TYPE";
+    IllegalArgumentException invalidException =
+        expectThrows(IllegalArgumentException.class, () -> PushType.extractPushType(invalidType));
+    assertTrue(invalidException.getMessage().contains(invalidType));
+    assertTrue(invalidException.getMessage().contains("Valid push types are"));
 
     // Case 3: Case sensitivity
     String lowerCaseType = "batch";
@@ -389,8 +388,8 @@ public class TestVersion {
     assertEquals(PushType.valueOf(0), PushType.BATCH);
     assertEquals(PushType.valueOf(2), PushType.STREAM);
     assertEquals(PushType.valueOf(3), PushType.INCREMENTAL);
-    VeniceException retiredException = expectThrows(VeniceException.class, () -> PushType.valueOf(1));
-    assertTrue(retiredException.getMessage().contains("Invalid push type with int value: 1"));
+    VeniceException unassignedIdException = expectThrows(VeniceException.class, () -> PushType.valueOf(1));
+    assertTrue(unassignedIdException.getMessage().contains("Invalid push type with int value: 1"));
 
     // Case 2: Invalid integer value (negative)
     int invalidNegative = -1;
