@@ -720,7 +720,7 @@ public class TestVeniceHelixAdmin {
     VeniceHelixAdmin veniceHelixAdmin = mock(VeniceHelixAdmin.class);
     when(veniceHelixAdmin.getPubSubTopicRepository()).thenReturn(PUB_SUB_TOPIC_REPOSITORY);
     doCallRealMethod().when(veniceHelixAdmin)
-        .createBatchTopics(
+        .createBatchTopic(
             any(Version.class),
             any(PushType.class),
             eq(topicManager),
@@ -739,7 +739,7 @@ public class TestVeniceHelixAdmin {
     doReturn(hybridStore).when(veniceHelixAdmin).getStore(configCluster, storeName);
 
     veniceHelixAdmin
-        .createBatchTopics(hybridVersion, PushType.BATCH, topicManager, partitionCount, clusterConfig, false);
+        .createBatchTopic(hybridVersion, PushType.BATCH, topicManager, partitionCount, clusterConfig, false);
     verify(topicManager).createTopic(
         eq(hybridVt),
         eq(partitionCount),
@@ -762,8 +762,7 @@ public class TestVeniceHelixAdmin {
     when(batchStore.isHybrid()).thenReturn(false);
     doReturn(batchStore).when(veniceHelixAdmin).getStore(configCluster, batchStoreName);
 
-    veniceHelixAdmin
-        .createBatchTopics(batchVersion, PushType.BATCH, topicManager, partitionCount, clusterConfig, false);
+    veniceHelixAdmin.createBatchTopic(batchVersion, PushType.BATCH, topicManager, partitionCount, clusterConfig, false);
     verify(topicManager).createTopic(
         eq(batchVt),
         eq(partitionCount),
@@ -2143,67 +2142,36 @@ public class TestVeniceHelixAdmin {
     VeniceHelixAdmin admin = mock(VeniceHelixAdmin.class);
     when(admin.getPubSubTopicRepository()).thenReturn(PUB_SUB_TOPIC_REPOSITORY);
     doCallRealMethod().when(admin)
-        .truncateSourceFabricBatchTopicsAfterVersionCreationFailure(
-            any(TopicManager.class),
-            any(Version.class),
-            any(PushType.class),
-            anyLong());
+        .truncateSourceFabricVersionTopicAfterCreationFailure(any(TopicManager.class), any(Version.class), anyLong());
     return admin;
   }
 
   @Test
-  public void testTruncateSourceFabricBatchTopicsAfterVersionCreationFailureTruncatesVersionTopic() {
+  public void testTruncateSourceFabricVersionTopicAfterCreationFailure() {
     VeniceHelixAdmin admin = mockAdminForSourceFabricTruncation();
     TopicManager sourceTopicManager = mock(TopicManager.class);
     when(sourceTopicManager.updateTopicRetention(any(PubSubTopic.class), anyLong())).thenReturn(true);
     Version version = new VersionImpl(storeName, 5, "pushJobId");
 
-    admin
-        .truncateSourceFabricBatchTopicsAfterVersionCreationFailure(sourceTopicManager, version, PushType.BATCH, 1000L);
+    admin.truncateSourceFabricVersionTopicAfterCreationFailure(sourceTopicManager, version, 1000L);
 
     verify(sourceTopicManager).updateTopicRetention(PUB_SUB_TOPIC_REPOSITORY.getTopic(storeName + "_v5"), 1000L);
     verify(sourceTopicManager, times(1)).updateTopicRetention(any(PubSubTopic.class), anyLong());
   }
 
-  @Test
-  public void testTruncateSourceFabricBatchTopicsAfterVersionCreationFailureTruncatesStreamReprocessingTopic() {
-    VeniceHelixAdmin admin = mockAdminForSourceFabricTruncation();
-    TopicManager sourceTopicManager = mock(TopicManager.class);
-    Version version = new VersionImpl(storeName, 5, "pushJobId");
-
-    admin.truncateSourceFabricBatchTopicsAfterVersionCreationFailure(
-        sourceTopicManager,
-        version,
-        PushType.STREAM_REPROCESSING,
-        1000L);
-
-    verify(sourceTopicManager).updateTopicRetention(PUB_SUB_TOPIC_REPOSITORY.getTopic(storeName + "_v5"), 1000L);
-    verify(sourceTopicManager).updateTopicRetention(
-        PUB_SUB_TOPIC_REPOSITORY.getTopic(Version.composeStreamReprocessingTopic(storeName, 5)),
-        1000L);
-  }
-
-  @Test
-  public void testTruncateSourceFabricBatchTopicsAfterVersionCreationFailureSwallowsErrors() {
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testSourceFabricTruncationDoesNotMaskVersionCreationFailure(boolean topicMissing) {
     VeniceHelixAdmin admin = mockAdminForSourceFabricTruncation();
     TopicManager sourceTopicManager = mock(TopicManager.class);
     PubSubTopic versionTopic = PUB_SUB_TOPIC_REPOSITORY.getTopic(storeName + "_v5");
-    PubSubTopic streamReprocessingTopic =
-        PUB_SUB_TOPIC_REPOSITORY.getTopic(Version.composeStreamReprocessingTopic(storeName, 5));
-    doThrow(new PubSubTopicDoesNotExistException(versionTopic)).when(sourceTopicManager)
+    doThrow(topicMissing ? new PubSubTopicDoesNotExistException(versionTopic) : new VeniceException("timeout"))
+        .when(sourceTopicManager)
         .updateTopicRetention(versionTopic, 1000L);
-    doThrow(new VeniceException("timeout")).when(sourceTopicManager)
-        .updateTopicRetention(streamReprocessingTopic, 1000L);
     Version version = new VersionImpl(storeName, 5, "pushJobId");
 
     // Must not throw so the original version creation failure is surfaced to the caller.
-    admin.truncateSourceFabricBatchTopicsAfterVersionCreationFailure(
-        sourceTopicManager,
-        version,
-        PushType.STREAM_REPROCESSING,
-        1000L);
+    admin.truncateSourceFabricVersionTopicAfterCreationFailure(sourceTopicManager, version, 1000L);
 
     verify(sourceTopicManager).updateTopicRetention(versionTopic, 1000L);
-    verify(sourceTopicManager).updateTopicRetention(streamReprocessingTopic, 1000L);
   }
 }

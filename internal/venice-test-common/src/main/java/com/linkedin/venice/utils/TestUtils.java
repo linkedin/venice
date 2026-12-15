@@ -1010,8 +1010,6 @@ public class TestUtils {
     int version = Math.abs(ThreadLocalRandom.current().nextInt() % typesNum);
     if (pubSubTopicType.equals(PubSubTopicType.REALTIME_TOPIC)) {
       return getUniqueString(prefix) + Version.REAL_TIME_TOPIC_SUFFIX;
-    } else if (pubSubTopicType.equals(PubSubTopicType.REPROCESSING_TOPIC)) {
-      return getUniqueString(prefix) + Version.VERSION_SEPARATOR + (version) + Version.STREAM_REPROCESSING_TOPIC_SUFFIX;
     } else if (pubSubTopicType.equals(PubSubTopicType.VERSION_TOPIC)) {
       return getUniqueString(prefix) + Version.VERSION_SEPARATOR + (version);
     } else if (pubSubTopicType.equals(PubSubTopicType.ADMIN_TOPIC)) {

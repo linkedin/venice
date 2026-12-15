@@ -2337,14 +2337,6 @@ public class ConfigKeys {
       "client.use.request.based.metadata.repository";
 
   /**
-   * Test only config used to disable parent topic truncation upon job completion. This is needed because kafka cluster
-   * in test environment is shared between parent and child controllers. Truncating topic upon completion will confuse
-   * child controllers in certain scenarios.
-   */
-  public static final String CONTROLLER_DISABLE_PARENT_TOPIC_TRUNCATION_UPON_COMPLETION =
-      "controller.disable.parent.topic.truncation.upon.completion";
-
-  /**
    * ZooKeeper address of d2 client.
    */
   public static final String D2_ZK_HOSTS_ADDRESS = "r2d2Client.zkHosts";

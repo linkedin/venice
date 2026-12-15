@@ -21,7 +21,7 @@ public class MetadataRepoBasedStaleTopicCheckerImpl implements StaleTopicChecker
       String storeName = Version.parseStoreFromKafkaTopicName(topic);
       Store store = readOnlyStoreRepository.getStoreOrThrow(storeName);
 
-      if (Version.isVersionTopicOrStreamReprocessingTopic(topic)) {
+      if (Version.isVersionTopic(topic)) {
         int version = Version.parseVersionFromKafkaTopicName(topic);
         if (store.getVersion(version) == null) {
           LOGGER.warn("Version {} not found for topic: {}", version, topic);

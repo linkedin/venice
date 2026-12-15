@@ -27,16 +27,8 @@ public interface PubSubTopic {
     return getPubSubTopicType() == PubSubTopicType.REALTIME_TOPIC && getName().endsWith(Utils.SEPARATE_TOPIC_SUFFIX);
   }
 
-  default boolean isStreamReprocessingTopic() {
-    return getPubSubTopicType() == PubSubTopicType.REPROCESSING_TOPIC;
-  }
-
   default boolean isVersionTopic() {
     return getPubSubTopicType() == PubSubTopicType.VERSION_TOPIC;
-  }
-
-  default boolean isVersionTopicOrStreamReprocessingTopic() {
-    return isStreamReprocessingTopic() || isVersionTopic();
   }
 
   default boolean isViewTopic() {

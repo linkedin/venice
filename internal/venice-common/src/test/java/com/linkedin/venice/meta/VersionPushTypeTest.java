@@ -16,7 +16,6 @@ public class VersionPushTypeTest {
   public void testDimensionInterface() {
     Map<Version.PushType, String> expectedValues = CollectionUtils.<Version.PushType, String>mapBuilder()
         .put(Version.PushType.BATCH, "batch")
-        .put(Version.PushType.STREAM_REPROCESSING, "stream_reprocessing")
         .put(Version.PushType.STREAM, "stream")
         .put(Version.PushType.INCREMENTAL, "incremental")
         .build();

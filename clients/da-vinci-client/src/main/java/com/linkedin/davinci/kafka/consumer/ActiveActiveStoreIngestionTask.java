@@ -404,9 +404,8 @@ public class ActiveActiveStoreIngestionTask extends LeaderFollowerStoreIngestion
       return StorageOperationType.VALUE;
     }
     /**
-     * For before EOP delete without RMD: If it is from reprocessing job, it should be allowed and processed as it will
-     * be running in non-deferred-write mode. If it is from regular VPJ, it is unexpected, and low level storage operation
-     * will fail and throw exception.
+     * Before EOP, a DELETE without RMD affects only the value. RocksDB rejects value-only deletes in deferred-write
+     * mode.
      */
     if (delete.replicationMetadataPayload.remaining() == 0 && !pcs.isEndOfPushReceived()) {
       return StorageOperationType.VALUE;
@@ -1034,8 +1033,8 @@ public class ActiveActiveStoreIngestionTask extends LeaderFollowerStoreIngestion
    *       check value CF. <b>Value CF lookup: YES</b> (Tier 3 — typically RocksDB read). This
    *       is the only branch that adds a net-new RocksDB read.</li>
    *   <li>{@code rmd.ts==0} (batch sentinel): batch PUT, never RT-written — alive.
-   *       <b>Value CF lookup: NO.</b> Residual edge case: reprocessing PUT then DELETE for
-   *       same key during batch leaves stale ts=0 RMD (rare). Impact: at most one incorrect
+   *       <b>Value CF lookup: NO.</b> A batch PUT followed by a DELETE for the same key can
+   *       leave stale ts=0 RMD. Impact: at most one incorrect
    *       +1 or -1 signal per affected key, bounded by the number of batch-PUT-then-DELETE
    *       sequences for the same key in a single batch push.</li>
    *   <li>{@code rmd.ts>0}: previously RT-written, could be alive or dead — must check.

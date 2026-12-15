@@ -19,14 +19,11 @@ import com.linkedin.venice.client.store.ClientConfig;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.security.SSLFactory;
-import com.linkedin.venice.utils.Pair;
 import com.linkedin.venice.utils.SslUtils;
-import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import java.io.Serializable;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -50,7 +47,7 @@ import org.apache.samza.util.SinglePartitionWithoutOffsetsSystemAdmin;
  *
  * The primary controller should be:
  * 1. The parent controller when the Venice system is deployed in a multi-colo mode and either:
- *     a. {@link Version.PushType} is {@link Version.PushType#BATCH} or {@link Version.PushType#STREAM_REPROCESSING}; or
+ *     a. {@link Version.PushType} is {@link Version.PushType#BATCH}; or
  *     b. @deprecated {@link Version.PushType} is {@link Version.PushType#STREAM} and the job is configured to write data in AGGREGATE mode
  * 2. The child controller when either:
  *     a. The Venice system is deployed in a single-colo mode; or
@@ -117,16 +114,6 @@ public class VeniceSystemFactory implements SystemFactory, Serializable {
   private static final AtomicInteger FACTORY_INSTANCE_NUMBER = new AtomicInteger(0);
 
   /**
-   * Key: VeniceSystemProducer instance;
-   * Value: a pair of boolean: <isActive, isStreamReprocessingJobSucceeded>
-   *
-   * For each SystemProducer created through this factory, keep track of its status in
-   * the below Map. {@link com.linkedin.venice.pushmonitor.RouterBasedPushMonitor} will update
-   * the status of the SystemProducer.
-   */
-  private final Map<SystemProducer, Pair<Boolean, Boolean>> systemProducerStatues;
-
-  /**
    * All the required configs to build a SSL Factory
    */
   protected static final List<String> SSL_MANDATORY_CONFIGS = Collections.unmodifiableList(
@@ -138,7 +125,6 @@ public class VeniceSystemFactory implements SystemFactory, Serializable {
           SSL_TRUSTSTORE_PASSWORD));
 
   public VeniceSystemFactory() {
-    systemProducerStatues = new VeniceConcurrentHashMap<>();
     int totalNumberOfFactory = FACTORY_INSTANCE_NUMBER.incrementAndGet();
     if (totalNumberOfFactory > 1) {
       LOGGER.warn("There are {} VeniceSystemProducer factory instances in one process.", totalNumberOfFactory);
@@ -338,9 +324,7 @@ public class VeniceSystemFactory implements SystemFactory, Serializable {
           .setPrimaryControllerColoD2ZKHost(primaryControllerColoD2ZKHost);
     }
 
-    VeniceSystemProducer systemProducer = createSystemProducer(configBuilder.build());
-    this.systemProducerStatues.computeIfAbsent(systemProducer, k -> Pair.create(true, false));
-    return systemProducer;
+    return createSystemProducer(configBuilder.build());
   }
 
   /**
@@ -367,49 +351,6 @@ public class VeniceSystemFactory implements SystemFactory, Serializable {
    */
   public VeniceSystemProducer getClosableProducer(String systemName, Config config, MetricsRegistry registry) {
     return (VeniceSystemProducer) getProducer(systemName, config, registry);
-  }
-
-  /**
-   * Get the total number of active SystemProducer.
-   *
-   * The SystemProducer for push type: STREAM and BATCH will always be at active state; so if there is any
-   * real-time SystemProducer in the Samza task, the task will not be stopped even though all the stream reprocessing
-   * jobs have completed. Besides, a Samza task can not have a mix of BATCH push type and STREAM_REPROCESSING push type;
-   * otherwise, the Samza task can not be automatically stopped.
-   */
-  public int getNumberOfActiveSystemProducers() {
-    int count = 0;
-    for (Map.Entry<SystemProducer, Pair<Boolean, Boolean>> entry: systemProducerStatues.entrySet()) {
-      boolean isActive = entry.getValue().getFirst();
-      count += isActive ? 1 : 0;
-    }
-    return count;
-  }
-
-  /**
-   * Check whether all the stream reprocessing jobs have succeeded; return false if any of them fail.
-   */
-  public boolean getOverallExecutionStatus() {
-    for (Map.Entry<SystemProducer, Pair<Boolean, Boolean>> entry: systemProducerStatues.entrySet()) {
-      boolean jobSucceed = entry.getValue().getSecond();
-      if (!jobSucceed) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /**
-   * {@link com.linkedin.venice.pushmonitor.RouterBasedPushMonitor} will update the status of a SystemProducer with
-   * push type STREAM_REPROCESSING:
-   * END_OF_PUSH_RECEIVED: isActive -> false; isStreamReprocessingJobSucceeded -> true
-   * COMPLETED: isActive -> false; isStreamReprocessingJobSucceeded -> true
-   * ERROR: isActive -> false; isStreamReprocessingJobSucceeded -> false
-   *
-   * For all the other push job status, SystemProducer status will not be updated.
-   */
-  public void endStreamReprocessingSystemProducer(SystemProducer systemProducer, boolean jobSucceed) {
-    systemProducerStatues.put(systemProducer, Pair.create(false, jobSucceed));
   }
 
   /**

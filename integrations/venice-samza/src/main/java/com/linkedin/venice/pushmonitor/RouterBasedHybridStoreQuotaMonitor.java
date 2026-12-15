@@ -1,7 +1,6 @@
 package com.linkedin.venice.pushmonitor;
 
 import static com.linkedin.venice.VeniceConstants.TYPE_STREAM_HYBRID_STORE_QUOTA;
-import static com.linkedin.venice.VeniceConstants.TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linkedin.venice.client.store.transport.TransportClient;
@@ -41,25 +40,23 @@ public class RouterBasedHybridStoreQuotaMonitor implements Closeable {
   private final HybridQuotaMonitorTask hybridQuotaMonitorTask;
   private HybridStoreQuotaStatus currentStatus = HybridStoreQuotaStatus.QUOTA_NOT_VIOLATED;
 
+  /** STREAM quota is keyed by store name, not the producer's topic. */
   public RouterBasedHybridStoreQuotaMonitor(
       TransportClient transportClient,
       String storeName,
       Version.PushType pushType,
       String topicName,
       TransportClientReinitProvider reinitProvider) {
-    final String requestPath;
-    if (Version.PushType.STREAM.equals(pushType)) {
-      requestPath = buildStreamHybridStoreQuotaRequestPath(storeName);
-    } else if (Version.PushType.STREAM_REPROCESSING.equals(pushType)) {
-      final String versionTopic = Version.composeVersionTopicFromStreamReprocessingTopic(topicName);
-      requestPath = buildStreamReprocessingHybridStoreQuotaRequestPath(versionTopic);
-    } else {
-      throw new VeniceException(
-          "Only push types " + pushType.STREAM + " and " + pushType.STREAM_REPROCESSING
-              + " can monitor hybrid store quota.");
+    if (pushType != Version.PushType.STREAM) {
+      throw new VeniceException("Only STREAM pushes can monitor hybrid store quota, not " + pushType);
     }
     executor = Executors.newSingleThreadExecutor(new DaemonThreadFactory("RouterBasedHybridQuotaMonitor"));
-    hybridQuotaMonitorTask = new HybridQuotaMonitorTask(transportClient, storeName, requestPath, this, reinitProvider);
+    hybridQuotaMonitorTask = new HybridQuotaMonitorTask(
+        transportClient,
+        storeName,
+        TYPE_STREAM_HYBRID_STORE_QUOTA + "/" + storeName,
+        this,
+        reinitProvider);
   }
 
   public void start() {
@@ -81,14 +78,6 @@ public class RouterBasedHybridStoreQuotaMonitor implements Closeable {
 
   public HybridStoreQuotaStatus getCurrentStatus() {
     return this.currentStatus;
-  }
-
-  private static String buildStreamHybridStoreQuotaRequestPath(String storeName) {
-    return TYPE_STREAM_HYBRID_STORE_QUOTA + "/" + storeName;
-  }
-
-  private static String buildStreamReprocessingHybridStoreQuotaRequestPath(String versionTopic) {
-    return TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA + "/" + versionTopic;
   }
 
   protected static class HybridQuotaMonitorTask implements Runnable, Closeable {

@@ -558,7 +558,7 @@ public class TopicCleanupService extends AbstractVeniceService {
    * Check if the given topic is still valid based on its type and associated store metadata.
    */
   private boolean isStillValidPubSubTopic(PubSubTopic pubSubTopic, Store store) {
-    if (pubSubTopic.isVersionTopicOrStreamReprocessingTopic() || pubSubTopic.isViewTopic()) {
+    if (pubSubTopic.isVersionTopic() || pubSubTopic.isViewTopic()) {
       int versionNum = Version.parseVersionFromKafkaTopicName(pubSubTopic.getName());
       return store.containsVersion(versionNum);
     } else if (pubSubTopic.isRealTime()) {
