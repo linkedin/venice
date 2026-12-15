@@ -1813,7 +1813,6 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     return this.partitionIngestionExceptionList;
   }
 
-  // For testing purpose
   Set<Integer> getFailedPartitions() {
     return this.failedPartitions;
   }

@@ -2535,6 +2535,9 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
 
   @Override
   long getOldestRtDivSyncMs(PartitionConsumptionState pcs) {
+    if (getFailedPartitions().contains(pcs.getPartition()) || pcs.isErrorReported()) {
+      return Long.MAX_VALUE;
+    }
     long oldestSyncMs = Long.MAX_VALUE;
     if (pcs.getLeaderFollowerState() == LEADER) {
       for (String brokerUrl: getRealTimeDataSourceKafkaAddress(pcs)) {

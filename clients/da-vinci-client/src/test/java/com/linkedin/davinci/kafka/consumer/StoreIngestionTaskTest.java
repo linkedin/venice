@@ -7177,6 +7177,9 @@ public abstract class StoreIngestionTaskTest {
     when(serverConfig.isParallelResourceShutdownEnabled()).thenReturn(true);
     when(serverConfig.getParallelShutdownThreadPoolSize()).thenReturn(1);
     when(serverConfig.getShutdownSyncOffsetTimeoutMs()).thenReturn(30_000L);
+    int failedPartition = 4;
+    int errorReportedPartition = 5;
+    when(task.getFailedPartitions()).thenReturn(Set.of(failedPartition));
     doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
     doCallRealMethod().when(task).executeShutdownRunnable(any(), anyList(), any());
     doCallRealMethod().when(task).getOldestRtDivSyncMs(any());
@@ -7186,9 +7189,10 @@ public abstract class StoreIngestionTaskTest {
     PubSubTopic vt = new PubSubTopicImpl("test_topic_v1");
     PubSubPosition progressed = InMemoryPubSubPosition.of(1);
     Map<Integer, PartitionConsumptionState> partitions = new LinkedHashMap<>();
-    for (int id = 0; id < 4; id++) {
+    for (int id = 0; id < 6; id++) {
       PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
       when(pcs.getPartition()).thenReturn(id);
+      when(pcs.isErrorReported()).thenReturn(id == errorReportedPartition);
       when(pcs.getReplicaTopicPartition()).thenReturn(new PubSubTopicPartitionImpl(vt, id));
       when(pcs.getLeaderFollowerState())
           .thenReturn(id == 0 ? LeaderFollowerStateType.STANDBY : LeaderFollowerStateType.LEADER);
@@ -7222,7 +7226,9 @@ public abstract class StoreIngestionTaskTest {
 
     task.shutdownPartitionConsumptionStates();
 
-    assertEquals(new ArrayList<>(started), timeOut ? List.of(3, 2) : List.of(3, 2, 1, 0));
+    assertEquals(
+        new ArrayList<>(started),
+        timeOut ? List.of(3, 2) : List.of(3, 2, 1, 0, failedPartition, errorReportedPartition));
   }
 
   @Test
