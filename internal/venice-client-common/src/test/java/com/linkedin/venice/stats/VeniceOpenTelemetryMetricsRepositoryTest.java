@@ -29,7 +29,6 @@ import com.linkedin.venice.stats.metrics.AsyncMetricEntityStateOneEnum;
 import com.linkedin.venice.stats.metrics.MetricAttributesData;
 import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.stats.metrics.MetricEntityStateBase;
-import com.linkedin.venice.stats.metrics.MetricEntityStateGeneric;
 import com.linkedin.venice.stats.metrics.MetricEntityStateThreeEnums;
 import com.linkedin.venice.stats.metrics.MetricType;
 import com.linkedin.venice.stats.metrics.MetricUnit;
@@ -100,12 +99,13 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
   }
 
   @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
-  public void testMetaStoreOtelOptOutSkipsRegistrationAndDynamicRecording(boolean reportMetaStore) {
+  public void testMetaStoreOtelOptOutSkipsRegistration(boolean reportMetaStore) {
     InMemoryMetricReader reader = InMemoryMetricReader.create();
     Set<VeniceMetricsDimensions> dimensions = Set.of(VENICE_STORE_NAME);
     MetricEntity counter = new MetricEntity("record_count", MetricType.COUNTER, MetricUnit.NUMBER, "Count", dimensions);
     MetricEntity gauge = new MetricEntity("items", MetricType.ASYNC_GAUGE, MetricUnit.NUMBER, "Items", dimensions);
-    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(TEST_PREFIX)
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
+        .setMetricPrefix(TEST_PREFIX)
         .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, Boolean.toString(reportMetaStore)))
         .setEmitOtelMetrics(true)
         .setMetricNamingFormat(PASCAL_CASE)
@@ -121,8 +121,6 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
           "example",
           "venice_system_store_meta_store",
           "venice_system_store_davinci_push_status_store_example");
-      MetricEntityStateGeneric dynamicCount =
-          MetricEntityStateGeneric.create(counter, repository, Collections.emptyMap());
       AtomicInteger metaGaugeReads = new AtomicInteger();
       Set<Attributes> expected = new HashSet<>();
       for (String store: stores) {
@@ -136,7 +134,6 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
             MetricEntityStateBase.create(counter, repository, storeDimensions, storeAttributes);
         assertEquals(countState.getAttributes(), enabled ? storeAttributes : null);
         countState.record(1L);
-        dynamicCount.record(2L, storeDimensions);
         LongSupplier readGauge = metaStore.equals(store) ? metaGaugeReads::incrementAndGet : () -> 1L;
         AsyncMetricEntityStateBase.create(gauge, repository, storeDimensions, storeAttributes, readGauge);
       }
@@ -146,7 +143,7 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
       Collection<LongPointData> counts =
           metrics.get(repository.getFullMetricName(counter)).getLongSumData().getPoints();
       assertEquals(counts.stream().map(PointData::getAttributes).collect(Collectors.toSet()), expected);
-      assertTrue(counts.stream().allMatch(point -> point.getValue() == 3L), "Both counter paths must record");
+      assertTrue(counts.stream().allMatch(point -> point.getValue() == 1L));
       expected.add(Attributes.empty());
       Collection<LongPointData> gauges =
           metrics.get(repository.getFullMetricName(gauge)).getLongGaugeData().getPoints();

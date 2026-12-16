@@ -42,7 +42,8 @@ public class AggVersionedStorageEngineStatsTest {
   @Test
   public void testMetaStoreStorageMetricsNoOpWithoutPollingTheEngine() {
     InMemoryMetricReader reader = InMemoryMetricReader.create();
-    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(OTEL_PREFIX)
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
+        .setMetricPrefix(OTEL_PREFIX)
         .setMetricEntities(SERVER_METRIC_ENTITIES)
         .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
         .setEmitOtelMetrics(true)

@@ -8,12 +8,12 @@ import static com.linkedin.venice.stats.ClientType.FAST_CLIENT;
 import static com.linkedin.venice.stats.dimensions.RequestRetryType.ERROR_RETRY;
 import static com.linkedin.venice.stats.dimensions.RequestRetryType.LONG_TAIL_RETRY;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_CLUSTER_NAME;
-import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
 
 import com.linkedin.venice.client.stats.ClientStats;
 import com.linkedin.venice.fastclient.cache.FastClientRecordCache;
 import com.linkedin.venice.read.RequestType;
 import com.linkedin.venice.stats.AbstractVeniceStats;
+import com.linkedin.venice.stats.OpenTelemetryMetricsSetup;
 import com.linkedin.venice.stats.TehutiUtils;
 import com.linkedin.venice.stats.dimensions.RejectionReason;
 import com.linkedin.venice.stats.dimensions.RequestFanoutType;
@@ -41,7 +41,7 @@ import java.util.stream.IntStream;
 
 
 public class FastClientStats extends ClientStats {
-  private final String metricName;
+  private final String storeName;
   private final boolean storeLoadControllerEnabled;
 
   private volatile MetricEntityStateOneEnum<RejectionReason> noAvailableReplicaRequestCount;
@@ -90,25 +90,18 @@ public class FastClientStats extends ClientStats {
       boolean dualReadEnabled,
       boolean storeLoadControllerEnabled) {
     String metricName = statsPrefix.isEmpty() ? storeName : statsPrefix + "." + storeName;
-    return new FastClientStats(
-        metricsRepository,
-        metricName,
-        storeName,
-        requestType,
-        dualReadEnabled,
-        storeLoadControllerEnabled);
+    return new FastClientStats(metricsRepository, metricName, requestType, dualReadEnabled, storeLoadControllerEnabled);
   }
 
   private FastClientStats(
       MetricsRepository metricsRepository,
-      String metricName,
       String storeName,
       RequestType requestType,
       boolean dualReadEnabled,
       boolean storeLoadControllerEnabled) {
-    super(metricsRepository, metricName, storeName, requestType, FAST_CLIENT);
+    super(metricsRepository, storeName, requestType, FAST_CLIENT);
 
-    this.metricName = metricName;
+    this.storeName = storeName;
     this.storeLoadControllerEnabled = storeLoadControllerEnabled;
 
     buildFastClientOtelStats();
@@ -163,7 +156,7 @@ public class FastClientStats extends ClientStats {
       throw new IllegalStateException("Cache gauges belong to the shared store/client namespace");
     }
     if (cacheGauges == null) {
-      cacheGauges = new CacheGauges(getMetricsRepository(), metricName, cache, isStoreMetricsSuppressed());
+      cacheGauges = new CacheGauges(getMetricsRepository(), storeName, cache);
     }
   }
 
@@ -178,12 +171,8 @@ public class FastClientStats extends ClientStats {
   private static final class CacheGauges extends AbstractVeniceStats {
     private final FastClientRecordCache cache;
 
-    private CacheGauges(
-        MetricsRepository repository,
-        String metricName,
-        FastClientRecordCache cache,
-        boolean storeMetricsSuppressed) {
-      super(repository, metricName, storeMetricsSuppressed);
+    private CacheGauges(MetricsRepository repository, String storeName, FastClientRecordCache cache) {
+      super(repository, storeName);
       this.cache = cache;
       registerSensor(new AsyncGauge((ignored, ignored2) -> cache.getEntryCount(), "cache_estimated_entry_count"));
       registerSensor(
@@ -308,13 +297,14 @@ public class FastClientStats extends ClientStats {
     Map<VeniceMetricsDimensions, String> metadataStalenessDims = null;
     Attributes metadataStalenessAttrs = null;
     if (emitOpenTelemetryMetrics()) {
-      String store = baseDimensionsMap.get(VENICE_STORE_NAME);
-      String cluster = baseDimensionsMap.get(VENICE_CLUSTER_NAME);
-      metadataStalenessDims = Map.of(VENICE_STORE_NAME, store, VENICE_CLUSTER_NAME, cluster);
-      metadataStalenessAttrs = Attributes.builder()
-          .put(otelRepository.getDimensionName(VENICE_STORE_NAME), store)
-          .put(otelRepository.getDimensionName(VENICE_CLUSTER_NAME), cluster)
-          .build();
+      String cluster = baseDimensionsMap == null ? null : baseDimensionsMap.get(VENICE_CLUSTER_NAME);
+      OpenTelemetryMetricsSetup.OpenTelemetryMetricsSetupInfo metadataStalenessSetup =
+          OpenTelemetryMetricsSetup.builder(getMetricsRepository())
+              .setStoreName(storeName)
+              .setClusterName(cluster)
+              .build();
+      metadataStalenessDims = metadataStalenessSetup.getBaseDimensionsMap();
+      metadataStalenessAttrs = metadataStalenessSetup.getBaseAttributes();
     }
 
     // Close the previous observable gauge (if any) before re-registering.

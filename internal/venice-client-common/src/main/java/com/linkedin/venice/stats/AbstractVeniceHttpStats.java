@@ -15,15 +15,6 @@ public abstract class AbstractVeniceHttpStats extends AbstractVeniceStats {
     this.requestType = requestType;
   }
 
-  protected AbstractVeniceHttpStats(
-      MetricsRepository metricsRepository,
-      String name,
-      RequestType requestType,
-      boolean storeMetricsSuppressed) {
-    super(metricsRepository, name, storeMetricsSuppressed);
-    this.requestType = requestType;
-  }
-
   public RequestType getRequestType() {
     return this.requestType;
   }

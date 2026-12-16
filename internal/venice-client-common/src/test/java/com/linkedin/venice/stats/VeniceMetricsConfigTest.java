@@ -30,6 +30,7 @@ import io.opentelemetry.sdk.metrics.export.AggregationTemporalitySelector;
 import io.tehuti.metrics.MetricConfig;
 import java.util.HashMap;
 import java.util.Map;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -39,7 +40,25 @@ import org.testng.annotations.Test;
 public class VeniceMetricsConfigTest {
   @Test(expectedExceptions = IllegalArgumentException.class, expectedExceptionsMessageRegExp = ".*must be true or false")
   public void testRejectInvalidMetaStoreMetricsSettingWithOtelDisabled() {
-    new Builder().extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "disabled"));
+    new Builder().setServiceName("venice-server")
+        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "disabled"))
+        .build();
+  }
+
+  @DataProvider
+  public Object[][] metaStoreOptOutScope() {
+    return new Object[][] { { "venice-server", true }, { "venice-router", true }, { "venice-controller", false },
+        { ClientType.THIN_CLIENT.getName(), false }, { ClientType.FAST_CLIENT.getName(), false },
+        { ClientType.DAVINCI_CLIENT.getName(), false } };
+  }
+
+  @Test(dataProvider = "metaStoreOptOutScope")
+  public void testMetaStoreOptOutOnlyAppliesToServerAndRouter(String serviceName, boolean suppressed) {
+    VeniceMetricsConfig config =
+        new Builder().extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+            .setServiceName(serviceName)
+            .build();
+    assertEquals(config.isStoreMetricsSuppressed("venice_system_store_meta_store_example"), suppressed);
   }
 
   @Test

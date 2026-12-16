@@ -42,7 +42,7 @@ public class VeniceMetricsConfig {
    */
   public static final String TEHUTI_VENICE_METRICS_ENABLED = "tehuti.venice.metrics.enabled";
 
-  /** Process-wide switch for dedicated metrics across all per-user meta stores (default: true). */
+  /** Server and router switch for dedicated metrics across all per-user meta stores (default: true). */
   public static final String VENICE_META_STORE_METRICS_ENABLED = "venice.meta.store.metrics.enabled";
 
   /**
@@ -258,7 +258,7 @@ public class VeniceMetricsConfig {
     this.metricEntities = builder.metricEntities;
     this.emitOTelMetrics = builder.emitOtelMetrics;
     this.emitTehutiMetrics = builder.emitTehutiMetrics;
-    this.emitMetaStoreMetrics = builder.emitMetaStoreMetrics;
+    this.emitMetaStoreMetrics = builder.resolveMetaStoreMetricsEnabled();
     this.useOpenTelemetryInitializedByApplication = builder.useOpenTelemetryInitializedByApplication;
     this.otelCustomDescriptionForHistogramMetrics = builder.otelCustomDescriptionForHistogramMetrics;
     this.exportOtelMetricsToEndpoint = builder.exportOtelMetricsToEndpoint;
@@ -284,7 +284,7 @@ public class VeniceMetricsConfig {
     private Collection<MetricEntity> metricEntities = new ArrayList<>();
     private boolean emitOtelMetrics = false;
     private boolean emitTehutiMetrics = true;
-    private boolean emitMetaStoreMetrics = true;
+    private String metaStoreMetricsSetting;
     private boolean useOpenTelemetryInitializedByApplication = false;
     private String otelCustomDescriptionForHistogramMetrics = null;
     private boolean exportOtelMetricsToEndpoint = false;
@@ -425,11 +425,7 @@ public class VeniceMetricsConfig {
       }
 
       if ((configValue = configs.get(VENICE_META_STORE_METRICS_ENABLED)) != null) {
-        configValue = configValue.trim();
-        if (!"true".equalsIgnoreCase(configValue) && !"false".equalsIgnoreCase(configValue)) {
-          throw new IllegalArgumentException(VENICE_META_STORE_METRICS_ENABLED + " must be true or false");
-        }
-        emitMetaStoreMetrics = Boolean.parseBoolean(configValue);
+        metaStoreMetricsSetting = configValue;
       }
 
       if (!emitOtelMetrics) {
@@ -548,6 +544,18 @@ public class VeniceMetricsConfig {
     public Builder setTehutiMetricConfig(MetricConfig tehutiMetricConfig) {
       this.tehutiMetricConfig = tehutiMetricConfig;
       return this;
+    }
+
+    private boolean resolveMetaStoreMetricsEnabled() {
+      if (metaStoreMetricsSetting == null
+          || (!"venice-server".equals(serviceName) && !"venice-router".equals(serviceName))) {
+        return true;
+      }
+      String value = metaStoreMetricsSetting.trim();
+      if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+        throw new IllegalArgumentException(VENICE_META_STORE_METRICS_ENABLED + " must be true or false");
+      }
+      return Boolean.parseBoolean(value);
     }
 
     // Validate required fields before building

@@ -1,6 +1,7 @@
 package com.linkedin.venice.router.api;
 
 import static com.linkedin.venice.HttpConstants.VENICE_CLIENT_COMPUTE_TRUE;
+import static com.linkedin.venice.router.RouterServer.ROUTER_SERVICE_NAME;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
@@ -237,7 +238,7 @@ public class TestVenicePathParser {
     when(partitionFinder.getNumPartitions(anyString())).thenReturn(1);
     when(partitionFinder.findPartitioner(anyString(), anyInt())).thenReturn(new DefaultVenicePartitioner());
     ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-    VeniceMetricsConfig metricsConfig = new VeniceMetricsConfig.Builder()
+    VeniceMetricsConfig metricsConfig = new VeniceMetricsConfig.Builder().setServiceName(ROUTER_SERVICE_NAME)
         .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
         .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
         .build();

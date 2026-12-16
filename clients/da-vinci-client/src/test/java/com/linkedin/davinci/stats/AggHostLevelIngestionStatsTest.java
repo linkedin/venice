@@ -126,7 +126,7 @@ public class AggHostLevelIngestionStatsTest {
 
   @Test
   public void testHostDiskTotalsReadCacheAfterMetaStoreRefresh() throws IOException {
-    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder()
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
         .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
         .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
         .build();

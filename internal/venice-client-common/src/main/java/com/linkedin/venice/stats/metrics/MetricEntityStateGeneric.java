@@ -169,11 +169,6 @@ public class MetricEntityStateGeneric extends MetricEntityState {
   }
 
   public void record(double value, @Nonnull Map<VeniceMetricsDimensions, String> dimensions) {
-    if (emitOpenTelemetryMetrics()
-        && getOtelRepository().isStoreMetricsSuppressed(dimensions.get(VeniceMetricsDimensions.VENICE_STORE_NAME))) {
-      recordTehutiMetric(value);
-      return;
-    }
     try {
       super.record(value, getAttributes(dimensions));
     } catch (IllegalArgumentException e) {

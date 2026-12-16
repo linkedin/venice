@@ -23,7 +23,6 @@ import com.linkedin.venice.stats.AbstractVeniceHttpStats;
 import com.linkedin.venice.stats.ClientType;
 import com.linkedin.venice.stats.OpenTelemetryMetricsSetup;
 import com.linkedin.venice.stats.TehutiUtils;
-import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.stats.VeniceOpenTelemetryMetricsRepository;
 import com.linkedin.venice.stats.dimensions.HttpResponseStatusCodeCategory;
 import com.linkedin.venice.stats.dimensions.HttpResponseStatusEnum;
@@ -115,37 +114,26 @@ public class BasicClientStats extends AbstractVeniceHttpStats {
       ClientType clientType) {
     String prefix = clientConfig == null ? null : clientConfig.getStatsPrefix();
     String metricName = prefix == null || prefix.isEmpty() ? storeName : prefix + "." + storeName;
-    return new BasicClientStats(metricsRepository, metricName, storeName, requestType, clientType);
+    return new BasicClientStats(metricsRepository, metricName, requestType, clientType);
   }
 
   protected BasicClientStats(
       MetricsRepository metricsRepository,
-      String storeName,
-      RequestType requestType,
-      ClientType clientType) {
-    this(metricsRepository, storeName, storeName, requestType, clientType);
-  }
-
-  protected BasicClientStats(
-      MetricsRepository metricsRepository,
-      String metricName,
       String storeName,
       RequestType requestType,
       ClientType clientType) {
     super(
-        metricName.startsWith(SYSTEM_STORE_NAME_PREFIX) ? dummySystemStoreMetricRepo : metricsRepository,
-        metricName,
-        requestType,
-        VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, storeName));
+        storeName.startsWith(SYSTEM_STORE_NAME_PREFIX) ? dummySystemStoreMetricRepo : metricsRepository,
+        storeName,
+        requestType);
 
     this.clientType = clientType;
 
     OpenTelemetryMetricsSetup.OpenTelemetryMetricsSetupInfo otelData =
         OpenTelemetryMetricsSetup.builder(metricsRepository)
             .isTotalStats(isTotalStats())
-            .setOtelEnabledOverride(!isStoreMetricsSuppressed())
             // set all base dimensions for this stats class and build
-            .setStoreName(metricName)
+            .setStoreName(storeName)
             .setRequestType(requestType)
             // DVC reads are local; omit cluster so DVC-only entities don't need to declare clusterName dim.
             .setClusterName(

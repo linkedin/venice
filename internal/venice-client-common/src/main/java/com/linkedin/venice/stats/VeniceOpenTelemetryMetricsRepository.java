@@ -589,8 +589,7 @@ public class VeniceOpenTelemetryMetricsRepository {
   }
 
   public boolean isStoreMetricsSuppressed(String storeName) {
-    // A dotted client stats label is not a canonical store name; its producer checks the original name.
-    return metricsConfig.isStoreMetricsSuppressed(storeName) && storeName.indexOf('.') < 0;
+    return metricsConfig.isStoreMetricsSuppressed(storeName);
   }
 
   /**

@@ -898,7 +898,7 @@ public abstract class KafkaStoreIngestionServiceTest {
      * AsyncGaugeExecutor). Close all three in a finally block so the executors do not leak.
      */
     MetricsRepository repo1 = new VeniceMetricsRepository(
-        new VeniceMetricsConfig.Builder()
+        new VeniceMetricsConfig.Builder().setServiceName("venice-server")
             .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
             .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
             .build());

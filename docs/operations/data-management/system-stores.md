@@ -59,12 +59,13 @@ These are stores created once per user store, and which do contain data. These i
 - Da Vinci Push Status Store
 - Meta Store
 
-Set `venice.meta.store.metrics.enabled=false` in the emitting process's startup configuration to skip dedicated Tehuti
-and OpenTelemetry metrics for all per-user meta stores in that process. The default is `true`. There is no per-store
-setting, and changing the property requires restarting the process. Regular-store metrics, Da Vinci push-status metrics,
-service totals, and routing measurements used internally are unchanged. Queries that sum per-store series omit the
-disabled series. Meta-store reads, writes, repair, and unused value-schema cleanup still run. Applications that supply
-their own metrics repository must pass the property to the `VeniceMetricsRepository` they create.
+Set `venice.meta.store.metrics.enabled=false` in a Venice server or router's startup configuration to skip dedicated
+Tehuti and OpenTelemetry metrics for all per-user meta stores in that process. The default is `true`; other services and
+standalone clients ignore this setting. There is no per-store setting, and changing the property requires restarting the
+process. Regular-store metrics, Da Vinci push-status metrics, service totals, and internal routing measurements are
+unchanged. Queries that sum per-store series omit the disabled series. Meta-store reads, writes, repair, and unused
+value-schema cleanup still run. Servers and routers that supply their own metrics repository must pass the property to
+the `VeniceMetricsRepository` they create.
 
 ## System Store List
 
