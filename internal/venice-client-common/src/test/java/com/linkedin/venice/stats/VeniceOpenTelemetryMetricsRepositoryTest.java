@@ -1,6 +1,5 @@
 package com.linkedin.venice.stats;
 
-import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.PASCAL_CASE;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.SNAKE_CASE;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.transformMetricName;
@@ -106,7 +105,7 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
     MetricEntity gauge = new MetricEntity("items", MetricType.ASYNC_GAUGE, MetricUnit.NUMBER, "Items", dimensions);
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
         .setMetricPrefix(TEST_PREFIX)
-        .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, Boolean.toString(reportMetaStore)))
+        .setEmitMetaStoreMetrics(reportMetaStore)
         .setEmitOtelMetrics(true)
         .setMetricNamingFormat(PASCAL_CASE)
         .setMetricEntities(Arrays.asList(counter, gauge))

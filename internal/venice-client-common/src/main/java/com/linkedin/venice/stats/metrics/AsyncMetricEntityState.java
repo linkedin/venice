@@ -138,7 +138,7 @@ public abstract class AsyncMetricEntityState {
       TehutiMetricNameEnum tehutiMetricNameEnum,
       List<MeasurableStat> tehutiMetricStats) {
     this.metricEntity = metricEntity;
-    this.emitOpenTelemetryMetrics = shouldRegisterOtelMetrics(otelRepository, baseDimensionsMap);
+    this.emitOpenTelemetryMetrics = shouldRegisterOtelMetrics(otelRepository, baseDimensionsMap, metricEntity);
     this.emitTehutiMetrics =
         shouldEmitTehutiMetrics(otelRepository, registerTehutiSensorFn, tehutiMetricNameEnum, tehutiMetricStats);
     this.otelRepository = otelRepository;
@@ -148,9 +148,11 @@ public abstract class AsyncMetricEntityState {
 
   static boolean shouldRegisterOtelMetrics(
       VeniceOpenTelemetryMetricsRepository otelRepository,
-      Map<VeniceMetricsDimensions, String> baseDimensions) {
-    return otelRepository != null && otelRepository.emitOpenTelemetryMetrics() && (baseDimensions == null
-        || !otelRepository.isStoreMetricsSuppressed(baseDimensions.get(VeniceMetricsDimensions.VENICE_STORE_NAME)));
+      Map<VeniceMetricsDimensions, String> baseDimensions,
+      MetricEntity metricEntity) {
+    return otelRepository != null && otelRepository.emitOpenTelemetryMetrics()
+        && (baseDimensions == null || !otelRepository
+            .isStoreMetricsSuppressed(baseDimensions.get(VeniceMetricsDimensions.VENICE_STORE_NAME), metricEntity));
   }
 
   /**

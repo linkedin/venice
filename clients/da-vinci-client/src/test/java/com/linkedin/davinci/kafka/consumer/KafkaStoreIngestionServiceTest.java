@@ -1,7 +1,6 @@
 package com.linkedin.davinci.kafka.consumer;
 
 import static com.linkedin.venice.ConfigKeys.KAFKA_BOOTSTRAP_SERVERS;
-import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -900,7 +899,7 @@ public abstract class KafkaStoreIngestionServiceTest {
     MetricsRepository repo1 = new VeniceMetricsRepository(
         new VeniceMetricsConfig.Builder().setServiceName("venice-server")
             .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
-            .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+            .setEmitMetaStoreMetrics(false)
             .build());
     MetricsRepository repo2 = MetricsRepositoryUtils.createSingleThreadedMetricsRepository();
     MetricsRepository repo3 = MetricsRepositoryUtils.createSingleThreadedMetricsRepository();

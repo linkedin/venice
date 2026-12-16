@@ -90,6 +90,11 @@ public class AbstractVeniceStats {
     return registerSensor(getSensorFullName(getName(), sensorName), null, null, stats);
   }
 
+  /** Disk size measurements also populate the cache used by the host totals. */
+  protected Sensor registerDiskUsageGauge(AsyncGauge gauge) {
+    return registerSensor(getSensorFullName(gauge.getStatName()), null, null, false, gauge);
+  }
+
   protected void registerSensorAttributeGauge(String sensorName, String attributeName, AsyncGauge stat) {
     if (!isTehutiMetricsEnabled || storeMetricsSuppressed) {
       return;
@@ -133,16 +138,25 @@ public class AbstractVeniceStats {
    *       {@link #getSensorFullName(String)}, and is therefore less user-friendly for developers of subclasses.
    *       The other functions which call this one require just the partial sensor name, which is less error-prone.
    */
-  @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
   protected Sensor registerSensor(
       String sensorFullName,
       MetricConfig config,
       Sensor[] parents,
       MeasurableStat... stats) {
+    return registerSensor(sensorFullName, config, parents, isSensorSuppressed(sensorFullName), stats);
+  }
+
+  @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
+  private Sensor registerSensor(
+      String sensorFullName,
+      MetricConfig config,
+      Sensor[] parents,
+      boolean suppress,
+      MeasurableStat... stats) {
     if (!isTehutiMetricsEnabled) {
       return noopSensor;
     }
-    if (isSensorSuppressed(sensorFullName)) {
+    if (suppress) {
       if (parents == null || parents.length == 0) {
         return metricsRepository.getNoopSensor(sensorFullName);
       }

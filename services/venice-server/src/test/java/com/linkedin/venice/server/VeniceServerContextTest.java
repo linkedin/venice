@@ -18,15 +18,24 @@ import com.linkedin.venice.utils.VeniceProperties;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Collections;
 import java.util.Map;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
 public class VeniceServerContextTest {
-  @Test
-  public void testProcessConfigDisablesMetricsForAllMetaStoresAndKeepsTotals() {
+  @DataProvider
+  public Object[][] metaStoreMetricsSettings() {
+    return new Object[][] { { VeniceProperties.empty(), false },
+        { new VeniceProperties(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false")), false },
+        { new VeniceProperties(Map.of(VENICE_META_STORE_METRICS_ENABLED, "true")), true } };
+  }
+
+  @Test(dataProvider = "metaStoreMetricsSettings")
+  public void testProcessConfigControlsMetricsForAllMetaStoresAndKeepsTotals(
+      VeniceProperties properties,
+      boolean emitMetaStoreMetrics) {
     VeniceConfigLoader configLoader = mock(VeniceConfigLoader.class);
-    when(configLoader.getCombinedProperties())
-        .thenReturn(new VeniceProperties(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false")));
+    when(configLoader.getCombinedProperties()).thenReturn(properties);
     MetricsRepository metrics =
         new VeniceServerContext.Builder().setVeniceConfigLoader(configLoader).build().getMetricsRepository();
     try {
@@ -39,8 +48,9 @@ public class VeniceServerContextTest {
       quotaStats.recordAllowedUnintentionally("example", 1, 1);
       quotaStats.recordAllowedUnintentionally(pushStatusStore, 1, 1);
       String metric = "--quota_unintentionally_allowed_key_count.Count";
-      assertNull(metrics.getMetric("." + metaStore + metric));
-      assertNull(metrics.getMetric("." + anotherMetaStore + metric));
+      for (String store: new String[] { metaStore, anotherMetaStore }) {
+        assertEquals(metrics.getMetric("." + store + metric) != null, emitMetaStoreMetrics);
+      }
       assertEquals(metrics.getMetric(".total" + metric).value(), 4.0);
       assertEquals(metrics.getMetric(".example" + metric).value(), 1.0);
       assertEquals(metrics.getMetric("." + pushStatusStore + metric).value(), 1.0);

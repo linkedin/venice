@@ -42,7 +42,7 @@ public class VeniceMetricsConfig {
    */
   public static final String TEHUTI_VENICE_METRICS_ENABLED = "tehuti.venice.metrics.enabled";
 
-  /** Server and router switch for dedicated metrics across all per-user meta stores (default: true). */
+  /** Server and router switch for dedicated non-disk metrics for per-user meta stores (default: false). */
   public static final String VENICE_META_STORE_METRICS_ENABLED = "venice.meta.store.metrics.enabled";
 
   /**
@@ -329,6 +329,11 @@ public class VeniceMetricsConfig {
       return this;
     }
 
+    public Builder setEmitMetaStoreMetrics(boolean emitMetaStoreMetrics) {
+      this.emitMetaStoreMetrics = emitMetaStoreMetrics;
+      return this;
+    }
+
     public Builder setUseOpenTelemetryInitializedByApplication(boolean useOpenTelemetryInitializedByApplication) {
       this.useOpenTelemetryInitializedByApplication = useOpenTelemetryInitializedByApplication;
       return this;
@@ -542,19 +547,6 @@ public class VeniceMetricsConfig {
       return this;
     }
 
-    /** Reads the meta-store opt-out as well as common metrics settings for server and router repositories. */
-    public Builder extractAndSetServerRouterConfigs(Map<String, String> configs) {
-      String value = configs.get(VENICE_META_STORE_METRICS_ENABLED);
-      if (value != null) {
-        value = value.trim();
-        if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
-          throw new IllegalArgumentException(VENICE_META_STORE_METRICS_ENABLED + " must be true or false");
-        }
-        emitMetaStoreMetrics = Boolean.parseBoolean(value);
-      }
-      return extractAndSetOtelConfigs(configs);
-    }
-
     // Validate required fields before building
     private void checkAndSetDefaults() {
       if (tehutiMetricConfig == null) {
@@ -610,10 +602,6 @@ public class VeniceMetricsConfig {
 
   public boolean emitTehutiMetrics() {
     return emitTehutiMetrics;
-  }
-
-  public boolean emitMetaStoreMetrics() {
-    return emitMetaStoreMetrics;
   }
 
   boolean isStoreMetricsSuppressed(String resource) {

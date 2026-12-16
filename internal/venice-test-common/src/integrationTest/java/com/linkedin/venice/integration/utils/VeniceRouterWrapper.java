@@ -24,7 +24,6 @@ import static com.linkedin.venice.ConfigKeys.SYSTEM_SCHEMA_CLUSTER_NAME;
 import static com.linkedin.venice.ConfigKeys.ZOOKEEPER_ADDRESS;
 import static com.linkedin.venice.VeniceConstants.DEFAULT_PER_ROUTER_READ_QUOTA;
 import static com.linkedin.venice.integration.utils.VeniceClusterWrapperConstants.ROUTER_PORT_TO_USE_IN_VENICE_ROUTER_WRAPPER;
-import static com.linkedin.venice.router.RouterServer.ROUTER_SERVICE_METRIC_ENTITIES;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION_MAX_BUCKETS;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION_MAX_SCALE;
@@ -71,8 +70,6 @@ public class VeniceRouterWrapper extends ProcessWrapper implements MetricsAware 
   public static final String SERVICE_NAME = VeniceComponent.ROUTER.getName();
   public static final String CLUSTER_DISCOVERY_D2_SERVICE_NAME =
       ClientConfig.DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME + "_test";
-  private static final String ROUTER_SERVICE_NAME = "venice-router";
-  private static final String ROUTER_SERVICE_METRIC_PREFIX = "router";
   private final VeniceProperties properties;
   private final String zkAddress;
   private RouterServer routerServer;
@@ -193,11 +190,7 @@ public class VeniceRouterWrapper extends ProcessWrapper implements MetricsAware 
       d2Servers.addAll(D2TestUtils.getD2Servers(zkAddress, clusterDiscoveryD2ClusterName, httpURI, httpsURI));
 
       InMemoryMetricReader inMemoryMetricReader = InMemoryMetricReader.create();
-      VeniceMetricsRepository veniceMetricsRepository = VeniceMetricsRepository.getServerOrRouterMetricsRepository(
-          ROUTER_SERVICE_NAME,
-          ROUTER_SERVICE_METRIC_PREFIX,
-          ROUTER_SERVICE_METRIC_ENTITIES,
-          routerProperties.getAsMap());
+      VeniceMetricsRepository veniceMetricsRepository = RouterServer.createMetricsRepository(routerProperties);
       veniceMetricsRepository.getVeniceMetricsConfig().setOtelAdditionalMetricsReader(inMemoryMetricReader);
 
       RouterServer router = new RouterServer(
@@ -267,11 +260,7 @@ public class VeniceRouterWrapper extends ProcessWrapper implements MetricsAware 
         d2Servers,
         Optional.empty(),
         Optional.of(SslUtils.getVeniceLocalSslFactory()),
-        VeniceMetricsRepository.getServerOrRouterMetricsRepository(
-            ROUTER_SERVICE_NAME,
-            ROUTER_SERVICE_METRIC_PREFIX,
-            ROUTER_SERVICE_METRIC_ENTITIES,
-            properties.getAsMap()),
+        RouterServer.createMetricsRepository(properties),
         D2TestUtils.getAndStartD2Client(zkAddress),
         CLUSTER_DISCOVERY_D2_SERVICE_NAME);
     LOGGER.info("Started VeniceRouterWrapper: {}", this);

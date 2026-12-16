@@ -37,11 +37,6 @@ import org.testng.annotations.Test;
  * Unit tests for {@link VeniceMetricsConfig}.
  */
 public class VeniceMetricsConfigTest {
-  @Test(expectedExceptions = IllegalArgumentException.class, expectedExceptionsMessageRegExp = ".*must be true or false")
-  public void testRejectInvalidMetaStoreMetricsSettingWithOtelDisabled() {
-    new Builder().extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "disabled")).build();
-  }
-
   @Test
   public void testMetaStoreOptOutUsesExplicitServerRouterConfiguration() {
     String metaStore = "venice_system_store_meta_store_example";
@@ -49,7 +44,7 @@ public class VeniceMetricsConfigTest {
     VeniceMetricsConfig genericConfig =
         new Builder().setServiceName("venice-server").extractAndSetOtelConfigs(configs).build();
     VeniceMetricsConfig serverConfig =
-        new Builder().setServiceName("VeniceServer").extractAndSetServerRouterConfigs(configs).build();
+        new Builder().setServiceName("VeniceServer").setEmitMetaStoreMetrics(false).build();
     assertFalse(genericConfig.isStoreMetricsSuppressed(metaStore));
     assertTrue(serverConfig.isStoreMetricsSuppressed(metaStore));
     assertEquals(serverConfig.getServiceName(), "VeniceServer");

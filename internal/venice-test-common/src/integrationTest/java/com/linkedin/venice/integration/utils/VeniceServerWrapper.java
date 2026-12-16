@@ -9,6 +9,7 @@ import static com.linkedin.venice.ConfigKeys.*;
 import static com.linkedin.venice.integration.utils.VeniceTwoLayerMultiRegionMultiClusterWrapper.addKafkaClusterIDMappingToServerConfigs;
 import static com.linkedin.venice.meta.PersistenceType.ROCKS_DB;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_VENICE_METRICS_ENABLED;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 
 import com.linkedin.davinci.config.VeniceConfigLoader;
 import com.linkedin.davinci.ingestion.utils.IngestionTaskReusableObjects;
@@ -37,7 +38,6 @@ import com.linkedin.venice.utils.VeniceProperties;
 import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import io.tehuti.Metric;
-import io.tehuti.metrics.JmxReporter;
 import io.tehuti.metrics.MetricsRepository;
 import java.io.File;
 import java.io.IOException;
@@ -548,16 +548,18 @@ public class VeniceServerWrapper extends ProcessWrapper implements MetricsAware 
 
   private static VeniceMetricsRepository getVeniceMetricRepositoryForServer(VeniceProperties serverProps) {
     InMemoryMetricReader inMemoryMetricReader = InMemoryMetricReader.create();
-    VeniceMetricsRepository veniceMetricsRepository = new VeniceMetricsRepository(
-        new VeniceMetricsConfig.Builder().setServiceName(SERVICE_NAME)
-            .setMetricPrefix(SERVICE_METRIC_PREFIX)
-            .setMetricEntities(SERVER_METRIC_ENTITIES)
-            .extractAndSetServerRouterConfigs(serverProps.getAsMap())
+    return VeniceMetricsRepository.getVeniceMetricsRepository(
+        serverMetricsConfig(serverProps).extractAndSetOtelConfigs(serverProps.getAsMap())
             .setOtelAdditionalMetricsReader(inMemoryMetricReader)
-            .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
             .build());
-    veniceMetricsRepository.addReporter(new JmxReporter(SERVICE_NAME));
-    return veniceMetricsRepository;
+  }
+
+  private static VeniceMetricsConfig.Builder serverMetricsConfig(VeniceProperties serverProps) {
+    return new VeniceMetricsConfig.Builder().setServiceName(SERVICE_NAME)
+        .setMetricPrefix(SERVICE_METRIC_PREFIX)
+        .setMetricEntities(SERVER_METRIC_ENTITIES)
+        .setEmitMetaStoreMetrics(serverProps.getBoolean(VENICE_META_STORE_METRICS_ENABLED, false))
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig());
   }
 
   public static void main(String args[]) throws Exception {
@@ -605,7 +607,8 @@ public class VeniceServerWrapper extends ProcessWrapper implements MetricsAware 
     }
 
     VeniceServerContext serverContext = new VeniceServerContext.Builder().setVeniceConfigLoader(veniceConfigLoader)
-        .setMetricsRepository(MetricsRepositoryUtils.createSingleThreadedMetricsRepository())
+        .setMetricsRepository(
+            new VeniceMetricsRepository(serverMetricsConfig(veniceConfigLoader.getCombinedProperties()).build()))
         .setSslFactory(ssl ? SslUtils.getVeniceLocalSslFactory() : null)
         .setClientConfigForConsumer(consumerClientConfig)
         .build();

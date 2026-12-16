@@ -1,6 +1,5 @@
 package com.linkedin.venice.stats;
 
-import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static io.tehuti.metrics.stats.AsyncGauge.DEFAULT_ASYNC_GAUGE_EXECUTOR;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -23,7 +22,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.Map;
 import java.util.Set;
 import org.mockito.Mockito;
 import org.testng.annotations.Test;
@@ -33,8 +31,7 @@ public class VeniceMetricsRepositoryTest {
   @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
   public void testMetaStoreTehutiSkipsRegistrationWithoutChangingAggregateAccounting(boolean reportMetaStore) {
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("VeniceServer")
-        .extractAndSetServerRouterConfigs(
-            reportMetaStore ? Collections.emptyMap() : Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .setEmitMetaStoreMetrics(reportMetaStore)
         .build();
     try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
       Sensor total = new AbstractVeniceStats(repository, "total").registerSensor("requests", new Count());
@@ -64,7 +61,7 @@ public class VeniceMetricsRepositoryTest {
   public void testD2DiscoveryUsesCanonicalStoreNameForOptOut() {
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-router")
         .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
-        .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .setEmitMetaStoreMetrics(false)
         .build();
     try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
       D2Stats metaStats = new D2Stats(repository, "venice_system_store_meta_store_example");

@@ -84,7 +84,6 @@ import com.linkedin.venice.serialization.avro.OptimizedKafkaValueSerializer;
 import com.linkedin.venice.service.AbstractVeniceService;
 import com.linkedin.venice.service.ICProvider;
 import com.linkedin.venice.stats.ThreadPoolStats;
-import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.system.store.ControllerClientBackedSystemSchemaInitializer;
@@ -241,7 +240,6 @@ public class KafkaStoreIngestionService extends AbstractVeniceService implements
   private final ExecutorService aaWCIngestionStorageLookupThreadPool;
 
   private final ScheduledExecutorService idleStoreIngestionTaskKillerExecutor;
-  private ScheduledExecutorService metaStoreDiskStatsExecutor;
 
   private final VeniceWriterFactory veniceWriterFactory;
   private final VeniceWriterFactory encryptedVeniceWriterFactory;
@@ -665,15 +663,6 @@ public class KafkaStoreIngestionService extends AbstractVeniceService implements
           idleIngestionTaskCleanupIntervalInSeconds,
           TimeUnit.SECONDS);
     }
-    if (metricsRepository instanceof VeniceMetricsRepository) {
-      VeniceMetricsConfig metricsConfig = ((VeniceMetricsRepository) metricsRepository).getVeniceMetricsConfig();
-      if (metricsConfig.emitTehutiMetrics() && !metricsConfig.emitMetaStoreMetrics()) {
-        metaStoreDiskStatsExecutor = Executors.newSingleThreadScheduledExecutor(
-            new DaemonThreadFactory("MetaStoreDiskStats", serverConfig.getLogContext()));
-        metaStoreDiskStatsExecutor
-            .scheduleWithFixedDelay(hostLevelIngestionStats::refreshSuppressedStoreDiskUsage, 0, 1, TimeUnit.MINUTES);
-      }
-    }
     // Although the StoreConsumptionTasks are now running in their own threads, there is no async
     // process that needs to finish before the KafkaStoreIngestionService can be considered
     // started, so we are done with the start up process.
@@ -806,7 +795,6 @@ public class KafkaStoreIngestionService extends AbstractVeniceService implements
     Utils.closeQuietlyWithErrorLogged(participantStoreConsumptionTask);
     shutdownExecutorService(participantStoreConsumerExecutorService, "participantStoreConsumerExecutorService", true);
     shutdownExecutorService(idleStoreIngestionTaskKillerExecutor, "idleStoreIngestionTaskKillerExecutor", true);
-    shutdownExecutorService(metaStoreDiskStatsExecutor, "metaStoreDiskStatsExecutor", true);
     /*
      * We would like to gracefully shutdown {@link #ingestionExecutorService},
      * so that it will have an opportunity to checkpoint the processed offset.

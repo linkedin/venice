@@ -59,14 +59,14 @@ These are stores created once per user store, and which do contain data. These i
 - Da Vinci Push Status Store
 - Meta Store
 
-Set `venice.meta.store.metrics.enabled=false` in a Venice server or router's startup configuration to skip dedicated
-Tehuti and OpenTelemetry metrics for all per-user meta stores in that process. The default is `true`; other services and
-standalone clients ignore this setting. There is no per-store setting, and changing the property requires restarting the
-process. Regular-store metrics, Da Vinci push-status metrics, service totals, and internal routing measurements are
-unchanged. Queries that sum per-store series omit the disabled series. Meta-store reads, writes, repair, and unused
-value-schema cleanup still run. To supply a custom metrics repository, use `getServerOrRouterMetricsRepository` or pass
-the property to `VeniceMetricsConfig.Builder.extractAndSetServerRouterConfigs` when building it. The service name does
-not affect the opt-out.
+Venice servers and routers suppress dedicated non-disk Tehuti and OpenTelemetry metrics for per-user meta stores by
+default (`venice.meta.store.metrics.enabled=false`). Disk usage and replication metadata size gauges still report and
+keep host disk totals current. Set the property to `true` in the startup configuration and restart the process to
+restore the other metrics. Regular-store metrics, Da Vinci push-status metrics, service totals, and meta-store
+operations are unchanged. Controllers and standalone clients do not read this setting.
+
+When supplying a custom server or router metrics repository, pass the setting to
+`VeniceMetricsConfig.Builder.setEmitMetaStoreMetrics`. The service name does not affect suppression.
 
 ## System Store List
 

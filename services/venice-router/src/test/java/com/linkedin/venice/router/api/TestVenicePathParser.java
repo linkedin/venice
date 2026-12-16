@@ -1,7 +1,6 @@
 package com.linkedin.venice.router.api;
 
 import static com.linkedin.venice.HttpConstants.VENICE_CLIENT_COMPUTE_TRUE;
-import static com.linkedin.venice.router.RouterServer.ROUTER_SERVICE_NAME;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
@@ -32,6 +31,7 @@ import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.partitioner.DefaultVenicePartitioner;
 import com.linkedin.venice.partitioner.VenicePartitioner;
 import com.linkedin.venice.read.RequestType;
+import com.linkedin.venice.router.RouterServer;
 import com.linkedin.venice.router.VeniceRouterConfig;
 import com.linkedin.venice.router.api.path.TestVeniceComputePath;
 import com.linkedin.venice.router.api.path.VeniceComputePath;
@@ -43,9 +43,8 @@ import com.linkedin.venice.router.stats.StaleVersionStats;
 import com.linkedin.venice.schema.avro.ReadAvroProtocolDefinition;
 import com.linkedin.venice.serializer.RecordSerializer;
 import com.linkedin.venice.serializer.SerializerDeserializerFactory;
-import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
-import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
+import com.linkedin.venice.utils.VeniceProperties;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
@@ -69,6 +68,7 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -225,8 +225,15 @@ public class TestVenicePathParser {
     }
   }
 
-  @Test
-  public void testRouterRetryMetricsUseCanonicalStoreName() throws RouterException {
+  @DataProvider
+  public Object[][] routerMetaStoreMetricsSettings() {
+    return new Object[][] { { VeniceProperties.empty(), false },
+        { new VeniceProperties(Map.of(VENICE_META_STORE_METRICS_ENABLED, "true")), true } };
+  }
+
+  @Test(dataProvider = "routerMetaStoreMetricsSettings")
+  public void testRouterRetryMetricsUseCanonicalStoreName(VeniceProperties properties, boolean emitMetaStoreMetrics)
+      throws RouterException {
     VeniceRouterConfig routerConfig = mock(VeniceRouterConfig.class);
     when(routerConfig.getLongTailRetryBudgetEnforcementWindowInMs()).thenReturn(1000L);
     when(routerConfig.getSingleKeyLongTailRetryBudgetPercentDecimal()).thenReturn(0.1);
@@ -238,11 +245,7 @@ public class TestVenicePathParser {
     when(partitionFinder.getNumPartitions(anyString())).thenReturn(1);
     when(partitionFinder.findPartitioner(anyString(), anyInt())).thenReturn(new DefaultVenicePartitioner());
     ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-    VeniceMetricsConfig metricsConfig = new VeniceMetricsConfig.Builder().setServiceName(ROUTER_SERVICE_NAME)
-        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
-        .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
-        .build();
-    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(metricsConfig)) {
+    try (VeniceMetricsRepository repository = RouterServer.createMetricsRepository(properties)) {
       VenicePathParser parser = new VenicePathParser(
           versionFinder,
           partitionFinder,
@@ -275,7 +278,7 @@ public class TestVenicePathParser {
       verify(scheduler, times(4)).schedule(any(Runnable.class), eq(1000L), eq(TimeUnit.MILLISECONDS));
       for (String prefix: List.of(".single-key-long-tail-retry-manager-", ".multi-key-long-tail-retry-manager-")) {
         String gaugeSuffix = "--retry_limit_per_seconds.Gauge";
-        assertNull(repository.getMetric(prefix + metaStore + gaugeSuffix));
+        assertEquals(repository.getMetric(prefix + metaStore + gaugeSuffix) != null, emitMetaStoreMetrics);
         assertNotNull(repository.getMetric(prefix + regularStore + gaugeSuffix));
       }
     }

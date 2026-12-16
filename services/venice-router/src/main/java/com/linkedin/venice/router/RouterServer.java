@@ -3,6 +3,7 @@ package com.linkedin.venice.router;
 import static com.linkedin.venice.CommonConfigKeys.SSL_FACTORY_CLASS_NAME;
 import static com.linkedin.venice.ConfigConstants.DEFAULT_PUSH_STATUS_STORE_HEARTBEAT_EXPIRATION_TIME_IN_SECONDS;
 import static com.linkedin.venice.VeniceConstants.DEFAULT_SSL_FACTORY_CLASS_NAME;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.utils.concurrent.BlockingQueueType.LINKED_BLOCKING_QUEUE;
 
 import com.linkedin.alpini.base.concurrency.AsyncFuture;
@@ -87,6 +88,7 @@ import com.linkedin.venice.servicediscovery.ServiceDiscoveryAnnouncer;
 import com.linkedin.venice.stats.ThreadPoolOtelMetricEntity;
 import com.linkedin.venice.stats.ThreadPoolStats;
 import com.linkedin.venice.stats.VeniceJVMStats;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.stats.ZkClientStatusStats;
 import com.linkedin.venice.stats.metrics.MetricEntity;
@@ -324,13 +326,19 @@ public class RouterServer extends AbstractVeniceService {
         serviceDiscoveryAnnouncers,
         accessController,
         sslFactory,
-        VeniceMetricsRepository.getServerOrRouterMetricsRepository(
-            ROUTER_SERVICE_NAME,
-            ROUTER_SERVICE_METRIC_PREFIX,
-            ROUTER_SERVICE_METRIC_ENTITIES,
-            properties.getAsMap()),
+        createMetricsRepository(properties),
         null,
         "venice-discovery");
+  }
+
+  public static VeniceMetricsRepository createMetricsRepository(VeniceProperties properties) {
+    return VeniceMetricsRepository.getVeniceMetricsRepository(
+        new VeniceMetricsConfig.Builder().setServiceName(ROUTER_SERVICE_NAME)
+            .setMetricPrefix(ROUTER_SERVICE_METRIC_PREFIX)
+            .setMetricEntities(ROUTER_SERVICE_METRIC_ENTITIES)
+            .extractAndSetOtelConfigs(properties.getAsMap())
+            .setEmitMetaStoreMetrics(properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, false))
+            .build());
   }
 
   // for test purpose
@@ -468,11 +476,7 @@ public class RouterServer extends AbstractVeniceService {
         serviceDiscoveryAnnouncers,
         Optional.empty(),
         sslFactory,
-        VeniceMetricsRepository.getServerOrRouterMetricsRepository(
-            ROUTER_SERVICE_NAME,
-            ROUTER_SERVICE_METRIC_PREFIX,
-            ROUTER_SERVICE_METRIC_ENTITIES,
-            properties.getAsMap()),
+        createMetricsRepository(properties),
         false);
     this.routingDataRepository = routingDataRepository;
     this.hybridStoreQuotaRepository = hybridStoreQuotaRepository;

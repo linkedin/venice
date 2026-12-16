@@ -11,8 +11,9 @@ import com.linkedin.venice.client.store.ClientConfig;
 import com.linkedin.venice.security.SSLFactory;
 import com.linkedin.venice.service.ICProvider;
 import com.linkedin.venice.servicediscovery.ServiceDiscoveryAnnouncer;
-import com.linkedin.venice.stats.TehutiUtils;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
+import com.linkedin.venice.utils.VeniceProperties;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Collections;
 import java.util.List;
@@ -142,16 +143,13 @@ public class VeniceServerContext {
 
     private void addDefaultValues() {
       if (metricsRepository == null && !isMetricsRepositorySet) {
-        String metaStoreMetricsEnabled = veniceConfigLoader == null
-            ? null
-            : veniceConfigLoader.getCombinedProperties().getString(VENICE_META_STORE_METRICS_ENABLED, () -> null);
-        metricsRepository = metaStoreMetricsEnabled == null
-            ? TehutiUtils.getMetricsRepository(SERVER_SERVICE_NAME)
-            : VeniceMetricsRepository.getServerOrRouterMetricsRepository(
-                SERVER_SERVICE_NAME,
-                "server",
-                Collections.emptyList(),
-                Collections.singletonMap(VENICE_META_STORE_METRICS_ENABLED, metaStoreMetricsEnabled));
+        VeniceProperties properties =
+            veniceConfigLoader == null ? VeniceProperties.empty() : veniceConfigLoader.getCombinedProperties();
+        metricsRepository = VeniceMetricsRepository.getVeniceMetricsRepository(
+            new VeniceMetricsConfig.Builder().setServiceName(SERVER_SERVICE_NAME)
+                .setMetricPrefix("server")
+                .setEmitMetaStoreMetrics(properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, false))
+                .build());
       }
       if (serviceDiscoveryAnnouncers == null && !isServiceDiscoveryAnnouncerSet) {
         serviceDiscoveryAnnouncers = Collections.emptyList();
