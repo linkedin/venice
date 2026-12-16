@@ -5549,7 +5549,10 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
         if (kafkaKey.isGlobalRtDiv()) {
           storageEngine.deleteGlobalRtDivMetadata(keyBytes);
         } else {
+          // For user deletes, this check must come after processDelete so that users who store their data somewhere
+          // other than Da Vinci can delete it from the appropriate store.
           if (recordTransformer != null && !recordTransformer.getStoreRecordsInDaVinci()) {
+            // If we're not storing in Da Vinci, then no need to try to delete from the storage engine.
             break;
           }
           deleteFromStorageEngine(producedPartition, keyBytes, delete);
