@@ -908,8 +908,11 @@ public class PartitionConsumptionState {
 
   public void setLeaderFollowerState(LeaderFollowerStateType state) {
     // Follower writes can replace leader checkpoints, so leader timestamps are unreliable after leaving LEADER.
+    // Unsent RT bytes from this leadership term are no longer progress a later term needs to checkpoint.
     if (state != LeaderFollowerStateType.LEADER) {
       lastLeaderRtDivSyncMsByBroker.clear();
+      String versionTopicName = partitionReplica.getPubSubTopic().getName();
+      consumedBytesSinceLastGlobalRtDivSync.keySet().removeIf(key -> !key.equals(versionTopicName));
     }
     this.leaderFollowerState = state;
   }

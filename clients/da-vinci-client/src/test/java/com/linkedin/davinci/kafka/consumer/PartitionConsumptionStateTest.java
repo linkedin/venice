@@ -429,11 +429,17 @@ public class PartitionConsumptionStateTest {
     PartitionConsumptionState pcs = createPcsWithHll();
     pcs.setLeaderFollowerState(LeaderFollowerStateType.LEADER);
     pcs.recordLeaderRtDivSync("broker:1234");
+    pcs.addConsumedBytesSinceLastGlobalRtDivSync("broker:1234", 10);
+    pcs.addConsumedBytesSinceLastGlobalRtDivSync(TOPIC_PARTITION.getPubSubTopic().getName(), 20);
     pcs.setLeaderFollowerState(LeaderFollowerStateType.LEADER);
     assertTrue(pcs.getLastLeaderRtDivSyncMs("broker:1234") != Long.MIN_VALUE);
+    assertEquals(pcs.getConsumedBytesSinceLastGlobalRtDivSync("broker:1234"), 10L);
 
     pcs.setLeaderFollowerState(LeaderFollowerStateType.STANDBY);
     assertEquals(pcs.getLastLeaderRtDivSyncMs("broker:1234"), Long.MIN_VALUE);
+    // A re-promoted idle leader must not inherit unsent RT bytes; follower VT progress is kept.
+    assertEquals(pcs.getConsumedBytesSinceLastGlobalRtDivSync("broker:1234"), 0L);
+    assertEquals(pcs.getConsumedBytesSinceLastGlobalRtDivSync(TOPIC_PARTITION.getPubSubTopic().getName()), 20L);
   }
 
   @Test
