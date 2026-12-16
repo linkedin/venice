@@ -505,7 +505,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
               partitionConsumptionState.getReplicaId());
         } else {
           // Initialize DoL state and send DoL stamp to local VT
-          initializeAndSendDoLStamp(partitionConsumptionState, checker.getLeadershipTerm());
+          initializeAndSendDoLStamp(partitionConsumptionState, checker.getLeadershipTerm(), store);
 
           // Mark this partition in the middle of STANDBY to LEADER transition
           partitionConsumptionState.setLeaderFollowerState(IN_TRANSITION_FROM_STANDBY_TO_LEADER);
@@ -1081,8 +1081,12 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
    *
    * @param partitionConsumptionState the partition consumption state
    * @param leadershipTerm the leadership term for this transition
+   * @param store the store metadata for legacy incremental-push configuration
    */
-  private void initializeAndSendDoLStamp(PartitionConsumptionState partitionConsumptionState, long leadershipTerm) {
+  private void initializeAndSendDoLStamp(
+      PartitionConsumptionState partitionConsumptionState,
+      long leadershipTerm,
+      Store store) {
     if (!shouldUseDolMechanism()) {
       LOGGER.debug(
           "Skipping DoL stamp initialization for replica: {} as DoL mechanism is disabled",
@@ -1092,6 +1096,16 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
 
     // Clear any existing DoL state from a previous transition attempt to ensure a clean slate
     partitionConsumptionState.clearDolState();
+
+    boolean incrementalPushEnabled = version.isUseVersionLevelIncrementalPushEnabled()
+        ? version.isIncrementalPushEnabled()
+        : store.isIncrementalPushEnabled();
+    if (partitionConsumptionState.isBatchOnly() && partitionConsumptionState.isEndOfPushReceived()
+        && !incrementalPushEnabled) {
+      // Completed batch versions do not need an upstream handover. Skip before closePartition can emit a segment
+      // record.
+      return;
+    }
 
     // Close any existing VeniceWriter partition session
     try {
@@ -1190,7 +1204,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
    * confirming it has fully caught up before switching topics.
    *
    * <p><b>Fallback Behavior:</b> If the DoL mechanism is enabled but the DoL state is null (which can happen
-   * if the DoL produce failed and was cleared in {@link DolStampProduceCallback#onCompletion}), this method
+   * if DoL was skipped for a completed batch version or the produce failed and was cleared in
+   * {@link DolStampProduceCallback#onCompletion}), this method
    * falls through to the legacy time-based mechanism ({@link #canSwitchToLeaderTopicLegacy}).
    * This ensures that leadership transition can still complete even if the DoL send fails, though it will
    * take longer due to the time-based waiting period.
@@ -1252,11 +1267,11 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       return true;
     } else {
       // Use legacy time-based mechanism
-      // If DoL mechanism is enabled but dolStamp is null, this means DoL produce failed and state was cleared.
+      // A null DoL state can mean initialization was intentionally skipped or a failed produce cleared it.
       // Log at debug level to avoid log spam - this will be called repeatedly until legacy check passes.
       if (shouldUseDolMechanism() && dolStamp == null) {
         LOGGER.debug(
-            "Using legacy leader topic switch mechanism for replica: {} due to missing DoL state (likely DoL produce failure).",
+            "Using legacy leader topic switch mechanism for replica: {} because no DoL state is present.",
             pcs.getReplicaId());
       }
       return canSwitchToLeaderTopicLegacy(pcs);

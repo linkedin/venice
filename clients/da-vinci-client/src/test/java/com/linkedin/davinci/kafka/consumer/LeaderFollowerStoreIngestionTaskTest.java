@@ -24,6 +24,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -3295,6 +3296,87 @@ public class LeaderFollowerStoreIngestionTaskTest {
     verify(ctx.versionedStats, times(2))
         .recordAssembledSize(eq("testStore"), eq(3), eq(VeniceRecordType.REPLICATION_METADATA), eq(150L));
     verify(ctx.hostLevelStats, times(1)).recordAssembledRmdSize(eq(150L), eq(currentTimeMs));
+  }
+
+  @DataProvider(name = "postEopDolCases")
+  public Object[][] postEopDolCases() {
+    // Case, hybrid, EOP received, version-level config, version incremental, store incremental, writer initialized,
+    // send DoL.
+    return new Object[][] { { "completed batch", false, true, true, false, false, false, false },
+        { "completed batch with writer", false, true, true, false, false, true, false },
+        { "batch before EOP", false, false, true, false, false, false, true },
+        { "hybrid after EOP", true, true, true, false, false, false, true },
+        { "incremental version after EOP", false, true, true, true, false, false, true },
+        { "legacy incremental store after EOP", false, true, false, false, true, false, true },
+        { "batch version with incremental store", false, true, true, false, true, false, false },
+        { "legacy batch store after EOP", false, true, false, false, false, false, false } };
+  }
+
+  @Test(dataProvider = "postEopDolCases")
+  public void testLeaderPromotionSkipsDoLForCompletedBatchVersions(
+      String testCase,
+      boolean isHybrid,
+      boolean endOfPushReceived,
+      boolean useVersionLevelIncrementalPush,
+      boolean versionIncrementalPush,
+      boolean storeIncrementalPush,
+      boolean writerInitialized,
+      boolean expectDoL) throws InterruptedException {
+    setUp(isHybrid);
+    doReturn(true).when(mockVeniceServerConfig).isLeaderHandoverUseDoLMechanismEnabledForUserStores();
+    Version version = mockStore.getVersion(1);
+    version.setUseVersionLevelIncrementalPushEnabled(useVersionLevelIncrementalPush);
+    version.setIncrementalPushEnabled(versionIncrementalPush);
+    doReturn(storeIncrementalPush).when(mockStore).isIncrementalPushEnabled();
+
+    PubSubContext pubSubContext = new PubSubContext.Builder().build();
+    OffsetRecord offsetRecord = new OffsetRecord(AvroProtocolDefinition.PARTITION_STATE.getSerializer(), pubSubContext);
+    if (endOfPushReceived) {
+      offsetRecord.endOfPushReceived();
+    }
+    PubSubTopicPartition topicPartition =
+        new PubSubTopicPartitionImpl(TOPIC_REPOSITORY.getTopic(version.kafkaTopicName()), 0);
+    PartitionConsumptionState pcs = new PartitionConsumptionState(
+        topicPartition,
+        offsetRecord,
+        pubSubContext,
+        isHybrid,
+        false,
+        false,
+        false,
+        "test-region");
+    DolStamp previousStamp = new DolStamp(1L, "previous-writer");
+    pcs.setDolState(previousStamp);
+    leaderFollowerStoreIngestionTask.addPartitionConsumptionState(0, pcs);
+
+    VeniceWriter<byte[], byte[], byte[]> writer = mock(VeniceWriter.class);
+    doReturn("test-writer").when(writer).getWriterId();
+    CompletableFuture<PubSubProduceResult> produceFuture = new CompletableFuture<>();
+    doReturn(produceFuture).when(writer).sendDoLStamp(eq(topicPartition), any(), anyLong(), anyInt());
+    Lazy<VeniceWriter<byte[], byte[], byte[]>> lazyWriter = Lazy.of(() -> writer);
+    if (writerInitialized) {
+      lazyWriter.get();
+    }
+    leaderFollowerStoreIngestionTask.veniceWriter = lazyWriter;
+
+    LeaderFollowerPartitionStateModel.LeaderSessionIdChecker checker =
+        mock(LeaderFollowerPartitionStateModel.LeaderSessionIdChecker.class);
+    doReturn(true).when(checker).isSessionIdValid();
+    doReturn(2L).when(checker).getLeadershipTerm();
+    ConsumerAction action = new ConsumerAction(ConsumerActionType.STANDBY_TO_LEADER, topicPartition, 1, checker, true);
+    leaderFollowerStoreIngestionTask.processConsumerAction(action, mockStore);
+
+    assertEquals(pcs.getLeaderFollowerState(), LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER, testCase);
+    assertEquals(lazyWriter.isPresent(), writerInitialized || expectDoL, testCase);
+    if (expectDoL) {
+      verify(writer).closePartition(0);
+      verify(writer).sendDoLStamp(eq(topicPartition), any(), eq(2L), anyInt());
+      assertNotNull(pcs.getDolState(), testCase);
+      assertNotSame(pcs.getDolState(), previousStamp, testCase);
+    } else {
+      verifyNoInteractions(writer);
+      assertNull(pcs.getDolState(), testCase);
+    }
   }
 
   @Test
