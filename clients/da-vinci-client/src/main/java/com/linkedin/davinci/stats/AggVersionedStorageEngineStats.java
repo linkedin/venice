@@ -96,7 +96,7 @@ public class AggVersionedStorageEngineStats extends
   }
 
   public void setStorageEngine(String topicName, StorageEngine storageEngine) {
-    if (!Version.isVersionTopicOrStreamReprocessingTopic(topicName)) {
+    if (!Version.isVersionTopic(topicName)) {
       LOGGER.warn("Invalid topic name: {}", topicName);
       return;
     }
@@ -112,7 +112,7 @@ public class AggVersionedStorageEngineStats extends
   }
 
   public void recordRocksDBOpenFailure(String topicName) {
-    if (!Version.isVersionTopicOrStreamReprocessingTopic(topicName)) {
+    if (!Version.isVersionTopic(topicName)) {
       LOGGER.warn("Invalid topic name: {}", topicName);
       return;
     }

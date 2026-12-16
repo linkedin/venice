@@ -27,7 +27,6 @@ import com.linkedin.venice.helix.HelixReadOnlyStoreRepository;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.StoreConfig;
-import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.router.api.RouterResourceType;
 import com.linkedin.venice.utils.concurrent.VeniceConcurrentHashMap;
 import io.netty.channel.Channel;
@@ -359,9 +358,7 @@ public class RouterStoreAclHandlerTest {
         case TYPE_ALL_VALUE_SCHEMA_IDS:
         case TYPE_CLUSTER_DISCOVERY:
         case TYPE_STREAM_HYBRID_STORE_QUOTA:
-        case TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA:
         case TYPE_STORE_STATE:
-        case TYPE_PUSH_STATUS:
         case TYPE_ADMIN:
         case TYPE_RESOURCE_STATE:
         case TYPE_CURRENT_VERSION:
@@ -402,10 +399,6 @@ public class RouterStoreAclHandlerTest {
       case TYPE_CURRENT_VERSION:
       case TYPE_REQUEST_TOPIC:
         return "/" + resourceType.toString().toLowerCase() + "/" + storeName;
-      case TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA:
-      case TYPE_PUSH_STATUS:
-        String topicName = Version.composeKafkaTopic(storeName, 1);
-        return "/" + resourceType.toString().toLowerCase() + "/" + topicName;
       case TYPE_ADMIN:
         return "/" + resourceType.toString().toLowerCase() + "/" + TASK_READ_QUOTA_THROTTLE;
       case TYPE_STORAGE:

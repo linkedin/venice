@@ -5,6 +5,7 @@ import static com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferTa
 import com.linkedin.davinci.blobtransfer.BlobTransferManager;
 import com.linkedin.davinci.blobtransfer.BlobTransferStatusTrackingManager;
 import com.linkedin.davinci.blobtransfer.BlobTransferUtils.BlobTransferStatus;
+import com.linkedin.davinci.blobtransfer.GlobalRtDivBlobTransferUtils;
 import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.config.VeniceStoreVersionConfig;
 import com.linkedin.davinci.storage.StorageMetadataService;
@@ -230,10 +231,14 @@ public class BlobTransferIngestionHelper {
       String storeName,
       int versionNumber,
       VeniceStoreVersionConfig storeVersionConfig,
-      String kafkaVersionTopic) {
+      String kafkaVersionTopic,
+      boolean globalRtDivEnabled) {
     String replicaId = pcs.getReplicaId();
     LOGGER.info("Starting async blob transfer for replica: {}", replicaId);
 
+    if (globalRtDivEnabled) {
+      GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, kafkaVersionTopic, partition);
+    }
     // Prepare storage for blob transfer: drop existing partition data and clean up directories
     if (storageEngine.containsPartition(partition)) {
       storageEngine.dropPartition(partition, false);
@@ -446,7 +451,8 @@ public class BlobTransferIngestionHelper {
   public void adjustStoragePartitionWhenBlobTransferComplete(
       StorageEngine storageEngine,
       int partition,
-      String replicaId) {
+      String replicaId,
+      boolean globalRtDivEnabled) {
     try {
       StoragePartitionConfig defaultStoragePartitionConfig =
           new StoragePartitionConfig(storageEngine.getStoreVersionName(), partition);
@@ -459,6 +465,10 @@ public class BlobTransferIngestionHelper {
           "Failed to adjust storage partition for replica {} after blob transfer completed, dropping the partition.",
           replicaId,
           e);
+      if (globalRtDivEnabled) {
+        GlobalRtDivBlobTransferUtils
+            .deleteState(storageMetadataService, storageEngine.getStoreVersionName(), partition);
+      }
       storageEngine.dropPartition(partition, false);
       throw new VeniceException("Failed to adjust storage partition after blob transfer for replica: " + replicaId, e);
     }

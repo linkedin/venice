@@ -907,6 +907,10 @@ public class PartitionConsumptionState {
   }
 
   public void setLeaderFollowerState(LeaderFollowerStateType state) {
+    // Follower writes can replace leader checkpoints, so leader timestamps are unreliable after leaving LEADER.
+    if (state != LeaderFollowerStateType.LEADER) {
+      lastLeaderRtDivSyncMsByBroker.clear();
+    }
     this.leaderFollowerState = state;
   }
 

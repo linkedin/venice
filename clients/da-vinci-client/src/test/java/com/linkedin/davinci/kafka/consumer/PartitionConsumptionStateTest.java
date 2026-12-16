@@ -425,6 +425,18 @@ public class PartitionConsumptionStateTest {
   }
 
   @Test
+  public void testLeaderRtDivSyncTimestampsClearedWhenLeavingLeader() {
+    PartitionConsumptionState pcs = createPcsWithHll();
+    pcs.setLeaderFollowerState(LeaderFollowerStateType.LEADER);
+    pcs.recordLeaderRtDivSync("broker:1234");
+    pcs.setLeaderFollowerState(LeaderFollowerStateType.LEADER);
+    assertTrue(pcs.getLastLeaderRtDivSyncMs("broker:1234") != Long.MIN_VALUE);
+
+    pcs.setLeaderFollowerState(LeaderFollowerStateType.STANDBY);
+    assertEquals(pcs.getLastLeaderRtDivSyncMs("broker:1234"), Long.MIN_VALUE);
+  }
+
+  @Test
   public void testLeaderFollowerStateFilter() {
     // Create three PCS objects simulating partitions with different roles
     PartitionConsumptionState leaderPcs = createPcsWithHll();

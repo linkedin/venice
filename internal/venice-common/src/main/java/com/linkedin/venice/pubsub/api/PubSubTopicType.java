@@ -5,15 +5,13 @@ import com.linkedin.venice.views.VeniceView;
 
 
 public enum PubSubTopicType {
-  VERSION_TOPIC, REALTIME_TOPIC, REPROCESSING_TOPIC, ADMIN_TOPIC, VIEW_TOPIC, UNKNOWN_TYPE_TOPIC;
+  VERSION_TOPIC, REALTIME_TOPIC, ADMIN_TOPIC, VIEW_TOPIC, UNKNOWN_TYPE_TOPIC;
 
   public static final String ADMIN_TOPIC_PREFIX = "venice_admin_";
 
   public static PubSubTopicType getPubSubTopicType(String topicName) {
     if (Version.isRealTimeTopic(topicName)) {
       return REALTIME_TOPIC;
-    } else if (Version.isStreamReprocessingTopic(topicName)) {
-      return REPROCESSING_TOPIC;
     } else if (Version.isVersionTopic(topicName)) {
       return VERSION_TOPIC;
     } else if (isAdminTopic(topicName)) {

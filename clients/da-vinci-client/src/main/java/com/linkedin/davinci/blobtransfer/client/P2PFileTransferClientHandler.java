@@ -356,10 +356,16 @@ public class P2PFileTransferClientHandler extends SimpleChannelInboundHandler<Ht
           payload.getTopicName(),
           payload.getPartition());
       LOGGER.info("Renamed temp partition dir to partition dir for {}", replicaId);
+      // Publish offset, SVS, and Global RT DIV only after checksums pass and the snapshot directory is installed, so
+      // an aborted or failed transfer never leaves donor metadata paired with missing or discarded SSTs.
+      P2PMetadataTransferHandler metadataHandler = ctx.pipeline().get(P2PMetadataTransferHandler.class);
+      if (metadataHandler != null) {
+        metadataHandler.applyPendingMetadata();
+      }
       inputStreamFuture.toCompletableFuture().complete(null);
     } catch (Exception e) {
       LOGGER.error(
-          "Failed to rename temp partition dir to partition dir for {}. Even all the files are received, "
+          "Failed to finalize blob transfer (rename or metadata update) for {}. Even all the files are received, "
               + "the transfer future will be completed exceptionally. ",
           replicaId,
           e);

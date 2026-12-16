@@ -10,11 +10,13 @@ import static org.testng.Assert.expectThrows;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linkedin.venice.exceptions.VeniceException;
+import com.linkedin.venice.exceptions.VeniceNoHelixResourceException;
 import com.linkedin.venice.meta.Version.PushType;
 import com.linkedin.venice.stats.dimensions.VenicePushJobSource;
 import com.linkedin.venice.utils.ObjectMapperFactory;
 import com.linkedin.venice.utils.Utils;
 import java.io.IOException;
+import org.apache.http.HttpStatus;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -35,24 +37,16 @@ public class TestVersion {
   @Test
   public void identifiesValidTopicNames() {
     String goodTopic = "my_very_good_store_v4";
-    assertTrue(
-        Version.isVersionTopicOrStreamReprocessingTopic(goodTopic),
-        goodTopic + " should parse as a valid store-version topic");
+    assertTrue(Version.isVersionTopic(goodTopic), goodTopic + " should parse as a valid store-version topic");
 
     String badTopic = "__consumer_offsets";
-    assertFalse(
-        Version.isVersionTopicOrStreamReprocessingTopic(badTopic),
-        badTopic + " must not parse as a valid store-version topic");
+    assertFalse(Version.isVersionTopic(badTopic), badTopic + " must not parse as a valid store-version topic");
 
     String badTopic2 = "myStore_v1_rt";
-    assertFalse(
-        Version.isVersionTopicOrStreamReprocessingTopic(badTopic2),
-        badTopic2 + " must not parse as a valid store-version topic");
+    assertFalse(Version.isVersionTopic(badTopic2), badTopic2 + " must not parse as a valid store-version topic");
 
     String badTopic3 = "myStore_v1_rt_sep";
-    assertFalse(
-        Version.isVersionTopicOrStreamReprocessingTopic(badTopic3),
-        badTopic3 + " must not parse as a valid store-version topic");
+    assertFalse(Version.isVersionTopic(badTopic3), badTopic3 + " must not parse as a valid store-version topic");
   }
 
   @Test
@@ -169,36 +163,24 @@ public class TestVersion {
     }
   }
 
-  private void verifyTopic(
-      String topic,
-      boolean isVT,
-      boolean isRT,
-      boolean isSR,
-      boolean isVTorSR,
-      boolean isVersioned,
-      boolean isSeperateTopic) {
-    assert (Version.isVersionTopic(topic) == isVT);
-    assert (Version.isRealTimeTopic(topic) == isRT);
-    assert (Version.isStreamReprocessingTopic(topic) == isSR);
-    assert (Version.isVersionTopicOrStreamReprocessingTopic(topic) == isVTorSR);
-    assert (Version.isATopicThatIsVersioned(topic) == isVersioned);
-    assert (Version.isIncrementalPushTopic(topic) == isSeperateTopic);
+  private void verifyTopic(String topic, boolean isVT, boolean isRT, boolean isVersioned, boolean isSeparateTopic) {
+    assertEquals(Version.isVersionTopic(topic), isVT, topic);
+    assertEquals(Version.isRealTimeTopic(topic), isRT, topic);
+    assertEquals(Version.isATopicThatIsVersioned(topic), isVersioned, topic);
+    assertEquals(Version.isIncrementalPushTopic(topic), isSeparateTopic, topic);
   }
 
   @Test
   public void testIsTopic() {
-    verifyTopic("abc_rt", false, true, false, false, false, false);
-    verifyTopic("abc", false, false, false, false, false, false);
-    verifyTopic("abc_v12df", false, false, false, false, false, false);
-    verifyTopic("abc_v123", true, false, false, true, true, false);
-    verifyTopic("abc_v123_sr", false, false, true, true, true, false);
-    verifyTopic("abc_v12ab3_sr", false, false, false, false, false, false);
-    verifyTopic("abc_v_sr", false, false, false, false, false, false);
-    verifyTopic("abc_v1", true, false, false, true, true, false);
-    verifyTopic("abc_v1_sr", false, false, true, true, true, false);
-    verifyTopic("abc_mv", false, false, false, false, true, false);
-    verifyTopic("abc_rt_v1", false, true, false, false, false, false);
-    verifyTopic("abc_rt_v1_sep", false, true, false, false, false, true);
+    verifyTopic("abc_rt", false, true, false, false);
+    verifyTopic("abc", false, false, false, false);
+    verifyTopic("abc_v12df", false, false, false, false);
+    verifyTopic("abc_v123", true, false, true, false);
+    verifyTopic("abc_v1", true, false, true, false);
+    verifyTopic("abc_v1_unknown", false, false, false, false);
+    verifyTopic("abc_mv", false, false, true, false);
+    verifyTopic("abc_rt_v1", false, true, false, false);
+    verifyTopic("abc_rt_v1_sep", false, true, false, true);
   }
 
   @Test
@@ -303,11 +285,6 @@ public class TestVersion {
     // Incremental push cannot kill any push
     assertFalse(Version.canIncomingPushKillExistingPush(rePushId, userPushId, Version.PushType.INCREMENTAL));
     assertFalse(Version.canIncomingPushKillExistingPush(compliancePushId, userPushId, Version.PushType.INCREMENTAL));
-
-    // Stream reprocessing push (non-incremental) can kill system pushes
-    assertTrue(Version.canIncomingPushKillExistingPush(rePushId, userPushId, Version.PushType.STREAM_REPROCESSING));
-    assertTrue(
-        Version.canIncomingPushKillExistingPush(compliancePushId, userPushId, Version.PushType.STREAM_REPROCESSING));
   }
 
   @Test
@@ -333,6 +310,24 @@ public class TestVersion {
     int version = 1;
     String topic = "abc_v1";
     assertEquals(Version.parseVersionFromVersionTopicName(topic), version);
+    assertEquals(Version.parseVersionFromKafkaTopicName(topic), version);
+    assertEquals(Version.parseVersionFromKafkaTopicName("abc_v1_testView_mv"), version);
+    expectThrows(IllegalArgumentException.class, () -> Version.parseVersionFromKafkaTopicName("abc_v1_unknown"));
+  }
+
+  @Test
+  public void testNoHelixResourceDistinguishesVersionTopics() {
+    VeniceNoHelixResourceException noVersion = new VeniceNoHelixResourceException("abc_v0");
+    assertEquals(noVersion.getHttpStatusCode(), HttpStatus.SC_BAD_REQUEST);
+    assertTrue(noVersion.getMessage().contains("Please push data to that store"));
+
+    VeniceNoHelixResourceException missingVersion = new VeniceNoHelixResourceException("abc_v1");
+    assertEquals(missingVersion.getVersion(), 1);
+    assertEquals(missingVersion.getHttpStatusCode(), HttpStatus.SC_INTERNAL_SERVER_ERROR);
+
+    VeniceNoHelixResourceException unknownTopic = new VeniceNoHelixResourceException("abc_v1_unknown");
+    assertEquals(unknownTopic.getVersion(), -1);
+    assertEquals(unknownTopic.getMessage(), "Resource 'abc_v1_unknown' does not exist");
   }
 
   @Test
@@ -359,7 +354,6 @@ public class TestVersion {
   public void testExtractPushType() {
     // Case 1: Valid push types
     assertEquals(PushType.extractPushType("BATCH"), PushType.BATCH);
-    assertEquals(PushType.extractPushType("STREAM_REPROCESSING"), PushType.STREAM_REPROCESSING);
     assertEquals(PushType.extractPushType("STREAM"), PushType.STREAM);
     assertEquals(PushType.extractPushType("INCREMENTAL"), PushType.INCREMENTAL);
 
@@ -392,9 +386,10 @@ public class TestVersion {
   public void testValueOfIntReturnsPushType() {
     // Case 1: Valid integer values
     assertEquals(PushType.valueOf(0), PushType.BATCH);
-    assertEquals(PushType.valueOf(1), PushType.STREAM_REPROCESSING);
     assertEquals(PushType.valueOf(2), PushType.STREAM);
     assertEquals(PushType.valueOf(3), PushType.INCREMENTAL);
+    VeniceException unassignedIdException = expectThrows(VeniceException.class, () -> PushType.valueOf(1));
+    assertTrue(unassignedIdException.getMessage().contains("Invalid push type with int value: 1"));
 
     // Case 2: Invalid integer value (negative)
     int invalidNegative = -1;

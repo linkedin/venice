@@ -404,8 +404,7 @@ public class ControllerClient implements Closeable {
    * @param storeSize                   Estimated size of push in bytes, used to determine partitioning
    * @param pushJobId                   Unique identifier for this job
    * @param sendStartOfPush             Whether controller should send START_OF_PUSH message to the newly created topic,
-   *                                    while adding a new version. This is currently used in Samza batch load, a.k.a.
-   *                                    grandfather
+   *                                    while adding a new version. Samza BATCH loads use this option.
    * @param sorted                      Whether the push is going to contain sorted data (in each partition) or not
    * @param wcEnabled                   Whether write compute is enabled for this push job or not
    * @param partitioners                partitioner class names in a string seperated by comma

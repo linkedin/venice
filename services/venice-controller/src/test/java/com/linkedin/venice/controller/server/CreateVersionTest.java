@@ -10,6 +10,7 @@ import static com.linkedin.venice.controllerapi.ControllerApiConstants.HOSTNAME;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.IS_WRITE_COMPUTE_ENABLED;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.NAME;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.PARTITIONERS;
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.PARTITION_COUNT;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.PARTITION_RECORD_COUNTS;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.PUSH_IN_SORTED_ORDER;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.PUSH_JOB_ID;
@@ -21,12 +22,13 @@ import static com.linkedin.venice.controllerapi.ControllerApiConstants.SEPARATE_
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.SOURCE_GRID_FABRIC;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.STORE_SIZE;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.TARGETED_REGIONS;
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.VERSION;
+import static com.linkedin.venice.controllerapi.ControllerRoute.ADD_VERSION;
 import static com.linkedin.venice.controllerapi.ControllerRoute.REQUEST_TOPIC;
 import static com.linkedin.venice.meta.BufferReplayPolicy.REWIND_FROM_EOP;
 import static com.linkedin.venice.meta.Version.PushType.BATCH;
 import static com.linkedin.venice.meta.Version.PushType.INCREMENTAL;
 import static com.linkedin.venice.meta.Version.PushType.STREAM;
-import static com.linkedin.venice.meta.Version.PushType.STREAM_REPROCESSING;
 import static org.apache.http.HttpStatus.SC_NOT_FOUND;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -40,6 +42,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -57,6 +60,8 @@ import com.linkedin.venice.controller.Admin;
 import com.linkedin.venice.controller.VeniceControllerClusterConfig;
 import com.linkedin.venice.controllerapi.RequestTopicForPushRequest;
 import com.linkedin.venice.controllerapi.VersionCreationResponse;
+import com.linkedin.venice.controllerapi.VersionResponse;
+import com.linkedin.venice.exceptions.ErrorType;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceHttpException;
 import com.linkedin.venice.exceptions.VeniceUnsupportedOperationException;
@@ -89,6 +94,7 @@ import javax.servlet.http.HttpServletRequest;
 import org.apache.http.HttpStatus;
 import org.testng.Assert;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 import spark.QueryParamsMap;
 import spark.Request;
@@ -181,6 +187,79 @@ public class CreateVersionTest {
       assertTrue(responseBody.contains("Missing [read] ACLs"));
       verify(response).status(org.apache.http.HttpStatus.SC_FORBIDDEN);
     }
+  }
+
+  @DataProvider
+  public Object[][] invalidPushTypes() {
+    return new Object[][] { { "INVALID_TYPE" }, { "1" } };
+  }
+
+  @Test(dataProvider = "invalidPushTypes")
+  public void testRequestTopicRejectsInvalidPushTypeBeforeCreatingVersion(String pushType) throws Exception {
+    doReturn(pushType).when(request).queryParams(PUSH_TYPE);
+    doReturn("true").when(request).queryParamOrDefault(SEND_START_OF_PUSH, "false");
+    CreateVersion createVersion = new CreateVersion(false, Optional.empty(), false);
+
+    Object result = createVersion.requestTopicForPushing(admin).handle(request, response);
+    VersionCreationResponse versionResponse = OBJECT_MAPPER.readValue(result.toString(), VersionCreationResponse.class);
+
+    verify(response).status(HttpStatus.SC_BAD_REQUEST);
+    assertEquals(versionResponse.getErrorType(), ErrorType.BAD_REQUEST);
+    assertTrue(versionResponse.getError().contains(pushType + " is an invalid push type"));
+    assertEquals(versionResponse.getVersion(), 0);
+    assertNull(versionResponse.getKafkaTopic());
+    verify(admin).isLeaderControllerFor(CLUSTER_NAME);
+    verifyNoMoreInteractions(admin);
+  }
+
+  @Test(dataProvider = "invalidPushTypes")
+  public void testAddVersionRejectsInvalidPushTypeBeforeCallingAdmin(String pushType) throws Exception {
+    setUpAddVersionRequest(pushType);
+    CreateVersion createVersion = new CreateVersion(false, Optional.empty(), false);
+
+    Object result = createVersion.addVersionAndStartIngestion(admin).handle(request, response);
+    VersionResponse versionResponse = OBJECT_MAPPER.readValue(result.toString(), VersionResponse.class);
+
+    verify(response).status(HttpStatus.SC_BAD_REQUEST);
+    assertEquals(versionResponse.getErrorType(), ErrorType.BAD_REQUEST);
+    assertTrue(versionResponse.getError().contains(pushType + " is an invalid push type"));
+    assertEquals(versionResponse.getVersion(), 0);
+    verify(admin).isLeaderControllerFor(CLUSTER_NAME);
+    verifyNoMoreInteractions(admin);
+  }
+
+  @Test
+  public void testAddVersionAcceptsBatchPushType() throws Exception {
+    setUpAddVersionRequest(BATCH.name());
+    doReturn(Collections.emptySet()).when(request).queryParams();
+    CreateVersion createVersion = new CreateVersion(false, Optional.empty(), false);
+
+    Object result = createVersion.addVersionAndStartIngestion(admin).handle(request, response);
+    VersionResponse versionResponse = OBJECT_MAPPER.readValue(result.toString(), VersionResponse.class);
+
+    assertFalse(versionResponse.isError());
+    assertEquals(versionResponse.getVersion(), 1);
+    verify(admin).addVersionAndStartIngestion(
+        CLUSTER_NAME,
+        STORE_NAME,
+        JOB_ID,
+        1,
+        2,
+        BATCH,
+        null,
+        -1,
+        -1,
+        Version.REPLICATION_METADATA_VERSION_ID_UNSET,
+        false,
+        -1,
+        -1);
+  }
+
+  private void setUpAddVersionRequest(String pushType) {
+    doReturn(ADD_VERSION.getPath()).when(request).pathInfo();
+    doReturn("1").when(request).queryParams(VERSION);
+    doReturn("2").when(request).queryParams(PARTITION_COUNT);
+    doReturn(pushType).when(request).queryParams(PUSH_TYPE);
   }
 
   @Test(dataProvider = "Two-True-and-False", dataProviderClass = DataProviderUtils.class, description = "requestTopicForPushing should return an RT topic when store is hybrid and inc-push is enabled")
@@ -678,7 +757,6 @@ public class CreateVersionTest {
     String storeName = "test_store";
     String vtName = Version.composeKafkaTopic(storeName, 1);
     String rtName = storeName + Version.REAL_TIME_TOPIC_SUFFIX;
-    String srTopicName = Version.composeStreamReprocessingTopic(storeName, 1);
     String separateRtName = rtName + Utils.SEPARATE_TOPIC_SUFFIX;
 
     RequestTopicForPushRequest request = new RequestTopicForPushRequest("v0", storeName, INCREMENTAL, "JOB_ID");
@@ -729,22 +807,11 @@ public class CreateVersionTest {
     String result3 = createVersion.determineResponseTopic(storeName, mockVersion3, request);
     assertEquals(result3, rtName);
 
-    // Test Case: PushType.STREAM_REPROCESSING
+    // Test Case: PushType.BATCH
     Version mockVersion4 = mock(Version.class);
-    when(mockVersion4.getStoreName()).thenReturn(storeName);
     when(mockVersion4.kafkaTopicName()).thenReturn(vtName);
-    when(mockVersion4.getNumber()).thenReturn(1);
-    request = new RequestTopicForPushRequest("v0", storeName, STREAM_REPROCESSING, "JOB_ID");
-    String result4 = createVersion.determineResponseTopic(storeName, mockVersion4, request);
-    assertEquals(result4, srTopicName);
-
-    // Test Case: Default case with a Kafka topic
-    Version mockVersion5 = mock(Version.class);
-    when(mockVersion5.getStoreName()).thenReturn(storeName);
-    when(mockVersion5.kafkaTopicName()).thenReturn(vtName);
     request = new RequestTopicForPushRequest("v0", storeName, BATCH, "JOB_ID");
-    String result5 = createVersion.determineResponseTopic(storeName, mockVersion5, request);
-    assertEquals(result5, vtName);
+    assertEquals(createVersion.determineResponseTopic(storeName, mockVersion4, request), vtName);
   }
 
   @Test
@@ -1098,7 +1165,8 @@ public class CreateVersionTest {
             request.isDeferVersionSwap(),
             request.getTargetedRegions(),
             request.getRepushSourceVersion(),
-            request.getRepushTtlSeconds())).thenReturn(version);
+            request.getRepushTtlSeconds()))
+        .thenReturn(version);
 
     when(createVersion.getCompressionStrategy(version, "testStore_v1")).thenReturn(CompressionStrategy.NO_OP);
 

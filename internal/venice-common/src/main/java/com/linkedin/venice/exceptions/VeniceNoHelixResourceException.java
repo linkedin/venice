@@ -32,8 +32,7 @@ public class VeniceNoHelixResourceException extends VeniceRouterException {
   }
 
   private static String getMessageFromResourceName(String resource) {
-    if (Version.isVersionTopicOrStreamReprocessingTopic(resource)
-        && (Version.parseVersionFromKafkaTopicName(resource) == 0)) {
+    if (Version.isVersionTopic(resource) && (Version.parseVersionFromKafkaTopicName(resource) == 0)) {
       return "There is no version for store '" + Version.parseStoreFromKafkaTopicName(resource)
           + "'.  Please push data to that store";
     } else {
@@ -42,7 +41,7 @@ public class VeniceNoHelixResourceException extends VeniceRouterException {
   }
 
   private static int getVersionFromResourceName(String resource) {
-    if (Version.isVersionTopicOrStreamReprocessingTopic(resource)) {
+    if (Version.isVersionTopic(resource)) {
       return Version.parseVersionFromKafkaTopicName(resource);
     } else {
       return -1;

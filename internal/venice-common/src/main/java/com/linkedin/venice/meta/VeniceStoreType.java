@@ -12,7 +12,7 @@ public enum VeniceStoreType {
    * <p>Data sources include:
    * <ul>
    *   <li>Offline push jobs (Hadoop or Spark)</li>
-   *   <li>Samza batch reprocessing jobs</li>
+   *   <li>Samza batch jobs</li>
    * </ul>
    *
    * <p>These stores do not support real-time updates or incremental pushes.

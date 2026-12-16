@@ -10,10 +10,9 @@ public enum RouterResourceType {
   TYPE_LATEST_VALUE_SCHEMA("latest_value_schema"), TYPE_GET_UPDATE_SCHEMA("update_schema"),
   TYPE_ALL_VALUE_SCHEMA_IDS("all_value_schema_ids"), TYPE_CLUSTER_DISCOVERY("discover_cluster"),
   TYPE_REQUEST_TOPIC("request_topic"), TYPE_STREAM_HYBRID_STORE_QUOTA("stream_hybrid_store_quota"),
-  TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA("stream_reprocessing_hybrid_store_quota"),
-  TYPE_STORE_STATE("store_state"), TYPE_PUSH_STATUS("push_status"), TYPE_STORAGE("storage"), TYPE_COMPUTE("compute"),
-  TYPE_ADMIN("admin"), TYPE_RESOURCE_STATE("resource_state"), TYPE_CURRENT_VERSION("current_version"),
-  TYPE_BLOB_DISCOVERY("blob_discovery"), TYPE_STORES("stores"), TYPE_INVALID("invalid");
+  TYPE_STORE_STATE("store_state"), TYPE_STORAGE("storage"), TYPE_COMPUTE("compute"), TYPE_ADMIN("admin"),
+  TYPE_RESOURCE_STATE("resource_state"), TYPE_CURRENT_VERSION("current_version"), TYPE_BLOB_DISCOVERY("blob_discovery"),
+  TYPE_STORES("stores"), TYPE_INVALID("invalid");
 
   private static final RouterResourceType[] RESOURCE_TYPE_VALUES = RouterResourceType.values();
   private static final Map<String, RouterResourceType> ROUTER_RESOURCE_TYPE_MAP = getResourceTypeMap();

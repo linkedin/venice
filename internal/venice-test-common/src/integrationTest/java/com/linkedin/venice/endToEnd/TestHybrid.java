@@ -27,7 +27,6 @@ import static com.linkedin.venice.router.api.VenicePathParser.TYPE_STORAGE;
 import static com.linkedin.venice.utils.IntegrationTestPushUtils.createStoreForJob;
 import static com.linkedin.venice.utils.IntegrationTestPushUtils.defaultVPJProps;
 import static com.linkedin.venice.utils.IntegrationTestPushUtils.getSamzaProducer;
-import static com.linkedin.venice.utils.IntegrationTestPushUtils.getSamzaProducerConfig;
 import static com.linkedin.venice.utils.IntegrationTestPushUtils.runVPJ;
 import static com.linkedin.venice.utils.IntegrationTestPushUtils.sendCustomSizeStreamingRecord;
 import static com.linkedin.venice.utils.IntegrationTestPushUtils.sendStreamingRecord;
@@ -89,8 +88,6 @@ import com.linkedin.venice.pubsub.PubSubProducerAdapterFactory;
 import com.linkedin.venice.pubsub.api.PubSubSymbolicPosition;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.manager.TopicManager;
-import com.linkedin.venice.samza.SamzaExitMode;
-import com.linkedin.venice.samza.VeniceSystemFactory;
 import com.linkedin.venice.samza.VeniceSystemProducer;
 import com.linkedin.venice.serializer.AvroGenericDeserializer;
 import com.linkedin.venice.serializer.AvroSerializer;
@@ -135,7 +132,6 @@ import org.apache.http.impl.nio.client.CloseableHttpAsyncClient;
 import org.apache.http.impl.nio.client.HttpAsyncClients;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.samza.config.MapConfig;
 import org.apache.samza.system.SystemProducer;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -477,10 +473,7 @@ public class TestHybrid {
   }
 
   /**
-   * A comprehensive integration test for RP job. We set up RF to be 2 in the cluster and spin up 3 SNs nodes here.
-   * 2 RF is required to be the correctness for both leader and follower's behavior. A spare SN is also added for
-   * testing whether the flow can work while the original leader dies.
-   *
+   * Verifies a Samza batch push across a leadership change and subsequent writes to the real-time topic.
    */
   @Test(timeOut = 180 * Time.MS_PER_SECOND, enabled = false)
   public void testSamzaBatchLoad() throws Exception {
@@ -488,7 +481,7 @@ public class TestHybrid {
     extraProperties.setProperty(PERSISTENCE_TYPE, PersistenceType.ROCKS_DB.name());
     extraProperties.setProperty(ROCKSDB_PLAIN_TABLE_FORMAT_ENABLED, "false");
 
-    SystemProducer veniceBatchProducer = null;
+    VeniceSystemProducer veniceBatchProducer = null;
     VeniceClusterCreateOptions options = new VeniceClusterCreateOptions.Builder().numberOfControllers(1)
         .numberOfServers(3)
         .numberOfRouters(1)
@@ -522,15 +515,7 @@ public class TestHybrid {
         });
 
         // Batch load from Samza
-        VeniceSystemFactory factory = new VeniceSystemFactory();
-        Version.PushType pushType = Version.PushType.STREAM_REPROCESSING;
-        Map<String, String> samzaConfig = getSamzaProducerConfig(veniceClusterWrapper, storeName, pushType);
-        veniceBatchProducer = factory.getProducer("venice", new MapConfig(samzaConfig), null);
-        veniceBatchProducer.start();
-        if (veniceBatchProducer instanceof VeniceSystemProducer) {
-          // The default behavior would exit the process
-          ((VeniceSystemProducer) veniceBatchProducer).setExitMode(SamzaExitMode.NO_OP);
-        }
+        veniceBatchProducer = getSamzaProducer(veniceClusterWrapper, storeName, Version.PushType.BATCH);
 
         // Purposefully out of order, because Samza batch jobs should be allowed to write out of order
         for (int i = 10; i >= 1; i--) {
@@ -541,12 +526,6 @@ public class TestHybrid {
           Assert.assertTrue(admin.getStore(clusterName, storeName).containsVersion(1));
           Assert.assertEquals(admin.getStore(clusterName, storeName).getCurrentVersion(), 0);
         });
-
-        // while running in L/F model, we try to stop the original SN; let Helix elect a new leader and push some extra
-        // data here. This is for testing "pass-through" mode is working properly
-        // wait a little time to make sure the leader has re-produced all existing messages
-        long waitTime = TimeUnit.SECONDS.toMillis(8);
-        Utils.sleep(waitTime);
 
         String resourceName = Version.composeKafkaTopic(storeName, 1);
         HelixBaseRoutingRepository routingDataRepo =
@@ -574,21 +553,16 @@ public class TestHybrid {
           sendStreamingRecord(veniceBatchProducer, storeName, i);
         }
 
-        // Before EOP, the Samza batch producer should still be in active state
-        Assert.assertEquals(factory.getNumberOfActiveSystemProducers(), 1);
-
         /**
          * Use the same VeniceWriter to write END_OF_PUSH message, which will guarantee the message order in topic
          */
         VeniceWriter<byte[], byte[], byte[]> writer =
-            (VeniceWriter<byte[], byte[], byte[]>) ((VeniceSystemProducer) veniceBatchProducer).getInternalWriter();
+            (VeniceWriter<byte[], byte[], byte[]>) veniceBatchProducer.getInternalWriter();
         writer.broadcastEndOfPush(new HashMap<>());
 
         TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, true, true, () -> {
           Assert.assertTrue(admin.getStore(clusterName, storeName).containsVersion(1));
           Assert.assertEquals(admin.getStore(clusterName, storeName).getCurrentVersion(), 1);
-          // After EOP, the push monitor inside the system producer would mark the producer as inactive in the factory
-          Assert.assertEquals(factory.getNumberOfActiveSystemProducers(), 0);
         });
 
         SystemProducer veniceStreamProducer =
@@ -655,90 +629,6 @@ public class TestHybrid {
         if (veniceBatchProducer != null) {
           veniceBatchProducer.stop();
         }
-      }
-    }
-  }
-
-  @Test(timeOut = 180 * Time.MS_PER_SECOND, enabled = false)
-  public void testMultiStreamReprocessingSystemProducers() {
-    SystemProducer veniceBatchProducer1 = null, veniceBatchProducer2 = null;
-    try {
-      VeniceClusterWrapper veniceClusterWrapper = sharedVenice;
-      Admin admin = veniceClusterWrapper.getLeaderVeniceController().getVeniceAdmin();
-      String clusterName = veniceClusterWrapper.getClusterName();
-      String storeName1 = Utils.getUniqueString("test-store1");
-      String storeName2 = Utils.getUniqueString("test-store2");
-      long streamingRewindSeconds = 25L;
-      long streamingMessageLag = 2L;
-
-      // create 2 stores
-      // Create empty store
-      admin.createStore(clusterName, storeName1, "tester", "\"string\"", "\"string\"");
-      admin.createStore(clusterName, storeName2, "tester", "\"string\"", "\"string\"");
-      UpdateStoreQueryParams storeSettings = new UpdateStoreQueryParams().setHybridRewindSeconds(streamingRewindSeconds)
-          .setHybridOffsetLagThreshold(streamingMessageLag);
-      admin.updateStore(clusterName, storeName1, storeSettings);
-      admin.updateStore(clusterName, storeName2, storeSettings);
-      veniceClusterWrapper.getVeniceRouters().get(0).refresh();
-      Assert.assertFalse(admin.getStore(clusterName, storeName1).containsVersion(1));
-      Assert.assertEquals(admin.getStore(clusterName, storeName1).getCurrentVersion(), 0);
-      Assert.assertFalse(admin.getStore(clusterName, storeName2).containsVersion(1));
-      Assert.assertEquals(admin.getStore(clusterName, storeName2).getCurrentVersion(), 0);
-
-      // Batch load from Samza to both stores
-      VeniceSystemFactory factory = new VeniceSystemFactory();
-      Map<String, String> samzaConfig1 =
-          getSamzaProducerConfig(veniceClusterWrapper, storeName1, Version.PushType.STREAM_REPROCESSING);
-      veniceBatchProducer1 = factory.getProducer("venice", new MapConfig(samzaConfig1), null);
-      veniceBatchProducer1.start();
-      Map<String, String> samzaConfig2 =
-          getSamzaProducerConfig(veniceClusterWrapper, storeName2, Version.PushType.STREAM_REPROCESSING);
-      veniceBatchProducer2 = factory.getProducer("venice", new MapConfig(samzaConfig2), null);
-      veniceBatchProducer2.start();
-      if (veniceBatchProducer1 instanceof VeniceSystemProducer) {
-        // The default behavior would exit the process
-        ((VeniceSystemProducer) veniceBatchProducer1).setExitMode(SamzaExitMode.NO_OP);
-      }
-      if (veniceBatchProducer2 instanceof VeniceSystemProducer) {
-        // The default behavior would exit the process
-        ((VeniceSystemProducer) veniceBatchProducer2).setExitMode(SamzaExitMode.NO_OP);
-      }
-
-      for (int i = 10; i >= 1; i--) {
-        sendStreamingRecord(veniceBatchProducer1, storeName1, i);
-        sendStreamingRecord(veniceBatchProducer2, storeName2, i);
-      }
-
-      // Before EOP, there should be 2 active producers
-      Assert.assertEquals(factory.getNumberOfActiveSystemProducers(), 2);
-      /**
-       * Send EOP to the first store, eventually the first SystemProducer will be marked as inactive
-       * after push monitor poll the latest push job status from router.
-       */
-      Utils.sleep(500);
-      veniceClusterWrapper.useControllerClient(c -> {
-        c.writeEndOfPush(storeName1, 1);
-        TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, true, true, () -> {
-          Assert.assertTrue(admin.getStore(clusterName, storeName1).containsVersion(1));
-          Assert.assertEquals(admin.getStore(clusterName, storeName1).getCurrentVersion(), 1);
-          // The second SystemProducer should still be active
-          Assert.assertEquals(factory.getNumberOfActiveSystemProducers(), 1);
-        });
-
-        c.writeEndOfPush(storeName2, 1);
-        TestUtils.waitForNonDeterministicAssertion(30, TimeUnit.SECONDS, true, true, () -> {
-          Assert.assertTrue(admin.getStore(clusterName, storeName2).containsVersion(1));
-          Assert.assertEquals(admin.getStore(clusterName, storeName2).getCurrentVersion(), 1);
-          // There should be no active SystemProducer any more.
-          Assert.assertEquals(factory.getNumberOfActiveSystemProducers(), 0);
-        });
-      });
-    } finally {
-      if (veniceBatchProducer1 != null) {
-        veniceBatchProducer1.stop();
-      }
-      if (veniceBatchProducer2 != null) {
-        veniceBatchProducer2.stop();
       }
     }
   }

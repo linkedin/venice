@@ -257,8 +257,8 @@ public class StorageUtilizationManager implements StoreDataChangedListener {
   }
 
   /**
-   * Check if this partition violates the partition-level quota or not, if this does and it's RT job, pause the
-   * partition; if it's a reprocessing job or hadoop push for a hybrid store, throw exception
+   * Report partition quota violations and pause only incremental-push consumption. Regular real-time consumption
+   * continues so already submitted writes can drain.
    * @param partition
    * @param additionalRecordSizeUsed
    */
@@ -288,8 +288,6 @@ public class StorageUtilizationManager implements StoreDataChangedListener {
       }
 
       /**
-       * For reprocessing job or real-time job of a hybrid store.
-       *
        * TODO: Do a force-refresh of store metadata to get latest state before kill the job
        * We might have potential race condition: The store version is updated to be ONLINE and become CURRENT in Controller,
        * but the notification to storage node gets delayed, the quota exceeding issue will put this partition of current version to be ERROR,

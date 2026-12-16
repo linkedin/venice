@@ -62,12 +62,7 @@ each region getting data deployed to it results in events getting emitted or oth
 
 ## Scope
 
-This proposal is about full push jobs. Incremental pushes and nearline writes are out of scope. At the time of
-submitting this proposal, it is undetermined whether this work will apply to stream reprocessing jobs. In terms of
-priority, we care mostly about supporting full pushes from offline grids, and it may be fine to leave stream
-reprocessing out of scope, although depending on the design details we choose, we may be able to support stream
-reprocessing "for free" as well (i.e. if the hooks are executed in the controller). Incremental Push is out of scope of
-this proposal.
+This proposal prioritizes full pushes from offline grids. Incremental pushes and nearline writes are out of scope.
 
 The goal is for lifecycle hooks to achieve the following use cases:
 

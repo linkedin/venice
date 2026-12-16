@@ -24,6 +24,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.linkedin.davinci.blobtransfer.GlobalRtDivBlobTransferUtils;
 import com.linkedin.davinci.client.DaVinciRecordTransformer;
 import com.linkedin.davinci.client.DaVinciRecordTransformerConfig;
 import com.linkedin.davinci.client.DaVinciRecordTransformerRecordMetadata;
@@ -130,6 +131,7 @@ import com.linkedin.venice.serializer.FastSerializerDeserializerFactory;
 import com.linkedin.venice.serializer.RecordDeserializer;
 import com.linkedin.venice.server.VersionRole;
 import com.linkedin.venice.stats.dimensions.ReplicaType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VeniceRecordType;
 import com.linkedin.venice.storage.protocol.ChunkedValueManifest;
@@ -2350,9 +2352,14 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       LOGGER.warn("event=globalRtDiv Skipping offset checkpoint for errored replica: {}", pcs.getReplicaId());
       return;
     }
-    vtDivSnapshot.updateOffsetRecord(PartitionTracker.VERSION_TOPIC, pcs.getOffsetRecord());
-    updateOffsetMetadataInOffsetRecord(pcs);
-    syncOffset(pcs);
+    try {
+      vtDivSnapshot.updateOffsetRecord(PartitionTracker.VERSION_TOPIC, pcs.getOffsetRecord());
+      updateOffsetMetadataInOffsetRecord(pcs);
+      syncOffset(pcs);
+    } catch (Exception e) {
+      versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.VT_SYNC);
+      throw e;
+    }
   }
 
   /**
@@ -2745,7 +2752,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
               storeName,
               versionNumber,
               storeVersionConfig,
-              kafkaVersionTopic);
+              kafkaVersionTopic,
+              isGlobalRtDivEnabled());
           break;
         }
 
@@ -3153,13 +3161,21 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     }
 
     try {
+      if (!transferSucceeded) {
+        if (isGlobalRtDivEnabled()) {
+          GlobalRtDivBlobTransferUtils.deleteState(storageMetadataService, kafkaVersionTopic, partition);
+        }
+        storageMetadataService.clearOffset(kafkaVersionTopic, partition);
+      }
+
       // Post-transfer directory validation
       blobTransferHelper
           .validateDirectoriesAfterBlobTransfer(storeName, versionNumber, partition, transferSucceeded, replicaId);
 
       // Adjust storage partition: drop the blob-transfer-in-progress partition and create a new one
       // with default options (RocksDB open, read/write enabled).
-      blobTransferHelper.adjustStoragePartitionWhenBlobTransferComplete(storageEngine, partition, replicaId);
+      blobTransferHelper
+          .adjustStoragePartitionWhenBlobTransferComplete(storageEngine, partition, replicaId, isGlobalRtDivEnabled());
 
       // Clear blob transfer tracking so isBlobTransferInProgress() returns false.
       pcs.setPendingBlobTransfer(null);
@@ -4967,12 +4983,25 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       byte[] keyBytes,
       Put put,
       String leaderSourceBroker) {
-    storageEngine.putGlobalRtDivMetadata(
-        keyBytes,
-        ByteUtils.prependIntHeaderToByteBuffer(put.putValue, put.schemaId, false).array());
-    // A chunked checkpoint is usable only after its manifest is written.
-    if (leaderSourceBroker != null && put.schemaId != CHUNK_SCHEMA_ID) {
-      pcs.recordLeaderRtDivSync(leaderSourceBroker);
+    try {
+      storageEngine.putGlobalRtDivMetadata(
+          keyBytes,
+          ByteUtils.prependIntHeaderToByteBuffer(put.putValue, put.schemaId, false).array());
+    } catch (Exception e) {
+      if (isGlobalRtDivEnabled()) {
+        versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.PERSIST);
+      }
+      throw e;
+    }
+    if (isGlobalRtDivEnabled()) {
+      // Only a complete snapshot or its manifest establishes a local RT checkpoint.
+      if (leaderSourceBroker != null && put.schemaId != CHUNK_SCHEMA_ID) {
+        pcs.recordLeaderRtDivSync(leaderSourceBroker);
+      }
+      ReplicaType replicaType = getReplicaType(pcs);
+      if (replicaType != null) {
+        versionedIngestionStats.recordGlobalRtDivPersisted(storeName, versionNumber, replicaType);
+      }
     }
   }
 
@@ -5576,7 +5605,15 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
         keyLen = keyBytes.length;
         if (kafkaKey.isGlobalRtDiv()) {
-          storageEngine.deleteGlobalRtDivMetadata(keyBytes);
+          try {
+            storageEngine.deleteGlobalRtDivMetadata(keyBytes);
+          } catch (Exception e) {
+            if (isGlobalRtDivEnabled()) {
+              versionedIngestionStats
+                  .recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.DELETE);
+            }
+            throw e;
+          }
         } else {
           deleteFromStorageEngine(producedPartition, keyBytes, delete);
         }
@@ -6483,18 +6520,23 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
    * values fall to {@code default: false} and are caught by
    * {@code StoreIngestionTaskAggregationTest#testEveryLfstStateIsBucketedExactlyOnce}.
    */
-  private static boolean matchesReplicaType(PartitionConsumptionState pcs, ReplicaType replicaType) {
+  private static ReplicaType getReplicaType(PartitionConsumptionState pcs) {
     LeaderFollowerStateType state = pcs.getLeaderFollowerState();
     switch (state) {
       case LEADER:
-        return replicaType == ReplicaType.LEADER;
+        return ReplicaType.LEADER;
       case STANDBY:
       case IN_TRANSITION_FROM_STANDBY_TO_LEADER:
       case PAUSE_TRANSITION_FROM_STANDBY_TO_LEADER:
-        return replicaType == ReplicaType.FOLLOWER;
+        return ReplicaType.FOLLOWER;
       default:
-        return false;
+        LOGGER.warn("No replica type for state {} on replica {}", state, pcs.getReplicaId());
+        return null;
     }
+  }
+
+  private static boolean matchesReplicaType(PartitionConsumptionState pcs, ReplicaType replicaType) {
+    return getReplicaType(pcs) == replicaType;
   }
 
   @VisibleForTesting

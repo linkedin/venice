@@ -95,6 +95,8 @@ import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.InternalAvroSpecificSerializer;
 import com.linkedin.venice.serializer.RecordDeserializer;
 import com.linkedin.venice.stats.StatsErrorCode;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivLoadOutcome;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VenicePartialUpdateOperation;
 import com.linkedin.venice.stats.dimensions.VeniceRegionLocality;
@@ -137,6 +139,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -287,8 +290,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
      * Therefore, in native replication where leader needs to producer all messages it consumes from remote, the first
      * message that leader consumes is not SOP, in this case, leader doesn't know whether chunking is enabled.
      *
-     * Notice that the pattern is different in stream reprocessing which contains a lot more segments and is also
-     * different in some test cases which reuse the same VeniceWriter.
+     * The sequence may differ when the same VeniceWriter is reused, such as in tests.
      */
     String versionTopicName = getVersionTopic().getName();
     this.veniceWriter = Lazy.of(() -> constructVeniceWriter(veniceWriterFactory, versionTopicName, version, true, 1));
@@ -542,12 +544,9 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         }
 
         /**
-         * 1. If leader(itself) was consuming from local VT previously, just set the state as STANDBY for this partition;
-         * 2. otherwise, leader would unsubscribe from the previous feed topic (real-time topic, reprocessing
-         *    transient topic or remote VT); then drain all the messages from the feed topic, which would produce the
-         *    corresponding result message to local VT; block on the callback of the final message that it needs to
-         *    produce; finally the new follower will switch back to consume from local VT using the latest VT offset
-         *    tracked by producer callback.
+         * A leader already consuming the local VT can become a follower without resubscribing.
+         * If it was consuming RT or a remote VT, unsubscribe and wait for queued records and the last forwarded write
+         * before resuming local VT consumption from the tracked position.
          */
         OffsetRecord offsetRecord = partitionConsumptionState.getOffsetRecord();
         PubSubTopic topic = message.getTopicPartition().getPubSubTopic();
@@ -632,9 +631,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
    * sleeping operations in this function in order to be efficient, but this function will be invoked again and again in
    * the main loop of the StoreIngestionTask to check whether some long-running actions can finish now.
    *
-   * The only drawback is that for regular batch push, leader flag is never on at least a few minutes after the leader
-   * consumes the last message (END_OF_PUSH), which is an acceptable trade-off for us in order to share and test the
-   * same code path between regular push job, hybrid store and reprocessing job.
+   * Batch-only and hybrid replicas share the same promotion logic. With time-based promotion, a batch-only replica
+   * can still wait for the configured inactivity period after END_OF_PUSH.
    */
   @Override
   protected void checkLongRunningTaskState() throws InterruptedException {
@@ -798,7 +796,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
             throw new VeniceException(errorMsg);
           }
 
-          /** If LEADER is consuming remote VT or SR, EOP is already received, switch back to local fabrics. */
+          /** After consuming EOP from the remote VT, the leader can switch back to the local fabric. */
           if (shouldLeaderSwitchToLocalConsumption(partitionConsumptionState)) {
             // Unsubscribe from remote Kafka topic, but keep the consumer in cache.
             unsubscribeFromTopic(currentLeaderTopic, partitionConsumptionState);
@@ -841,14 +839,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
             break;
           }
 
-          /**
-           * Otherwise, execute the TopicSwitch message stored in metadata store if one of the below conditions is true:
-           * 1. it has been 5 minutes since the last update in the current topic
-           * 2. leader is consuming SR topic right now and TS wants leader to switch to another topic.
-           */
           long lastTimestamp = getLastConsumedMessageTimestamp(partition);
-          if (LatencyUtils.getElapsedTimeFromMsToMs(lastTimestamp) > newLeaderInactiveTime
-              || switchAwayFromStreamReprocessingTopic(currentLeaderTopic, newSourceTopic)) {
+          if (LatencyUtils.getElapsedTimeFromMsToMs(lastTimestamp) > newLeaderInactiveTime) {
             leaderExecuteTopicSwitch(partitionConsumptionState, topicSwitchWrapper.getTopicSwitch(), newSourceTopic);
           }
           break;
@@ -1446,10 +1438,6 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     preparePositionCheckpointAndStartConsumptionAsLeader(leaderTopic, partitionConsumptionState, true);
   }
 
-  private boolean switchAwayFromStreamReprocessingTopic(PubSubTopic currentLeaderTopic, PubSubTopic topicSwitchTopic) {
-    return currentLeaderTopic.isStreamReprocessingTopic() && !topicSwitchTopic.isStreamReprocessingTopic();
-  }
-
   protected void leaderExecuteTopicSwitch(
       PartitionConsumptionState partitionConsumptionState,
       TopicSwitch topicSwitch,
@@ -1686,7 +1674,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   /**
-   * If leader is consuming remote VT or SR, once EOP is received, switch back to local VT to consume TOPIC_SWITCH,
+   * If the leader is consuming a remote VT, once EOP is received, switch back to the local VT to consume TOPIC_SWITCH,
    * unless there are more data to be consumed in remote topic in the following case:
    * The version is hybrid or incremental push enabled and data recovery is in progress.
    */
@@ -1702,9 +1690,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       }
     }
     return partitionConsumptionState.consumeRemotely() && partitionConsumptionState.isEndOfPushReceived()
-        && partitionConsumptionState.getOffsetRecord()
-            .getLeaderTopic(pubSubTopicRepository)
-            .isVersionTopicOrStreamReprocessingTopic()
+        && partitionConsumptionState.getOffsetRecord().getLeaderTopic(pubSubTopicRepository).isVersionTopic()
         && (!isDataRecovery || partitionConsumptionState.isDataRecoveryCompleted());
   }
 
@@ -1929,8 +1915,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       /**
        * If either (1) this is a follower replica or (2) this is a leader replica who is consuming from version topic
        * in a local Kafka cluster, we can update the offset metadata in offset record right after consuming a message;
-       * otherwise, if the leader is consuming from real-time topic or reprocessing topic, it should update offset
-       * metadata after successfully produce a corresponding message.
+       * a leader consuming from RT or a remote VT updates the offset metadata after producing the corresponding message.
        */
       KafkaMessageEnvelope kafkaValue = consumerRecord.getValue();
       // Advance the processed VT position only on the post-persist pass. Advancing it on the pre-persist (dry-run) pass
@@ -2150,9 +2135,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
      * If upstream offset is rewound and it's from a different producer, we encounter a split-brain
      * issue (multiple leaders producing to the same partition at the same time)
      *
-     * Since every SN enables pass-through mode for messages before EOP, leader will re-use the same GUID as the one
-     * passed from the upstream message. For reprocessing job, GUIDs of contiguous upstream messages might be different.
-     * Instead of comparing GUIDs, we compare leader host names to identify the split-brain issue.
+     * Before EOP, pass-through forwarding preserves upstream producer GUIDs, which can differ between consecutive
+     * records. Compare leader host names rather than GUIDs to detect competing leaders.
      */
     final KafkaMessageEnvelope kafkaValue = consumerRecord.getValue();
     if (kafkaValue.leaderMetadataFooter != null && partitionConsumptionState.getLeaderHostId() != null
@@ -2161,8 +2145,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
        * Check whether the data inside rewind message is the same the data inside storage engine; if so,
        * we don't consider it as lossy rewind; otherwise, report potentially lossy upstream rewind.
        *
-       * Fail the job if it's lossy and it's during the GF job (before END_OF_PUSH received);
-       * otherwise, don't fail the push job, it's streaming ingestion now so it's serving online traffic already.
+       * A lossy rewind fails the push before END_OF_PUSH. After END_OF_PUSH, report the loss without failing ingestion.
        */
       String logMsg = String.format(
           "Replica: %s received message at offset: %s with upstreamOffset: %s;"
@@ -2525,6 +2508,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
               }
             });
       } catch (InterruptedException e) {
+        versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.VT_SYNC);
         LOGGER.error("event=globalRtDiv Failed to async VT DIV OffsetRecord sync for replica: {}", topicPartition, e);
         Thread.currentThread().interrupt();
         vtDivSyncedFuture.completeExceptionally(e);
@@ -2595,6 +2579,14 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         // restart (mirrors the EARLIEST-LCVP guard in sendVtDivSnapshotIfNeeded).
         if (PubSubSymbolicPosition.EARLIEST.equals(lcrp)) {
           continue;
+        }
+        // Non-A/A uses one shared position, even if source discovery also returns a synthetic separate-RT alias.
+        if (isActiveActiveReplicationEnabled() || !Utils.isSeparateTopicRegion(brokerUrl)) {
+          long lastSyncMs = pcs.getLastLeaderRtDivSyncMs(brokerUrl);
+          if (lastSyncMs != Long.MIN_VALUE) {
+            long ageMs = Math.max(0, time.getMilliseconds() - lastSyncMs);
+            versionedIngestionStats.recordGlobalRtDivShutdownCheckpointAge(storeName, versionNumber, ageMs);
+          }
         }
         // Resolve the cluster id from the canonical url->id reverse map (it also carries alias / _sep-topic url
         // variants that the forward id->url map lacks), matching how the steady-state RT consume path resolves it.
@@ -2692,10 +2684,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
        *    before promoting a replica to leader, the leader topic metadata may not be initialized yet (the first time
        *    when we initialize the leader topic is either when a replica is promoted to leader successfully or encounter
        *    TopicSwitch control message.), so leader topic can be null during the 5 minutes inactivity.
-       * 2. It's also possible that the replica is promoted to leader already but haven't received the TopicSwitch
-       *    command from controllers to start consuming from real-time topic (for example, reprocessing Samza job has
-       *    finished producing the batch input to the transient reprocessing topic, but user haven't sent END_OF_PUSH
-       *    so controllers haven't sent TopicSwitch).
+       * 2. A promoted leader may still be waiting for the TopicSwitch command to start consuming from RT.
        */
       return Long.MAX_VALUE;
     }
@@ -2855,8 +2844,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   /**
-   * For Leader/Follower model, the follower should have the same kind of check as the Online/Offline model;
-   * for leader, it's possible that it consumers from real-time topic or GF topic.
+   * A leader may consume from a real-time topic or a remote version topic in addition to the local version topic.
    */
   @Override
   protected boolean shouldProcessRecord(DefaultPubSubMessage record) {
@@ -2871,8 +2859,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       case LEADER:
         PubSubTopic currentLeaderTopic =
             partitionConsumptionState.getOffsetRecord().getLeaderTopic(pubSubTopicRepository);
-        if (partitionConsumptionState.consumeRemotely()
-            && currentLeaderTopic.isVersionTopicOrStreamReprocessingTopic()) {
+        if (partitionConsumptionState.consumeRemotely() && currentLeaderTopic.isVersionTopic()) {
           if (partitionConsumptionState.skipKafkaMessage()) {
             /**
              * Regional system stores (meta_store, push_status_store) have their NR source set to
@@ -3446,7 +3433,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
          * TODO: An improvement can be made to fail all future versions for fatal DIV exceptions after EOP.
          */
         // shouldProduceToVersionTopic() means this leader is consuming from a non-local-VT source
-        // (e.g. RT, remote VT in NR mode, or stream-reprocessing topic) and producing to local VT.
+        // (RT or a remote VT in NR mode) and producing to local VT.
         // For RT, use REALTIME_TOPIC_TYPE so segments are tracked per broker URL in rtSegments.
         // For all other cases keep VERSION_TOPIC so segments are tracked in vtSegments and synced to OffsetRecord.
         TopicType topicType = PartitionTracker.VERSION_TOPIC;
@@ -3479,7 +3466,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
   }
 
   /**
-   * The goal of this function is to possibly produce the incoming kafka message consumed from local VT, remote VT, RT or SR topic to
+   * The goal of this function is to possibly produce the incoming Kafka message consumed from local VT, remote VT or RT to
    * local VT if needed. It's decided based on the function output of {@link #shouldProduceToVersionTopic} and message type.
    * It also perform any necessary additional computation operation such as for write-compute/update message.
    * It returns a boolean indicating if it was produced to kafka or not.
@@ -3627,9 +3614,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
              * Note update: the first time we call {@link veniceWriter#get()} is different in various use cases:
              * 1. For hybrid store with L/F enabled, the first time a VeniceWriter is created is after leader switches to RT and
              *    consumes the first message; potential message type: SOS, EOS, data message.
-             * 2. For store version generated by stream reprocessing push type, the first time is after leader switches to
-             *    SR topic and consumes the first message; potential message type: SOS, EOS, data message (consider server restart).
-             * 3. For store with native replication enabled, the first time is after leader switches to remote topic and start
+             * 2. For store with native replication enabled, the first time is after leader switches to remote topic and start
              *    consumes the first message; potential message type: SOS, EOS, SOP, EOP, data message (consider server restart).
              */
           case END_OF_PUSH:
@@ -3674,9 +3659,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           case START_OF_SEGMENT:
           case END_OF_SEGMENT:
             /**
-             * SOS and EOS will be produced to the local version topic with DIV pass-through mode by leader in the following cases:
-             * 1. SOS and EOS are from stream-reprocessing topics (use cases: stream-reprocessing)
-             * 2. SOS and EOS are from version topics in a remote fabric (use cases: native replication for remote fabrics)
+             * Leaders forward SOS and EOS from remote version topics to the local VT in DIV pass-through mode.
              *
              * SOS and EOS will not be produced to local version topic in the following cases:
              * 1. SOS and EOS are from real-time topics (use cases: hybrid ingestion, incremental push to RT)
@@ -3908,6 +3891,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           record.getPosition(),
           vtDiv.getPartitionStates(PartitionTracker.VERSION_TOPIC).size());
     } catch (InterruptedException e) {
+      versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.VT_SYNC);
       LOGGER.error("event=globalRtDiv Unable to send OffsetRecord to update the latest consumed vt position", e);
       Thread.currentThread().interrupt();
     }
@@ -4684,6 +4668,37 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       String brokerUrl,
       long beforeProcessingRecordTimestampNs,
       int kafkaClusterId) {
+    AtomicBoolean sendErrorRecorded = new AtomicBoolean();
+    Runnable recordSendError = () -> {
+      if (sendErrorRecorded.compareAndSet(false, true)) {
+        versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.SEND);
+      }
+    };
+    try {
+      return produceGlobalRtDivSnapshot(
+          previousPosition,
+          topicPartition,
+          pcs,
+          partition,
+          brokerUrl,
+          beforeProcessingRecordTimestampNs,
+          kafkaClusterId,
+          recordSendError);
+    } catch (RuntimeException e) {
+      recordSendError.run();
+      throw e;
+    }
+  }
+
+  private CompletableFuture<Void> produceGlobalRtDivSnapshot(
+      PubSubPosition previousPosition,
+      PubSubTopicPartition topicPartition,
+      PartitionConsumptionState pcs,
+      int partition,
+      String brokerUrl,
+      long beforeProcessingRecordTimestampNs,
+      int kafkaClusterId,
+      Runnable recordSendError) {
     final byte[] keyBytes = getGlobalRtDivKeyBytes(partition, brokerUrl);
     TopicType realTimeTopicType = TopicType.of(REALTIME_TOPIC_TYPE, brokerUrl);
     LeaderMetadataWrapper leaderMetadataWrapper =
@@ -4698,7 +4713,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
 
     // Create GlobalRtDivState (RT DIV + LCRP) and serialize into a byte array. Try compression.
     final byte[] valueBytes =
-        createGlobalRtDivValueBytes(previousPosition, topicPartition, brokerUrl, rtDivPartitionStates);
+        createGlobalRtDivValueBytes(previousPosition, topicPartition, brokerUrl, rtDivPartitionStates, recordSendError);
 
     final LeaderProducerCallback divCallback = createGlobalRtDivCallback(
         previousPosition,
@@ -4710,6 +4725,12 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
         keyBytes,
         valueBytes,
         topicPartition);
+    // Chunk failures reach the callback even if the manifest future succeeds.
+    divCallback.setOnCompletionFunction(result -> {
+      if (result == null) {
+        recordSendError.run();
+      }
+    });
 
     // Install the produce-completion callback that sends the VT DIV + LCVP to the drainer after producing to VT
     // successfully. Must be set before the produce below so the callback is registered before the produce can complete.
@@ -4725,14 +4746,8 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     // Read the old manifest (if any) so VeniceWriter can delete orphaned old chunks in Kafka.
     ChunkedValueManifestContainer valueManifestContainer = new ChunkedValueManifestContainer();
     byte[] manifestKey = ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeNonChunkedKey(keyBytes);
-    byte[] oldRaw = storageEngine.getGlobalRtDivMetadata(manifestKey);
-    if (oldRaw != null && oldRaw.length >= ValueRecord.SCHEMA_HEADER_LENGTH) {
-      int schemaId = ValueRecord.parseSchemaId(oldRaw);
-      if (schemaId == AvroProtocolDefinition.CHUNKED_VALUE_MANIFEST.getCurrentProtocolVersion()) {
-        valueManifestContainer
-            .setManifest(ChunkingUtils.CHUNKED_VALUE_MANIFEST_SERIALIZER.deserialize(oldRaw, schemaId));
-      }
-    }
+    valueManifestContainer
+        .setManifest(ChunkingUtils.getManifestIfChunked(storageEngine.getGlobalRtDivMetadata(manifestKey)));
 
     // TODO: remove. this is a temporary log for debugging while the feature is in its infancy
     LOGGER.info(
@@ -4746,7 +4761,7 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
 
     // Produce to local VT for the Global RT DIV + latest RT position (GlobalRtDivState)
     // Internally, VeniceWriter.put() will schedule DELETEs for the old chunks in the old manifest after the new PUTs
-    getVeniceWriter(pcs).get()
+    CompletableFuture<PubSubProduceResult> produceFuture = getVeniceWriter(pcs).get()
         .put(
             keyBytes,
             valueBytes,
@@ -4759,8 +4774,14 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
             valueManifestContainer.getManifest(),
             null,
             true);
-
     pcs.resetConsumedBytesSinceLastGlobalRtDivSync(brokerUrl);
+    produceFuture.whenComplete((result, error) -> {
+      if (error != null || result == null) {
+        recordSendError.run();
+      } else {
+        versionedIngestionStats.recordGlobalRtDivSendSize(storeName, versionNumber, valueBytes.length);
+      }
+    });
     return vtDivSyncedFuture;
   }
 
@@ -4768,13 +4789,15 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
       PubSubPosition previousPosition,
       PubSubTopicPartition topicPartition,
       String brokerUrl,
-      Map<CharSequence, ProducerPartitionState> rtDivPartitionStates) {
+      Map<CharSequence, ProducerPartitionState> rtDivPartitionStates,
+      Runnable recordSendError) {
     GlobalRtDivState globalRtDiv =
         new GlobalRtDivState(brokerUrl, rtDivPartitionStates, previousPosition.toWireFormatBuffer());
     byte[] valueBytes = ByteUtils.extractByteArray(globalRtDivStateSerializer.serialize(globalRtDiv));
     try {
       valueBytes = compressor.get().compress(valueBytes);
     } catch (IOException e) {
+      recordSendError.run();
       LOGGER.error(
           "Failed to compress GlobalRtDivState for replica: {}. Will proceed without {} compression.",
           topicPartition,
@@ -4841,62 +4864,31 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     if (!key.startsWith(GLOBAL_RT_DIV_KEY_PREFIX)) {
       return null;
     }
-    final int partitionId = topicPartition.getPartitionNumber();
-    // Extract brokerUrl for logging (key format: GLOBAL_RT_DIV_KEY.{partitionId}.{brokerUrl})
-    final String afterPrefix = key.substring(GLOBAL_RT_DIV_KEY_PREFIX.length());
-    final int dotIdx = afterPrefix.indexOf('.');
-    final String brokerUrl = dotIdx >= 0 ? afterPrefix.substring(dotIdx + 1) : afterPrefix;
-
-    final BiFunction<Integer, ByteBuffer, byte[]> metadataGetter =
-        (part, keyBuf) -> storageEngine.getGlobalRtDivMetadata(ByteUtils.extractByteArray(keyBuf));
-    ByteBuffer assembledBytes;
-    try {
-      assembledBytes = RawBytesChunkingAdapter.INSTANCE.get(
-          metadataGetter,
-          storageEngine.getStoreVersionName(),
-          partitionId,
-          ByteBuffer.wrap(keyBytes),
-          true, // must be true because Global RT DIV could always be large and require chunking
-          null,
-          null,
-          NoOpReadResponseStats.SINGLETON,
-          readerValueSchemaID,
-          RawBytesStoreDeserializerCache.getInstance(),
-          compressor.get(),
-          manifestContainer);
-    } catch (Exception e) {
-      // GlobalRtDivState loading is best-effort. Any failure (e.g. storage not initialized,
-      // compressor dictionary not yet available before SOP is consumed on secondary-fabric leaders)
-      // should not propagate and kill ingestion.
-      LOGGER.warn(
-          "Unable to read Global RT DIV state for topic-partition: {}, brokerUrl: {}",
-          topicPartition,
-          brokerUrl,
-          e);
+    byte[] rootKey = ChunkingUtils.KEY_WITH_CHUNKING_SUFFIX_SERIALIZER.serializeNonChunkedKey(keyBytes);
+    byte[] rootValue = storageEngine.getGlobalRtDivMetadata(rootKey);
+    if (rootValue == null) {
       return null;
     }
-    if (assembledBytes == null) {
-      return null;
-    }
-    return deserializeGlobalRtDivState(ByteUtils.extractByteArray(assembledBytes), keyBytes, topicPartition);
-  }
-
-  private GlobalRtDivState deserializeGlobalRtDivState(
-      byte[] serializedValueBytes,
-      byte[] keyBytes,
-      PubSubTopicPartition topicPartition) {
-    try {
-      return globalRtDivStateSerializer
-          .deserialize(serializedValueBytes, AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion());
-    } catch (Exception e) {
-      // TODO: evaluate whether these logs can be set to debug
-      LOGGER.error(
-          "Unable to deserialize stored value bytes for key: {}, topic-partition: {}",
-          new String(keyBytes, StandardCharsets.UTF_8),
-          topicPartition,
-          e);
-      return null;
-    }
+    ByteBuffer rootKeyBuffer = ByteBuffer.wrap(rootKey);
+    final BiFunction<Integer, ByteBuffer, byte[]> metadataGetter = (part, keyBuf) -> rootKeyBuffer.equals(keyBuf)
+        ? rootValue
+        : storageEngine.getGlobalRtDivMetadata(ByteUtils.extractByteArray(keyBuf));
+    ByteBuffer assembledBytes = RawBytesChunkingAdapter.INSTANCE.get(
+        metadataGetter,
+        storageEngine.getStoreVersionName(),
+        topicPartition.getPartitionNumber(),
+        rootKeyBuffer,
+        false, // The key already has its chunking suffix.
+        null,
+        null,
+        NoOpReadResponseStats.SINGLETON,
+        readerValueSchemaID,
+        RawBytesStoreDeserializerCache.getInstance(),
+        compressor.get(),
+        manifestContainer);
+    return assembledBytes == null
+        ? null
+        : globalRtDivStateSerializer.deserialize(ByteUtils.extractByteArray(assembledBytes), readerValueSchemaID);
   }
 
   /**
@@ -4996,17 +4988,35 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
    */
   void loadGlobalRtDiv(int partition, String brokerUrl) {
     PartitionConsumptionState pcs = getPartitionConsumptionState(partition);
+    boolean recordOutcome = getRealTimeDataSourceKafkaAddress(pcs).contains(brokerUrl);
     final PubSubTopic topic = pcs.getOffsetRecord().getLeaderTopic(getPubSubTopicRepository());
     final PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(topic, pcs.getPartition());
 
     byte[] keyBytes = getGlobalRtDivKeyBytes(partition, brokerUrl);
-    GlobalRtDivState globalRtDivState = readGlobalRtDivState(
-        keyBytes,
-        AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion(),
-        topicPartition,
-        new ChunkedValueManifestContainer());
+    GlobalRtDivState globalRtDivState;
+    try {
+      globalRtDivState = readGlobalRtDivState(
+          keyBytes,
+          AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion(),
+          topicPartition,
+          new ChunkedValueManifestContainer());
+    } catch (RuntimeException e) {
+      if (recordOutcome) {
+        recordGlobalRtDivLoadFailure();
+      }
+      LOGGER.warn(
+          "Unable to read Global RT DIV state for topic-partition: {}, brokerUrl: {}",
+          topicPartition,
+          brokerUrl,
+          e);
+      return;
+    }
 
     if (globalRtDivState == null) {
+      if (recordOutcome) {
+        versionedIngestionStats
+            .recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.NOT_FOUND);
+      }
       // If the GlobalRtDivState is not present, it could be acceptable if this could be the first leader to be elected
       // Object not existing could be problematic if this isn't the first leader (detected via nonzero leaderPosition)
       PubSubPosition leaderPosition = pcs.getLeaderPosition(brokerUrl, false);
@@ -5021,15 +5031,24 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     }
 
     final Map<CharSequence, ProducerPartitionState> producerStates = globalRtDivState.getProducerStates();
-    PartitionTracker.TopicType realTimeTopicType = PartitionTracker.TopicType.of(REALTIME_TOPIC_TYPE, brokerUrl);
-    getConsumerDiv().setPartitionState(realTimeTopicType, pcs.getPartition(), producerStates);
-    ByteBuffer checkpointBytes = globalRtDivState.getLatestPubSubPosition(); // LCRP
-    PubSubPosition divRtCheckpointPosition =
-        getPubSubContext().getPubSubPositionDeserializer().toPosition(checkpointBytes);
-    // Store under the per-mode key the leader-start path reads back (non-A/A: NON_AA key; A/A: broker URL). A direct
-    // setDivRtCheckpointPosition(brokerUrl, ...) would never be read for non-A/A, so the F->L resume would fall back to
-    // a rewind-based start instead of the persisted checkpoint.
-    updateDivRtCheckpointPosition(pcs, brokerUrl, divRtCheckpointPosition);
+    final PubSubPosition divRtCheckpointPosition;
+    try {
+      PartitionTracker.TopicType realTimeTopicType = PartitionTracker.TopicType.of(REALTIME_TOPIC_TYPE, brokerUrl);
+      getConsumerDiv().setPartitionState(realTimeTopicType, pcs.getPartition(), producerStates);
+      divRtCheckpointPosition =
+          getPubSubContext().getPubSubPositionDeserializer().toPosition(globalRtDivState.getLatestPubSubPosition());
+      // Use the per-mode key that the leader-start path reads (non-A/A: NON_AA; A/A: broker URL).
+      updateDivRtCheckpointPosition(pcs, brokerUrl, divRtCheckpointPosition);
+    } catch (RuntimeException e) {
+      if (recordOutcome) {
+        recordGlobalRtDivLoadFailure();
+      }
+      throw e;
+    }
+    if (recordOutcome) {
+      versionedIngestionStats
+          .recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.FOUND);
+    }
 
     producerStates.forEach((producer, pps) -> {
       // TODO: remove. this is a temporary log for debugging while the feature is in its infancy
@@ -5041,6 +5060,11 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
           divRtCheckpointPosition,
           pps);
     });
+  }
+
+  private void recordGlobalRtDivLoadFailure() {
+    versionedIngestionStats.recordGlobalRtDivLoadOutcome(storeName, versionNumber, VeniceGlobalRtDivLoadOutcome.ERROR);
+    versionedIngestionStats.recordGlobalRtDivError(storeName, versionNumber, VeniceGlobalRtDivErrorType.LOAD);
   }
 
   /**

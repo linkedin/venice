@@ -239,8 +239,7 @@ public class VeniceSystemFactoryTest {
   @Test(timeOut = TEST_TIMEOUT)
   public void testGetProducerRunningFabric() throws Exception {
     VeniceSystemFactory factory = new VeniceSystemFactory();
-    Map<String, String> samzaConfig =
-        getSamzaProducerConfig(cluster, "test-store-sr", Version.PushType.STREAM_REPROCESSING);
+    Map<String, String> samzaConfig = getSamzaProducerConfig(cluster, "test-store", Version.PushType.STREAM);
 
     // null runningFabric
     SystemProducer producer1 = factory.getProducer("venice", new MapConfig(samzaConfig), null);
