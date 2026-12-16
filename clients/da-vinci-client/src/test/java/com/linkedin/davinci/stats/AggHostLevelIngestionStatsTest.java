@@ -22,6 +22,7 @@ import com.linkedin.venice.stats.LongAdderRateGauge;
 import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.tehuti.MockTehutiReporter;
+import com.linkedin.venice.utils.InMemoryLogAppender;
 import com.linkedin.venice.utils.TestMockTime;
 import com.linkedin.venice.utils.Time;
 import com.linkedin.venice.utils.Utils;
@@ -34,7 +35,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.Logger;
 import org.testng.annotations.AfterTest;
 import org.testng.annotations.BeforeTest;
 import org.testng.annotations.Test;
@@ -140,13 +144,20 @@ public class AggHostLevelIngestionStatsTest {
     StorageEngineStats regularEngineStats = mock(StorageEngineStats.class);
     doReturn(30L).when(regularEngineStats).getCachedStoreSizeInBytes();
     doReturn(4L).when(regularEngineStats).getCachedRMDSizeInBytes();
-    String unavailableStore = "venice_system_store_meta_store_unavailable";
+    String unavailableStore = Utils.getUniqueString("venice_system_store_meta_store_unavailable");
     StorageEngineStats unavailableEngineStats = mock(StorageEngineStats.class);
     doThrow(new IllegalStateException("Store size unavailable")).when(unavailableEngineStats).getStoreSizeInBytes();
     Map<String, StoreIngestionTask> tasks = new LinkedHashMap<>();
-    tasks.put(unavailableStore, taskWithStats(unavailableStore, unavailableEngineStats));
+    List<String> unavailableTopics = List.of(unavailableStore + "_v1", unavailableStore + "_v2");
+    for (String topic: unavailableTopics) {
+      tasks.put(topic, taskWithStats(unavailableStore, unavailableEngineStats));
+    }
     tasks.put(metaStore, taskWithStats(metaStore, metaEngineStats));
     tasks.put("regular", taskWithStats("regular", regularEngineStats));
+    Logger logger = (Logger) LogManager.getLogger(AggHostLevelIngestionStats.class);
+    InMemoryLogAppender appender = new InMemoryLogAppender.Builder().build();
+    appender.start();
+    logger.addAppender(appender);
     try (VeniceMetricsRepository repo = new VeniceMetricsRepository(config)) {
       Files.write(storeFile, new byte[100]);
       AggHostLevelIngestionStats stats = new AggHostLevelIngestionStats(
@@ -160,14 +171,22 @@ public class AggHostLevelIngestionStatsTest {
       assertNull(repo.getMetric("." + metaStore + "--disk_usage_in_bytes.Gauge"));
       assertNull(repo.getMetric("." + metaStore + "--rmd_disk_usage_in_bytes.Gauge"));
       stats.refreshSuppressedStoreDiskUsage();
+      stats.refreshSuppressedStoreDiskUsage();
+      for (String topic: unavailableTopics) {
+        assertEquals(
+            appender.getLogs().stream().filter(log -> log.equals("Could not refresh disk usage for " + topic)).count(),
+            1L);
+      }
       assertEquals(repo.getMetric(".total--disk_usage_in_bytes.Gauge").value(), 130d);
       assertEquals(repo.getMetric(".total--rmd_disk_usage_in_bytes.Gauge").value(), 24d);
-      verify(unavailableEngineStats).getStoreSizeInBytes();
-      verify(metaEngineStats).getStoreSizeInBytes();
-      verify(metaEngineStats).getRMDSizeInBytes();
+      verify(unavailableEngineStats, times(4)).getStoreSizeInBytes();
+      verify(metaEngineStats, times(2)).getStoreSizeInBytes();
+      verify(metaEngineStats, times(2)).getRMDSizeInBytes();
       verify(regularEngineStats, never()).getStoreSizeInBytes();
       verify(regularEngineStats, never()).getRMDSizeInBytes();
     } finally {
+      logger.removeAppender(appender);
+      appender.stop();
       Files.delete(storeFile);
     }
   }

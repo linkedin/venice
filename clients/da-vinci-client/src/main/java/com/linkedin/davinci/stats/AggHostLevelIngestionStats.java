@@ -8,9 +8,12 @@ import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.stats.AbstractVeniceAggStoreStats;
 import com.linkedin.venice.stats.StatsSupplier;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
+import com.linkedin.venice.utils.RedundantExceptionFilter;
 import com.linkedin.venice.utils.Time;
+import com.linkedin.venice.utils.lazy.Lazy;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -23,6 +26,8 @@ import org.apache.logging.log4j.Logger;
  */
 public class AggHostLevelIngestionStats extends AbstractVeniceAggStoreStats<HostLevelIngestionStats> {
   private static final Logger LOGGER = LogManager.getLogger(AggHostLevelIngestionStats.class);
+  private static final Lazy<RedundantExceptionFilter> DISK_REFRESH_LOG_FILTER =
+      Lazy.of(() -> new RedundantExceptionFilter(8 * 1024 * 1024, TimeUnit.MINUTES.toMillis(10)));
   private final Map<String, StoreIngestionTask> ingestionTaskMap;
 
   /**
@@ -67,7 +72,10 @@ public class AggHostLevelIngestionStats extends AbstractVeniceAggStoreStats<Host
           stats.getRMDSizeInBytes();
         } catch (RuntimeException e) {
           // A storage read failure must not cancel subsequent scheduled refreshes.
-          LOGGER.warn("Could not refresh disk usage for {}", entry.getKey(), e);
+          String topic = entry.getKey();
+          if (!DISK_REFRESH_LOG_FILTER.get().isRedundantException(topic + ':' + e.getClass().getName())) {
+            LOGGER.warn("Could not refresh disk usage for {}", topic, e);
+          }
         }
       }
     }
