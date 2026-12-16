@@ -9,6 +9,7 @@ import com.linkedin.venice.service.AbstractVeniceService;
 import com.linkedin.venice.utils.DaemonThreadFactory;
 import com.linkedin.venice.utils.ExceptionUtils;
 import com.linkedin.venice.utils.LogContext;
+import com.linkedin.venice.utils.RedundantExceptionFilter;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -30,13 +31,15 @@ import org.apache.logging.log4j.Logger;
  * whose store has no StoreConfig; {@link Admin#isOrphanRealTimeTopic(String)} decides whether a candidate is marked.
  *
  * This service only lowers retention; it never deletes topics. It starts a scan after observing controller-cluster
- * leadership on two consecutive polls. It scans the same PubSub clusters that {@link TopicCleanupService} cleans up:
- * a child controller scans its region's cluster, and a parent controller scans each parent fabric's cluster. Child
- * and parent controllers are enabled separately. Disabling it stops new marks, while topics that are already marked
- * remain eligible for deletion.
+ * leadership on two consecutive polls. A child controller or a parent without configured fabrics scans its default
+ * cluster. A parent with configured fabrics scans only those with available topic managers and skips the pass if
+ * none are available. Child and parent controllers are enabled separately. Disabling it stops new marks, while
+ * topics that are already marked remain eligible for deletion.
  */
 public class OrphanTopicMarkerService extends AbstractVeniceService {
   private static final Logger LOGGER = LogManager.getLogger(OrphanTopicMarkerService.class);
+  private static final RedundantExceptionFilter REDUNDANT_LOGGING_FILTER =
+      RedundantExceptionFilter.getRedundantExceptionFilter();
 
   private final Admin admin;
   private final VeniceControllerMultiClusterConfig multiClusterConfigs;
@@ -73,7 +76,10 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
         LOGGER.info("Orphan real-time topic marking was interrupted");
         return;
       }
-      LOGGER.error("Failed to mark orphan real-time topics", e);
+      if (!REDUNDANT_LOGGING_FILTER
+          .isRedundantException("orphan-rt-marker:poll:" + multiClusterConfigs.getControllerClusterName(), e)) {
+        LOGGER.error("Failed to mark orphan real-time topics", e);
+      }
     }
   }
 
@@ -95,10 +101,10 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
         if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
           throw e;
         }
-        LOGGER.error(
-            "Failed to mark orphan real-time topics in pubsub cluster {}",
-            topicManager.getPubSubClusterAddress(),
-            e);
+        String pubSubClusterAddress = topicManager.getPubSubClusterAddress();
+        if (!REDUNDANT_LOGGING_FILTER.isRedundantException("orphan-rt-marker:scan:" + pubSubClusterAddress, e)) {
+          LOGGER.error("Failed to mark orphan real-time topics in pubsub cluster {}", pubSubClusterAddress, e);
+        }
       }
     }
   }
@@ -127,7 +133,7 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
           candidates.add(topic);
         }
       } catch (RuntimeException e) {
-        logTopicFailure(topic, pubSubClusterAddress, e);
+        logTopicFailure("classify", topic, pubSubClusterAddress, e);
       }
     }
     long deprecatedRetentionMs = multiClusterConfigs.getDeprecatedRealTimeTopicRetentionMs();
@@ -146,20 +152,28 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
               deprecatedRetentionMs);
         }
       } catch (RuntimeException e) {
-        logTopicFailure(topic, pubSubClusterAddress, e);
+        logTopicFailure("check or mark", topic, pubSubClusterAddress, e);
       }
     }
   }
 
-  private static void logTopicFailure(PubSubTopic topic, String pubSubClusterAddress, RuntimeException e) {
+  private static void logTopicFailure(
+      String operation,
+      PubSubTopic topic,
+      String pubSubClusterAddress,
+      RuntimeException e) {
     if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
       throw e;
     }
-    LOGGER.error(
-        "Failed to check or mark orphan real-time topic {} in pubsub cluster {}",
-        topic.getName(),
-        pubSubClusterAddress,
-        e);
+    if (!REDUNDANT_LOGGING_FILTER
+        .isRedundantException("orphan-rt-marker:" + operation + ":" + pubSubClusterAddress, e)) {
+      LOGGER.error(
+          "Failed to {} orphan real-time topic {} in pubsub cluster {}",
+          operation,
+          topic.getName(),
+          pubSubClusterAddress,
+          e);
+    }
   }
 
   /**

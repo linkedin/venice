@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit;
 import org.testng.annotations.Test;
 
 
-public class TopicCleanupServiceIntegrationTest {
+public class OrphanRealTimeTopicCleanupIntegrationTest {
   /**
    * Runs the controller's own background services end to end. The two RT topics differ only in graveyard ownership,
    * which only {@link OrphanTopicMarkerService} checks, so the owned one is deleted and the unowned one survives

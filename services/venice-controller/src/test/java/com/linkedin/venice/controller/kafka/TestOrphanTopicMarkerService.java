@@ -10,6 +10,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.testng.Assert.assertEquals;
 
 import com.linkedin.venice.controller.Admin;
 import com.linkedin.venice.controller.VeniceControllerMultiClusterConfig;
@@ -19,6 +20,7 @@ import com.linkedin.venice.meta.StoreConfig;
 import com.linkedin.venice.pubsub.PubSubTopicRepository;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.manager.TopicManager;
+import com.linkedin.venice.utils.InMemoryLogAppender;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -26,6 +28,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.Logger;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -124,6 +128,36 @@ public class TestOrphanTopicMarkerService {
   }
 
   @Test
+  public void testRepeatedClassificationFailuresLogOnceAcrossTopicsAndPolls() {
+    String brokerAddress = "classification-failure-broker";
+    doReturn(brokerAddress).when(topicManager).getPubSubClusterAddress();
+    doReturn(Map.of(topic("first_orphan_rt"), Long.MAX_VALUE, topic("second_orphan_rt"), Long.MAX_VALUE))
+        .when(topicManager)
+        .getAllTopicRetentions();
+    doThrow(new VeniceException("Metadata unavailable")).when(storeConfigRepository).getStoreConfig(anyString());
+
+    Logger logger = (Logger) LogManager.getLogger(OrphanTopicMarkerService.class);
+    InMemoryLogAppender appender = new InMemoryLogAppender.Builder().build();
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      service.markOrphanRealTimeTopics();
+      service.markOrphanRealTimeTopics();
+    } finally {
+      logger.removeAppender(appender);
+      appender.stop();
+    }
+
+    assertEquals(
+        appender.getLogs()
+            .stream()
+            .filter(log -> log.startsWith("Failed to classify orphan real-time topic "))
+            .filter(log -> log.endsWith(" in pubsub cluster " + brokerAddress))
+            .count(),
+        1L);
+  }
+
+  @Test
   public void testOrphanChecksRotateWithinPerCycleBudget() {
     PubSubTopic first = topic("first_orphan_rt");
     PubSubTopic second = topic("second_orphan_rt");
@@ -165,6 +199,54 @@ public class TestOrphanTopicMarkerService {
 
     verify(remote).updateTopicRetention(orphan, DEPRECATED_RETENTION_MS);
     verify(topicManager, never()).getAllTopicRetentions();
+  }
+
+  @Test
+  public void testParentSkipsScanWhenAllConfiguredBrokerUrlsAreMissing() {
+    doReturn(true).when(admin).isParent();
+    doReturn(Collections.singleton("missing")).when(config).getParentFabrics();
+    doReturn(Collections.emptyMap()).when(config).getChildDataCenterKafkaUrlMap();
+
+    service.markOrphanRealTimeTopics();
+
+    verify(admin, never()).getTopicManager();
+  }
+
+  @Test
+  public void testParentRetriesOnNextPollWhenNoConfiguredTopicManagerCanInitialize() {
+    TopicManager recovered = mock(TopicManager.class);
+    String recoveringBroker = "recovering-kafka";
+    String unavailableBroker = "unavailable-kafka";
+    PubSubTopic orphan = topic("orphan_rt");
+    doReturn(true).when(admin).isParent();
+    doReturn(new LinkedHashSet<>(Arrays.asList("unavailable", "recovering"))).when(config).getParentFabrics();
+    doReturn(Map.of("unavailable", unavailableBroker, "recovering", recoveringBroker)).when(config)
+        .getChildDataCenterKafkaUrlMap();
+    doThrow(new VeniceException("Broker unavailable")).when(admin).getTopicManager(unavailableBroker);
+    doThrow(new VeniceException("Broker unavailable")).doReturn(recovered)
+        .when(admin)
+        .getTopicManager(recoveringBroker);
+    doReturn(recoveringBroker).when(recovered).getPubSubClusterAddress();
+    doReturn(Collections.singletonMap(orphan, Long.MAX_VALUE)).when(recovered).getAllTopicRetentions();
+    doReturn(true).when(admin).isOrphanRealTimeTopic(orphan.getName());
+
+    service.markOrphanRealTimeTopics();
+    verify(recovered, never()).getAllTopicRetentions();
+
+    service.markOrphanRealTimeTopics();
+
+    verify(recovered).updateTopicRetention(orphan, DEPRECATED_RETENTION_MS);
+    verify(admin, never()).getTopicManager();
+  }
+
+  @Test
+  public void testParentWithoutConfiguredFabricsScansDefaultBroker() {
+    doReturn(true).when(admin).isParent();
+    doReturn(Collections.emptySet()).when(config).getParentFabrics();
+
+    service.markOrphanRealTimeTopics();
+
+    verify(topicManager).getAllTopicRetentions();
   }
 
   private PubSubTopic topic(String name) {
