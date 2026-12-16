@@ -2,13 +2,17 @@ package com.linkedin.davinci.stats;
 
 import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.kafka.consumer.StoreIngestionTask;
+import com.linkedin.davinci.store.StorageEngineStats;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.stats.AbstractVeniceAggStoreStats;
 import com.linkedin.venice.stats.StatsSupplier;
+import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.Time;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Map;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 
 /**
@@ -18,6 +22,9 @@ import java.util.Map;
  * {@link AbstractVeniceAggStoreStats} to provide automatic aggregation across all stores on the host.
  */
 public class AggHostLevelIngestionStats extends AbstractVeniceAggStoreStats<HostLevelIngestionStats> {
+  private static final Logger LOGGER = LogManager.getLogger(AggHostLevelIngestionStats.class);
+  private final Map<String, StoreIngestionTask> ingestionTaskMap;
+
   /**
    * Constructs an AggHostLevelIngestionStats instance.
    *
@@ -42,6 +49,27 @@ public class AggHostLevelIngestionStats extends AbstractVeniceAggStoreStats<Host
         metadataRepository,
         unregisterMetricForDeletedStoreEnabled,
         false);
+    this.ingestionTaskMap = ingestionTaskMap;
+  }
+
+  /** Refresh sizes off the collection thread for stores that have no dedicated disk gauges. */
+  public void refreshSuppressedStoreDiskUsage() {
+    MetricsRepository repository = getTotalStats().getMetricsRepository();
+    for (Map.Entry<String, StoreIngestionTask> entry: ingestionTaskMap.entrySet()) {
+      if (Thread.currentThread().isInterrupted()) {
+        return;
+      }
+      StoreIngestionTask task = entry.getValue();
+      if (VeniceMetricsRepository.isStoreMetricsSuppressed(repository, task.getStoreName())) {
+        try {
+          StorageEngineStats stats = task.getStorageEngine().getStats();
+          stats.getStoreSizeInBytes();
+          stats.getRMDSizeInBytes();
+        } catch (IllegalArgumentException | VeniceException e) {
+          LOGGER.warn("Could not refresh disk usage for {}", entry.getKey(), e);
+        }
+      }
+    }
   }
 
   /**

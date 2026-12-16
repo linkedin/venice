@@ -4,6 +4,7 @@ import static com.linkedin.venice.client.stats.BasicClientStats.CLIENT_METRIC_EN
 import static com.linkedin.venice.fastclient.stats.FastClientMetricEntity.*;
 import static com.linkedin.venice.read.RequestType.SINGLE_GET;
 import static com.linkedin.venice.stats.ClientType.FAST_CLIENT;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.dimensions.RejectionReason.NO_REPLICAS_AVAILABLE;
 import static com.linkedin.venice.stats.dimensions.RejectionReason.THROTTLED_BY_LOAD_CONTROLLER;
 import static com.linkedin.venice.stats.dimensions.RequestFanoutType.ORIGINAL;
@@ -18,6 +19,7 @@ import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateLongP
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
@@ -80,21 +82,57 @@ public class FastClientStatsTest {
     }
   }
 
+  @Test
+  public void testStatsPrefixDoesNotChangeMetaStoreOptOut() {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    try (VeniceMetricsRepository repository =
+        createMetricsRepository(reader, Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))) {
+      String metaStore = "venice_system_store_meta_store_example";
+      FastClientRecordCache cache = mock(FastClientRecordCache.class);
+      FastClientStats metaStats = FastClientStats.getClientStats(repository, "test_prefix", metaStore, SINGLE_GET);
+      metaStats.registerCacheGauges(cache);
+      metaStats.recordRetryRequestWin();
+      metaStats.updateCacheTimestamp(System.currentTimeMillis() - 1);
+      assertTrue(repository.metrics().isEmpty());
+      assertTrue(reader.collectAllMetrics().isEmpty());
+
+      FastClientStats regularStats = FastClientStats.getClientStats(repository, metaStore, "example", SINGLE_GET);
+      regularStats.registerCacheGauges(cache);
+      regularStats.recordRetryRequestWin();
+      assertNotNull(
+          regularStats.getMetricsRepository()
+              .getMetric("." + metaStore + "_example--cache_estimated_entry_count.Gauge"));
+      regularStats.unregisterCacheGauges(cache);
+      validateLongPointDataFromCounter(
+          reader,
+          1,
+          getBaseAttributes(metaStore + ".example"),
+          RETRY_REQUEST_WIN_COUNT.getMetricEntity().getMetricName(),
+          FAST_CLIENT.getMetricsPrefix());
+    }
+  }
+
   private FastClientStats createStats(InMemoryMetricReader inMemoryMetricReader) {
-    String storeName = "test_store";
+    return FastClientStats
+        .getClientStats(createMetricsRepository(inMemoryMetricReader, Map.of()), "", "test_store", SINGLE_GET);
+  }
+
+  private VeniceMetricsRepository createMetricsRepository(
+      InMemoryMetricReader inMemoryMetricReader,
+      Map<String, String> configs) {
     Set<MetricEntity> allMetricEntities = new HashSet<>(CLIENT_METRIC_ENTITIES);
     for (FastClientMetricEntity entity: FastClientMetricEntity.values()) {
       allMetricEntities.add(entity.getMetricEntity());
     }
-    VeniceMetricsRepository metricsRepository = new VeniceMetricsRepository(
+    return new VeniceMetricsRepository(
         new VeniceMetricsConfig.Builder().setServiceName(FAST_CLIENT.getName())
             .setMetricPrefix(FAST_CLIENT.getMetricsPrefix())
             .setMetricEntities(allMetricEntities)
+            .extractAndSetOtelConfigs(configs)
             .setEmitOtelMetrics(true)
             .setOtelAdditionalMetricsReader(inMemoryMetricReader)
             .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
             .build());
-    return FastClientStats.getClientStats(metricsRepository, "", storeName, SINGLE_GET);
   }
 
   @Test

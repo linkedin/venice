@@ -14,11 +14,11 @@ public class RocksDBStorageEngineStats implements StorageEngineStats {
   /**
    * The cached value will be refreshed by {@link #getStoreSizeInBytes()}.
    */
-  private long cachedDiskUsage = 0;
+  private volatile long cachedDiskUsage = 0;
   /**
    * The cached value will be refreshed by {@link #getRMDSizeInBytes()}.
    */
-  private long cachedRMDDiskUsage = 0;
+  private volatile long cachedRMDDiskUsage = 0;
 
   public RocksDBStorageEngineStats(
       String storeDbPath,

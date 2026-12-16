@@ -85,7 +85,7 @@ public class ClientStats extends BasicClientStats {
     this(metricsRepository, storeName, storeName, requestType, clientType);
   }
 
-  private ClientStats(
+  protected ClientStats(
       MetricsRepository metricsRepository,
       String metricName,
       String storeName,

@@ -13,6 +13,7 @@ import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.stats.metrics.MetricType;
 import com.linkedin.venice.stats.metrics.MetricUnit;
 import com.linkedin.venice.utils.DataProviderUtils;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.tehuti.metrics.MetricConfig;
 import io.tehuti.metrics.Sensor;
 import io.tehuti.metrics.stats.AsyncGauge;
@@ -57,6 +58,27 @@ public class VeniceMetricsRepositoryTest {
       metaStats.unregisterAllSensors();
       assertEquals(repository.metrics().keySet(), Set.of(totalMetric));
       assertEquals(repository.getMetric(totalMetric).value(), 1.0);
+    }
+  }
+
+  @Test
+  public void testD2DiscoveryUsesCanonicalStoreNameForOptOut() {
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder()
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      D2Stats metaStats = new D2Stats(repository, "venice_system_store_meta_store_example");
+      D2Stats regularStats = new D2Stats(repository, "example");
+      metaStats.recordStoreDiscoverySuccess();
+      metaStats.recordStoreDiscoveryFailure();
+      regularStats.recordStoreDiscoverySuccess();
+      regularStats.recordStoreDiscoveryFailure();
+      String success = ".d2_store_discovery--example-success_request_count.Count";
+      String failure = ".d2_store_discovery--example-failure_request_count.Count";
+      assertEquals(repository.metrics().keySet(), Set.of(success, failure));
+      assertEquals(repository.getMetric(success).value(), 1d);
+      assertEquals(repository.getMetric(failure).value(), 1d);
     }
   }
 

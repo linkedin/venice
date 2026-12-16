@@ -607,6 +607,10 @@ public class VeniceMetricsConfig {
     return emitTehutiMetrics;
   }
 
+  public boolean emitMetaStoreMetrics() {
+    return emitMetaStoreMetrics;
+  }
+
   boolean isStoreMetricsSuppressed(String resource) {
     // Tehuti adds a leading dot to the store (or store-version) namespace.
     return !emitMetaStoreMetrics && resource != null

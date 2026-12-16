@@ -1,7 +1,9 @@
 package com.linkedin.venice.router.api;
 
 import static com.linkedin.venice.HttpConstants.VENICE_CLIENT_COMPUTE_TRUE;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.doReturn;
@@ -40,7 +42,9 @@ import com.linkedin.venice.router.stats.StaleVersionStats;
 import com.linkedin.venice.schema.avro.ReadAvroProtocolDefinition;
 import com.linkedin.venice.serializer.RecordSerializer;
 import com.linkedin.venice.serializer.SerializerDeserializerFactory;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
@@ -59,6 +63,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
@@ -216,6 +221,62 @@ public class TestVenicePathParser {
           "A VeniceException should be thrown when passing different key to function: substitutePartitionKey for single-get");
     } catch (Exception e) {
       Assert.assertTrue(e instanceof VeniceException);
+    }
+  }
+
+  @Test
+  public void testRouterRetryMetricsUseCanonicalStoreName() throws RouterException {
+    VeniceRouterConfig routerConfig = mock(VeniceRouterConfig.class);
+    when(routerConfig.getLongTailRetryBudgetEnforcementWindowInMs()).thenReturn(1000L);
+    when(routerConfig.getSingleKeyLongTailRetryBudgetPercentDecimal()).thenReturn(0.1);
+    when(routerConfig.getMultiKeyLongTailRetryBudgetPercentDecimal()).thenReturn(0.1);
+    when(routerConfig.getMaxKeyCountInMultiGetReq()).thenReturn(10);
+    VeniceVersionFinder versionFinder = mock(VeniceVersionFinder.class);
+    when(versionFinder.getVersion(anyString(), any())).thenReturn(1);
+    VenicePartitionFinder partitionFinder = mock(VenicePartitionFinder.class);
+    when(partitionFinder.getNumPartitions(anyString())).thenReturn(1);
+    when(partitionFinder.findPartitioner(anyString(), anyInt())).thenReturn(new DefaultVenicePartitioner());
+    ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+    VeniceMetricsConfig metricsConfig = new VeniceMetricsConfig.Builder()
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(metricsConfig)) {
+      VenicePathParser parser = new VenicePathParser(
+          versionFinder,
+          partitionFinder,
+          getMockedStats(),
+          mock(ReadOnlyStoreRepository.class),
+          routerConfig,
+          mock(CompressorFactory.class),
+          repository,
+          scheduler,
+          new NameRepository());
+      String metaStore = "venice_system_store_meta_store_example";
+      String regularStore = "example";
+      ReadAvroProtocolDefinition protocol = ReadAvroProtocolDefinition.MULTI_GET_CLIENT_REQUEST_V1;
+      RecordSerializer<ByteBuffer> serializer =
+          SerializerDeserializerFactory.getAvroGenericSerializer(protocol.getSchema());
+      byte[] payload = serializer.serializeObjects(List.of(ByteBuffer.wrap(new byte[] { 1 })));
+      for (String store: List.of(metaStore, regularStore)) {
+        String uri = "/storage/" + store;
+        BasicFullHttpRequest get = new BasicFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, uri + "/key", 0, 0);
+        assertEquals(parser.parseResourceUri(get.uri(), get).getRequestType(), RequestType.SINGLE_GET);
+        BasicFullHttpRequest post =
+            new BasicFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, uri, Unpooled.wrappedBuffer(payload), 0, 0);
+        try {
+          post.headers().set(HttpConstants.VENICE_API_VERSION, protocol.getProtocolVersion());
+          assertEquals(parser.parseResourceUri(uri, post).getRequestType(), RequestType.MULTI_GET);
+        } finally {
+          post.release();
+        }
+      }
+      verify(scheduler, times(4)).schedule(any(Runnable.class), eq(1000L), eq(TimeUnit.MILLISECONDS));
+      for (String prefix: List.of(".single-key-long-tail-retry-manager-", ".multi-key-long-tail-retry-manager-")) {
+        String gaugeSuffix = "--retry_limit_per_seconds.Gauge";
+        assertNull(repository.getMetric(prefix + metaStore + gaugeSuffix));
+        assertNotNull(repository.getMetric(prefix + regularStore + gaugeSuffix));
+      }
     }
   }
 

@@ -3,6 +3,8 @@ package com.linkedin.davinci.stats;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
@@ -13,6 +15,7 @@ import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.kafka.consumer.StoreIngestionTask;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.StorageEngineStats;
+import com.linkedin.davinci.store.rocksdb.RocksDBStorageEngineStats;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.stats.LongAdderRateGauge;
 import com.linkedin.venice.stats.VeniceMetricsConfig;
@@ -25,6 +28,9 @@ import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.tehuti.TehutiException;
 import io.tehuti.metrics.MetricsRepository;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMaps;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 import org.testng.annotations.AfterTest;
@@ -119,7 +125,7 @@ public class AggHostLevelIngestionStatsTest {
   }
 
   @Test
-  public void testHostDiskTotalsRefreshMetaStoreSizesWithoutPerStoreGauges() {
+  public void testHostDiskTotalsReadCacheAfterMetaStoreRefresh() throws IOException {
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder()
         .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
         .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
@@ -127,9 +133,8 @@ public class AggHostLevelIngestionStatsTest {
     VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
     doReturn(Int2ObjectMaps.emptyMap()).when(serverConfig).getKafkaClusterIdToAliasMap();
     String metaStore = "venice_system_store_meta_store_example";
-    StorageEngineStats metaEngineStats = mock(StorageEngineStats.class);
-    doReturn(100L).when(metaEngineStats).getStoreSizeInBytes();
-    doReturn(20L).when(metaEngineStats).getRMDSizeInBytes();
+    Path storeFile = Files.createTempFile("meta-store-disk-usage", ".db");
+    StorageEngineStats metaEngineStats = spy(new RocksDBStorageEngineStats(storeFile.toString(), () -> 20L, () -> 0L));
     StorageEngineStats regularEngineStats = mock(StorageEngineStats.class);
     doReturn(30L).when(regularEngineStats).getCachedStoreSizeInBytes();
     doReturn(4L).when(regularEngineStats).getCachedRMDSizeInBytes();
@@ -139,6 +144,7 @@ public class AggHostLevelIngestionStatsTest {
         "regular",
         taskWithStats("regular", regularEngineStats));
     try (VeniceMetricsRepository repo = new VeniceMetricsRepository(config)) {
+      Files.write(storeFile, new byte[100]);
       AggHostLevelIngestionStats stats = new AggHostLevelIngestionStats(
           repo,
           serverConfig,
@@ -149,8 +155,15 @@ public class AggHostLevelIngestionStatsTest {
       stats.getStoreStats(metaStore);
       assertNull(repo.getMetric("." + metaStore + "--disk_usage_in_bytes.Gauge"));
       assertNull(repo.getMetric("." + metaStore + "--rmd_disk_usage_in_bytes.Gauge"));
+      stats.refreshSuppressedStoreDiskUsage();
       assertEquals(repo.getMetric(".total--disk_usage_in_bytes.Gauge").value(), 130d);
       assertEquals(repo.getMetric(".total--rmd_disk_usage_in_bytes.Gauge").value(), 24d);
+      verify(metaEngineStats).getStoreSizeInBytes();
+      verify(metaEngineStats).getRMDSizeInBytes();
+      verify(regularEngineStats, never()).getStoreSizeInBytes();
+      verify(regularEngineStats, never()).getRMDSizeInBytes();
+    } finally {
+      Files.delete(storeFile);
     }
   }
 
