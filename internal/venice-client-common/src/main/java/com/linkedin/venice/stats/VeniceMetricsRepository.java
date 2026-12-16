@@ -93,10 +93,38 @@ public class VeniceMetricsRepository extends MetricsRepository implements Closea
       Collection<MetricEntity> metricEntities,
       Map<String, String> configs,
       boolean useSingleThreadedMetricsRepository) {
+    return createMetricsRepository(
+        serviceName,
+        metricPrefix,
+        metricEntities,
+        configs,
+        useSingleThreadedMetricsRepository,
+        false);
+  }
+
+  public static VeniceMetricsRepository getServerOrRouterMetricsRepository(
+      String serviceName,
+      String metricPrefix,
+      Collection<MetricEntity> metricEntities,
+      Map<String, String> configs) {
+    return createMetricsRepository(serviceName, metricPrefix, metricEntities, configs, false, true);
+  }
+
+  private static VeniceMetricsRepository createMetricsRepository(
+      String serviceName,
+      String metricPrefix,
+      Collection<MetricEntity> metricEntities,
+      Map<String, String> configs,
+      boolean useSingleThreadedMetricsRepository,
+      boolean serverOrRouter) {
     VeniceMetricsConfig.Builder configBuilder = new VeniceMetricsConfig.Builder().setServiceName(serviceName)
         .setMetricPrefix(metricPrefix)
-        .setMetricEntities(metricEntities)
-        .extractAndSetOtelConfigs(configs);
+        .setMetricEntities(metricEntities);
+    if (serverOrRouter) {
+      configBuilder.extractAndSetServerRouterConfigs(configs);
+    } else {
+      configBuilder.extractAndSetOtelConfigs(configs);
+    }
     if (useSingleThreadedMetricsRepository) {
       configBuilder.setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig());
     }

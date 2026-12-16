@@ -45,7 +45,7 @@ public class AggVersionedStorageEngineStatsTest {
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
         .setMetricPrefix(OTEL_PREFIX)
         .setMetricEntities(SERVER_METRIC_ENTITIES)
-        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
         .setEmitOtelMetrics(true)
         .setOtelAdditionalMetricsReader(reader)
         .build();

@@ -258,7 +258,7 @@ public class VeniceMetricsConfig {
     this.metricEntities = builder.metricEntities;
     this.emitOTelMetrics = builder.emitOtelMetrics;
     this.emitTehutiMetrics = builder.emitTehutiMetrics;
-    this.emitMetaStoreMetrics = builder.resolveMetaStoreMetricsEnabled();
+    this.emitMetaStoreMetrics = builder.emitMetaStoreMetrics;
     this.useOpenTelemetryInitializedByApplication = builder.useOpenTelemetryInitializedByApplication;
     this.otelCustomDescriptionForHistogramMetrics = builder.otelCustomDescriptionForHistogramMetrics;
     this.exportOtelMetricsToEndpoint = builder.exportOtelMetricsToEndpoint;
@@ -284,7 +284,7 @@ public class VeniceMetricsConfig {
     private Collection<MetricEntity> metricEntities = new ArrayList<>();
     private boolean emitOtelMetrics = false;
     private boolean emitTehutiMetrics = true;
-    private String metaStoreMetricsSetting;
+    private boolean emitMetaStoreMetrics = true;
     private boolean useOpenTelemetryInitializedByApplication = false;
     private String otelCustomDescriptionForHistogramMetrics = null;
     private boolean exportOtelMetricsToEndpoint = false;
@@ -424,10 +424,6 @@ public class VeniceMetricsConfig {
         emitTehutiMetrics(Boolean.parseBoolean(configValue));
       }
 
-      if ((configValue = configs.get(VENICE_META_STORE_METRICS_ENABLED)) != null) {
-        metaStoreMetricsSetting = configValue;
-      }
-
       if (!emitOtelMetrics) {
         // Early return if OpenTelemetry metrics are disabled
         return this;
@@ -546,16 +542,17 @@ public class VeniceMetricsConfig {
       return this;
     }
 
-    private boolean resolveMetaStoreMetricsEnabled() {
-      if (metaStoreMetricsSetting == null
-          || (!"venice-server".equals(serviceName) && !"venice-router".equals(serviceName))) {
-        return true;
+    /** Reads the meta-store opt-out as well as common metrics settings for server and router repositories. */
+    public Builder extractAndSetServerRouterConfigs(Map<String, String> configs) {
+      String value = configs.get(VENICE_META_STORE_METRICS_ENABLED);
+      if (value != null) {
+        value = value.trim();
+        if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+          throw new IllegalArgumentException(VENICE_META_STORE_METRICS_ENABLED + " must be true or false");
+        }
+        emitMetaStoreMetrics = Boolean.parseBoolean(value);
       }
-      String value = metaStoreMetricsSetting.trim();
-      if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
-        throw new IllegalArgumentException(VENICE_META_STORE_METRICS_ENABLED + " must be true or false");
-      }
-      return Boolean.parseBoolean(value);
+      return extractAndSetOtelConfigs(configs);
     }
 
     // Validate required fields before building

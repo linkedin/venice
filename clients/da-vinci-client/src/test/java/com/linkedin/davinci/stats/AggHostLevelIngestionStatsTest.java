@@ -130,7 +130,7 @@ public class AggHostLevelIngestionStatsTest {
   public void testHostDiskTotalsReadCacheAfterMetaStoreRefresh() throws IOException {
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
         .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
-        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
         .build();
     VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
     doReturn(Int2ObjectMaps.emptyMap()).when(serverConfig).getKafkaClusterIdToAliasMap();

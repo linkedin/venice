@@ -106,7 +106,7 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
     MetricEntity gauge = new MetricEntity("items", MetricType.ASYNC_GAUGE, MetricUnit.NUMBER, "Items", dimensions);
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
         .setMetricPrefix(TEST_PREFIX)
-        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, Boolean.toString(reportMetaStore)))
+        .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, Boolean.toString(reportMetaStore)))
         .setEmitOtelMetrics(true)
         .setMetricNamingFormat(PASCAL_CASE)
         .setMetricEntities(Arrays.asList(counter, gauge))

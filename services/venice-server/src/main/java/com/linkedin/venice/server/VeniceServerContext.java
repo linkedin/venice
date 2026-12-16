@@ -147,7 +147,7 @@ public class VeniceServerContext {
             : veniceConfigLoader.getCombinedProperties().getString(VENICE_META_STORE_METRICS_ENABLED, () -> null);
         metricsRepository = metaStoreMetricsEnabled == null
             ? TehutiUtils.getMetricsRepository(SERVER_SERVICE_NAME)
-            : VeniceMetricsRepository.getVeniceMetricsRepository(
+            : VeniceMetricsRepository.getServerOrRouterMetricsRepository(
                 SERVER_SERVICE_NAME,
                 "server",
                 Collections.emptyList(),

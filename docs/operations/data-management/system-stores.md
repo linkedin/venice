@@ -64,8 +64,9 @@ Tehuti and OpenTelemetry metrics for all per-user meta stores in that process. T
 standalone clients ignore this setting. There is no per-store setting, and changing the property requires restarting the
 process. Regular-store metrics, Da Vinci push-status metrics, service totals, and internal routing measurements are
 unchanged. Queries that sum per-store series omit the disabled series. Meta-store reads, writes, repair, and unused
-value-schema cleanup still run. Servers and routers that supply their own metrics repository must pass the property to
-the `VeniceMetricsRepository` they create.
+value-schema cleanup still run. To supply a custom metrics repository, use `getServerOrRouterMetricsRepository` or pass
+the property to `VeniceMetricsConfig.Builder.extractAndSetServerRouterConfigs` when building it. The service name does
+not affect the opt-out.
 
 ## System Store List
 

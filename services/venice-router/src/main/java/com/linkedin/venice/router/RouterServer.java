@@ -324,7 +324,7 @@ public class RouterServer extends AbstractVeniceService {
         serviceDiscoveryAnnouncers,
         accessController,
         sslFactory,
-        VeniceMetricsRepository.getVeniceMetricsRepository(
+        VeniceMetricsRepository.getServerOrRouterMetricsRepository(
             ROUTER_SERVICE_NAME,
             ROUTER_SERVICE_METRIC_PREFIX,
             ROUTER_SERVICE_METRIC_ENTITIES,
@@ -468,7 +468,7 @@ public class RouterServer extends AbstractVeniceService {
         serviceDiscoveryAnnouncers,
         Optional.empty(),
         sslFactory,
-        VeniceMetricsRepository.getVeniceMetricsRepository(
+        VeniceMetricsRepository.getServerOrRouterMetricsRepository(
             ROUTER_SERVICE_NAME,
             ROUTER_SERVICE_METRIC_PREFIX,
             ROUTER_SERVICE_METRIC_ENTITIES,

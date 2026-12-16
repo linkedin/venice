@@ -552,7 +552,7 @@ public class VeniceServerWrapper extends ProcessWrapper implements MetricsAware 
         new VeniceMetricsConfig.Builder().setServiceName(SERVICE_NAME)
             .setMetricPrefix(SERVICE_METRIC_PREFIX)
             .setMetricEntities(SERVER_METRIC_ENTITIES)
-            .extractAndSetOtelConfigs(serverProps.getAsMap())
+            .extractAndSetServerRouterConfigs(serverProps.getAsMap())
             .setOtelAdditionalMetricsReader(inMemoryMetricReader)
             .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
             .build());

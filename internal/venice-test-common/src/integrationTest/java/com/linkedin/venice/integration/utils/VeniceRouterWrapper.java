@@ -193,7 +193,7 @@ public class VeniceRouterWrapper extends ProcessWrapper implements MetricsAware 
       d2Servers.addAll(D2TestUtils.getD2Servers(zkAddress, clusterDiscoveryD2ClusterName, httpURI, httpsURI));
 
       InMemoryMetricReader inMemoryMetricReader = InMemoryMetricReader.create();
-      VeniceMetricsRepository veniceMetricsRepository = VeniceMetricsRepository.getVeniceMetricsRepository(
+      VeniceMetricsRepository veniceMetricsRepository = VeniceMetricsRepository.getServerOrRouterMetricsRepository(
           ROUTER_SERVICE_NAME,
           ROUTER_SERVICE_METRIC_PREFIX,
           ROUTER_SERVICE_METRIC_ENTITIES,
@@ -267,7 +267,7 @@ public class VeniceRouterWrapper extends ProcessWrapper implements MetricsAware 
         d2Servers,
         Optional.empty(),
         Optional.of(SslUtils.getVeniceLocalSslFactory()),
-        VeniceMetricsRepository.getVeniceMetricsRepository(
+        VeniceMetricsRepository.getServerOrRouterMetricsRepository(
             ROUTER_SERVICE_NAME,
             ROUTER_SERVICE_METRIC_PREFIX,
             ROUTER_SERVICE_METRIC_ENTITIES,

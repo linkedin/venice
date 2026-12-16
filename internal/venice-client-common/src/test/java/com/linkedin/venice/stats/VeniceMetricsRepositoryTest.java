@@ -32,8 +32,8 @@ import org.testng.annotations.Test;
 public class VeniceMetricsRepositoryTest {
   @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
   public void testMetaStoreTehutiSkipsRegistrationWithoutChangingAggregateAccounting(boolean reportMetaStore) {
-    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
-        .extractAndSetOtelConfigs(
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("VeniceServer")
+        .extractAndSetServerRouterConfigs(
             reportMetaStore ? Collections.emptyMap() : Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
         .build();
     try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
@@ -64,7 +64,7 @@ public class VeniceMetricsRepositoryTest {
   public void testD2DiscoveryUsesCanonicalStoreNameForOptOut() {
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-router")
         .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
-        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
         .build();
     try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
       D2Stats metaStats = new D2Stats(repository, "venice_system_store_meta_store_example");

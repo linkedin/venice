@@ -240,7 +240,7 @@ public class TestVenicePathParser {
     ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
     VeniceMetricsConfig metricsConfig = new VeniceMetricsConfig.Builder().setServiceName(ROUTER_SERVICE_NAME)
         .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
-        .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+        .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
         .build();
     try (VeniceMetricsRepository repository = new VeniceMetricsRepository(metricsConfig)) {
       VenicePathParser parser = new VenicePathParser(

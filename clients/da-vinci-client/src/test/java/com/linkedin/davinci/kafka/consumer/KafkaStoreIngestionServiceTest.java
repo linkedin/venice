@@ -900,7 +900,7 @@ public abstract class KafkaStoreIngestionServiceTest {
     MetricsRepository repo1 = new VeniceMetricsRepository(
         new VeniceMetricsConfig.Builder().setServiceName("venice-server")
             .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
-            .extractAndSetOtelConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
+            .extractAndSetServerRouterConfigs(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false"))
             .build());
     MetricsRepository repo2 = MetricsRepositoryUtils.createSingleThreadedMetricsRepository();
     MetricsRepository repo3 = MetricsRepositoryUtils.createSingleThreadedMetricsRepository();
