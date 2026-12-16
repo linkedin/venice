@@ -291,7 +291,7 @@ public class HostLevelIngestionStats extends AbstractVeniceStats {
 
     // Register an aggregate metric for disk_usage_in_bytes metric
     final boolean isTotalStats = isTotalStats();
-    registerDiskUsageGauge(
+    registerSensor(
         new AsyncGauge(
             measurable(
                 ingestionTaskMap,
@@ -301,7 +301,7 @@ public class HostLevelIngestionStats extends AbstractVeniceStats {
             "disk_usage_in_bytes"));
 
     // Register an aggregate metric for rmd_disk_usage_in_bytes metric
-    registerDiskUsageGauge(
+    registerSensor(
         new AsyncGauge(
             measurable(
                 ingestionTaskMap,
