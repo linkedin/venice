@@ -2,6 +2,7 @@ package com.linkedin.davinci.stats;
 
 import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -32,6 +33,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import org.testng.annotations.AfterTest;
 import org.testng.annotations.BeforeTest;
@@ -138,11 +140,13 @@ public class AggHostLevelIngestionStatsTest {
     StorageEngineStats regularEngineStats = mock(StorageEngineStats.class);
     doReturn(30L).when(regularEngineStats).getCachedStoreSizeInBytes();
     doReturn(4L).when(regularEngineStats).getCachedRMDSizeInBytes();
-    Map<String, StoreIngestionTask> tasks = Map.of(
-        metaStore,
-        taskWithStats(metaStore, metaEngineStats),
-        "regular",
-        taskWithStats("regular", regularEngineStats));
+    String unavailableStore = "venice_system_store_meta_store_unavailable";
+    StorageEngineStats unavailableEngineStats = mock(StorageEngineStats.class);
+    doThrow(new IllegalStateException("Store size unavailable")).when(unavailableEngineStats).getStoreSizeInBytes();
+    Map<String, StoreIngestionTask> tasks = new LinkedHashMap<>();
+    tasks.put(unavailableStore, taskWithStats(unavailableStore, unavailableEngineStats));
+    tasks.put(metaStore, taskWithStats(metaStore, metaEngineStats));
+    tasks.put("regular", taskWithStats("regular", regularEngineStats));
     try (VeniceMetricsRepository repo = new VeniceMetricsRepository(config)) {
       Files.write(storeFile, new byte[100]);
       AggHostLevelIngestionStats stats = new AggHostLevelIngestionStats(
@@ -158,6 +162,7 @@ public class AggHostLevelIngestionStatsTest {
       stats.refreshSuppressedStoreDiskUsage();
       assertEquals(repo.getMetric(".total--disk_usage_in_bytes.Gauge").value(), 130d);
       assertEquals(repo.getMetric(".total--rmd_disk_usage_in_bytes.Gauge").value(), 24d);
+      verify(unavailableEngineStats).getStoreSizeInBytes();
       verify(metaEngineStats).getStoreSizeInBytes();
       verify(metaEngineStats).getRMDSizeInBytes();
       verify(regularEngineStats, never()).getStoreSizeInBytes();

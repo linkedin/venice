@@ -65,7 +65,8 @@ public class AggHostLevelIngestionStats extends AbstractVeniceAggStoreStats<Host
           StorageEngineStats stats = task.getStorageEngine().getStats();
           stats.getStoreSizeInBytes();
           stats.getRMDSizeInBytes();
-        } catch (IllegalArgumentException | VeniceException e) {
+        } catch (RuntimeException e) {
+          // A storage read failure must not cancel subsequent scheduled refreshes.
           LOGGER.warn("Could not refresh disk usage for {}", entry.getKey(), e);
         }
       }
