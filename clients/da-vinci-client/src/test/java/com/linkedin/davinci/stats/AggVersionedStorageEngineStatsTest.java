@@ -12,6 +12,7 @@ import static org.testng.Assert.assertNotNull;
 
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.StorageEngineStats;
+import com.linkedin.venice.logger.TestLogAppender;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.Version;
@@ -33,6 +34,9 @@ import io.tehuti.metrics.MetricsRepository;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -417,6 +421,39 @@ public class AggVersionedStorageEngineStatsTest {
   }
 
   @Test
+  public void testSuppressedMetaStoreStillChecksDiskSizeWithOtelDisabled() {
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setEmitMetaStoreMetrics(false)
+        .setEmitOtelMetrics(false)
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      String storeName = "venice_system_store_meta_store_disk_drop";
+      Store store = createMockStoreWithVersions(storeName, 1, 2);
+      ReadOnlyStoreRepository stores = mock(ReadOnlyStoreRepository.class);
+      AggVersionedStorageEngineStats stats =
+          new AggVersionedStorageEngineStats(repository, stores, false, "test-cluster");
+      stats.addStore(store);
+      StorageEngineStats current = setStorageEngineSize(stats, storeName, 1, 100);
+      StorageEngineStats future = setStorageEngineSize(stats, storeName, 2, 10);
+
+      Logger logger = (Logger) LogManager.getLogger(AggVersionedStorageEngineStats.class);
+      TestLogAppender appender = new TestLogAppender("meta-store-disk-drop", PatternLayout.createDefaultLayout());
+      appender.start();
+      logger.addAppender(appender);
+      try {
+        stats.handleStoreChanged(store);
+        verify(current).getStoreSizeInBytes();
+        verify(future).getStoreSizeInBytes();
+        Assert.assertTrue(appender.getLog().contains("Disk size drop detected for store " + storeName));
+        Assert.assertNull(repository.getSensor("." + storeName + "--version_swap_disk_size_drop_alert"));
+      } finally {
+        logger.removeAppender(appender);
+        appender.stop();
+      }
+    }
+  }
+
+  @Test
   public void testDiskSizeDropAlertResetsWhenSizesSimilar() {
     String storeName = "testStore";
     MetricsRepository metricsRepository = new MetricsRepository();
@@ -648,7 +685,7 @@ public class AggVersionedStorageEngineStatsTest {
     return mockStore;
   }
 
-  private void setStorageEngineSize(
+  private StorageEngineStats setStorageEngineSize(
       AggVersionedStorageEngineStats stats,
       String storeName,
       int version,
@@ -658,5 +695,6 @@ public class AggVersionedStorageEngineStatsTest {
     when(mockEngine.getStats()).thenReturn(mockEngineStats);
     when(mockEngineStats.getStoreSizeInBytes()).thenReturn(sizeInBytes);
     stats.getStats(storeName, version).setStorageEngine(mockEngine);
+    return mockEngineStats;
   }
 }

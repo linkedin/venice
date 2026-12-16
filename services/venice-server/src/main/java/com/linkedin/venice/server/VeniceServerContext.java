@@ -14,6 +14,7 @@ import com.linkedin.venice.servicediscovery.ServiceDiscoveryAnnouncer;
 import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.VeniceProperties;
+import io.tehuti.metrics.MetricConfig;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Collections;
 import java.util.List;
@@ -141,13 +142,14 @@ public class VeniceServerContext {
       return this;
     }
 
-    private void addDefaultValues() {
+    private void addDefaultValues(MetricConfig tehutiMetricConfig) {
       if (metricsRepository == null && !isMetricsRepositorySet) {
         VeniceProperties properties =
             veniceConfigLoader == null ? VeniceProperties.empty() : veniceConfigLoader.getCombinedProperties();
         metricsRepository = VeniceMetricsRepository.getVeniceMetricsRepository(
             new VeniceMetricsConfig.Builder().setServiceName(SERVER_SERVICE_NAME)
                 .setMetricPrefix("server")
+                .setTehutiMetricConfig(tehutiMetricConfig)
                 .setEmitMetaStoreMetrics(properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, false))
                 .build());
       }
@@ -157,7 +159,11 @@ public class VeniceServerContext {
     }
 
     public VeniceServerContext build() {
-      addDefaultValues();
+      return build(null);
+    }
+
+    VeniceServerContext build(MetricConfig tehutiMetricConfig) {
+      addDefaultValues(tehutiMetricConfig);
       return new VeniceServerContext(this);
     }
   }

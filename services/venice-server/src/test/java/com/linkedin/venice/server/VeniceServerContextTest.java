@@ -15,6 +15,7 @@ import com.linkedin.venice.security.SSLFactory;
 import com.linkedin.venice.service.ICProvider;
 import com.linkedin.venice.stats.AggServerQuotaUsageStats;
 import com.linkedin.venice.utils.VeniceProperties;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Collections;
 import java.util.Map;
@@ -36,8 +37,9 @@ public class VeniceServerContextTest {
       boolean emitMetaStoreMetrics) {
     VeniceConfigLoader configLoader = mock(VeniceConfigLoader.class);
     when(configLoader.getCombinedProperties()).thenReturn(properties);
-    MetricsRepository metrics =
-        new VeniceServerContext.Builder().setVeniceConfigLoader(configLoader).build().getMetricsRepository();
+    MetricsRepository metrics = new VeniceServerContext.Builder().setVeniceConfigLoader(configLoader)
+        .build(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .getMetricsRepository();
     try {
       String metaStore = "venice_system_store_meta_store_example";
       String anotherMetaStore = "venice_system_store_meta_store_another_example";

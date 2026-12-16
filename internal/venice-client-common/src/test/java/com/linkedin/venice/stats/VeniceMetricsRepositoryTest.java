@@ -31,6 +31,7 @@ public class VeniceMetricsRepositoryTest {
   @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
   public void testMetaStoreTehutiSkipsRegistrationWithoutChangingAggregateAccounting(boolean reportMetaStore) {
     VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("VeniceServer")
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
         .setEmitMetaStoreMetrics(reportMetaStore)
         .build();
     try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {

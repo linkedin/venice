@@ -45,6 +45,7 @@ import com.linkedin.venice.serializer.RecordSerializer;
 import com.linkedin.venice.serializer.SerializerDeserializerFactory;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.utils.VeniceProperties;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
@@ -245,7 +246,8 @@ public class TestVenicePathParser {
     when(partitionFinder.getNumPartitions(anyString())).thenReturn(1);
     when(partitionFinder.findPartitioner(anyString(), anyInt())).thenReturn(new DefaultVenicePartitioner());
     ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-    try (VeniceMetricsRepository repository = RouterServer.createMetricsRepository(properties)) {
+    try (VeniceMetricsRepository repository = RouterServer
+        .createMetricsRepository(properties, MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())) {
       VenicePathParser parser = new VenicePathParser(
           versionFinder,
           partitionFinder,

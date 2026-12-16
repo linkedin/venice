@@ -199,22 +199,22 @@ public class AggVersionedStorageEngineStats extends
   }
 
   /**
-   * Compares current vs future version disk sizes and actively records the alert metric.
+   * Compares current vs future version disk sizes, refreshing the cache used by host disk totals
+   * even when the alert metric is suppressed.
    * Only performs the comparison when the future version has status PUSHED (ingestion complete),
    * to avoid false positives from partial data during STARTED status.
    */
   void checkAndRecordDiskSizeAlert(Store store) {
     String storeName = store.getName();
-    if (VeniceMetricsRepository.isStoreMetricsSuppressed(getMetricsRepository(), storeName)) {
-      return;
-    }
     int currentVersion = getCurrentVersion(storeName);
     int futureVersion = getFutureVersion(storeName);
 
-    Sensor sensor = getOrCreateDiskSizeDropAlertSensor(storeName);
+    Sensor sensor = VeniceMetricsRepository.isStoreMetricsSuppressed(getMetricsRepository(), storeName)
+        ? null
+        : getOrCreateDiskSizeDropAlertSensor(storeName);
 
     if (currentVersion == NON_EXISTING_VERSION || futureVersion == NON_EXISTING_VERSION) {
-      sensor.record(0);
+      recordDiskSizeDropAlert(sensor, 0);
       return;
     }
 
@@ -222,7 +222,7 @@ public class AggVersionedStorageEngineStats extends
     // During STARTED, disk data is partial and would cause false positive alerts.
     Version futureVersionObj = store.getVersion(futureVersion);
     if (futureVersionObj == null || futureVersionObj.getStatus() != VersionStatus.PUSHED) {
-      sensor.record(0);
+      recordDiskSizeDropAlert(sensor, 0);
       return;
     }
 
@@ -239,7 +239,7 @@ public class AggVersionedStorageEngineStats extends
             storeName,
             currentVersion,
             currentSize);
-        sensor.record(0);
+        recordDiskSizeDropAlert(sensor, 0);
         return;
       }
 
@@ -255,13 +255,19 @@ public class AggVersionedStorageEngineStats extends
             futureVersion,
             futureSize,
             diskSizeDropAlertThreshold);
-        sensor.record(1);
+        recordDiskSizeDropAlert(sensor, 1);
       } else {
-        sensor.record(0);
+        recordDiskSizeDropAlert(sensor, 0);
       }
     } catch (Exception e) {
       LOGGER.warn("Unable to compute disk size drop alert for store: {}", storeName, e);
-      sensor.record(0);
+      recordDiskSizeDropAlert(sensor, 0);
+    }
+  }
+
+  private static void recordDiskSizeDropAlert(Sensor sensor, int value) {
+    if (sensor != null) {
+      sensor.record(value);
     }
   }
 

@@ -114,6 +114,7 @@ import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import io.tehuti.metrics.MetricConfig;
 import io.tehuti.metrics.MetricsRepository;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
@@ -332,11 +333,18 @@ public class RouterServer extends AbstractVeniceService {
   }
 
   public static VeniceMetricsRepository createMetricsRepository(VeniceProperties properties) {
+    return createMetricsRepository(properties, null);
+  }
+
+  public static VeniceMetricsRepository createMetricsRepository(
+      VeniceProperties properties,
+      MetricConfig tehutiMetricConfig) {
     return VeniceMetricsRepository.getVeniceMetricsRepository(
         new VeniceMetricsConfig.Builder().setServiceName(ROUTER_SERVICE_NAME)
             .setMetricPrefix(ROUTER_SERVICE_METRIC_PREFIX)
             .setMetricEntities(ROUTER_SERVICE_METRIC_ENTITIES)
             .extractAndSetOtelConfigs(properties.getAsMap())
+            .setTehutiMetricConfig(tehutiMetricConfig)
             .setEmitMetaStoreMetrics(properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, false))
             .build());
   }
