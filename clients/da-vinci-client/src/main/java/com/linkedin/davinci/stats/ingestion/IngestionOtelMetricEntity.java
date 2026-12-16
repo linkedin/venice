@@ -4,6 +4,8 @@ import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENIC
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DCR_EVENT;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DCR_OPERATION;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DESTINATION_REGION;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_GLOBAL_RT_DIV_ERROR_TYPE;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_GLOBAL_RT_DIV_LOAD_OUTCOME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_DESTINATION_COMPONENT;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_FAILURE_REASON;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_SOURCE_COMPONENT;
@@ -417,6 +419,36 @@ public enum IngestionOtelMetricEntity implements ModuleMetricEntityInterface {
       "ingestion.key.active_count_invalidation", MetricType.COUNTER, MetricUnit.NUMBER,
       "Count of active key count invalidations due to underflow drift, keyExists failures, leader-propagated invalidation, or corrupt kcs signals",
       setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE)
+  ),
+
+  GLOBAL_RT_DIV_SEND_SIZE(
+      "ingestion.global_rt_div.send_size", MetricType.MIN_MAX_COUNT_SUM_AGGREGATIONS, MetricUnit.BYTES,
+      "Serialized Global RT DIV payload bytes after compression, recorded once per acknowledged snapshot",
+      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE)
+  ),
+
+  GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE(
+      "ingestion.global_rt_div.shutdown_checkpoint_age", MetricType.HISTOGRAM, MetricUnit.MILLISECOND,
+      "Age of the last known locally persisted leader RT checkpoint for each partition and RT source before its shutdown flush",
+      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE)
+  ),
+
+  GLOBAL_RT_DIV_PERSIST_COUNT(
+      "ingestion.global_rt_div.persist_count", MetricType.COUNTER, MetricUnit.NUMBER,
+      "Count of successful Global RT DIV metadata writes by the drainer, including chunk writes",
+      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE, VENICE_REPLICA_TYPE)
+  ),
+
+  GLOBAL_RT_DIV_ERROR_COUNT(
+      "ingestion.global_rt_div.error_count", MetricType.COUNTER, MetricUnit.NUMBER,
+      "Count of recorded Global RT DIV errors by phase (send, persist, vt_sync, delete, load)",
+      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE, VENICE_GLOBAL_RT_DIV_ERROR_TYPE)
+  ),
+
+  GLOBAL_RT_DIV_LOAD_COUNT(
+      "ingestion.global_rt_div.load_count", MetricType.COUNTER, MetricUnit.NUMBER,
+      "Count of Global RT DIV load outcomes per RT source broker lookup on leader promotion: restored, missing, or failed",
+      setOf(VENICE_STORE_NAME, VENICE_CLUSTER_NAME, VENICE_VERSION_ROLE, VENICE_GLOBAL_RT_DIV_LOAD_OUTCOME)
   );
 
   private final MetricEntity metricEntity;

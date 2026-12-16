@@ -2089,14 +2089,21 @@ public class VeniceWriter<K, V, U> extends AbstractVeniceWriter<K, V, U> {
     MessageType keyMessageType = (isGlobalRtDiv) ? MessageType.GLOBAL_RT_DIV : MessageType.PUT;
     int schemaId =
         (isGlobalRtDiv) ? AvroProtocolDefinition.GLOBAL_RT_DIV_STATE.getCurrentProtocolVersion() : valueSchemaId;
-    BiConsumer<KeyProvider, Put> sendMessageFunction = (keyProvider, putPayload) -> sendMessage(
-        keyProvider,
-        MessageType.PUT,
-        putPayload,
-        partition,
-        chunkCallback,
-        leaderMetadataWrapperForChunkSendFunction,
-        VENICE_DEFAULT_LOGICAL_TS);
+    List<CompletableFuture<PubSubProduceResult>> snapshotAcks =
+        isGlobalRtDiv ? new ArrayList<>() : Collections.emptyList();
+    BiConsumer<KeyProvider, Put> sendMessageFunction = (keyProvider, putPayload) -> {
+      CompletableFuture<PubSubProduceResult> chunkAck = sendMessage(
+          keyProvider,
+          MessageType.PUT,
+          putPayload,
+          partition,
+          chunkCallback,
+          leaderMetadataWrapperForChunkSendFunction,
+          VENICE_DEFAULT_LOGICAL_TS);
+      if (isGlobalRtDiv) {
+        snapshotAcks.add(chunkAck);
+      }
+    };
     ChunkedPayloadAndManifest valueChunksAndManifest = WriterChunkingHelper.chunkPayloadAndSend(
         serializedKey,
         serializedValue,
@@ -2165,7 +2172,19 @@ public class VeniceWriter<K, V, U> extends AbstractVeniceWriter<K, V, U> {
         deleteMetadata,
         false);
 
-    return manifestProduceFuture;
+    if (!isGlobalRtDiv) {
+      return manifestProduceFuture;
+    }
+    // Measure the snapshot only once every chunk and the manifest have been acknowledged.
+    snapshotAcks.add(manifestProduceFuture);
+    return CompletableFuture.allOf(snapshotAcks.toArray(new CompletableFuture<?>[0])).thenApply(ignored -> {
+      for (CompletableFuture<PubSubProduceResult> ack: snapshotAcks) {
+        if (ack.join() == null) {
+          return null;
+        }
+      }
+      return manifestProduceFuture.join();
+    });
   }
 
   private CompletableFuture<PubSubProduceResult> sendManifestMessage(

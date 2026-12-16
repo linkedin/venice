@@ -181,6 +181,8 @@ public class PartitionConsumptionState {
    */
   private final Map<String, Long> consumedBytesSinceLastGlobalRtDivSync = new VeniceConcurrentHashMap<>();
 
+  private final Map<String, Long> lastLeaderRtDivSyncMsByBroker = new VeniceConcurrentHashMap<>();
+
   /** Minimum lgK supported by DataSketches HllSketch (mirrors package-private HllUtil.MIN_LOG_K). */
   static final int HLL_MIN_LOG_K = 4;
   /** Maximum lgK supported by DataSketches HllSketch (mirrors package-private HllUtil.MAX_LOG_K). */
@@ -896,7 +898,19 @@ public class PartitionConsumptionState {
     consumedBytesSinceLastGlobalRtDivSync.put(key, 0L);
   }
 
+  void recordLeaderRtDivSync(String brokerUrl) {
+    lastLeaderRtDivSyncMsByBroker.put(brokerUrl, System.currentTimeMillis());
+  }
+
+  long getLastLeaderRtDivSyncMs(String brokerUrl) {
+    return lastLeaderRtDivSyncMsByBroker.getOrDefault(brokerUrl, Long.MIN_VALUE);
+  }
+
   public void setLeaderFollowerState(LeaderFollowerStateType state) {
+    // Follower writes can replace leader checkpoints, so leader timestamps are unreliable after leaving LEADER.
+    if (state != LeaderFollowerStateType.LEADER) {
+      lastLeaderRtDivSyncMsByBroker.clear();
+    }
     this.leaderFollowerState = state;
   }
 

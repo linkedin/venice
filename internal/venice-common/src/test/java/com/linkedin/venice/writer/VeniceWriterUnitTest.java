@@ -519,6 +519,56 @@ public class VeniceWriterUnitTest {
         WriterChunkingHelper.EMPTY_BYTE_BUFFER);
   }
 
+  @Test(timeOut = TIMEOUT, dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testGlobalRtDivSnapshotAcknowledgementIncludesAllChunks(boolean chunkSucceeds) {
+    PubSubProducerAdapter producer = mock(PubSubProducerAdapter.class);
+    PubSubProduceResult manifestResult = mock(PubSubProduceResult.class);
+    CompletableFuture<PubSubProduceResult> manifestAck = new CompletableFuture<>();
+    List<CompletableFuture<PubSubProduceResult>> chunkAcks = new ArrayList<>();
+    when(producer.sendMessage(any(), any(), any(), any(), any(), any())).thenAnswer(invocation -> {
+      KafkaMessageEnvelope envelope = invocation.getArgument(3);
+      if (envelope.payloadUnion instanceof Put) {
+        int schemaId = ((Put) envelope.payloadUnion).getSchemaId();
+        if (schemaId == CHUNK_VALUE_SCHEMA_ID) {
+          CompletableFuture<PubSubProduceResult> chunkAck = new CompletableFuture<>();
+          chunkAcks.add(chunkAck);
+          return chunkAck;
+        }
+        assertEquals(schemaId, CHUNK_MANIFEST_SCHEMA_ID);
+        return manifestAck;
+      }
+      return CompletableFuture.completedFuture(manifestResult);
+    });
+    VeniceWriter<byte[], byte[], byte[]> writer = new VeniceWriter<>(
+        new VeniceWriterOptions.Builder("test").setPartitionCount(1).build(),
+        VeniceProperties.empty(),
+        producer);
+    CompletableFuture<PubSubProduceResult> result = writer.put(
+        new byte[] { 1 },
+        new byte[VeniceWriter.DEFAULT_MAX_SIZE_FOR_USER_PAYLOAD_PER_MESSAGE_IN_BYTES],
+        0,
+        1,
+        null,
+        VeniceWriter.DEFAULT_LEADER_METADATA_WRAPPER,
+        APP_DEFAULT_LOGICAL_TS,
+        null,
+        null,
+        null,
+        true);
+    assertEquals(chunkAcks.size(), 2);
+    manifestAck.complete(manifestResult);
+    chunkAcks.get(0).complete(mock(PubSubProduceResult.class));
+    assertFalse(result.isDone(), "The manifest and first chunk do not acknowledge the entire snapshot");
+
+    if (chunkSucceeds) {
+      chunkAcks.get(1).complete(mock(PubSubProduceResult.class));
+      assertEquals(result.join(), manifestResult);
+    } else {
+      chunkAcks.get(1).completeExceptionally(new VeniceException("chunk produce failed"));
+      assertTrue(result.isCompletedExceptionally());
+    }
+  }
+
   @Test(timeOut = TIMEOUT)
   public void testReplicationMetadataChunking() {
     PubSubProducerAdapter mockedProducer = mock(PubSubProducerAdapter.class);
