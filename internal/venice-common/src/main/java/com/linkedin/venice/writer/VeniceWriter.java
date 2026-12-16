@@ -2182,11 +2182,11 @@ public class VeniceWriter<K, V, U> extends AbstractVeniceWriter<K, V, U> {
     snapshotAcks.add(manifestProduceFuture);
     return CompletableFuture.allOf(snapshotAcks.toArray(new CompletableFuture<?>[0])).thenApply(ignored -> {
       for (CompletableFuture<PubSubProduceResult> ack: snapshotAcks) {
-        if (ack.getNow(null) == null) {
+        if (ack.join() == null) {
           return null;
         }
       }
-      return manifestProduceFuture.getNow(null);
+      return manifestProduceFuture.join();
     });
   }
 
