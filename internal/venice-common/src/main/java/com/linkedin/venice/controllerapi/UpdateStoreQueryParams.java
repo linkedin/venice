@@ -8,6 +8,7 @@ import static com.linkedin.venice.controllerapi.ControllerApiConstants.BACKUP_ST
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BACKUP_VERSION_RETENTION_MS;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BATCH_GET_LIMIT;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BLOB_DB_ENABLED;
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BLOB_TRANSFER_ENABLED;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BLOB_TRANSFER_IN_SERVER_ENABLED;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BOOTSTRAP_TO_ONLINE_TIMEOUT_IN_HOURS;
@@ -219,6 +220,8 @@ public class UpdateStoreQueryParams extends QueryParams {
                     .stream()
                     .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().toString())))
             .setFlinkVeniceViewsEnabled(srcStore.isFlinkVeniceViewsEnabled());
+    updateStoreQueryParams
+        .setBlobTransferDisabledTimeLagThresholdInMinutes(srcStore.getBlobTransferDisabledTimeLagThresholdInMinutes());
 
     if (pubSubEncryptionKeyUrn != null && !pubSubEncryptionKeyUrn.trim().isEmpty()) {
       updateStoreQueryParams.setPubSubEncryptionKeyUrn(pubSubEncryptionKeyUrn);
@@ -993,6 +996,17 @@ public class UpdateStoreQueryParams extends QueryParams {
 
   public Optional<Boolean> getWriteQuotaEnabled() {
     return getBoolean(WRITE_QUOTA_ENABLED);
+  }
+
+  public UpdateStoreQueryParams setBlobTransferDisabledTimeLagThresholdInMinutes(
+      int blobTransferDisabledTimeLagThresholdInMinutes) {
+    return putInteger(
+        BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES,
+        blobTransferDisabledTimeLagThresholdInMinutes);
+  }
+
+  public Optional<Integer> getBlobTransferDisabledTimeLagThresholdInMinutes() {
+    return getInteger(BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES);
   }
 
   public UpdateStoreQueryParams setMinCompactionLagSeconds(long minCompactionLagSeconds) {

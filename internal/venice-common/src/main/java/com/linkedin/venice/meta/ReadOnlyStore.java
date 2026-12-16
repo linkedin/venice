@@ -1142,6 +1142,8 @@ public class ReadOnlyStore implements Store {
     storeProperties.setSystemStores(convertSystemStores(getSystemStores()));
     storeProperties.setStorageNodeReadQuotaEnabled(isStorageNodeReadQuotaEnabled());
     storeProperties.setWriteQuotaEnabled(isWriteQuotaEnabled());
+    storeProperties
+        .setBlobTransferDisabledTimeLagThresholdInMinutes(getBlobTransferDisabledTimeLagThresholdInMinutes());
     storeProperties.setBlobTransferEnabled(isBlobTransferEnabled());
     storeProperties.setBlobTransferInServerEnabled(getBlobTransferInServerEnabled());
     storeProperties.setBlobDbEnabled(getBlobDbEnabled());
@@ -1749,6 +1751,16 @@ public class ReadOnlyStore implements Store {
 
   @Override
   public void setWriteQuotaEnabled(boolean writeQuotaEnabled) {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public int getBlobTransferDisabledTimeLagThresholdInMinutes() {
+    return this.delegate.getBlobTransferDisabledTimeLagThresholdInMinutes();
+  }
+
+  @Override
+  public void setBlobTransferDisabledTimeLagThresholdInMinutes(int blobTransferDisabledTimeLagThresholdInMinutes) {
     throw new UnsupportedOperationException();
   }
 

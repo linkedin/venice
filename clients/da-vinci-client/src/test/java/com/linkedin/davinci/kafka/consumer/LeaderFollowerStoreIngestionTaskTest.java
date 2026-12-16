@@ -4351,6 +4351,27 @@ public class LeaderFollowerStoreIngestionTaskTest {
   }
 
   @Test
+  public void testShouldStartBlobTransferStoreLevelTimeLagThresholdOverridesServerConfig() throws InterruptedException {
+    setUpWithBlobTransfer(true);
+    when(mockStore.getBlobTransferInServerEnabled()).thenReturn("ENABLED");
+    when(mockStore.isHybrid()).thenReturn(true);
+    when(mockPartitionConsumptionState.getReplicaId()).thenReturn("test_v1-0");
+    OffsetRecord mockOffset = mock(OffsetRecord.class);
+    doReturn(mockOffset).when(mockStorageMetadataService).getLastOffset(anyString(), anyInt(), any());
+    when(mockVeniceServerConfig.getBlobTransferDisabledOffsetLagThreshold()).thenReturn(1000L);
+    when(mockVeniceServerConfig.getBlobTransferDisabledTimeLagThresholdInMinutes()).thenReturn(10);
+    when(mockOffset.getHeartbeatTimestamp()).thenReturn(System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(30));
+
+    // A heartbeat older than the server threshold but within the store threshold must not trigger blob transfer
+    when(mockStore.getBlobTransferDisabledTimeLagThresholdInMinutes()).thenReturn(60);
+    assertFalse(leaderFollowerStoreIngestionTask.shouldStartBlobTransfer(0, "test_v1-0", mockConsumerAction));
+
+    // A non-positive store threshold falls back to the server threshold
+    when(mockStore.getBlobTransferDisabledTimeLagThresholdInMinutes()).thenReturn(-1);
+    assertTrue(leaderFollowerStoreIngestionTask.shouldStartBlobTransfer(0, "test_v1-0", mockConsumerAction));
+  }
+
+  @Test
   public void testIsBlobTransferEnabledForStoreServerDisabledByServerPolicyWithNonNullStorePolicy()
       throws InterruptedException {
     setUpWithBlobTransfer(false);

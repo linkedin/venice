@@ -1,5 +1,6 @@
 package com.linkedin.venice.controller.kafka.consumer;
 
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.GLOBAL_RT_DIV_ENABLED;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.READ_QUOTA_IN_CU;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.THROUGHPUT_QUOTA_IN_BYTES;
@@ -143,6 +144,23 @@ public class AdminExecutionTaskTest {
     verify(handler).handleStoreUpdate(eq(clusterName), storeCaptor.capture(), eq(expectedConfigs));
     assertEquals(storeCaptor.getValue().isWriteQuotaEnabled(), replicateAll || specified ? enabled : true);
     assertThrows(UnsupportedOperationException.class, () -> storeCaptor.getValue().setWriteQuotaEnabled(false));
+  }
+
+  @Test
+  public void testBlobTransferDisabledTimeLagThresholdUpdatePassedToAdmin() {
+    when(mockAdmin.isLeaderControllerFor(clusterName)).thenReturn(true);
+    when(mockAdmin.getStore(clusterName, storeName)).thenReturn(TestUtils.createTestStore(storeName, "owner", 1L));
+    AdminOperationWrapper wrapper = createUpdateStoreWrapper(1L, false);
+    UpdateStore message = (UpdateStore) wrapper.getAdminOperation().payloadUnion;
+    message.blobTransferDisabledTimeLagThresholdInMinutes = 1440;
+    message.replicateAllConfigs = false;
+    message.updatedConfigsList = Collections.singletonList(BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES);
+
+    runWriteQuotaTask(wrapper, false, StoreUpdateHandler.NO_OP);
+
+    ArgumentCaptor<UpdateStoreQueryParams> paramsCaptor = ArgumentCaptor.forClass(UpdateStoreQueryParams.class);
+    verify(mockAdmin).updateStore(eq(clusterName), eq(storeName), paramsCaptor.capture());
+    assertEquals(paramsCaptor.getValue().getBlobTransferDisabledTimeLagThresholdInMinutes(), Optional.of(1440));
   }
 
   private void runWriteQuotaTask(AdminOperationWrapper wrapper, boolean parent, StoreUpdateHandler handler) {
