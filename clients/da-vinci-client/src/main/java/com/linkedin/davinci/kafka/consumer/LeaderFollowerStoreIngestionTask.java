@@ -2522,15 +2522,28 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     if (getFailedPartitions().contains(pcs.getPartition()) || pcs.isErrorReported()) {
       return Long.MAX_VALUE;
     }
+    // shouldPersistRecord drops a frozen completed replica's records, including its shutdown checkpoint.
+    if (isLiveUpdateSuppressionEnabled() && pcs.isCompletionReported()) {
+      return Long.MAX_VALUE;
+    }
     long oldestSyncMs = Long.MAX_VALUE;
     if (pcs.getLeaderFollowerState() == LEADER) {
-      for (String brokerUrl: getRealTimeDataSourceKafkaAddress(pcs)) {
+      Set<String> brokerUrls = getRealTimeDataSourceKafkaAddress(pcs);
+      boolean isActiveActive = isActiveActiveReplicationEnabled();
+      // Non-A/A shares one RT position across the source and its _sep alias, so their new bytes count together.
+      boolean sharedSourceHasNewRtBytes =
+          !isActiveActive && brokerUrls.stream().anyMatch(url -> pcs.getConsumedBytesSinceLastGlobalRtDivSync(url) > 0);
+      for (String brokerUrl: brokerUrls) {
         // Topic-switch source discovery can add a _sep alias, but L/F subscribes to only one source.
         // Its shared RT position belongs to the primary broker, not the synthetic alias.
-        if (!isActiveActiveReplicationEnabled() && Utils.isSeparateTopicRegion(brokerUrl)) {
+        if (!isActiveActive && Utils.isSeparateTopicRegion(brokerUrl)) {
           continue;
         }
-        if (!PubSubSymbolicPosition.EARLIEST
+        // A recovered position without newly consumed RT bytes (e.g. an idle newly promoted leader) has nothing new
+        // to checkpoint, even though it has no recorded sync.
+        boolean hasNewRtBytes =
+            isActiveActive ? pcs.getConsumedBytesSinceLastGlobalRtDivSync(brokerUrl) > 0 : sharedSourceHasNewRtBytes;
+        if (hasNewRtBytes && !PubSubSymbolicPosition.EARLIEST
             .equals(getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(pcs, brokerUrl))) {
           oldestSyncMs = Math.min(oldestSyncMs, pcs.getLastLeaderRtDivSyncMs(brokerUrl));
         }

@@ -7187,6 +7187,9 @@ public abstract class StoreIngestionTaskTest {
     when(serverConfig.getShutdownSyncOffsetTimeoutMs()).thenReturn(30_000L);
     int failedPartition = 4;
     int errorReportedPartition = 5;
+    int idlePromotedLeader = 6;
+    int frozenCompletedLeader = 7;
+    when(task.isLiveUpdateSuppressionEnabled()).thenReturn(true);
     when(task.getFailedPartitions()).thenReturn(Set.of(failedPartition));
     doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
     doCallRealMethod().when(task).executeShutdownRunnable(any(), anyList(), any());
@@ -7198,7 +7201,7 @@ public abstract class StoreIngestionTaskTest {
     PubSubTopic vt = new PubSubTopicImpl("test_topic_v1");
     PubSubPosition progressed = InMemoryPubSubPosition.of(1);
     Map<Integer, PartitionConsumptionState> partitions = new LinkedHashMap<>();
-    for (int id = 0; id < 6; id++) {
+    for (int id = 0; id < 8; id++) {
       PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
       when(pcs.getPartition()).thenReturn(id);
       when(pcs.isErrorReported()).thenReturn(id == errorReportedPartition);
@@ -7210,6 +7213,11 @@ public abstract class StoreIngestionTaskTest {
       when(pcs.getLatestConsumedRtPosition(brokerB)).thenReturn(id == 1 ? PubSubSymbolicPosition.EARLIEST : progressed);
       when(pcs.getLastLeaderRtDivSyncMs(brokerA)).thenReturn(30L);
       when(pcs.getLastLeaderRtDivSyncMs(brokerB)).thenReturn(id == 2 ? 10L : Long.MIN_VALUE);
+      // The idle promoted leader holds only recovered RT positions, with no RT bytes consumed since.
+      long newRtBytes = id == idlePromotedLeader ? 0L : 1L;
+      when(pcs.getConsumedBytesSinceLastGlobalRtDivSync(brokerA)).thenReturn(newRtBytes);
+      when(pcs.getConsumedBytesSinceLastGlobalRtDivSync(brokerB)).thenReturn(newRtBytes);
+      when(pcs.isCompletionReported()).thenReturn(id == frozenCompletedLeader);
       partitions.put(id, pcs);
     }
     when(task.getPartitionConsumptionStateMap()).thenReturn(partitions);
@@ -7236,7 +7244,9 @@ public abstract class StoreIngestionTaskTest {
 
     assertEquals(
         new ArrayList<>(started),
-        timeOut ? List.of(3, 2) : List.of(3, 2, 1, 0, failedPartition, errorReportedPartition));
+        timeOut
+            ? List.of(3, 2)
+            : List.of(3, 2, 1, 0, failedPartition, errorReportedPartition, idlePromotedLeader, frozenCompletedLeader));
   }
 
   @Test
@@ -7254,6 +7264,10 @@ public abstract class StoreIngestionTaskTest {
     when(pcs.getLastLeaderRtDivSyncMs(broker)).thenReturn(30L);
     when(pcs.getLastLeaderRtDivSyncMs(separateBroker)).thenReturn(Long.MIN_VALUE);
 
+    // Without new RT bytes, the recovered shared position has nothing new to checkpoint.
+    assertEquals(task.getOldestRtDivSyncMs(pcs), Long.MAX_VALUE);
+    // Bytes consumed through the _sep alias count toward the shared source.
+    when(pcs.getConsumedBytesSinceLastGlobalRtDivSync(separateBroker)).thenReturn(1L);
     assertEquals(task.getOldestRtDivSyncMs(pcs), 30L);
   }
 

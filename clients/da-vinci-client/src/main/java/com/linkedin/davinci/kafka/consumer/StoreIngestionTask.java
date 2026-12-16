@@ -1819,6 +1819,10 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     return this.failedPartitions;
   }
 
+  boolean isLiveUpdateSuppressionEnabled() {
+    return suppressLiveUpdates;
+  }
+
   private void processIngestionException() {
     partitionIngestionExceptionList.forEach(partitionExceptionInfo -> {
       int exceptionPartition = partitionExceptionInfo.getPartitionId();
