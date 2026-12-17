@@ -2153,7 +2153,7 @@ impl AvroGenericStoreClient {
     ///
     /// **Java method**: `void verifyMetadataInitialized()`
     /// (DispatchingAvroGenericStoreClient.java lines 740-748)
-    fn verify_metadata_initialized(&self) -> VeniceResult<()> {
+    pub(crate) fn verify_metadata_initialized(&self) -> VeniceResult<()> {
         // **Java**: if (!metadata.isReady()) { throw new VeniceClientException(...) } (line 741-743)
         if !self.metadata.is_ready() {
             return Err(VeniceError::MetadataError(format!(

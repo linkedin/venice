@@ -21,6 +21,7 @@ sources=(
   "MetadataResponseRecordV6.avsc=${common_avro}/MetadataResponseRecord/v6/MetadataResponseRecord.avsc"
   "MultiGetResponseRecordV1.avsc=${client_common_avro}/MultiGetResponseRecordV1.avsc"
   "MultiGetRouterRequestKeyV1.avsc=${client_common_avro}/MultiGetRouterRequestKeyV1.avsc"
+  "ComputeRequestV3.avsc=${client_common_avro}/ComputeRequestV3.avsc"
   "ComputeResponseRecordV1.avsc=${client_common_avro}/ComputeResponseRecordV1.avsc"
   "ComputeRouterRequestKeyV1.avsc=${client_common_avro}/ComputeRouterRequestKeyV1.avsc"
   "StreamingFooterRecordV1.avsc=${client_common_avro}/StreamingFooterRecordV1.avsc"

@@ -844,7 +844,7 @@ pub struct ComputeResponseRecord {
 /// **Java**: `StreamingConstants.KEY_ID_FOR_STREAMING_FOOTER = -1000000`
 pub const KEY_ID_FOR_STREAMING_FOOTER: i32 = -1_000_000;
 
-// `ComputeRouterRequestKeyV1`, `ComputeResponseRecordV1`, and
+// `ComputeRequestV3`, `ComputeRouterRequestKeyV1`, `ComputeResponseRecordV1`, and
 // `StreamingFooterRecordV1` are embedded `.avsc` copies of the Venice protocol
 // schemas (`internal/venice-client-common/src/main/resources/avro/` in the
 // Venice repository). Callers pass the parsed schema to the helpers below.
@@ -894,6 +894,21 @@ pub fn load_streaming_footer_schema() -> VeniceResult<Schema> {
     )
 }
 
+/// Parse the `ComputeRequestV3` Avro schema from the embedded `.avsc` file: the operations and
+/// result schema a compute request carries ahead of its keys. Version 3 is the one on the wire.
+///
+/// **Java equivalent**: `ComputeRequestV3.SCHEMA$`, with
+/// `ComputeRequestWrapper.LATEST_SCHEMA_VERSION_FOR_COMPUTE_REQUEST = 3`
+fn load_compute_request_schema() -> VeniceResult<Schema> {
+    parse_protocol_schema(
+        "ComputeRequestV3",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/schema/ComputeRequestV3.avsc"
+        )),
+    )
+}
+
 /// The parsed compute protocol schemas, shared by every compute request.
 ///
 /// **Java equivalent**: the static `COMPUTE_REQUEST_SERIALIZER` and the
@@ -901,6 +916,8 @@ pub fn load_streaming_footer_schema() -> VeniceResult<Schema> {
 /// `DispatchingAvroGenericStoreClient`.
 #[derive(Debug)]
 pub(crate) struct ComputeProtocolSchemas {
+    /// `ComputeRequestV3`, the operations and result schema at the start of the request body.
+    pub(crate) request: Schema,
     /// `ComputeRouterRequestKeyV1`, one datum per key in the request body.
     pub(crate) router_key: Schema,
     /// `ComputeResponseRecordV1`, one datum per key in the response body.
@@ -917,6 +934,7 @@ pub(crate) fn compute_protocol_schemas() -> VeniceResult<std::sync::Arc<ComputeP
         return Ok(std::sync::Arc::clone(schemas));
     }
     let parsed = std::sync::Arc::new(ComputeProtocolSchemas {
+        request: load_compute_request_schema()?,
         router_key: load_compute_router_request_key_schema()?,
         response_record: load_compute_response_schema()?,
         streaming_footer: load_streaming_footer_schema()?,

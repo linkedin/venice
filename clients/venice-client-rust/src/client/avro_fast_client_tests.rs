@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::compute_result::ComputeValue;
 use crate::client::types::VeniceKey;
 use crate::compression::CompressionStrategy;
 use crate::partitioner::DefaultVenicePartitioner;
@@ -944,4 +945,529 @@ async fn a_shed_read_is_recorded_as_a_rejection_and_a_429_call() {
         "single_get",
     );
     assert_eq!(ratios, 250);
+}
+
+// ---------------------------------------------------------------------------
+// Read compute
+// ---------------------------------------------------------------------------
+
+/// Value schema 2 for the compute tests.
+const MEMBER_SCHEMA: &str = r#"{"type":"record","name":"Member","namespace":"com.example","fields":[
+    {"name":"name","type":"string"},
+    {"name":"embedding","type":["null",{"type":"array","items":"float"}]},
+    {"name":"tags","type":{"type":"map","values":"string"}}]}"#;
+
+fn floats(values: &[f32]) -> AvroValue {
+    AvroValue::Array(values.iter().map(|&v| AvroValue::Float(v)).collect())
+}
+
+/// The stored members: `k1` with a 3-element embedding, `k2` with none, `k3` with a 1-element one,
+/// and `k4`, which the server answers with bytes that do not decode.
+fn members() -> HashMap<String, Vec<(String, AvroValue)>> {
+    let member = |name: &str, embedding: Option<&[f32]>, tags: &[&str]| {
+        vec![
+            ("name".to_string(), AvroValue::String(name.to_string())),
+            (
+                "embedding".to_string(),
+                match embedding {
+                    Some(embedding) => AvroValue::Union(1, Box::new(floats(embedding))),
+                    None => AvroValue::Union(0, Box::new(AvroValue::Null)),
+                },
+            ),
+            (
+                "tags".to_string(),
+                AvroValue::Map(
+                    tags.iter()
+                        .map(|tag| (tag.to_string(), AvroValue::String("x".to_string())))
+                        .collect(),
+                ),
+            ),
+        ]
+    };
+    HashMap::from([
+        (
+            "k1".to_string(),
+            member("ann", Some(&[1.0, 2.0, 3.0]), &["a", "b"]),
+        ),
+        ("k2".to_string(), member("bob", None, &[])),
+        ("k3".to_string(), member("cal", Some(&[1.0]), &["a"])),
+        ("k4".to_string(), member("dee", None, &[])),
+    ])
+}
+
+/// Answers compute requests the way a Venice server does, from [`members`]: it decodes the
+/// operations and the result schema the request carries and, for each requested key it has,
+/// returns the projected fields and the computed results under that schema. A key it does not
+/// have is left out, and `k4` comes back as bytes that do not decode. It records the value schema
+/// id each request names.
+#[derive(Default)]
+struct ComputeTransport {
+    value_schema_ids: std::sync::Mutex<Vec<String>>,
+}
+
+impl ComputeTransport {
+    fn value_schema_ids(&self) -> Vec<String> {
+        self.value_schema_ids.lock().expect("lock").clone()
+    }
+}
+
+/// One operation as the server reads it: its type, the value field it reads, its vector and the
+/// result field it writes.
+fn read_operation(operation: &AvroValue) -> (i32, String, Vec<f32>, String) {
+    let AvroValue::Union(0, operation) = operation else {
+        panic!("expected the ComputeOperation branch, got {operation:?}");
+    };
+    let AvroValue::Record(operation) = operation.as_ref() else {
+        panic!("expected a ComputeOperation record, got {operation:?}");
+    };
+    let (AvroValue::Int(operation_type), AvroValue::Union(branch, inner)) =
+        (&operation[0].1, &operation[1].1)
+    else {
+        panic!("unexpected operation {operation:?}");
+    };
+    assert_eq!(
+        *branch as i32, *operation_type,
+        "the union branch is the type"
+    );
+    let AvroValue::Record(inner) = inner.as_ref() else {
+        panic!("expected an operation record, got {inner:?}");
+    };
+    let field = |name: &str| {
+        inner
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    let string = |name: &str| match field(name) {
+        Some(AvroValue::String(s)) => s,
+        other => panic!("{name}: {other:?}"),
+    };
+    let param = inner
+        .iter()
+        .find(|(name, _)| name.ends_with("Param"))
+        .map(|(_, param)| match param {
+            AvroValue::Array(values) => values
+                .iter()
+                .map(|v| match v {
+                    AvroValue::Float(f) => *f,
+                    other => panic!("param {other:?}"),
+                })
+                .collect(),
+            other => panic!("param {other:?}"),
+        })
+        .unwrap_or_default();
+    (
+        *operation_type,
+        string("field"),
+        param,
+        string("resultFieldName"),
+    )
+}
+
+/// What the server computes for one stored value. **Java**: the `ReadComputeOperator`s, which
+/// write null for a null field and record an error for vectors of different lengths.
+fn compute_on_server(
+    result_schema: &Schema,
+    operations: &[AvroValue],
+    value: &[(String, AvroValue)],
+) -> AvroValue {
+    let stored = |name: &str| {
+        value
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| match v {
+                AvroValue::Union(_, inner) => inner.as_ref().clone(),
+                other => other.clone(),
+            })
+            .unwrap_or_else(|| panic!("no field {name}"))
+    };
+    let mut results = HashMap::new();
+    let mut errors = HashMap::new();
+    for operation in operations {
+        let (operation_type, field, param, result_field) = read_operation(operation);
+        let result = match (operation_type, stored(&field)) {
+            (3, AvroValue::Map(map)) => AvroValue::Int(map.len() as i32),
+            (3, AvroValue::Array(items)) => AvroValue::Int(items.len() as i32),
+            (_, AvroValue::Null) => AvroValue::Null,
+            (_, AvroValue::Array(items)) if items.len() != param.len() => {
+                errors.insert(
+                    result_field.clone(),
+                    AvroValue::String(format!(
+                        "Failed to compute because size of param: {} while size of value vector: {}",
+                        param.len(),
+                        items.len()
+                    )),
+                );
+                AvroValue::Null
+            }
+            (_, AvroValue::Array(items)) => {
+                let vector: Vec<f32> = items
+                    .iter()
+                    .map(|v| match v {
+                        AvroValue::Float(f) => *f,
+                        other => panic!("{other:?}"),
+                    })
+                    .collect();
+                let dot: f32 = vector.iter().zip(&param).map(|(a, b)| a * b).sum();
+                match operation_type {
+                    0 => AvroValue::Float(dot),
+                    1 => {
+                        let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                        AvroValue::Float(dot / (norm(&vector) * norm(&param)))
+                    }
+                    2 => floats(
+                        &vector
+                            .iter()
+                            .zip(&param)
+                            .map(|(a, b)| a * b)
+                            .collect::<Vec<_>>(),
+                    ),
+                    other => panic!("operation {other}"),
+                }
+            }
+            other => panic!("unexpected operation on {other:?}"),
+        };
+        results.insert(result_field, result);
+    }
+    let Schema::Record(record) = result_schema else {
+        panic!("the result schema is a record");
+    };
+    let fields = record
+        .fields
+        .iter()
+        .map(|field| {
+            let value = if field.name == crate::client::compute_result::COMPUTATION_ERROR_MAP_FIELD
+            {
+                AvroValue::Map(errors.clone())
+            } else {
+                results
+                    .remove(&field.name)
+                    .unwrap_or_else(|| stored(&field.name))
+            };
+            (field.name.clone(), value)
+        })
+        .collect();
+    AvroValue::Record(fields)
+        .resolve(result_schema)
+        .expect("the result fits the result schema")
+}
+
+#[async_trait]
+impl TransportClient for ComputeTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Err(VeniceError::KeyNotFound)
+    }
+
+    async fn post(
+        &self,
+        _request_path: &str,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.value_schema_ids.lock().expect("lock").push(
+            headers
+                .get("X-VENICE-COMPUTE-VALUE-SCHEMA-ID")
+                .cloned()
+                .unwrap_or_default(),
+        );
+        let schemas = crate::schema::compute_protocol_schemas()?;
+        let mut body = body.as_slice();
+        let request = apache_avro::from_avro_datum(&schemas.request, &mut body, None)
+            .expect("the request decodes as ComputeRequestV3");
+        let AvroValue::Record(request) = request else {
+            panic!("expected a record, got {request:?}");
+        };
+        let (AvroValue::Array(operations), AvroValue::String(result_schema)) =
+            (&request[0].1, &request[1].1)
+        else {
+            panic!("unexpected request {request:?}");
+        };
+        let result_schema = Schema::parse_str(result_schema).expect("the result schema parses");
+        let members = members();
+        let mut records = Vec::new();
+        while !body.is_empty() {
+            let key = apache_avro::from_avro_datum(&schemas.router_key, &mut body, None)
+                .expect("a compute request key decodes");
+            let AvroValue::Record(key) = key else {
+                panic!("expected a record, got {key:?}");
+            };
+            let (AvroValue::Int(key_index), AvroValue::Bytes(key_bytes)) = (&key[0].1, &key[1].1)
+            else {
+                panic!("unexpected request key {key:?}");
+            };
+            let AvroValue::String(key) =
+                apache_avro::from_avro_datum(&Schema::String, &mut key_bytes.as_slice(), None)
+                    .expect("a string key decodes")
+            else {
+                panic!("expected a string key");
+            };
+            let Some(value) = members.get(&key) else {
+                continue;
+            };
+            let bytes = if key == "k4" {
+                vec![0x03]
+            } else {
+                apache_avro::to_avro_datum(
+                    &result_schema,
+                    compute_on_server(&result_schema, operations, value),
+                )
+                .expect("the result encodes")
+            };
+            records.push((*key_index, bytes));
+        }
+        Ok(TransportClientResponse::new(
+            1,
+            CompressionStrategy::NoOp,
+            crate::schema::test_schemas::encode_compute_response(&records),
+        ))
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        _ctx: &CallContext,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(request_path, headers, body).await
+    }
+}
+
+/// A client on [`ComputeTransport`] whose latest value schema is [`MEMBER_SCHEMA`].
+fn compute_client(config: ClientConfig) -> (AvroFastClient, Arc<ComputeTransport>) {
+    let transport = Arc::new(ComputeTransport::default());
+    let client = make_client(config, transport.clone());
+    client
+        .metadata()
+        .insert_value_schema_str_for_test(2, MEMBER_SCHEMA.to_string());
+    (client, transport)
+}
+
+fn string_keys(keys: &[&str]) -> HashSet<VeniceKey<String>> {
+    keys.iter()
+        .map(|key| VeniceKey::from_string(key.to_string()))
+        .collect()
+}
+
+/// The builder's request goes to the servers, which compute it, and each found key comes back
+/// with its projected fields and results, a null field's result as null and a server error in
+/// place of the result it could not compute. With compute retry on, the request goes through the
+/// retry client and comes back the same.
+#[tokio::test]
+async fn compute_projects_fields_and_runs_operations_on_the_servers() {
+    for compute_retry in [false, true] {
+        let (client, transport) =
+            compute_client(config_with_retry_flags(false, false, compute_retry));
+        let results = client
+            .compute()
+            .project(["name"])
+            .count("tags", "tag_count")
+            .dot_product("embedding", vec![1.0, 0.5, 2.0], "dot")
+            .cosine_similarity("embedding", [2.0, 4.0, 6.0], "cosine")
+            .hadamard_product("embedding", &[2.0, 2.0, 2.0][..], "product")
+            .execute(string_keys(&["k1", "k2", "k3", "missing"]), &NoContext)
+            .await
+            .expect("the request computes");
+
+        assert_eq!(
+            results.len(),
+            3,
+            "retry {compute_retry}: the missing key is left out"
+        );
+        let k1 = &results[&VeniceKey::from_string("k1".to_string())];
+        assert_eq!(k1.get_string("name").unwrap(), "ann");
+        assert_eq!(k1.get_int("tag_count").unwrap(), 2);
+        assert_eq!(k1.get_float("dot").unwrap(), 8.0);
+        assert!((k1.get_float("cosine").unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(k1.get_float_array("product").unwrap(), vec![2.0, 4.0, 6.0]);
+        assert!(!k1.has_computation_error());
+
+        let k2 = &results[&VeniceKey::from_string("k2".to_string())];
+        assert_eq!(k2.get_int("tag_count").unwrap(), 0);
+        assert_eq!(k2.get("dot").unwrap(), &ComputeValue::Null);
+
+        let k3 = &results[&VeniceKey::from_string("k3".to_string())];
+        let err = k3
+            .get_float("dot")
+            .expect_err("the server could not compute it");
+        assert!(err.to_string().contains("size of param: 3"), "{err}");
+
+        assert!(
+            transport.value_schema_ids().iter().all(|id| id == "2"),
+            "the request names the schema its result schema was built from: {:?}",
+            transport.value_schema_ids()
+        );
+    }
+}
+
+/// The streaming forms deliver each key as it arrives, a key the store does not have with `None`,
+/// and a result that does not decode as an error item in its key's place.
+#[tokio::test]
+async fn compute_streams_results_and_reports_missing_keys() {
+    let (client, _) = compute_client(ClientConfig::for_test());
+    // A field projected twice is returned once.
+    let request = client
+        .compute()
+        .project(["name", "name"])
+        .project(["name"])
+        .count("tags", "tag_count");
+
+    let response = request
+        .streaming_execute(string_keys(&["k1", "k2", "missing"]), &NoContext)
+        .await
+        .expect("the request computes");
+    assert!(response.is_full_response);
+    assert_eq!(response.value_map.len(), 2);
+    assert_eq!(
+        response.non_existing_keys,
+        vec![VeniceKey::from_string("missing".to_string())]
+    );
+
+    let mut handle = request
+        .streaming_execute_with_receiver(string_keys(&["k1", "k4"]), &NoContext)
+        .await
+        .expect("the request is sent");
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    while let Some(item) = handle.rx.recv().await {
+        match item {
+            Ok((key, Some(result))) => found.push((key, result)),
+            Ok((key, None)) => panic!("{key:?} is stored"),
+            Err(e) => errors.push(e),
+        }
+    }
+    handle.task.await.expect("the stream ends cleanly");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1.get_string("name").unwrap(), "ann");
+    assert_eq!(found[0].1.fields().len(), 2, "name and tag_count");
+    assert!(
+        matches!(errors.as_slice(), [VeniceError::DeserializationError(_)]),
+        "{errors:?}"
+    );
+
+    let err = request
+        .streaming_execute(string_keys(&["k1", "k4"]), &NoContext)
+        .await
+        .expect_err("an undecodable result fails the collected call");
+    assert!(
+        matches!(err, VeniceError::DeserializationError(_)),
+        "{err:?}"
+    );
+}
+
+/// A request that does not fit the value schema fails before anything is sent.
+#[tokio::test]
+async fn compute_checks_the_request_before_sending_it() {
+    let (client, transport) = compute_client(ClientConfig::for_test());
+    let err = client
+        .compute()
+        .count("name", "name_count")
+        .execute(string_keys(&["k1"]), &NoContext)
+        .await
+        .expect_err("a count needs an array or a map");
+    assert!(
+        matches!(&err, VeniceError::SchemaError(m) if m == "COUNT field: name isn't 'ARRAY' or 'MAP' type"),
+        "{err:?}"
+    );
+    assert!(transport.value_schema_ids().is_empty(), "nothing was sent");
+}
+
+/// The result schema is built once per value schema and request shape: a new value schema gets
+/// a result schema built, and the request checked, against it.
+#[tokio::test]
+async fn compute_builds_the_result_schema_once_per_value_schema() {
+    let (client, transport) = compute_client(ClientConfig::for_test());
+    let keys = || string_keys(&["k1"]);
+    let request = client.compute().count("tags", "tag_count");
+    request.execute(keys(), &NoContext).await.expect("computes");
+    request.execute(keys(), &NoContext).await.expect("computes");
+    client
+        .compute()
+        .count("tags", "tag_count")
+        .execute(keys(), &NoContext)
+        .await
+        .expect("computes");
+    assert_eq!(client.compute_result_schemas().len(), 1);
+
+    // Schema 3 drops `tags`.
+    client.metadata().insert_value_schema_str_for_test(
+        3,
+        r#"{"type":"record","name":"Member","namespace":"com.example","fields":[
+            {"name":"name","type":"string"}]}"#
+            .to_string(),
+    );
+    let err = request
+        .execute(keys(), &NoContext)
+        .await
+        .expect_err("schema 3 has no tags");
+    assert!(
+        err.to_string().contains("Unknown COUNT field: tags"),
+        "{err}"
+    );
+    client
+        .compute()
+        .project(["name"])
+        .execute(keys(), &NoContext)
+        .await
+        .expect("computes");
+    assert_eq!(client.compute_result_schemas().len(), 2);
+    assert_eq!(transport.value_schema_ids(), vec!["2", "2", "2", "3"]);
+}
+
+/// A streaming compute the store-level load controller sheds arrives as one `RateExceeded` item,
+/// as a shed streaming batch get does.
+#[tokio::test(start_paused = true)]
+async fn a_shed_compute_stream_arrives_as_one_rate_exceeded_item() {
+    let transport = FailingTransport::new(|| VeniceError::RateExceeded);
+    let client = make_client(store_controller_config(true, false), transport.clone());
+    let keys: HashSet<VeniceKey<String>> = HashSet::from([VeniceKey::from_string("k".to_string())]);
+    let request = client.compute().project(["version"]);
+
+    for round in [50, 200] {
+        for _ in 0..round {
+            let mut handle = request
+                .streaming_execute_with_receiver(keys.clone(), &NoContext)
+                .await
+                .expect("a streaming compute reports failures on the stream");
+            let mut items = Vec::new();
+            while let Some(item) = handle.rx.recv().await {
+                items.push(item);
+            }
+            handle.task.await.expect("the stream ends cleanly");
+            assert!(
+                matches!(items.as_slice(), [Err(VeniceError::RateExceeded)]),
+                "{items:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    let shed = 250 - transport.calls();
+    assert!((140..=200).contains(&shed), "shed {shed}");
+}
+
+/// A client that has not started fails a compute request as it fails any read, before building
+/// anything from schemas it does not have yet.
+#[tokio::test]
+async fn compute_on_a_client_that_has_not_started_fails_as_reads_do() {
+    let config = ClientConfig::for_test();
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        CountingTransport::new(Duration::ZERO, Some(Vec::new())),
+    ));
+    let transport = Arc::new(ComputeTransport::default());
+    let inner = Arc::new(AvroGenericStoreClient::new_with_transport(
+        metadata,
+        config.clone(),
+        transport.clone(),
+    ));
+    let client = AvroFastClient::from_store_client(inner, &config);
+
+    let err = client
+        .compute()
+        .project(["name"])
+        .execute(string_keys(&["k1"]), &NoContext)
+        .await
+        .expect_err("the client has not started");
+    assert!(matches!(err, VeniceError::MetadataError(_)), "{err:?}");
+    assert!(transport.value_schema_ids().is_empty(), "nothing was sent");
 }

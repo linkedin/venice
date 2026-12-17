@@ -9,9 +9,15 @@ pub const COMPUTATION_ERROR_MAP_FIELD: &str = "__veniceComputationError__";
 /// Crate-owned value enum that replaces `apache_avro::types::Value` in the
 /// public API so callers are fully decoupled from the Avro library.
 ///
-/// Covers all types Venice compute can return. Union unwrapping happens at
-/// construction time in [`ComputeResult::from_avro_record`].
+/// Covers every value a compute result can hold. A projected field keeps the type it has in
+/// the value schema, so a result can carry any Avro value: a union arrives as the value of its
+/// branch, and a logical type as its underlying Avro type (`date` and `time-millis` as
+/// [`Int`](Self::Int), `time-micros` and the timestamps as [`Long`](Self::Long), `decimal` as
+/// the [`Bytes`](Self::Bytes) of its unscaled value, `duration` as its 12
+/// [`Fixed`](Self::Fixed) bytes, `uuid` as a [`String`](Self::String)), except `big-decimal`,
+/// which arrives as the [`String`](Self::String) of its decimal value.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ComputeValue {
     Null,
     Int(i32),
@@ -23,8 +29,11 @@ pub enum ComputeValue {
     Bytes(Vec<u8>),
     Array(Vec<ComputeValue>),
     Map(HashMap<String, ComputeValue>),
-    /// Avro type not yet mapped — carries a debug description.
-    Other(String),
+    /// A record's fields, in schema order.
+    Record(Vec<(String, ComputeValue)>),
+    /// An enum's symbol.
+    Enum(String),
+    Fixed(Vec<u8>),
 }
 
 /// Wrapper around a single Venice compute response record.
@@ -113,6 +122,15 @@ impl ComputeResult {
     /// type system, such as an FFI boundary).
     pub fn fields(&self) -> &HashMap<String, ComputeValue> {
         &self.fields
+    }
+
+    /// The value of `field`, or an error when the server reports a computation error for it.
+    ///
+    /// **Java equivalent**: `ComputeGenericRecord.get(String)`, which throws for a field in the
+    /// error map.
+    pub fn get(&self, field: &str) -> VeniceResult<&ComputeValue> {
+        self.check_error(field)?;
+        self.require_field(field)
     }
 
     // ---- typed accessors ----
@@ -221,9 +239,27 @@ fn from_avro(value: apache_avro::types::Value) -> ComputeValue {
         AV::Map(map) => {
             ComputeValue::Map(map.into_iter().map(|(k, v)| (k, from_avro(v))).collect())
         }
+        AV::Record(fields) => {
+            ComputeValue::Record(fields.into_iter().map(|(k, v)| (k, from_avro(v))).collect())
+        }
+        AV::Enum(_, symbol) => ComputeValue::Enum(symbol),
+        AV::Fixed(_, bytes) => ComputeValue::Fixed(bytes),
         // Unwrap unions — the union index is not meaningful to callers.
         AV::Union(_, inner) => from_avro(*inner),
-        other => ComputeValue::Other(format!("{other:?}")),
+        // Logical types arrive as the Avro type underneath them.
+        AV::Date(i) | AV::TimeMillis(i) => ComputeValue::Int(i),
+        AV::TimeMicros(l)
+        | AV::TimestampMillis(l)
+        | AV::TimestampMicros(l)
+        | AV::TimestampNanos(l)
+        | AV::LocalTimestampMillis(l)
+        | AV::LocalTimestampMicros(l)
+        | AV::LocalTimestampNanos(l) => ComputeValue::Long(l),
+        // The bytes a decoded decimal came from, so this cannot fail.
+        AV::Decimal(d) => ComputeValue::Bytes(Vec::<u8>::try_from(d).unwrap_or_default()),
+        AV::BigDecimal(d) => ComputeValue::String(d.to_string()),
+        AV::Duration(d) => ComputeValue::Fixed(<[u8; 12]>::from(d).to_vec()),
+        AV::Uuid(u) => ComputeValue::String(u.to_string()),
     }
 }
 
@@ -415,6 +451,93 @@ mod tests {
         let result = ComputeResult::from_fields(fields);
         assert!((result.get_float("score").unwrap() - 0.5).abs() < 1e-6);
         assert_eq!(result.get_int("count").unwrap(), 7);
+    }
+
+    /// A projected field keeps its type, so record, enum, fixed and logical values come through
+    /// whole instead of as debug strings.
+    #[test]
+    fn test_every_avro_value_converts_losslessly() {
+        let decimal_bytes = vec![0x01, 0x02];
+        let record = make_record(vec![
+            (
+                "nested",
+                AvroValue::Record(vec![
+                    ("a".to_string(), AvroValue::Int(1)),
+                    (
+                        "b".to_string(),
+                        AvroValue::Union(1, Box::new(AvroValue::String("x".into()))),
+                    ),
+                ]),
+            ),
+            ("color", AvroValue::Enum(2, "BLUE".into())),
+            ("md5", AvroValue::Fixed(2, vec![7, 8])),
+            ("day", AvroValue::Date(19_000)),
+            ("at", AvroValue::TimestampMillis(1_700_000_000_000)),
+            (
+                "amount",
+                AvroValue::Decimal(apache_avro::Decimal::from(decimal_bytes.clone())),
+            ),
+            (
+                "id",
+                AvroValue::Uuid(
+                    apache_avro::Uuid::parse_str("67e55044-10b1-426f-9247-bb680e5fe0c8").unwrap(),
+                ),
+            ),
+        ]);
+
+        let result = ComputeResult::from_avro_record(record);
+
+        assert_eq!(
+            result.get("nested").unwrap(),
+            &ComputeValue::Record(vec![
+                ("a".to_string(), ComputeValue::Int(1)),
+                ("b".to_string(), ComputeValue::String("x".into())),
+            ])
+        );
+        assert_eq!(
+            result.get("color").unwrap(),
+            &ComputeValue::Enum("BLUE".into())
+        );
+        assert_eq!(result.get("md5").unwrap(), &ComputeValue::Fixed(vec![7, 8]));
+        assert_eq!(result.get("day").unwrap(), &ComputeValue::Int(19_000));
+        assert_eq!(
+            result.get("at").unwrap(),
+            &ComputeValue::Long(1_700_000_000_000)
+        );
+        assert_eq!(
+            result.get("amount").unwrap(),
+            &ComputeValue::Bytes(decimal_bytes)
+        );
+        assert_eq!(
+            result.get("id").unwrap(),
+            &ComputeValue::String("67e55044-10b1-426f-9247-bb680e5fe0c8".into())
+        );
+    }
+
+    /// **Java equivalent**: `ComputeGenericRecord.get(String)` throws for a field in the error
+    /// map and returns the value otherwise.
+    #[test]
+    fn test_get_checks_the_error_map() {
+        let record = make_record(vec![
+            ("score", AvroValue::Union(0, Box::new(AvroValue::Null))),
+            ("label", AvroValue::String("ok".into())),
+            (
+                COMPUTATION_ERROR_MAP_FIELD,
+                AvroValue::Map(HashMap::from([(
+                    "score".to_string(),
+                    AvroValue::String("vector too short".into()),
+                )])),
+            ),
+        ]);
+        let result = ComputeResult::from_avro_record(record);
+
+        let err = result.get("score").unwrap_err();
+        assert!(err.to_string().contains("vector too short"), "{err}");
+        assert_eq!(
+            result.get("label").unwrap(),
+            &ComputeValue::String("ok".into())
+        );
+        assert!(result.get("missing").is_err());
     }
 
     #[test]

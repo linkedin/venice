@@ -36,6 +36,7 @@
 //! # }
 //! ```
 
+use crate::client::compute_request::{ComputeRequestBuilder, ResultSchemaCache};
 use crate::client::internal::{AvroGenericStoreClient, EntityResponse, VeniceResponseMap};
 use crate::client::request_context::RequestType;
 use crate::client::retriable_client::RetriableAvroGenericStoreClient;
@@ -83,6 +84,8 @@ pub struct AvroFastClient {
     /// **Java**: `LoadControlledAvroGenericStoreClient` wraps the retry client when
     /// `isStoreLoadControllerEnabled` (ClientFactory.java).
     store_load_controller: Option<Arc<StoreLoadController>>,
+    /// Result schemas built for [`compute`](Self::compute) requests.
+    compute_result_schemas: ResultSchemaCache,
 }
 
 impl AvroFastClient {
@@ -123,6 +126,7 @@ impl AvroFastClient {
             long_tail_retry_enabled_for_batch_get: config.long_tail_retry_enabled_for_batch_get,
             long_tail_retry_enabled_for_compute: config.long_tail_retry_enabled_for_compute,
             store_load_controller: StoreLoadController::from_config(config).map(Arc::new),
+            compute_result_schemas: ResultSchemaCache::default(),
         }
     }
 
@@ -367,33 +371,10 @@ impl AvroFastClient {
         V: DeserializeOwned + Send + 'static,
     {
         let key_count = keys.len();
-        let StreamingHandle { mut rx, task } = self
+        let handle = self
             .stream_batch_get_typed_with_receiver(keys, reader_schema, ctx)
             .await?;
-        let mut value_map = HashMap::new();
-        let mut non_existing_keys = Vec::new();
-        let mut first_error = None;
-        while let Some(item) = rx.recv().await {
-            match item {
-                Ok((key, Some(value))) => {
-                    value_map.insert(key, value);
-                }
-                Ok((key, None)) => non_existing_keys.push(key),
-                Err(e) => {
-                    first_error.get_or_insert(e);
-                }
-            }
-        }
-        AvroGenericStoreClient::surface_orchestrator_panic(task.await, "stream_batch_get_typed")?;
-        if let Some(e) = first_error {
-            return Err(e);
-        }
-        let is_full_response = value_map.len() + non_existing_keys.len() == key_count;
-        Ok(ResponseMap {
-            value_map,
-            non_existing_keys,
-            is_full_response,
-        })
+        collect_response_map(handle, key_count, "stream_batch_get_typed").await
     }
 
     /// Single-key get returning the raw [`EntityResponse`] (undecoded Avro
@@ -522,61 +503,13 @@ impl AvroFastClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, EntityResponse>> {
-        let Some(controller) = &self.store_load_controller else {
-            return self
-                .dispatch_stream_batch_get_with_receiver(keys, ctx)
-                .await;
-        };
-        let capacity = keys.len().max(1) + 1;
-        if let Err(shed) =
-            self.shed_if_overloaded(controller, RequestType::MultiGetStreaming, keys.len())
-        {
-            // Java completes the streaming callback with the exception instead of throwing.
-            let (tx, rx) = mpsc::channel(1);
-            let _ = tx.try_send(Err(shed));
-            return Ok(StreamingHandle::new(rx, tokio::spawn(async {})));
-        }
-        let recorder = ResponseRecorder::new(Arc::clone(controller));
-        let StreamingHandle {
-            rx: mut source,
-            task: producer,
-        } = match self
-            .dispatch_stream_batch_get_with_receiver(keys, ctx)
-            .await
-        {
-            Ok(handle) => handle,
-            Err(e) => {
-                recorder.record(matches!(e, VeniceError::RateExceeded));
-                return Err(e);
-            }
-        };
-        let (tx, rx) = mpsc::channel(capacity);
-        let task = tokio::spawn(async move {
-            // Java's completion callback receives the first error the request saw.
-            let mut first_error_was_rate_exceeded = None;
-            let mut caller_listening = true;
-            while let Some(item) = source.recv().await {
-                if let Err(e) = &item {
-                    first_error_was_rate_exceeded
-                        .get_or_insert(matches!(e, VeniceError::RateExceeded));
-                }
-                // Keep draining after the caller drops its receiver, so the outcome is still
-                // recorded when the request finishes, as Java's completion callback still runs.
-                if caller_listening && tx.send(item).await.is_err() {
-                    caller_listening = false;
-                }
-            }
-            recorder.record(first_error_was_rate_exceeded.unwrap_or(false));
-            drop(tx);
-            // This task holds the producer's handle, so a producer panic has to resurface through
-            // this task's handle, or the caller could not tell a crash from a clean end.
-            if let Err(e) = producer.await
-                && e.is_panic()
-            {
-                std::panic::resume_unwind(e.into_panic());
-            }
-        });
-        Ok(StreamingHandle::new(rx, task))
+        let key_count = keys.len();
+        self.load_controlled_stream(
+            RequestType::MultiGetStreaming,
+            key_count,
+            self.dispatch_stream_batch_get_with_receiver(keys, ctx),
+        )
+        .await
     }
 
     async fn dispatch_stream_batch_get_with_receiver<K: VeniceKeyBound>(
@@ -590,6 +523,19 @@ impl AvroFastClient {
         }
     }
 
+    /// Start a read compute request: the value fields to return and the operations to run on the
+    /// servers, executed for a set of keys. See [`ComputeRequestBuilder`].
+    ///
+    /// **Java equivalent**: `AvroGenericReadComputeStoreClient.compute()`
+    pub fn compute(&self) -> ComputeRequestBuilder<'_> {
+        ComputeRequestBuilder::new(self)
+    }
+
+    /// The result schemas this client's compute requests have built.
+    pub(crate) fn compute_result_schemas(&self) -> &ResultSchemaCache {
+        &self.compute_result_schemas
+    }
+
     /// Server-side compute: dispatches the caller-built, Avro-encoded
     /// `ComputeRequestV3` (`compute_request_bytes`) for `value_schema_id` and
     /// returns the raw Avro result bytes per key, to be decoded with the result
@@ -599,9 +545,10 @@ impl AvroFastClient {
     /// [`MetadataExtension::on_request_transcoded`](crate::meta::MetadataExtension::on_request_transcoded).
     /// Uses the retry client when compute long-tail retry is enabled.
     ///
+    /// [`compute`](Self::compute) builds the request and decodes the results.
     /// See [`AvroGenericStoreClient::compute`].
     #[doc(hidden)]
-    pub async fn compute<K: VeniceKeyBound>(
+    pub async fn compute_raw<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,
         compute_request_bytes: Vec<u8>,
@@ -641,6 +588,51 @@ impl AvroFastClient {
         .await
     }
 
+    /// Streaming counterpart of [`compute_raw`](Self::compute_raw): each key's raw result bytes
+    /// arrive on the receiver as its route completes, and a key the store does not have arrives
+    /// with `None`. Partial success IS allowed. A request the store-level load controller sheds
+    /// arrives as a single [`VeniceError::RateExceeded`] item.
+    ///
+    /// See [`AvroGenericStoreClient::stream_compute_with_receiver`].
+    #[doc(hidden)]
+    pub async fn stream_compute_raw_with_receiver<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<StreamingHandle<K, Vec<u8>>> {
+        let key_count = keys.len();
+        self.load_controlled_stream(RequestType::ComputeStreaming, key_count, async move {
+            match self.retry_for_compute() {
+                Some(retry) => {
+                    retry
+                        .stream_compute_with_receiver(
+                            keys,
+                            compute_request_bytes,
+                            value_schema_id,
+                            body_transcode_time_ns,
+                            ctx,
+                        )
+                        .await
+                }
+                None => {
+                    self.inner
+                        .stream_compute_with_receiver(
+                            keys,
+                            compute_request_bytes,
+                            value_schema_id,
+                            body_transcode_time_ns,
+                            ctx,
+                        )
+                        .await
+                }
+            }
+        })
+        .await
+    }
+
     /// Run one request through the store-level load controller when it is enabled: shed it as a
     /// `429` before it reaches a server, or send it and record how it went.
     ///
@@ -660,6 +652,68 @@ impl AvroFastClient {
         let result = request.await;
         recorder.record(matches!(result, Err(VeniceError::RateExceeded)));
         result
+    }
+
+    /// [`load_controlled`](Self::load_controlled) for a streaming request: a shed request arrives
+    /// the way a server's `429` does, as a single [`VeniceError::RateExceeded`] item on the stream,
+    /// and a sent one is recorded when its stream ends.
+    async fn load_controlled_stream<K, V>(
+        &self,
+        request_type: RequestType,
+        key_count: usize,
+        request: impl Future<Output = VeniceResult<StreamingHandle<K, V>>>,
+    ) -> VeniceResult<StreamingHandle<K, V>>
+    where
+        K: Send + 'static,
+        V: Send + 'static,
+    {
+        let Some(controller) = &self.store_load_controller else {
+            return request.await;
+        };
+        if let Err(shed) = self.shed_if_overloaded(controller, request_type, key_count) {
+            // Java completes the streaming callback with the exception instead of throwing.
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx.try_send(Err(shed));
+            return Ok(StreamingHandle::new(rx, tokio::spawn(async {})));
+        }
+        let recorder = ResponseRecorder::new(Arc::clone(controller));
+        let StreamingHandle {
+            rx: mut source,
+            task: producer,
+        } = match request.await {
+            Ok(handle) => handle,
+            Err(e) => {
+                recorder.record(matches!(e, VeniceError::RateExceeded));
+                return Err(e);
+            }
+        };
+        let (tx, rx) = mpsc::channel(key_count.max(1) + 1);
+        let task = tokio::spawn(async move {
+            // Java's completion callback receives the first error the request saw.
+            let mut first_error_was_rate_exceeded = None;
+            let mut caller_listening = true;
+            while let Some(item) = source.recv().await {
+                if let Err(e) = &item {
+                    first_error_was_rate_exceeded
+                        .get_or_insert(matches!(e, VeniceError::RateExceeded));
+                }
+                // Keep draining after the caller drops its receiver, so the outcome is still
+                // recorded when the request finishes, as Java's completion callback still runs.
+                if caller_listening && tx.send(item).await.is_err() {
+                    caller_listening = false;
+                }
+            }
+            recorder.record(first_error_was_rate_exceeded.unwrap_or(false));
+            drop(tx);
+            // This task holds the producer's handle, so a producer panic has to resurface through
+            // this task's handle, or the caller could not tell a crash from a clean end.
+            if let Err(e) = producer.await
+                && e.is_panic()
+            {
+                std::panic::resume_unwind(e.into_panic());
+            }
+        });
+        Ok(StreamingHandle::new(rx, task))
     }
 
     /// Ask the store-level controller whether to send a request, recording what Java records for
@@ -768,6 +822,24 @@ where
     K: VeniceKeyBound,
     V: DeserializeOwned + Send + 'static,
 {
+    map_stream(source, capacity, move |response: EntityResponse| {
+        decode_entity_response_as(&metadata, &response, &reader_schema)
+    })
+}
+
+/// Map each value of a stream with `read` as it arrives, sending the result on a new stream. A
+/// value `read` fails on becomes an error item in its key's place, and the rest of the stream
+/// continues. A key without a value passes through.
+pub(crate) fn map_stream<K, A, B>(
+    source: StreamingHandle<K, A>,
+    capacity: usize,
+    read: impl Fn(A) -> VeniceResult<B> + Send + 'static,
+) -> StreamingHandle<K, B>
+where
+    K: Send + 'static,
+    A: Send + 'static,
+    B: Send + 'static,
+{
     let StreamingHandle {
         rx: mut source,
         task: producer,
@@ -781,9 +853,8 @@ where
             if !caller_listening {
                 continue;
             }
-            let item = item.and_then(|(key, response)| match response {
-                Some(response) => decode_entity_response_as(&metadata, &response, &reader_schema)
-                    .map(|value| (key, Some(value))),
+            let item = item.and_then(|(key, value)| match value {
+                Some(value) => read(value).map(|value| (key, Some(value))),
                 None => Ok((key, None)),
             });
             if tx.send(item).await.is_err() {
@@ -800,6 +871,40 @@ where
         }
     });
     StreamingHandle::new(rx, task)
+}
+
+/// Collect a stream into a [`ResponseMap`]: the values found, the keys the store does not have,
+/// and whether every one of the `key_count` keys got an answer. Any error item fails the call.
+pub(crate) async fn collect_response_map<K: VeniceKeyBound, V>(
+    handle: StreamingHandle<K, V>,
+    key_count: usize,
+    operation: &str,
+) -> VeniceResult<ResponseMap<K, V>> {
+    let StreamingHandle { mut rx, task } = handle;
+    let mut value_map = HashMap::new();
+    let mut non_existing_keys = Vec::new();
+    let mut first_error = None;
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok((key, Some(value))) => {
+                value_map.insert(key, value);
+            }
+            Ok((key, None)) => non_existing_keys.push(key),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    AvroGenericStoreClient::surface_orchestrator_panic(task.await, operation)?;
+    if let Some(e) = first_error {
+        return Err(e);
+    }
+    let is_full_response = value_map.len() + non_existing_keys.len() == key_count;
+    Ok(ResponseMap {
+        value_map,
+        non_existing_keys,
+        is_full_response,
+    })
 }
 
 /// [`decode_entity_response`], then resolution to `reader_schema` and deserialization into `V`.

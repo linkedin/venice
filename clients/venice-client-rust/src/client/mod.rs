@@ -5,6 +5,7 @@
 //! # Main Components
 //!
 //! - [`AvroFastClient`]: High-level client returning Avro values, with long-tail retry
+//! - [`ComputeRequestBuilder`]: Read compute requests, from [`AvroFastClient::compute`]
 //! - [`AvroGenericStoreClient`]: Main client for Avro generic record operations
 //! - [`GetRequestContext`]: Request context for single-key GET operations
 //!
@@ -13,6 +14,7 @@
 //! Based on: `com.linkedin.venice.fastclient` package
 
 mod avro_fast_client;
+mod compute_request;
 pub(crate) mod compute_result;
 mod internal;
 pub mod request_context;
@@ -21,6 +23,7 @@ pub mod retriable_client;
 pub mod types;
 
 pub use avro_fast_client::AvroFastClient;
+pub use compute_request::ComputeRequestBuilder;
 #[doc(hidden)]
 pub use compute_result::COMPUTATION_ERROR_MAP_FIELD;
 pub use compute_result::{ComputeResult, ComputeValue};
