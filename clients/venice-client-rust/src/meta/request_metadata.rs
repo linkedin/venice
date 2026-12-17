@@ -345,8 +345,14 @@ impl RequestBasedMetadata {
         let refresh_interval_secs = config.metadata_refresh_interval.as_secs();
 
         // Create instance health monitor
-        // **Java**: this.instanceHealthMonitor = clientConfig.getInstanceHealthMonitor(); (line 42)
-        let instance_health_monitor = config.get_instance_health_monitor();
+        // **Java**: RequestBasedMetadata(clientConfig, d2TransportClient) builds
+        // `new InstanceHealthMonitor(clientConfig.getInstanceHealthMonitorConfig())`, so each
+        // metadata owns its monitor and the live-instance pruning of one store cannot clear
+        // another store's health state.
+        let instance_health_monitor = Arc::new(InstanceHealthMonitor::new(
+            config.instance_health_monitor_config.clone(),
+            Arc::clone(&config.http_client),
+        ));
 
         // Initialize routing strategy based on config
         // **Java**: this.storeName = clientConfig.getStoreName(); (line 43)
@@ -1021,6 +1027,9 @@ impl RequestBasedMetadata {
     /// 3. Waiting for ready state (isReadyLatch.await)
     pub async fn start(&self) -> VeniceResult<()> {
         self.check_not_closed()?;
+        // Java starts the heartbeat when the monitor is created; here it runs from start() to
+        // close(), so a client created outside a Tokio runtime still gets one.
+        self.instance_health_monitor.start_heartbeat();
 
         // 1. Discover D2 service (simplified - assuming cluster_url is already correct)
         // Java: discoverD2Service() (line 198)
@@ -1079,6 +1088,8 @@ impl RequestBasedMetadata {
 
         // Stop scheduler
         self.stop_refresh_loop().await;
+        // Java: AbstractStoreMetadata.close() closes the monitor it owns.
+        self.instance_health_monitor.stop_heartbeat();
 
         // Clear caches
         self.ready_to_serve_instances_map.clear();

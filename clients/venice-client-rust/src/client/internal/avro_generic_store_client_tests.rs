@@ -1477,12 +1477,11 @@ async fn test_a_served_529_raises_the_instances_rejection_ratio() {
         .load_controller_max_rejection_ratio(0.1)
         .build()
         .expect("failed to build config");
-    let monitor = Arc::clone(&config.instance_health_monitor);
-
     let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
         config.clone(),
         Arc::new(ValueTransportClient(vec![])),
     ));
+    let monitor = metadata.get_instance_health_monitor();
     metadata.set_ready_with_version(1);
     metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
     metadata.set_key_schema_for_test("\"string\"");
@@ -1554,7 +1553,11 @@ async fn test_a_compute_footer_error_publishes_the_rejection_ratio() {
         .build()
         .expect("failed to build config");
 
-    let monitor = Arc::clone(&config.instance_health_monitor);
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(ValueTransportClient(vec![])),
+    ));
+    let monitor = metadata.get_instance_health_monitor();
     for _ in 0..500 {
         monitor
             .track_health_based_on_request_to_instance(INSTANCE)
@@ -1563,10 +1566,6 @@ async fn test_a_compute_footer_error_publishes_the_rejection_ratio() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(monitor.get_rejection_ratio(INSTANCE) > 0.0);
 
-    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
-        config.clone(),
-        Arc::new(ValueTransportClient(vec![])),
-    ));
     metadata.set_ready_with_version(1);
     metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
     metadata.set_key_schema_for_test("\"string\"");
@@ -1649,12 +1648,11 @@ async fn test_a_served_529_on_the_multi_key_path_raises_the_instances_rejection_
         .load_controller_rejection_ratio_update_interval_secs(1)
         .build()
         .expect("failed to build config");
-    let monitor = Arc::clone(&config.instance_health_monitor);
-
     let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
         config.clone(),
         Arc::new(ValueTransportClient(vec![])),
     ));
+    let monitor = metadata.get_instance_health_monitor();
     metadata.set_ready_with_version(1);
     metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
     metadata.set_key_schema_for_test("\"string\"");
@@ -1746,9 +1744,13 @@ async fn test_every_multi_key_route_outcome_publishes_the_rejection_ratio() {
             .build()
             .expect("failed to build config");
 
+        let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(ValueTransportClient(vec![])),
+        ));
         // Raise the instance's ratio directly, so this test pins the metrics payload rather than
         // the path that happens to feed the controller.
-        let monitor = Arc::clone(&config.instance_health_monitor);
+        let monitor = metadata.get_instance_health_monitor();
         for _ in 0..500 {
             monitor
                 .track_health_based_on_request_to_instance(INSTANCE)
@@ -1760,10 +1762,6 @@ async fn test_every_multi_key_route_outcome_publishes_the_rejection_ratio() {
             "{name}: the instance must have a ratio to publish"
         );
 
-        let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
-            config.clone(),
-            Arc::new(ValueTransportClient(vec![])),
-        ));
         metadata.set_ready_with_version(1);
         metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
         metadata.set_key_schema_for_test("\"string\"");

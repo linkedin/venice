@@ -37,7 +37,7 @@ pub(crate) const DEFAULT_LOAD_CONTROLLER_ACCEPT_MULTIPLIER: f64 = 2.0;
 
 /// Configuration for InstanceHealthMonitor.
 /// Java: `InstanceHealthMonitorConfig` (InstanceHealthMonitorConfig.java:6)
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct InstanceHealthMonitorConfig {
     /// Default timeout for routing requests in milliseconds.
     /// Java: `routingRequestDefaultTimeoutMS` (InstanceHealthMonitorConfig.java:7)

@@ -703,6 +703,18 @@ mod tests {
         );
     }
 
+    /// The health monitor of a client built from `config`.
+    fn monitor_of_a_client(
+        config: &crate::config::ClientConfig,
+    ) -> std::sync::Arc<crate::meta::InstanceHealthMonitor> {
+        crate::meta::RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            std::sync::Arc::clone(&config.http_client)
+                as std::sync::Arc<dyn crate::transport::TransportClient>,
+        )
+        .get_instance_health_monitor()
+    }
+
     /// The builder's window and multiplier settings must reach the controller.
     ///
     /// Validation reads them off the builder, so a setter that never reaches
@@ -718,7 +730,7 @@ mod tests {
             .load_controller_rejection_ratio_update_interval_secs(1)
             .build()
             .expect("failed to build config");
-        let monitor = config.instance_health_monitor.clone();
+        let monitor = monitor_of_a_client(&config);
         for _ in 0..500 {
             monitor
                 .track_health_based_on_request_to_instance("host1")
@@ -741,7 +753,7 @@ mod tests {
             .load_controller_rejection_ratio_update_interval_secs(1)
             .build()
             .expect("failed to build config");
-        let monitor = config.instance_health_monitor.clone();
+        let monitor = monitor_of_a_client(&config);
         for _ in 0..500 {
             monitor
                 .track_health_based_on_request_to_instance("host3")
@@ -762,7 +774,7 @@ mod tests {
             .load_controller_rejection_ratio_update_interval_secs(1)
             .build()
             .expect("failed to build config");
-        let monitor = config.instance_health_monitor.clone();
+        let monitor = monitor_of_a_client(&config);
         for _ in 0..100 {
             monitor
                 .track_health_based_on_request_to_instance("host2")

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::config::client_config_builder::ClientConfigBuilder;
-use crate::meta::instance_health_monitor::InstanceHealthMonitor;
+use crate::meta::instance_health_monitor_config::InstanceHealthMonitorConfig;
 use crate::meta::{ClientRoutingStrategyType, MetadataExtensionFactory};
 use crate::metrics::{MetricNamingFormat, MetricsSettings};
 use crate::partitioner::VenicePartitionerFactory;
@@ -257,20 +257,11 @@ pub struct ClientConfig {
     pub deserialization_executor_thread_count: usize,
 
     // Health monitoring configuration
-    /// Default timeout for routing requests
-    pub routing_request_default_timeout: Duration,
-
-    /// Threshold for blocking instance based on pending request count
-    pub routing_pending_request_counter_instance_block_threshold: u32,
-
-    /// Delay before resetting timed-out request counter
-    pub routing_timed_out_request_counter_reset_delay: Duration,
-
-    /// Interval for heartbeat health checks
-    pub heartbeat_interval: Duration,
-
-    /// Timeout for heartbeat requests
-    pub heartbeat_request_timeout: Duration,
+    /// Settings for the instance health monitor. Each client builds its own monitor from them,
+    /// so clients built from clones of one config never share health state.
+    ///
+    /// **Java**: `ClientConfig.getInstanceHealthMonitorConfig()`
+    pub instance_health_monitor_config: InstanceHealthMonitorConfig,
 
     /// Per-request HTTP timeout for both GET and POST.
     ///
@@ -279,11 +270,6 @@ pub struct ClientConfig {
     /// visible to the rest of the client; the actual enforcement lives in the
     /// transport.
     pub request_timeout: Duration,
-
-    /// Instance health monitor for tracking replica health
-    ///
-    /// **Java field**: `clientConfig.getInstanceHealthMonitor()` (line 42)
-    pub instance_health_monitor: Arc<InstanceHealthMonitor>,
 
     /// Number of parallel hyper Clients backing single-get (HTTP GET) in the
     /// underlying [`HyperHttpClient`].
@@ -378,11 +364,6 @@ impl ClientConfig {
     /// Get the metadata fetch mode
     pub fn store_metadata_fetch_mode(&self) -> StoreMetadataFetchMode {
         self.store_metadata_fetch_mode
-    }
-
-    /// Get the instance health monitor
-    pub fn get_instance_health_monitor(&self) -> Arc<InstanceHealthMonitor> {
-        Arc::clone(&self.instance_health_monitor)
     }
 
     /// Get the metric naming format
@@ -529,19 +510,9 @@ impl std::fmt::Debug for ClientConfig {
                 &self.deserialization_executor_thread_count,
             )
             .field(
-                "routing_request_default_timeout",
-                &self.routing_request_default_timeout,
+                "instance_health_monitor_config",
+                &self.instance_health_monitor_config,
             )
-            .field(
-                "routing_pending_request_counter_instance_block_threshold",
-                &self.routing_pending_request_counter_instance_block_threshold,
-            )
-            .field(
-                "routing_timed_out_request_counter_reset_delay",
-                &self.routing_timed_out_request_counter_reset_delay,
-            )
-            .field("heartbeat_interval", &self.heartbeat_interval)
-            .field("heartbeat_request_timeout", &self.heartbeat_request_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("get_client_pool_size", &self.get_client_pool_size)
             .field("post_client_pool_size", &self.post_client_pool_size)
@@ -562,8 +533,7 @@ impl std::fmt::Debug for ClientConfig {
                 "metadata_extension_factory",
                 &self.metadata_extension_factory,
             )
-            // Note: http_client and instance_health_monitor are intentionally
-            // omitted as they do not implement Debug
+            // Note: http_client is intentionally omitted as it does not implement Debug
             .finish()
     }
 }
@@ -770,7 +740,9 @@ mod tests {
 
         assert_eq!(config.deserialization_executor_thread_count, 0);
         assert_eq!(
-            config.routing_pending_request_counter_instance_block_threshold,
+            config
+                .instance_health_monitor_config
+                .routing_pending_request_counter_instance_block_threshold,
             0
         );
     }

@@ -16,7 +16,6 @@ use crate::config::client_config::{
     StoreMetadataFetchMode,
 };
 use crate::error::VeniceResult;
-use crate::meta::instance_health_monitor::InstanceHealthMonitor;
 use crate::meta::instance_health_monitor_config::InstanceHealthMonitorConfig;
 use crate::meta::{ClientRoutingStrategyType, MetadataExtensionFactory};
 use crate::metrics::{DEFAULT_METER_NAME, MetricNamingFormat};
@@ -117,7 +116,6 @@ pub struct ClientConfigBuilder {
     routing_timed_out_request_counter_reset_delay: Option<Duration>,
     heartbeat_interval: Option<Duration>,
     heartbeat_request_timeout: Option<Duration>,
-    instance_health_monitor: Option<Arc<InstanceHealthMonitor>>,
     request_timeout: Option<Duration>,
 
     // Hyper HTTP client pool sizing and protocol
@@ -574,14 +572,6 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the instance health monitor
-    ///
-    /// **Java method**: `setInstanceHealthMonitor(InstanceHealthMonitor instanceHealthMonitor)`
-    pub fn instance_health_monitor(mut self, monitor: Arc<InstanceHealthMonitor>) -> Self {
-        self.instance_health_monitor = Some(monitor);
-        self
-    }
-
     /// Set the per-request HTTP timeout applied to all GET and POST calls
     /// by the underlying [`HyperHttpClient`].
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
@@ -878,18 +868,6 @@ impl ClientConfigBuilder {
                 .unwrap_or(defaults.load_controller_accept_multiplier),
         };
 
-        // Capture config values before monitor_config is potentially moved into
-        // InstanceHealthMonitor::new().
-        let routing_request_default_timeout =
-            Duration::from_millis(monitor_config.routing_request_default_timeout_ms);
-        let routing_pending_request_counter_instance_block_threshold =
-            monitor_config.routing_pending_request_counter_instance_block_threshold;
-        let routing_timed_out_request_counter_reset_delay =
-            Duration::from_millis(monitor_config.routing_timed_out_request_counter_reset_delay_ms);
-        let heartbeat_interval = Duration::from_secs(monitor_config.heartbeat_interval_secs);
-        let heartbeat_request_timeout =
-            Duration::from_millis(monitor_config.heartbeat_request_timeout_ms);
-
         let request_timeout = self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
 
         let get_client_pool_size = self
@@ -922,16 +900,6 @@ impl ClientConfigBuilder {
                 })?;
                 (Arc::new(client), self.tls_config, self.http_middleware)
             }
-        };
-
-        // Build the health monitor lazily: only create when no pre-built
-        // InstanceHealthMonitor was provided.
-        let instance_health_monitor = match self.instance_health_monitor {
-            Some(monitor) => monitor,
-            None => Arc::new(InstanceHealthMonitor::new(
-                monitor_config,
-                Arc::clone(&http_client),
-            )),
         };
 
         let batch_get_retry_range_explicit = self
@@ -1041,12 +1009,7 @@ impl ClientConfigBuilder {
                 .deserialization_executor_thread_count
                 .unwrap_or_else(num_cpus::get),
 
-            routing_request_default_timeout,
-            routing_pending_request_counter_instance_block_threshold,
-            routing_timed_out_request_counter_reset_delay,
-            heartbeat_interval,
-            heartbeat_request_timeout,
-            instance_health_monitor,
+            instance_health_monitor_config: monitor_config,
             request_timeout,
             get_client_pool_size,
             post_client_pool_size,
@@ -1163,10 +1126,17 @@ mod tests {
             Duration::from_micros(2000)
         );
         assert_eq!(
-            config.routing_request_default_timeout,
-            Duration::from_millis(500)
+            config
+                .instance_health_monitor_config
+                .routing_request_default_timeout_ms,
+            500
         );
-        assert_eq!(config.heartbeat_interval, Duration::from_secs(45));
+        assert_eq!(
+            config
+                .instance_health_monitor_config
+                .heartbeat_interval_secs,
+            45
+        );
     }
 
     #[test]
@@ -1220,12 +1190,16 @@ mod tests {
             .expect("Failed to build config");
 
         assert_eq!(
-            config.routing_pending_request_counter_instance_block_threshold,
+            config
+                .instance_health_monitor_config
+                .routing_pending_request_counter_instance_block_threshold,
             100
         );
         assert_eq!(
-            config.routing_timed_out_request_counter_reset_delay,
-            Duration::from_millis(5000)
+            config
+                .instance_health_monitor_config
+                .routing_timed_out_request_counter_reset_delay_ms,
+            5000
         );
     }
 
@@ -1237,8 +1211,10 @@ mod tests {
             .expect("Failed to build config");
 
         assert_eq!(
-            config.heartbeat_request_timeout,
-            Duration::from_millis(5000)
+            config
+                .instance_health_monitor_config
+                .heartbeat_request_timeout_ms,
+            5000
         );
     }
 
@@ -1322,12 +1298,16 @@ mod tests {
 
         assert!(!config.least_loaded_routing_strategy_for_helix_group_routing);
         assert_eq!(
-            config.routing_request_default_timeout,
-            Duration::from_millis(2000)
+            config
+                .instance_health_monitor_config
+                .routing_request_default_timeout_ms,
+            2000
         );
         assert_eq!(
-            config.routing_timed_out_request_counter_reset_delay,
-            Duration::from_millis(20000)
+            config
+                .instance_health_monitor_config
+                .routing_timed_out_request_counter_reset_delay_ms,
+            20000
         );
     }
 
@@ -1362,10 +1342,17 @@ mod tests {
             .build()
             .expect("Failed to build config");
 
-        assert_eq!(config.heartbeat_interval, Duration::from_secs(60));
         assert_eq!(
-            config.heartbeat_request_timeout,
-            Duration::from_millis(15000)
+            config
+                .instance_health_monitor_config
+                .heartbeat_interval_secs,
+            60
+        );
+        assert_eq!(
+            config
+                .instance_health_monitor_config
+                .heartbeat_request_timeout_ms,
+            15000
         );
     }
 
@@ -1402,7 +1389,12 @@ mod tests {
             .metadata_refresh_interval_secs(1)
             .build()
             .expect("one second is the shortest interval");
-        assert_eq!(config.heartbeat_interval, Duration::from_secs(1));
+        assert_eq!(
+            config
+                .instance_health_monitor_config
+                .heartbeat_interval_secs,
+            1
+        );
         assert_eq!(config.metadata_refresh_interval, Duration::from_secs(1));
     }
 
@@ -1539,23 +1531,18 @@ mod tests {
         );
         assert_eq!(config.store_load_controller_max_rejection_ratio, 0.9);
         assert_eq!(config.store_load_controller_accept_multiplier, 2.0);
+        let monitor = &config.instance_health_monitor_config;
+        assert_eq!(monitor.routing_request_default_timeout_ms, 1000);
         assert_eq!(
-            config.routing_request_default_timeout,
-            Duration::from_millis(1000)
-        );
-        assert_eq!(
-            config.routing_pending_request_counter_instance_block_threshold,
+            monitor.routing_pending_request_counter_instance_block_threshold,
             50
         );
         assert_eq!(
-            config.routing_timed_out_request_counter_reset_delay,
-            Duration::from_millis(10000)
+            monitor.routing_timed_out_request_counter_reset_delay_ms,
+            10000
         );
-        assert_eq!(config.heartbeat_interval, Duration::from_secs(30));
-        assert_eq!(
-            config.heartbeat_request_timeout,
-            Duration::from_millis(10000)
-        );
+        assert_eq!(monitor.heartbeat_interval_secs, 30);
+        assert_eq!(monitor.heartbeat_request_timeout_ms, 10000);
     }
 
     #[test]
@@ -1669,7 +1656,9 @@ mod retry_threshold_validation_tests {
 #[cfg(test)]
 mod per_instance_load_controller_config_tests {
     use super::*;
+    use crate::meta::RequestBasedMetadata;
     use crate::meta::load_controller::SC_SERVICE_OVERLOADED;
+    use crate::transport::TransportClient;
 
     /// Per-instance load shedding is unreachable in production unless the builder forwards the
     /// setting to the health monitor that actually owns the load controller.
@@ -1681,7 +1670,11 @@ mod per_instance_load_controller_config_tests {
             .build()
             .expect("Failed to build config");
 
-        let monitor = config.instance_health_monitor.clone();
+        let monitor = RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::clone(&config.http_client) as Arc<dyn TransportClient>,
+        )
+        .get_instance_health_monitor();
         let instance = "http://host1:8080";
         for _ in 0..500 {
             monitor

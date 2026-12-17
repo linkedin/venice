@@ -3182,6 +3182,68 @@ async fn close_ends_a_waiting_start_and_stops_the_refresh_loop() {
     );
 }
 
+/// The heartbeat runs from `start()` to `close()`, also for a client created outside a Tokio
+/// runtime, where creating the health monitor cannot start one.
+#[test]
+fn the_heartbeat_runs_from_start_to_close() {
+    let client = CountingMetadataClient::new(None);
+    let metadata = metadata_over(&client);
+    let monitor = metadata.get_instance_health_monitor();
+    assert!(
+        !monitor.is_heartbeat_running(),
+        "no heartbeat before start()"
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        metadata.start().await.expect("start");
+        assert!(monitor.is_heartbeat_running(), "start() starts it");
+        metadata.close().await;
+        assert!(!monitor.is_heartbeat_running(), "close() stops it");
+        monitor.start_heartbeat();
+        assert!(!monitor.is_heartbeat_running(), "and it stays stopped");
+    });
+}
+
+/// Clients built from clones of one config each own a health monitor, so the refresh of one
+/// store, which prunes its monitor to that store's replicas, cannot clear another store's
+/// health state.
+#[tokio::test(start_paused = true)]
+async fn clients_built_from_one_config_do_not_share_health_state() {
+    const SLOW: &str = "http://slow:1";
+    let config = ClientConfig::for_test_no_warmup();
+    let transport = CountingMetadataClient::new(None) as Arc<dyn TransportClient>;
+    let first =
+        RequestBasedMetadata::set_cluster_discovery_client(config.clone(), Arc::clone(&transport));
+    let second = RequestBasedMetadata::set_cluster_discovery_client(config, transport);
+
+    let mut request = first
+        .get_instance_health_monitor()
+        .track_health_based_on_request_to_instance(SLOW);
+    request.timed_out().await;
+    assert!(
+        first
+            .get_instance_health_monitor()
+            .is_instance_suspicious(SLOW)
+    );
+
+    second
+        .get_instance_health_monitor()
+        .update_live_instance_set(std::collections::HashSet::from([
+            "http://other:1".to_string()
+        ]));
+    assert!(
+        first
+            .get_instance_health_monitor()
+            .is_instance_suspicious(SLOW),
+        "the other store's replica set must not prune this store's monitor"
+    );
+}
+
 #[tokio::test]
 async fn test_warmup_succeeds_with_default_http_client() {
     let config = ClientConfig::for_test();

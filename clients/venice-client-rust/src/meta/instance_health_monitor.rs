@@ -281,9 +281,9 @@ pub struct InstanceHealthMonitor {
     /// Shared state accessed by heartbeat task and request tracking.
     state: Arc<InstanceHealthMonitorState>,
 
-    /// Background heartbeat task handle.
+    /// Background heartbeat task handle, set by [`InstanceHealthMonitor::start_heartbeat`].
     /// Java: `heartBeatScheduler` (InstanceHealthMonitor.java:55-56)
-    heartbeat_handle: Option<JoinHandle<()>>,
+    heartbeat_handle: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for InstanceHealthMonitor {
@@ -308,11 +308,12 @@ impl std::fmt::Debug for InstanceHealthMonitor {
 impl InstanceHealthMonitor {
     /// Create a health monitor with the given configuration and HTTP client.
     ///
+    /// The heartbeat does not run until [`start_heartbeat`](Self::start_heartbeat). A client
+    /// starts it in `start()` and stops it in `close()`.
+    ///
     /// Java: `new InstanceHealthMonitor(InstanceHealthMonitorConfig)` where config
     /// contains the client via `setClient(this.r2Client)`.
     pub fn new(config: InstanceHealthMonitorConfig, http_client: Arc<HyperHttpClient>) -> Self {
-        let interval_secs = config.heartbeat_interval_secs;
-        let timeout_ms = config.heartbeat_request_timeout_ms;
         let load_controller = InstanceLoadController::new(&config);
 
         let state = Arc::new(InstanceHealthMonitorState {
@@ -326,37 +327,69 @@ impl InstanceHealthMonitor {
             shutdown: AtomicBool::new(false),
         });
 
-        // Java: heartBeatScheduler.scheduleAtFixedRate(this::heartBeat, ...)
-        // Only start heartbeat if a tokio runtime is available (not in sync tests).
-        let heartbeat_handle = match tokio::runtime::Handle::try_current() {
-            Ok(_) => {
-                let state_clone = Arc::clone(&state);
-                Some(tokio::spawn(async move {
-                    Self::heartbeat_loop(state_clone, interval_secs, timeout_ms).await;
-                }))
-            }
-            Err(_) => {
-                warn!(
-                    "No tokio runtime available; heartbeat loop will not start. Health state recovery/degradation will not function."
-                );
-                None
-            }
-        };
-
         Self {
             state,
-            heartbeat_handle,
+            heartbeat_handle: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Start sending heartbeats to suspicious and unhealthy instances.
+    ///
+    /// Does nothing when the heartbeat is already running, after
+    /// [`stop_heartbeat`](Self::stop_heartbeat), or outside a Tokio runtime.
+    ///
+    /// Java starts the heartbeat in the constructor:
+    /// `heartBeatScheduler.scheduleAtFixedRate(this::heartBeat, ...)`.
+    pub fn start_heartbeat(&self) {
+        let mut handle = self
+            .heartbeat_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.state.shutdown.load(Ordering::Acquire)
+            || handle.as_ref().is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            warn!("No Tokio runtime available; the instance heartbeat will not start");
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        *handle = Some(tokio::spawn(Self::heartbeat_loop(state)));
+    }
+
+    /// Stop the heartbeat for good: a later [`start_heartbeat`](Self::start_heartbeat) does
+    /// nothing.
+    ///
+    /// Java: `heartBeatScheduler.shutdownNow()` in `close()`
+    pub fn stop_heartbeat(&self) {
+        self.state.shutdown.store(true, Ordering::Release);
+        if let Some(task) = self
+            .heartbeat_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+
+    /// Whether the heartbeat task is running.
+    #[cfg(test)]
+    pub(crate) fn is_heartbeat_running(&self) -> bool {
+        self.heartbeat_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     /// Background heartbeat loop checking suspicious/unhealthy instances.
     /// Java: heartBeat() scheduled via heartBeatScheduler.scheduleAtFixedRate
     /// (InstanceHealthMonitor.java:67-68)
-    async fn heartbeat_loop(
-        state: Arc<InstanceHealthMonitorState>,
-        interval_secs: u64,
-        timeout_ms: u64,
-    ) {
+    async fn heartbeat_loop(state: Arc<InstanceHealthMonitorState>) {
+        let interval_secs = state.config.heartbeat_interval_secs;
+        let timeout_ms = state.config.heartbeat_request_timeout_ms;
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
         loop {
             interval.tick().await;
@@ -658,12 +691,7 @@ impl HealthMonitor for InstanceHealthMonitor {
 /// Shuts down heartbeat scheduler and timeout processor.
 impl Drop for InstanceHealthMonitor {
     fn drop(&mut self) {
-        // Signal heartbeat task to stop
-        self.state.shutdown.store(true, Ordering::Relaxed);
-        // Java: heartBeatScheduler.shutdownNow()
-        if let Some(handle) = self.heartbeat_handle.take() {
-            handle.abort();
-        }
+        self.stop_heartbeat();
     }
 }
 
