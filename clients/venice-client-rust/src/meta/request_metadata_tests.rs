@@ -665,6 +665,7 @@ impl TransportClient for CustomPartitionerMetadataClient {
                 batch_get_limit: 100,
                 latest_super_set_value_schema_id: 1,
                 external_storage_read_mode: 0,
+                multi_key_long_tail_retry_thresholds_in_ms: String::new(),
             })
             .unwrap()
         } else {
@@ -741,6 +742,157 @@ async fn a_store_naming_a_partitioner_with_no_factory_fails_the_refresh() {
     );
     assert!(!metadata.is_ready());
     metadata.close().await;
+}
+
+/// Serves a store whose metadata advertises a retry policy, from a server cluster and with a
+/// partitioner class that a test can change between refreshes.
+struct RetryPolicyMetadataClient {
+    policy: std::sync::Mutex<String>,
+    server_d2_service: std::sync::Mutex<String>,
+    partitioner_class: std::sync::Mutex<String>,
+}
+
+impl RetryPolicyMetadataClient {
+    fn new(policy: &str) -> Self {
+        Self {
+            policy: std::sync::Mutex::new(policy.to_string()),
+            server_d2_service: std::sync::Mutex::new("venice-server-1".to_string()),
+            partitioner_class: std::sync::Mutex::new(DEFAULT_PARTITIONER_CLASS.to_string()),
+        }
+    }
+
+    fn set_policy(&self, policy: &str) {
+        *self.policy.lock().unwrap() = policy.to_string();
+    }
+}
+
+#[async_trait]
+impl TransportClient for RetryPolicyMetadataClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let body = if request_path.contains("discover_cluster") {
+            serde_json::to_vec(&D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: Some("test_store".to_string()),
+                error: None,
+                error_type: None,
+                d2_service: Some(DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME.to_string()),
+                server_d2_service: Some(self.server_d2_service.lock().unwrap().clone()),
+                zk_address: None,
+                kafka_bootstrap_servers: None,
+            })
+            .unwrap()
+        } else if request_path.contains("/metadata/") {
+            let routing_info = (0..2)
+                .map(|p| (p.to_string(), vec![format!("http://host{p}:8080")]))
+                .collect();
+            serde_json::to_vec(&MetadataResponseRecord {
+                version_properties: Some(VersionProperties {
+                    current_version: 1,
+                    compression_strategy: CompressionStrategy::NoOp as i32,
+                    partition_count: 2,
+                    partitioner_class: self.partitioner_class.lock().unwrap().clone(),
+                    partitioner_params: HashMap::new(),
+                    amplification_factor: 1,
+                    storage_mode: 0,
+                }),
+                versions: vec![1],
+                key_schema: Some(HashMap::from([("1".to_string(), "\"string\"".to_string())])),
+                value_schemas: Some(HashMap::from([("1".to_string(), "\"int\"".to_string())])),
+                routing_info: Some(routing_info),
+                helix_group_info: None,
+                batch_get_limit: 100,
+                latest_super_set_value_schema_id: 1,
+                external_storage_read_mode: 0,
+                multi_key_long_tail_retry_thresholds_in_ms: self.policy.lock().unwrap().clone(),
+            })
+            .unwrap()
+        } else {
+            Vec::new()
+        };
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            body,
+        ))
+    }
+}
+
+/// The threshold the metadata's current retry policy gives `keys` keys, if it has a policy.
+fn advertised_threshold(metadata: &RequestBasedMetadata, keys: usize) -> Option<Duration> {
+    metadata
+        .multi_key_long_tail_retry_thresholds()
+        .and_then(|policy| policy.threshold_for_key_count(keys))
+}
+
+/// **Java equivalent**: `RequestBasedMetadataRetryPolicyTest`
+#[tokio::test]
+async fn the_advertised_retry_policy_follows_refreshes_and_stays_with_its_cluster() {
+    let client = Arc::new(RetryPolicyMetadataClient::new("1-10:20,11-:50"));
+    let transport: Arc<dyn TransportClient> = client.clone();
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        Arc::clone(&transport),
+    );
+    metadata.set_metadata_transport_client(transport);
+    metadata.discover_d2_service().await.unwrap();
+    assert!(
+        metadata.multi_key_long_tail_retry_thresholds().is_none(),
+        "nothing is advertised before the first refresh"
+    );
+
+    metadata.update_cache(true).await.unwrap();
+    assert_eq!(
+        advertised_threshold(&metadata, 10),
+        Some(Duration::from_millis(20))
+    );
+    assert_eq!(
+        advertised_threshold(&metadata, 11),
+        Some(Duration::from_millis(50))
+    );
+
+    // An invalid value keeps the last valid policy from the same cluster.
+    client.set_policy("1-10:20");
+    metadata.update_cache(true).await.unwrap();
+    assert_eq!(
+        advertised_threshold(&metadata, 11),
+        Some(Duration::from_millis(50))
+    );
+
+    // A refresh that fails after reading the policy publishes nothing.
+    client.set_policy("1-:70");
+    *client.partitioner_class.lock().unwrap() = "com.example.UnknownPartitioner".to_string();
+    assert!(metadata.update_cache(true).await.is_err());
+    assert_eq!(
+        advertised_threshold(&metadata, 11),
+        Some(Duration::from_millis(50))
+    );
+    *client.partitioner_class.lock().unwrap() = DEFAULT_PARTITIONER_CLASS.to_string();
+
+    // An empty value means the cluster advertises nothing.
+    client.set_policy("");
+    metadata.update_cache(true).await.unwrap();
+    assert!(metadata.multi_key_long_tail_retry_thresholds().is_none());
+
+    // A policy is never served for another cluster: moving the store hides it until a refresh
+    // against the new cluster succeeds, and an invalid value there does not bring it back.
+    client.set_policy("1-:30");
+    metadata.update_cache(true).await.unwrap();
+    assert_eq!(
+        advertised_threshold(&metadata, 1),
+        Some(Duration::from_millis(30))
+    );
+    *client.server_d2_service.lock().unwrap() = "venice-server-2".to_string();
+    metadata.discover_d2_service().await.unwrap();
+    assert!(metadata.multi_key_long_tail_retry_thresholds().is_none());
+    client.set_policy("not a policy");
+    metadata.update_cache(true).await.unwrap();
+    assert!(metadata.multi_key_long_tail_retry_thresholds().is_none());
+    client.set_policy("1-:40");
+    metadata.update_cache(true).await.unwrap();
+    assert_eq!(
+        advertised_threshold(&metadata, 1),
+        Some(Duration::from_millis(40))
+    );
 }
 
 #[test]
@@ -882,6 +1034,7 @@ fn mock_metadata_body(value_schema_def: &str) -> Vec<u8> {
         batch_get_limit: 100,
         latest_super_set_value_schema_id: 1,
         external_storage_read_mode: 0,
+        multi_key_long_tail_retry_thresholds_in_ms: String::new(),
     };
     serde_json::to_vec(&response).unwrap()
 }
@@ -1384,6 +1537,34 @@ fn test_get_compressor_zstd_with_dict_with_dictionary() {
     );
 }
 
+/// Responses written with v5 and v6 decode with the embedded schemas, and carry the retry
+/// policy v5 added.
+#[tokio::test]
+async fn test_deserialize_metadata_response_written_with_v5_and_v6() {
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test(),
+        Arc::new(MockHttpClient),
+    );
+    for schema_id in [5, 6] {
+        let schema = crate::schema::embedded_metadata_response_schema(schema_id)
+            .unwrap()
+            .unwrap();
+        let (payload, expected) =
+            crate::schema::test_schemas::SyntheticStore::small().encode(&schema);
+        let response = TransportClientResponse {
+            schema_id,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: payload.into(),
+        };
+        let record = metadata
+            .deserialize_metadata_response(&response)
+            .await
+            .unwrap();
+        assert_eq!(record.multi_key_long_tail_retry_thresholds_in_ms, "1-:50");
+        assert_eq!(serde_json::to_value(&record).unwrap(), expected);
+    }
+}
+
 #[tokio::test]
 async fn test_deserialize_metadata_response_with_valid_avro() {
     let config = ClientConfig::for_test();
@@ -1463,12 +1644,12 @@ impl TransportClient for SchemaRouter {
 }
 
 /// A server newer than the client writes a `MetadataResponseRecord` version the client does not
-/// embed (an open-source Venice server reports schema id 6). As the Java client does, the client
-/// fetches that version's schema from the routers and reads the response into v4. The version
-/// here, standing in for a future one, adds a field inside `VersionProperties`, as v4 did, which
-/// shifts every field after it, and appends one at the top level. The added field is a timestamp,
-/// which the client's conversion of records does not handle, so the record has to be resolved to
-/// v4 before it is converted.
+/// embed. As the Java client does, the client fetches that version's schema from the routers and
+/// reads the response into the newest version it embeds. The version here, standing in for a
+/// future one, is v4 with a field added inside `VersionProperties`, as v4 did, which shifts every
+/// field after it, and one appended at the top level. The added field is a timestamp, which the
+/// client's conversion of records does not handle, so the record has to be resolved before it is
+/// converted; the fields v5 and v6 added take their defaults.
 #[tokio::test]
 async fn test_deserialize_metadata_response_from_a_newer_server() {
     use apache_avro::types::Value;
@@ -2336,6 +2517,7 @@ impl TransportClient for MockZstdDictMetadataHttpClient {
                 batch_get_limit: 100,
                 latest_super_set_value_schema_id: 1,
                 external_storage_read_mode: 0,
+                multi_key_long_tail_retry_thresholds_in_ms: String::new(),
             };
             let body = serde_json::to_vec(&response).unwrap();
             Ok(TransportClientResponse::new(
@@ -2748,6 +2930,7 @@ impl TransportClient for MockDictFailThenSucceedClient {
                 batch_get_limit: 100,
                 latest_super_set_value_schema_id: 1,
                 external_storage_read_mode: 0,
+                multi_key_long_tail_retry_thresholds_in_ms: String::new(),
             };
             let body = serde_json::to_vec(&response).unwrap();
             Ok(TransportClientResponse::new(

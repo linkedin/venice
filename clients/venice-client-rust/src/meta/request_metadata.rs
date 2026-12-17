@@ -27,6 +27,7 @@
 //! **Complete method mapping to Java implementation documented in each method's doc comment.**
 
 use crate::client::request_context::{GetRequestContext, MultiKeyRequestContext};
+use crate::client::retriable_client::RangeBasedRetryThreshold;
 use crate::compression::{CompressorFactory, VeniceCompressor};
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::d2_service_discovery::D2ServiceDiscovery;
@@ -93,6 +94,15 @@ struct RouterSchemaResponse {
     schema_str: Option<String>,
 }
 
+/// A cluster's advertised retry policy, kept with the cluster it came from.
+///
+/// **Java**: `RequestBasedMetadata.RetryPolicySnapshot`
+#[derive(Debug, Default)]
+struct RetryPolicySnapshot {
+    cluster: String,
+    policy: Option<Arc<RangeBasedRetryThreshold>>,
+}
+
 /// Main RequestBasedMetadata implementation matching Java class structure
 ///
 /// **Java class**: `com.linkedin.venice.fastclient.meta.RequestBasedMetadata`
@@ -128,6 +138,18 @@ pub struct RequestBasedMetadata {
     /// Published via atomic Arc swap so readers on the hot path never block
     /// against background refresh / re-discovery.
     server_cluster_name: Arc<ArcSwap<String>>,
+
+    /// The batch-get and compute retry thresholds the cluster advertises, and the cluster they
+    /// came from. Published once per successful refresh.
+    ///
+    /// **Java**: `private volatile RetryPolicySnapshot retryPolicySnapshot`
+    retry_policy: Arc<ArcSwap<RetryPolicySnapshot>>,
+
+    /// The cluster an invalid retry policy was last warned about, and when, so a cluster that
+    /// keeps advertising one warns once a minute rather than on every refresh.
+    ///
+    /// **Java**: the `RedundantExceptionFilter` check in `parseRetryPolicy`
+    invalid_retry_policy_warned: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
 
     // Concurrent caches matching Java's VeniceConcurrentHashMap
     /// **Java**: `private final AtomicReference<SchemaData> schemas` (line 96)
@@ -352,6 +374,8 @@ impl RequestBasedMetadata {
             batch_get_limit: Arc::new(AtomicI32::new(0)),
             is_ready: Arc::new(AtomicBool::new(false)),
             server_cluster_name: Arc::new(ArcSwap::from_pointee(String::new())),
+            retry_policy: Arc::new(ArcSwap::from_pointee(RetryPolicySnapshot::default())),
+            invalid_retry_policy_warned: Arc::new(std::sync::Mutex::new(None)),
             cluster_metrics,
             schemas: Arc::new(ArcSwap::from_pointee(SchemaData::new(store_name))),
             ready_to_serve_instances_map: Arc::new(DashMap::new()),
@@ -1479,6 +1503,13 @@ impl RequestBasedMetadata {
         let response = self
             .deserialize_metadata_response(&transport_response)
             .await?;
+        // Java: the policy is parsed against the cluster that answered, and published only once
+        // the whole refresh has succeeded.
+        let policy_cluster = (**self.server_cluster_name.load()).clone();
+        let candidate_retry_policy = self.parse_retry_policy(
+            &response.multi_key_long_tail_retry_thresholds_in_ms,
+            policy_cluster,
+        );
 
         // 2. Extract version metadata
         let version_properties = response.version_properties.ok_or_else(|| {
@@ -1729,7 +1760,91 @@ impl RequestBasedMetadata {
         // Update after all metadata updates succeed.
         self.cluster_metrics.update_cache_timestamp();
 
+        // **Java**: `retryPolicySnapshot = candidateRetryPolicy;`
+        self.retry_policy.store(Arc::new(candidate_retry_policy));
+
         Ok(())
+    }
+
+    /// Parse the retry policy a refresh fetched from `cluster`.
+    ///
+    /// An empty value means the cluster advertises none. An invalid one is not trusted: the
+    /// previous policy is kept only if it came from the same cluster, so a bad value cannot
+    /// clear a good one and a policy never carries over to another cluster.
+    ///
+    /// **Java**: `RequestBasedMetadata.parseRetryPolicy(String, String)`
+    fn parse_retry_policy(&self, ranges: &str, cluster: String) -> RetryPolicySnapshot {
+        if ranges.is_empty() {
+            return RetryPolicySnapshot {
+                cluster,
+                policy: None,
+            };
+        }
+        match RangeBasedRetryThreshold::parse_server_policy(ranges) {
+            Ok(policy) => RetryPolicySnapshot {
+                cluster,
+                policy: Some(Arc::new(policy)),
+            },
+            Err(e) => {
+                self.warn_invalid_retry_policy(&cluster, &e);
+                let previous = self.retry_policy.load();
+                let policy = if previous.cluster == cluster {
+                    previous.policy.clone()
+                } else {
+                    None
+                };
+                RetryPolicySnapshot { cluster, policy }
+            }
+        }
+    }
+
+    /// Warn about an invalid retry policy at most once a minute per cluster.
+    ///
+    /// **Java**: `RedundantExceptionFilter`, whose window is 60 seconds.
+    fn warn_invalid_retry_policy(&self, cluster: &str, error: &VeniceError) {
+        const INTERVAL: Duration = Duration::from_secs(60);
+        let now = std::time::Instant::now();
+        let mut warned = self
+            .invalid_retry_policy_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned
+            .as_ref()
+            .is_some_and(|(c, at)| c == cluster && now.duration_since(*at) < INTERVAL)
+        {
+            return;
+        }
+        *warned = Some((cluster.to_string(), now));
+        warn!(
+            "Invalid multi-key retry policy for store {} in cluster {}; retaining only the last \
+             valid policy from the same cluster: {}",
+            self.store_name, cluster, error
+        );
+    }
+
+    /// Make `spec` the policy the current cluster advertises, as a successful refresh would.
+    #[cfg(test)]
+    pub(crate) fn set_multi_key_retry_policy_for_test(&self, spec: &str) {
+        let cluster = (**self.server_cluster_name.load()).clone();
+        let snapshot = self.parse_retry_policy(spec, cluster);
+        self.retry_policy.store(Arc::new(snapshot));
+    }
+
+    /// The batch-get and compute retry thresholds the current cluster advertises, if any.
+    ///
+    /// A policy fetched from another cluster is never returned: discovery can move the store
+    /// before the first successful refresh against the new cluster.
+    ///
+    /// **Java**: `RequestBasedMetadata.getMultiKeyLongTailRetryThresholds()`
+    pub(crate) fn multi_key_long_tail_retry_thresholds(
+        &self,
+    ) -> Option<Arc<RangeBasedRetryThreshold>> {
+        let snapshot = self.retry_policy.load();
+        if **self.server_cluster_name.load() == snapshot.cluster {
+            snapshot.policy.clone()
+        } else {
+            None
+        }
     }
 
     /// Determine whether to switch to the fetched current version
@@ -2159,6 +2274,8 @@ impl RequestBasedMetadata {
             batch_get_limit: Arc::clone(&self.batch_get_limit),
             is_ready: Arc::clone(&self.is_ready),
             server_cluster_name: Arc::clone(&self.server_cluster_name),
+            retry_policy: Arc::clone(&self.retry_policy),
+            invalid_retry_policy_warned: Arc::clone(&self.invalid_retry_policy_warned),
             schemas: Arc::clone(&self.schemas),
             ready_to_serve_instances_map: Arc::clone(&self.ready_to_serve_instances_map),
             version_partitioner_map: Arc::clone(&self.version_partitioner_map),

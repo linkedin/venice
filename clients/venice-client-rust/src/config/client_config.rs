@@ -155,6 +155,20 @@ pub struct ClientConfig {
     /// (`ClientConfig.java` line 459)
     pub long_tail_range_based_retry_threshold_for_compute: String,
 
+    /// Whether [`long_tail_range_based_retry_threshold_for_batch_get`](Self::long_tail_range_based_retry_threshold_for_batch_get)
+    /// was set explicitly. When it was not, the thresholds the store's cluster advertises in its
+    /// metadata take its place, if the cluster advertises any.
+    ///
+    /// **Java field**: `ClientConfig.batchGetRetryRangeExplicit`
+    pub batch_get_retry_range_explicit: bool,
+
+    /// Whether [`long_tail_range_based_retry_threshold_for_compute`](Self::long_tail_range_based_retry_threshold_for_compute)
+    /// was set explicitly. When it was not, the thresholds the store's cluster advertises in its
+    /// metadata take its place, if the cluster advertises any.
+    ///
+    /// **Java field**: `ClientConfig.computeRetryRangeExplicit`
+    pub compute_retry_range_explicit: bool,
+
     // D2 service discovery configuration
     /// D2 service name for cluster discovery
     pub cluster_discovery_d2_service: String,
@@ -451,6 +465,14 @@ impl std::fmt::Debug for ClientConfig {
             .field(
                 "long_tail_range_based_retry_threshold_for_compute",
                 &self.long_tail_range_based_retry_threshold_for_compute,
+            )
+            .field(
+                "batch_get_retry_range_explicit",
+                &self.batch_get_retry_range_explicit,
+            )
+            .field(
+                "compute_retry_range_explicit",
+                &self.compute_retry_range_explicit,
             )
             .field(
                 "long_tail_retry_enabled_for_compute",

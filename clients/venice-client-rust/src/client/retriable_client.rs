@@ -38,8 +38,8 @@ use tokio::time::sleep;
 ///
 /// **Java equivalent**: `BatchGetConfigUtils.parseRetryThresholdForBatchGet(String)`
 /// (`BatchGetConfigUtils.java` lines 14-73)
-#[derive(Debug, Clone)]
-struct RangeBasedRetryThreshold {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RangeBasedRetryThreshold {
     /// Maps lower_bound → threshold Duration.
     /// Lookup via `BTreeMap::range(..=n).next_back()` to find the entry whose
     /// lower bound is ≤ the requested key count.
@@ -196,6 +196,44 @@ impl RangeBasedRetryThreshold {
         Ok(Self { thresholds })
     }
 
+    /// Parse the retry thresholds a cluster advertises in its metadata (v5 and later).
+    ///
+    /// The server's value is untrusted, so it is checked more strictly than a client's own
+    /// range: each range must be `<lower>-<upper>:<ms>` with positive numbers that fit an `int`
+    /// and a delay small enough to convert to microseconds, on top of what [`parse`](Self::parse)
+    /// checks: ranges contiguous from 1, the last one open. An empty value means the cluster
+    /// advertises nothing; the caller handles it before calling this.
+    ///
+    /// **Java**: `BatchGetConfigUtils.parseServerMultiKeyRetryThresholds(String)`
+    pub(crate) fn parse_server_policy(spec: &str) -> VeniceResult<Self> {
+        let invalid = |why: &str| {
+            VeniceError::ConfigError(format!(
+                "Invalid server multi-key retry thresholds '{spec}': {why}"
+            ))
+        };
+        // **Java**: `ranges.split(",\\s*", -1)`: whitespace after a comma is dropped, but not
+        // before the first range, and a trailing comma leaves an empty range.
+        for (i, segment) in spec.split(',').enumerate() {
+            let segment = if i == 0 {
+                segment
+            } else {
+                segment.trim_start_matches(is_java_whitespace)
+            };
+            let delay_ms =
+                parse_server_range(segment).ok_or_else(|| invalid("malformed retry range"))?;
+            if delay_ms <= 0 {
+                return Err(invalid("retry delays must be positive"));
+            }
+            if delay_ms > i32::MAX / 1000 {
+                return Err(invalid("retry delay overflows microsecond conversion"));
+            }
+        }
+        // Java also rejects key bounds below 1 and requires some range to be open at the top.
+        // The parse below covers both: its ranges must run contiguously from 1, and the last one
+        // must have no upper bound, where Java's shared parser counts `Integer.MAX_VALUE` as none.
+        Self::parse(spec).map_err(|e| invalid(&e.to_string()))
+    }
+
     /// Look up the retry threshold for a given key count.
     ///
     /// Returns the threshold for the range containing `key_count`, or `None` if
@@ -203,7 +241,7 @@ impl RangeBasedRetryThreshold {
     ///
     /// **Java equivalent**: `batchGetLongTailRetryThresholdMap.floorEntry(numKeys).getValue()`
     /// (`RetriableAvroGenericStoreClient.java` line 306)
-    fn threshold_for_key_count(&self, key_count: usize) -> Option<Duration> {
+    pub(crate) fn threshold_for_key_count(&self, key_count: usize) -> Option<Duration> {
         self.thresholds
             .range(..=key_count)
             .next_back()
@@ -214,6 +252,36 @@ impl RangeBasedRetryThreshold {
     fn is_empty(&self) -> bool {
         self.thresholds.is_empty()
     }
+}
+
+/// Java's `\s`: space, tab, line feed, vertical tab, form feed and carriage return.
+fn is_java_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r')
+}
+
+/// Match one server range against Java's `([0-9]+)-\s*([0-9]*):\s*([0-9]+)` and return its
+/// delay. The lower bound and the delay must fit an `int`, as Java's `Integer.parseInt` requires.
+/// An upper bound that does not would need the next range to start past it, so the lower bound
+/// check covers it.
+fn parse_server_range(segment: &str) -> Option<i32> {
+    fn digits(s: &str) -> (&str, &str) {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        s.split_at(end)
+    }
+    let (lower, rest) = digits(segment);
+    let rest = rest
+        .strip_prefix('-')?
+        .trim_start_matches(is_java_whitespace);
+    let (_upper, rest) = digits(rest);
+    let rest = rest
+        .strip_prefix(':')?
+        .trim_start_matches(is_java_whitespace);
+    let (delay, rest) = digits(rest);
+    if lower.is_empty() || delay.is_empty() || !rest.is_empty() {
+        return None;
+    }
+    lower.parse::<i32>().ok()?;
+    delay.parse().ok()
 }
 
 /// Retriable wrapper around [`AvroGenericStoreClient`].
@@ -273,6 +341,18 @@ pub struct RetriableAvroGenericStoreClient {
     /// **Java field**: `computeLongTailRetryThresholdMap`
     /// (`RetriableAvroGenericStoreClient.java` line 62)
     compute_retry_threshold_map: Option<RangeBasedRetryThreshold>,
+
+    /// Whether the batch-get range was set explicitly, so the cluster's advertised thresholds
+    /// do not replace it.
+    ///
+    /// **Java field**: `BatchGetRetryThresholdResolver.localRangeExplicit`
+    batch_get_retry_range_explicit: bool,
+
+    /// Whether the compute range was set explicitly, so the cluster's advertised thresholds do
+    /// not replace it.
+    ///
+    /// **Java field**: `computeRetryRangeExplicit`
+    compute_retry_range_explicit: bool,
 }
 
 /// Which type of retry was triggered.
@@ -419,39 +499,60 @@ impl RetriableAvroGenericStoreClient {
             batch_get_retry_threshold_map,
             multi_key_long_tail_retry_manager: multi_key_retry_manager,
             compute_retry_threshold_map,
+            batch_get_retry_range_explicit: config.batch_get_retry_range_explicit,
+            compute_retry_range_explicit: config.compute_retry_range_explicit,
         }
     }
 
     /// Look up the retry threshold for a batch-get with the given key count.
     ///
     /// Priority 1: flat threshold (`long_tail_retry_threshold_for_batch_get > 0`).
-    /// Priority 2: range-based lookup from `batch_get_retry_threshold_map`.
+    /// Priority 2: the thresholds the store's cluster advertises, unless the local range was
+    /// set explicitly.
+    /// Priority 3: range-based lookup from `batch_get_retry_threshold_map`.
     /// Returns `None` if batch-get retry is disabled.
     ///
-    /// **Java method**: `RetriableAvroGenericStoreClient.getLongTailRetryThresholdForBatchGetInMicroSeconds(int)`
-    /// (`RetriableAvroGenericStoreClient.java` lines 297-310)
+    /// **Java method**: `BatchGetRetryThresholdResolver.getThresholdInMicroSeconds(int)`
     fn get_batch_get_retry_threshold(&self, num_keys: usize) -> Option<Duration> {
         if self.long_tail_retry_threshold_for_batch_get > Duration::ZERO {
-            // **Java**: if (longTailRetryThresholdForBatchGetInMicroSeconds > 0) return it
-            // (RetriableAvroGenericStoreClient.java line 299)
+            // **Java**: if (fixedThresholdInMicroSeconds > 0) return it
             return Some(self.long_tail_retry_threshold_for_batch_get);
         }
-        self.batch_get_retry_threshold_map
-            .as_ref()
-            .and_then(|m| m.threshold_for_key_count(num_keys))
+        let local = self.batch_get_retry_threshold_map.as_ref()?;
+        self.threshold_for(local, self.batch_get_retry_range_explicit, num_keys)
     }
 
     /// Look up the retry threshold for a compute operation with the given key count.
     ///
-    /// Always range-based (no flat threshold option for compute).
+    /// No flat threshold option for compute: the cluster's advertised thresholds apply unless
+    /// the local range was set explicitly, and the local range otherwise.
     /// Returns `None` if compute retry is disabled.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.getLongTailRetryThresholdForComputeInMicroSeconds(int)`
-    /// (`RetriableAvroGenericStoreClient.java` lines 312-319)
     fn get_compute_retry_threshold(&self, num_keys: usize) -> Option<Duration> {
-        self.compute_retry_threshold_map
-            .as_ref()
-            .and_then(|m| m.threshold_for_key_count(num_keys))
+        let local = self.compute_retry_threshold_map.as_ref()?;
+        self.threshold_for(local, self.compute_retry_range_explicit, num_keys)
+    }
+
+    /// The threshold for `num_keys` from the cluster's advertised policy, or from `local` when
+    /// the local range was set explicitly or the cluster advertises none.
+    ///
+    /// **Java**: `MultiKeyLongTailRetryThresholds policy = explicit ? null : serverRetryPolicy.get()`
+    fn threshold_for(
+        &self,
+        local: &RangeBasedRetryThreshold,
+        local_range_explicit: bool,
+        num_keys: usize,
+    ) -> Option<Duration> {
+        if !local_range_explicit
+            && let Some(policy) = self
+                .delegate
+                .metadata()
+                .multi_key_long_tail_retry_thresholds()
+        {
+            return policy.threshold_for_key_count(num_keys);
+        }
+        local.threshold_for_key_count(num_keys)
     }
 
     /// Get a single value by key, with long-tail and error retry.

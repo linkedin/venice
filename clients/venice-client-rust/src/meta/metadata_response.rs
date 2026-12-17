@@ -43,7 +43,7 @@ pub struct VersionProperties {
 /// Metadata response record from server
 /// **Java equivalent**: `com.linkedin.venice.metadata.response.MetadataResponseRecord`
 /// (RequestBasedMetadata.java line 26)
-/// Schema: `/venice/internal/venice-common/src/main/resources/avro/MetadataResponseRecord/v{2,3,4}/MetadataResponseRecord.avsc`
+/// Schema: `/venice/internal/venice-common/src/main/resources/avro/MetadataResponseRecord/v{2..6}/MetadataResponseRecord.avsc`
 /// Fields added after v2 carry serde defaults, so an older server still deserializes.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct MetadataResponseRecord {
@@ -76,4 +76,10 @@ pub struct MetadataResponseRecord {
     /// 3 => EXTERNAL_ONLY. Defaulted so a v2 server still deserializes.
     #[serde(rename = "externalStorageReadMode", default)]
     pub external_storage_read_mode: i32,
+
+    /// Added in MetadataResponseRecord v5: the cluster's long-tail retry thresholds for batch get
+    /// and compute, in the range format of `long_tail_range_based_retry_threshold_for_batch_get`.
+    /// Empty when the cluster advertises none, which is also what an older server means.
+    #[serde(rename = "multiKeyLongTailRetryThresholdsInMs", default)]
+    pub multi_key_long_tail_retry_thresholds_in_ms: String,
 }

@@ -208,6 +208,10 @@ impl ClientConfigBuilder {
 
     /// Set the range-based retry threshold config for batch-get.
     /// Format: `"1-10:20,11-50:50,51-200:80,201-:1000"`
+    ///
+    /// Left unset, the default range applies only while the store's cluster advertises no
+    /// thresholds of its own in the metadata it serves. Setting it, even to the default, keeps
+    /// this range in force over the cluster's, as in Java.
     pub fn long_tail_range_based_retry_threshold_for_batch_get(
         mut self,
         spec: impl Into<String>,
@@ -218,6 +222,10 @@ impl ClientConfigBuilder {
 
     /// Set the range-based retry threshold config for compute.
     /// Format: `"1-10:20,11-50:50,51-200:80,201-:1000"`
+    ///
+    /// Left unset, the default range applies only while the store's cluster advertises no
+    /// thresholds of its own in the metadata it serves. Setting it, even to the default, keeps
+    /// this range in force over the cluster's, as in Java.
     pub fn long_tail_range_based_retry_threshold_for_compute(
         mut self,
         spec: impl Into<String>,
@@ -926,6 +934,13 @@ impl ClientConfigBuilder {
             )),
         };
 
+        let batch_get_retry_range_explicit = self
+            .long_tail_range_based_retry_threshold_for_batch_get
+            .is_some();
+        let compute_retry_range_explicit = self
+            .long_tail_range_based_retry_threshold_for_compute
+            .is_some();
+
         Ok(ClientConfig {
             store_name,
             metadata_refresh_interval: self
@@ -962,6 +977,8 @@ impl ClientConfigBuilder {
                 .unwrap_or_else(|| {
                     DEFAULT_LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_COMPUTE.to_string()
                 }),
+            batch_get_retry_range_explicit,
+            compute_retry_range_explicit,
             long_tail_retry_enabled_for_compute: self
                 .long_tail_retry_enabled_for_compute
                 .unwrap_or(false),

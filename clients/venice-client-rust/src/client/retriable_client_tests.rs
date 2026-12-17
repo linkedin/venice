@@ -261,6 +261,8 @@ async fn make_retriable_client(
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     }
 }
@@ -379,6 +381,8 @@ async fn test_get_long_tail_retry_races_health_monitor_routing_timeout() {
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     };
     let li = test_context();
@@ -570,6 +574,8 @@ async fn make_retriable_client_with_exhausted_budget(
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     }
 }
@@ -708,6 +714,102 @@ fn test_parse_range_based_threshold_empty() {
 fn test_parse_range_based_threshold_invalid_separator() {
     let result = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200::80,201-:1000");
     assert!(result.is_err());
+}
+
+/// A cluster's advertised thresholds are untrusted, so they are checked more strictly than a
+/// local range.
+///
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testInvalidServerPolicy`
+#[test]
+fn test_parse_server_policy_rejects_what_java_rejects() {
+    for spec in [
+        "",
+        " ",
+        "1-:0",
+        "1-:-1",
+        "0-:8",
+        "-1-:8",
+        "2-:8",
+        "1-:2147484",
+        "1-:2147483648",
+        "1-2147483648:8",
+        "1-:8,",
+        "1-:8:9",
+        "1--:8",
+        "1-10:8,12-:9",
+        "1-10:8,10-:9",
+        "1-:8,1-:9",
+        "1-2:8,3-2:9,3-:10",
+        "1-2147483647:8",
+        "1-:8,2147483647-:9",
+        "1-10:8",
+        "1:8",
+        // Every key bound must fit an `int`, even where the ranges are otherwise valid.
+        "1-2147483648:8,2147483649-:9",
+        "1-2147483647:8,2147483648-:9",
+        // Java's pattern matches whole ranges, and only whitespace after a comma is dropped.
+        " 1-:8",
+        "1-:8 ",
+        "1 -:8",
+        "1-10:8 ,11-:9",
+    ] {
+        assert!(
+            RangeBasedRetryThreshold::parse_server_policy(spec).is_err(),
+            "{spec:?} should be rejected"
+        );
+    }
+}
+
+/// **Java equivalent**: `BatchGetConfigUtilsTest.testServerPolicyBoundariesAndCheckedConversion`
+#[test]
+fn test_parse_server_policy_boundaries() {
+    let policy = RangeBasedRetryThreshold::parse_server_policy(
+        "501-:500,13-20:30,1-12:8,21-150:50,151-500:100",
+    )
+    .unwrap();
+    for (keys, ms) in [
+        (1, 8),
+        (12, 8),
+        (13, 30),
+        (20, 30),
+        (21, 50),
+        (150, 50),
+        (151, 100),
+        (500, 100),
+        (501, 500),
+        (5001, 500),
+        (i32::MAX as usize, 500),
+    ] {
+        assert_eq!(
+            policy.threshold_for_key_count(keys),
+            Some(Duration::from_millis(ms)),
+            "{keys} keys"
+        );
+    }
+    assert_eq!(
+        RangeBasedRetryThreshold::parse_server_policy("1-:2147483")
+            .unwrap()
+            .threshold_for_key_count(1),
+        Some(Duration::from_millis(2_147_483))
+    );
+    assert_eq!(
+        RangeBasedRetryThreshold::parse_server_policy("1-2147483646:1,2147483647-:2")
+            .unwrap()
+            .threshold_for_key_count(i32::MAX as usize),
+        Some(Duration::from_millis(2))
+    );
+    // Whitespace that Java's pattern allows: after a comma, a dash or a colon.
+    assert_eq!(
+        RangeBasedRetryThreshold::parse_server_policy("1-\t10:\t20,\t 11- :50").unwrap(),
+        RangeBasedRetryThreshold::parse("1-10:20,11-:50").unwrap()
+    );
+    // The local parser keeps accepting what it always did.
+    assert_eq!(
+        RangeBasedRetryThreshold::parse("1-:0")
+            .unwrap()
+            .threshold_for_key_count(1),
+        Some(Duration::ZERO)
+    );
 }
 
 // -------------------------------------------------------------------------
@@ -917,6 +1019,8 @@ async fn make_batch_get_retriable_client_inner(
         long_tail_retry_threshold_for_batch_get: threshold,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     }
 }
@@ -1280,6 +1384,8 @@ async fn test_batch_get_budget_exhausted_waits_for_original() {
         long_tail_retry_threshold_for_batch_get: LONG_TAIL_RETRY_THRESHOLD,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: Some(mgr),
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     };
     let li = test_context();
@@ -1325,6 +1431,8 @@ async fn make_compute_retriable_client(
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: Some(
             RangeBasedRetryThreshold::parse(&format!("1-:{}", threshold.as_millis())).unwrap(),
         ),
@@ -1378,6 +1486,8 @@ async fn test_compute_no_retry_configured_delegates_directly() {
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None, // No compute retry
     };
     let li = test_context();
@@ -1503,6 +1613,8 @@ async fn test_stream_batch_get_no_retry_delegates_directly() {
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     };
     let li = test_context();
@@ -1718,6 +1830,8 @@ async fn test_stream_batch_get_with_receiver_no_retry_delegates_directly() {
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     };
     let li = test_context();
@@ -1913,6 +2027,107 @@ async fn test_constructor_compute_threshold_parsed() {
     assert_eq!(
         client.get_compute_retry_threshold(50),
         Some(Duration::from_millis(200))
+    );
+}
+
+/// A retry client over a store whose cluster advertises `policy`.
+fn retry_client_with_advertised_policy(
+    config: ClientConfig,
+    policy: &str,
+) -> RetriableAvroGenericStoreClient {
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    metadata.set_multi_key_retry_policy_for_test(policy);
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
+        metadata,
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    RetriableAvroGenericStoreClient::new(delegate, &config)
+}
+
+/// The cluster's advertised thresholds replace the default batch-get range, but not a fixed
+/// threshold or a range the application set itself.
+///
+/// **Java equivalent**: `BatchGetRetryThresholdResolverTest`
+#[tokio::test]
+async fn test_batch_get_threshold_precedence_with_an_advertised_policy() {
+    let advertised = "1-:70";
+    let default_config = ClientConfig::test_builder().build().unwrap();
+    assert_eq!(
+        retry_client_with_advertised_policy(default_config.clone(), "")
+            .get_batch_get_retry_threshold(5),
+        Some(Duration::from_millis(8)),
+        "the default range applies while the cluster advertises nothing"
+    );
+    assert_eq!(
+        retry_client_with_advertised_policy(default_config, advertised)
+            .get_batch_get_retry_threshold(5),
+        Some(Duration::from_millis(70))
+    );
+
+    let fixed = ClientConfig::test_builder()
+        .long_tail_retry_threshold_for_batch_get(Duration::from_millis(3))
+        .build()
+        .unwrap();
+    assert_eq!(
+        retry_client_with_advertised_policy(fixed, advertised).get_batch_get_retry_threshold(5),
+        Some(Duration::from_millis(3))
+    );
+
+    // Set explicitly, even to the default, the local range stays in force.
+    let explicit = ClientConfig::test_builder()
+        .long_tail_range_based_retry_threshold_for_batch_get(
+            crate::config::DEFAULT_LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_BATCH_GET,
+        )
+        .build()
+        .unwrap();
+    assert_eq!(
+        retry_client_with_advertised_policy(explicit, advertised).get_batch_get_retry_threshold(5),
+        Some(Duration::from_millis(8))
+    );
+
+    let disabled = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_batch_get(false)
+        .build()
+        .unwrap();
+    assert_eq!(
+        retry_client_with_advertised_policy(disabled, advertised).get_batch_get_retry_threshold(5),
+        None,
+        "an advertised policy does not turn retry on"
+    );
+}
+
+/// Compute takes the cluster's thresholds the same way, unless its range was set explicitly.
+///
+/// **Java equivalent**: `RetriableAvroGenericStoreClient.getLongTailRetryThresholdForComputeInMicroSeconds`
+#[tokio::test]
+async fn test_compute_threshold_precedence_with_an_advertised_policy() {
+    let enabled = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_compute(true)
+        .build()
+        .unwrap();
+    assert_eq!(
+        retry_client_with_advertised_policy(enabled, "1-:70").get_compute_retry_threshold(5),
+        Some(Duration::from_millis(70))
+    );
+
+    let explicit = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_compute(true)
+        .long_tail_range_based_retry_threshold_for_compute("1-:9")
+        .build()
+        .unwrap();
+    assert_eq!(
+        retry_client_with_advertised_policy(explicit, "1-:70").get_compute_retry_threshold(5),
+        Some(Duration::from_millis(9))
+    );
+
+    let disabled = ClientConfig::test_builder().build().unwrap();
+    assert_eq!(
+        retry_client_with_advertised_policy(disabled, "1-:70").get_compute_retry_threshold(5),
+        None
     );
 }
 
@@ -2265,6 +2480,8 @@ async fn test_compute_no_retry_no_metrics_panic() {
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None, // No compute retry
     };
     let li = test_context();
@@ -2361,6 +2578,8 @@ async fn test_batch_get_retry_single_replica_graceful_fallback() {
         long_tail_retry_threshold_for_batch_get: LONG_TAIL_RETRY_THRESHOLD,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     };
     let li = test_context();
@@ -2703,6 +2922,8 @@ async fn test_abandoned_speculative_attempt_is_not_counted_as_a_failed_request()
         long_tail_retry_threshold_for_batch_get: Duration::ZERO,
         batch_get_retry_threshold_map: None,
         multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
     };
 

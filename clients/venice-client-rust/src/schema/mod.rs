@@ -71,6 +71,8 @@ pub(crate) mod test_schemas {
         const REPLICAS_PER_PARTITION: usize = 3;
         const PARTITIONER_CLASS: &'static str =
             "com.linkedin.venice.partitioner.DefaultVenicePartitioner";
+        /// The cluster's batch-get and compute retry thresholds, sent from v5 on.
+        const RETRY_POLICY: &'static str = "1-:50";
 
         /// A store with two value schemas and one host per helix group.
         pub(crate) fn small() -> Self {
@@ -151,8 +153,8 @@ pub(crate) mod test_schemas {
         /// of the embedded writer schemas, and return it with the JSON that
         /// the decoded `MetadataResponseRecord` serializes back to.
         ///
-        /// Fields are filled by name, so the same store encodes with the v2,
-        /// v3 and v4 schemas.
+        /// Fields are filled by name, so the same store encodes with every
+        /// embedded schema, v2 to v6.
         pub(crate) fn encode(&self, schema: &Schema) -> (Vec<u8>, serde_json::Value) {
             fn map<V>(
                 entries: impl IntoIterator<Item = (String, V)>,
@@ -185,6 +187,10 @@ pub(crate) mod test_schemas {
                         "helixGroupInfo" => present(map(self.helix_group_info(), Value::Int)),
                         "batchGetLimit" => Value::Int(500),
                         "externalStorageReadMode" => Value::Int(0),
+                        "multiKeyLongTailRetryThresholdsInMs" => {
+                            Value::String(Self::RETRY_POLICY.to_string())
+                        }
+                        "currentVersionType" => Value::Int(0),
                         other => panic!("unexpected MetadataResponseRecord field {other}"),
                     };
                     (field.name.clone(), value)
@@ -192,6 +198,17 @@ pub(crate) mod test_schemas {
                 .collect();
             let bytes = apache_avro::to_avro_datum(schema, Value::Record(fields))
                 .expect("synthetic metadata response must encode");
+            // A schema older than v5 has no retry policy field, so the record decodes to its
+            // default, the empty string.
+            let retry_policy = if record
+                .fields
+                .iter()
+                .any(|f| f.name == "multiKeyLongTailRetryThresholdsInMs")
+            {
+                Self::RETRY_POLICY
+            } else {
+                ""
+            };
 
             let expected = serde_json::json!({
                 "versionMetadata": {
@@ -213,6 +230,7 @@ pub(crate) mod test_schemas {
                 "batchGetLimit": 500,
                 "latestSuperSetValueSchemaId": -1,
                 "externalStorageReadMode": 0,
+                "multiKeyLongTailRetryThresholdsInMs": retry_policy,
             });
             (bytes, expected)
         }
@@ -470,14 +488,22 @@ const METADATA_RESPONSE_V4: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/resources/schema/MetadataResponseRecordV4.avsc"
 ));
+const METADATA_RESPONSE_V5: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/schema/MetadataResponseRecordV5.avsc"
+));
+const METADATA_RESPONSE_V6: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/resources/schema/MetadataResponseRecordV6.avsc"
+));
 
 /// The `MetadataResponseRecord` schema with this id, if the client embeds it.
 ///
 /// Avro is untagged: the writer's schema decides the byte layout, so a response must be read with
 /// the schema it was written with. Reading a v4 record with the v2 schema misaligns every field
 /// after the first one v4 added, which surfaces as a union index out of bounds rather than as a
-/// version error. The server reports the version it wrote. The client embeds versions 2 to 4,
-/// copied from `venice-common`'s `avro/MetadataResponseRecord/v{2,3,4}/MetadataResponseRecord.avsc`;
+/// version error. The server reports the version it wrote. The client embeds versions 2 to 6,
+/// copied from `venice-common`'s `avro/MetadataResponseRecord/v{2..6}/MetadataResponseRecord.avsc`;
 /// for any other version this returns `None`, and the schema has to come from the routers, which
 /// is where the Java client gets every version.
 pub fn embedded_metadata_response_schema(schema_id: i32) -> VeniceResult<Option<Schema>> {
@@ -485,15 +511,17 @@ pub fn embedded_metadata_response_schema(schema_id: i32) -> VeniceResult<Option<
         2 => METADATA_RESPONSE_V2,
         3 => METADATA_RESPONSE_V3,
         4 => METADATA_RESPONSE_V4,
+        5 => METADATA_RESPONSE_V5,
+        6 => METADATA_RESPONSE_V6,
         _ => return Ok(None),
     };
     parse_metadata_response_schema(text).map(Some)
 }
 
-/// The newest `MetadataResponseRecord` schema the client embeds (v4). A response written with a
+/// The newest `MetadataResponseRecord` schema the client embeds (v6). A response written with a
 /// version the client does not embed is read into this one.
 pub fn newest_embedded_metadata_response_schema() -> VeniceResult<Schema> {
-    parse_metadata_response_schema(METADATA_RESPONSE_V4)
+    parse_metadata_response_schema(METADATA_RESPONSE_V6)
 }
 
 /// The v2 schema, kept for callers that have no schema id to hand.
@@ -1348,11 +1376,11 @@ mod tests {
             .unwrap_or_else(|| panic!("schema id {id} must be embedded"))
     }
 
-    /// The schema id the server reports is what selects the writer schema. Only v2 to v4 are
+    /// The schema id the server reports is what selects the writer schema. Only v2 to v6 are
     /// embedded; every other version has to come from the routers.
     #[test]
     fn test_schema_id_selects_the_writer_schema() {
-        for id in [1, 5, 6] {
+        for id in [1, 7] {
             assert!(
                 embedded_metadata_response_schema(id).unwrap().is_none(),
                 "schema id {id} must not be embedded"
@@ -1374,9 +1402,15 @@ mod tests {
         assert!(!fields(2).contains(&"externalStorageReadMode".to_string()));
         assert!(fields(3).contains(&"externalStorageReadMode".to_string()));
         assert!(fields(4).contains(&"externalStorageReadMode".to_string()));
+        // v5 added the retry policy and v6 the current version's type.
+        let retry_policy = "multiKeyLongTailRetryThresholdsInMs".to_string();
+        assert!(!fields(4).contains(&retry_policy));
+        assert!(fields(5).contains(&retry_policy));
+        assert!(!fields(5).contains(&"currentVersionType".to_string()));
+        assert!(fields(6).contains(&"currentVersionType".to_string()));
         assert_eq!(
             newest_embedded_metadata_response_schema().unwrap(),
-            embedded(4)
+            embedded(6)
         );
     }
 
