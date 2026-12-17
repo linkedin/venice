@@ -1,6 +1,8 @@
 package com.linkedin.venice.server;
 
 import static com.linkedin.venice.server.VeniceServer.SERVER_SERVICE_NAME;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.DEFAULT_META_STORE_METRICS_ENABLED;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 
 import com.linkedin.d2.balancer.D2Client;
 import com.linkedin.davinci.config.VeniceConfigLoader;
@@ -10,7 +12,10 @@ import com.linkedin.venice.client.store.ClientConfig;
 import com.linkedin.venice.security.SSLFactory;
 import com.linkedin.venice.service.ICProvider;
 import com.linkedin.venice.servicediscovery.ServiceDiscoveryAnnouncer;
-import com.linkedin.venice.stats.TehutiUtils;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
+import com.linkedin.venice.stats.VeniceMetricsRepository;
+import com.linkedin.venice.utils.VeniceProperties;
+import io.tehuti.metrics.MetricConfig;
 import io.tehuti.metrics.MetricsRepository;
 import java.util.Collections;
 import java.util.List;
@@ -138,9 +143,17 @@ public class VeniceServerContext {
       return this;
     }
 
-    private void addDefaultValues() {
+    private void addDefaultValues(MetricConfig tehutiMetricConfig) {
       if (metricsRepository == null && !isMetricsRepositorySet) {
-        metricsRepository = TehutiUtils.getMetricsRepository(SERVER_SERVICE_NAME);
+        VeniceProperties properties =
+            veniceConfigLoader == null ? VeniceProperties.empty() : veniceConfigLoader.getCombinedProperties();
+        metricsRepository = VeniceMetricsRepository.getVeniceMetricsRepository(
+            new VeniceMetricsConfig.Builder().setServiceName(SERVER_SERVICE_NAME)
+                .setMetricPrefix("server")
+                .setTehutiMetricConfig(tehutiMetricConfig)
+                .setEmitMetaStoreMetrics(
+                    properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, DEFAULT_META_STORE_METRICS_ENABLED))
+                .build());
       }
       if (serviceDiscoveryAnnouncers == null && !isServiceDiscoveryAnnouncerSet) {
         serviceDiscoveryAnnouncers = Collections.emptyList();
@@ -148,7 +161,11 @@ public class VeniceServerContext {
     }
 
     public VeniceServerContext build() {
-      addDefaultValues();
+      return build(null);
+    }
+
+    VeniceServerContext build(MetricConfig tehutiMetricConfig) {
+      addDefaultValues(tehutiMetricConfig);
       return new VeniceServerContext(this);
     }
   }

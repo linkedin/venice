@@ -224,7 +224,7 @@ public class VenicePathParser implements ExtendedResourcePathParser<VenicePath, 
                 routerConfig.getLongTailRetryBudgetEnforcementWindowInMs(),
                 routerConfig.getSingleKeyLongTailRetryBudgetPercentDecimal(),
                 retryManagerScheduler,
-                null,
+                storeName,
                 null));
         // single-get request
         path = new VeniceSingleGetPath(
@@ -245,7 +245,7 @@ public class VenicePathParser implements ExtendedResourcePathParser<VenicePath, 
                 routerConfig.getLongTailRetryBudgetEnforcementWindowInMs(),
                 routerConfig.getMultiKeyLongTailRetryBudgetPercentDecimal(),
                 retryManagerScheduler,
-                null,
+                storeName,
                 null));
         boolean isReadComputationEnabled = storeRepository.isReadComputationEnabled(storeName);
         if (resourceType == RouterResourceType.TYPE_STORAGE) {

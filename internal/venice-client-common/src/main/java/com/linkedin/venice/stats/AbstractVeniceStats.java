@@ -32,11 +32,17 @@ public class AbstractVeniceStats {
   private final Map<String, Sensor> sensors;
   private final boolean isTotalStats;
   private final boolean isTehutiMetricsEnabled;
+  private final boolean storeMetricsSuppressed;
   /** A dummy sensor to return when Tehuti metrics are disabled */
   private final Sensor noopSensor;
 
   public AbstractVeniceStats(MetricsRepository metricsRepository, String name) {
+    this(metricsRepository, name, VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, name));
+  }
+
+  protected AbstractVeniceStats(MetricsRepository metricsRepository, String name, boolean storeMetricsSuppressed) {
     this.metricsRepository = metricsRepository;
+    this.storeMetricsSuppressed = storeMetricsSuppressed;
     // N.B. colons are illegal characters in mbeans and Tehuti splits the metric name by dot character to get sensor
     // name and attribute name, so they cause issues if we let them slip in...
     this.name = name.replace(':', '_').replace(".", "_");
@@ -63,6 +69,10 @@ public class AbstractVeniceStats {
     return isTotalStats;
   }
 
+  protected final boolean isStoreMetricsSuppressed() {
+    return storeMetricsSuppressed;
+  }
+
   public final String getName() {
     // add "." in front of the name because dot separator is a must in Tehuti to split package name and sensor name
     return "." + name;
@@ -81,7 +91,7 @@ public class AbstractVeniceStats {
   }
 
   protected void registerSensorAttributeGauge(String sensorName, String attributeName, AsyncGauge stat) {
-    if (!isTehutiMetricsEnabled) {
+    if (!isTehutiMetricsEnabled || storeMetricsSuppressed) {
       return;
     }
     String sensorFullName = getSensorFullName(getName(), sensorName);
@@ -131,6 +141,15 @@ public class AbstractVeniceStats {
       MeasurableStat... stats) {
     if (!isTehutiMetricsEnabled) {
       return noopSensor;
+    }
+    if (isSensorSuppressed(sensorFullName)) {
+      if (parents == null || parents.length == 0) {
+        return metricsRepository.getNoopSensor(sensorFullName);
+      }
+      // Aggregate parents still account for the traffic; attach no per-store measurements.
+      return parents.length == 1
+          ? parents[0]
+          : sensors.computeIfAbsent(sensorFullName, key -> metricsRepository.sensor(sensorFullName, parents));
     }
     checkCompatibility(stats);
     return sensors.computeIfAbsent(sensorFullName, key -> {
@@ -291,11 +310,21 @@ public class AbstractVeniceStats {
       Sensor[] parents,
       MeasurableStat... stats) {
     String fullSensorName = getSensorFullName(resourceName, sensorName);
-    Sensor sensor = metricsRepository.getSensor(fullSensorName);
+    Sensor sensor = isSensorSuppressed(fullSensorName) ? null : metricsRepository.getSensor(fullSensorName);
     if (sensor == null) {
       sensor = registerSensor(fullSensorName, config, parents, stats);
     }
     return sensor;
+  }
+
+  private boolean isSensorSuppressed(String fullSensorName) {
+    boolean suppressStore = fullSensorName.startsWith(getName() + DELIMITER)
+        ? storeMetricsSuppressed
+        : VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, fullSensorName);
+    // Disk metrics are outside the switch; size gauges also populate the cache used by host totals.
+    return suppressStore && !fullSensorName.endsWith(DELIMITER + "disk_usage_in_bytes")
+        && !fullSensorName.endsWith(DELIMITER + "rmd_disk_usage_in_bytes")
+        && !fullSensorName.endsWith(DELIMITER + "storage_quota_used");
   }
 
   protected String getSensorFullName(String sensorName) {

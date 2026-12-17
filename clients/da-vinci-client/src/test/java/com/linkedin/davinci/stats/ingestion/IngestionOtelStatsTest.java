@@ -17,6 +17,7 @@ import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_LOOKUP_TIME;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_MERGE_TIME;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_TOTAL_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DISK_QUOTA_USED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DUPLICATE_KEY_UPDATE_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_ERROR_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_LOAD_COUNT;
@@ -33,6 +34,7 @@ import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.ING
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_RECORDS_CONSUMED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_RECORDS_PRODUCED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_SUBSCRIBE_PREP_TIME;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_TASK_ERROR_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_TIME;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_TIME_BETWEEN_COMPONENTS;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.LONG_RUNNING_TASK_CHECK_TIME;
@@ -87,8 +89,10 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
+import com.linkedin.davinci.kafka.consumer.StorageUtilizationManager;
 import com.linkedin.davinci.kafka.consumer.StoreIngestionTask;
 import com.linkedin.davinci.stats.OtelVersionedStatsUtils;
+import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.server.VersionRole;
 import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
@@ -106,6 +110,7 @@ import com.linkedin.venice.stats.dimensions.VenicePartialUpdateOperation;
 import com.linkedin.venice.stats.dimensions.VeniceRecordType;
 import com.linkedin.venice.stats.dimensions.VeniceRegionLocality;
 import com.linkedin.venice.utils.OpenTelemetryDataTestUtils;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.sdk.metrics.data.LongPointData;
 import io.opentelemetry.sdk.metrics.data.MetricData;
@@ -136,10 +141,18 @@ public class IngestionOtelStatsTest {
   private IngestionOtelStats ingestionOtelStats;
 
   private static VeniceMetricsRepository createOtelEnabledRepo(InMemoryMetricReader reader) {
+    return createOtelEnabledRepo(reader, true);
+  }
+
+  private static VeniceMetricsRepository createOtelEnabledRepo(
+      InMemoryMetricReader reader,
+      boolean emitMetaStoreMetrics) {
     return new VeniceMetricsRepository(
         new VeniceMetricsConfig.Builder().setMetricEntities(SERVER_METRIC_ENTITIES)
             .setMetricPrefix(TEST_PREFIX)
             .setEmitOtelMetrics(true)
+            .setEmitMetaStoreMetrics(emitMetaStoreMetrics)
+            .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
             .setOtelAdditionalMetricsReader(reader)
             .build());
   }
@@ -165,6 +178,41 @@ public class IngestionOtelStatsTest {
   @Test
   public void testConstructorWithOtelEnabled() {
     assertTrue(ingestionOtelStats.emitOtelMetrics(), "OTel metrics should be enabled");
+  }
+
+  @Test
+  public void testMetaStoreOptOutKeepsDiskQuotaGauge() {
+    String metaStore = VeniceSystemStoreUtils.getMetaStoreName(STORE_NAME);
+    double quotaUsed = 0.75;
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    try (VeniceMetricsRepository repository = createOtelEnabledRepo(reader, false)) {
+      IngestionOtelStats stats =
+          new IngestionOtelStats(repository, metaStore, CLUSTER_NAME, LOCAL_REGION, true, true, true);
+      StorageUtilizationManager storageManager = mock(StorageUtilizationManager.class);
+      StoreIngestionTask task = mock(StoreIngestionTask.class);
+      when(task.isRunning()).thenReturn(true);
+      when(task.getStorageUtilizationManager()).thenReturn(storageManager);
+      when(storageManager.getDiskQuotaUsage()).thenReturn(quotaUsed);
+      stats.updateVersionInfo(CURRENT_VERSION, NON_EXISTING_VERSION);
+      stats.setIngestionTask(CURRENT_VERSION, task);
+
+      Attributes current = buildAttributesWithVersionRole(VersionRole.CURRENT).toBuilder()
+          .put(VENICE_STORE_NAME.getDimensionNameInDefaultFormat(), metaStore)
+          .build();
+      OpenTelemetryDataTestUtils.validateDoublePointDataFromGauge(
+          reader,
+          quotaUsed,
+          0.0,
+          current,
+          DISK_QUOTA_USED.getMetricEntity().getMetricName(),
+          TEST_PREFIX);
+      assertNull(
+          OpenTelemetryDataTestUtils.getLongPointDataFromGaugeIfPresent(
+              reader.collectAllMetrics(),
+              INGESTION_TASK_ERROR_COUNT.getMetricEntity().getMetricName(),
+              TEST_PREFIX,
+              current));
+    }
   }
 
   @Test

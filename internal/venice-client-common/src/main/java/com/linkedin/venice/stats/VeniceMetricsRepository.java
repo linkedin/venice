@@ -50,6 +50,11 @@ public class VeniceMetricsRepository extends MetricsRepository implements Closea
     return veniceMetricsConfig;
   }
 
+  public static boolean isStoreMetricsSuppressed(MetricsRepository repository, String storeName) {
+    return repository instanceof VeniceMetricsRepository
+        && ((VeniceMetricsRepository) repository).getVeniceMetricsConfig().isStoreMetricsSuppressed(storeName);
+  }
+
   /**
    * Creates a child repository that shares the same OpenTelemetry SDK instance
    * but uses a different metric prefix. This is useful for emitting metrics with a
@@ -95,8 +100,12 @@ public class VeniceMetricsRepository extends MetricsRepository implements Closea
     if (useSingleThreadedMetricsRepository) {
       configBuilder.setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig());
     }
-    VeniceMetricsRepository metricsRepository = new VeniceMetricsRepository(configBuilder.build());
-    metricsRepository.addReporter(new JmxReporter(serviceName));
+    return getVeniceMetricsRepository(configBuilder.build());
+  }
+
+  public static VeniceMetricsRepository getVeniceMetricsRepository(VeniceMetricsConfig config) {
+    VeniceMetricsRepository metricsRepository = new VeniceMetricsRepository(config);
+    metricsRepository.addReporter(new JmxReporter(config.getServiceName()));
     return metricsRepository;
   }
 

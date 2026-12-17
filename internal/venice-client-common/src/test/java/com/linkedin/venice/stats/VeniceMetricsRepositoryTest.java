@@ -12,7 +12,12 @@ import com.linkedin.venice.stats.metrics.MetricEntity;
 import com.linkedin.venice.stats.metrics.MetricType;
 import com.linkedin.venice.stats.metrics.MetricUnit;
 import com.linkedin.venice.utils.DataProviderUtils;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.tehuti.metrics.MetricConfig;
+import io.tehuti.metrics.Sensor;
+import io.tehuti.metrics.stats.AsyncGauge;
+import io.tehuti.metrics.stats.Count;
+import io.tehuti.metrics.stats.Gauge;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -23,6 +28,57 @@ import org.testng.annotations.Test;
 
 
 public class VeniceMetricsRepositoryTest {
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testMetaStoreTehutiSkipsRegistrationWithoutChangingAggregateAccounting(boolean reportMetaStore) {
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("VeniceServer")
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .setEmitMetaStoreMetrics(reportMetaStore)
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      Sensor total = new AbstractVeniceStats(repository, "total").registerSensor("requests", new Count());
+      AbstractVeniceStats metaStats =
+          new AbstractVeniceStats(repository, "venice_system_store_meta_store_example_current");
+      metaStats.registerSensor("requests", new Sensor[] { total }, new Count()).record();
+      metaStats.registerSensorAttributeGauge("items", "value", new AsyncGauge(new Gauge(1), "items"));
+      String request = metaStats.getSensorFullName("requests");
+      String items = metaStats.getSensorFullName("items");
+      String totalMetric = total.name() + ".Count";
+      assertEquals(
+          repository.metrics().keySet(),
+          reportMetaStore ? Set.of(totalMetric, request + ".Count", items + ".value") : Set.of(totalMetric));
+      if (reportMetaStore) {
+        assertEquals(repository.getMetric(request + ".Count").value(), 1.0);
+      } else {
+        assertNull(repository.getSensor(request));
+        assertNull(repository.getSensor(items));
+      }
+      metaStats.unregisterAllSensors();
+      assertEquals(repository.metrics().keySet(), Set.of(totalMetric));
+      assertEquals(repository.getMetric(totalMetric).value(), 1.0);
+    }
+  }
+
+  @Test
+  public void testD2DiscoveryUsesCanonicalStoreNameForOptOut() {
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-router")
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .setEmitMetaStoreMetrics(false)
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      D2Stats metaStats = new D2Stats(repository, "venice_system_store_meta_store_example");
+      D2Stats regularStats = new D2Stats(repository, "example");
+      metaStats.recordStoreDiscoverySuccess();
+      metaStats.recordStoreDiscoveryFailure();
+      regularStats.recordStoreDiscoverySuccess();
+      regularStats.recordStoreDiscoveryFailure();
+      String success = ".d2_store_discovery--example-success_request_count.Count";
+      String failure = ".d2_store_discovery--example-failure_request_count.Count";
+      assertEquals(repository.metrics().keySet(), Set.of(success, failure));
+      assertEquals(repository.getMetric(success).value(), 1d);
+      assertEquals(repository.getMetric(failure).value(), 1d);
+    }
+  }
+
   @Test
   public void testDefaultConstructor() {
     VeniceMetricsRepository repository = new VeniceMetricsRepository();
