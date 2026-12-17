@@ -10,6 +10,8 @@ public class VeniceConstants {
   /** Used as the owner property of system stores which are internal to Venice. */
   public static final String SYSTEM_STORE_OWNER = "venice-internal";
 
+  public static final String META_STORE_NAME_PREFIX = "venice_system_store_meta_store";
+
   /**
    * Default per router max read quota; notice that this value is used in controller;
    * the actual per router max read quota is defined as a router config "max.read.capacity".
@@ -49,14 +51,8 @@ public class VeniceConstants {
    * Beginning of router request path; it would used by router and client modules
    */
 
-  // URI: /push_status/storeName
-  public static final String TYPE_PUSH_STATUS = "push_status";
-
   // URI: /stream_hybrid_store_quota/storeName
   public static final String TYPE_STREAM_HYBRID_STORE_QUOTA = "stream_hybrid_store_quota";
-
-  // URI: /stream_reprocessing_hybrid_store_quota/storeName
-  public static final String TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA = "stream_reprocessing_hybrid_store_quota";
 
   // URI: /store_state/storeName
   public static final String TYPE_STORE_STATE = "store_state";

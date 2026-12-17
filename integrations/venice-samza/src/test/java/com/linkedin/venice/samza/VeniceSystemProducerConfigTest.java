@@ -203,7 +203,8 @@ public class VeniceSystemProducerConfigTest {
     assertEquals(copy.getRunningFabric(), original.getRunningFabric());
     assertEquals(copy.isVerifyLatestProtocolPresent(), original.isVerifyLatestProtocolPresent());
     assertEquals(copy.getDiscoveryUrl(), original.getDiscoveryUrl());
-    assertSame(copy.getFactory(), original.getFactory());
+    assertSame(original.getFactory(), factory);
+    assertSame(copy.getFactory(), factory);
     assertEquals(copy.getSslFactory(), original.getSslFactory());
     assertEquals(copy.getPartitioners(), original.getPartitioners());
     assertSame(copy.getTime(), original.getTime());

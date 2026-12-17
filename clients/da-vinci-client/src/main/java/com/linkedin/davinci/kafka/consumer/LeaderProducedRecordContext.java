@@ -39,8 +39,7 @@ public class LeaderProducedRecordContext implements Measurable {
    */
   private final int consumedKafkaClusterId;
   /**
-   * This is the offset of the source PubSub consumer record from upstream PubSub
-   * topic ( which could be either Real-Time or Stream-Reprocessing topic or remote VT topic).
+   * The position of the source record in the upstream real-time topic or remote version topic.
    */
   private final PubSubPosition consumedPosition;
 

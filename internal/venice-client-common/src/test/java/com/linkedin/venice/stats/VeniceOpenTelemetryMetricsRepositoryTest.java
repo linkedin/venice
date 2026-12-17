@@ -1,8 +1,10 @@
 package com.linkedin.venice.stats;
 
+import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.PASCAL_CASE;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.SNAKE_CASE;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.transformMetricName;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.validateMetricName;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
 import static java.util.Collections.singletonList;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -29,6 +31,7 @@ import com.linkedin.venice.stats.metrics.MetricEntityStateBase;
 import com.linkedin.venice.stats.metrics.MetricEntityStateThreeEnums;
 import com.linkedin.venice.stats.metrics.MetricType;
 import com.linkedin.venice.stats.metrics.MetricUnit;
+import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.OpenTelemetryDataTestUtils;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
@@ -41,6 +44,7 @@ import io.opentelemetry.api.metrics.ObservableDoubleGauge;
 import io.opentelemetry.api.metrics.ObservableLongGauge;
 import io.opentelemetry.sdk.metrics.data.LongPointData;
 import io.opentelemetry.sdk.metrics.data.MetricData;
+import io.opentelemetry.sdk.metrics.data.PointData;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import java.lang.reflect.Field;
@@ -53,7 +57,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.DoubleSupplier;
+import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
 import org.mockito.Mockito;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
@@ -88,6 +95,62 @@ public class VeniceOpenTelemetryMetricsRepositoryTest {
   @AfterMethod
   public void tearDown() {
     metricsRepository.close();
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testMetaStoreOtelOptOutSkipsRegistration(boolean reportMetaStore) {
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    Set<VeniceMetricsDimensions> dimensions = Set.of(VENICE_STORE_NAME);
+    MetricEntity counter = new MetricEntity("record_count", MetricType.COUNTER, MetricUnit.NUMBER, "Count", dimensions);
+    MetricEntity gauge = new MetricEntity("items", MetricType.ASYNC_GAUGE, MetricUnit.NUMBER, "Items", dimensions);
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setServiceName("venice-server")
+        .setMetricPrefix(TEST_PREFIX)
+        .setEmitMetaStoreMetrics(reportMetaStore)
+        .setEmitOtelMetrics(true)
+        .setMetricNamingFormat(PASCAL_CASE)
+        .setMetricEntities(Arrays.asList(counter, gauge))
+        .setOtelAdditionalMetricsReader(reader)
+        .build();
+    VeniceOpenTelemetryMetricsRepository repository = new VeniceOpenTelemetryMetricsRepository(config);
+    try {
+      AttributeKey<String> storeKey = AttributeKey.stringKey(repository.getDimensionName(VENICE_STORE_NAME));
+      String metaStore = "venice_system_store_meta_store_example";
+      Set<String> stores = Set.of(
+          metaStore,
+          "example",
+          "venice_system_store_meta_store",
+          "venice_system_store_davinci_push_status_store_example");
+      AtomicInteger metaGaugeReads = new AtomicInteger();
+      Set<Attributes> expected = new HashSet<>();
+      for (String store: stores) {
+        Map<VeniceMetricsDimensions, String> storeDimensions = Map.of(VENICE_STORE_NAME, store);
+        Attributes storeAttributes = Attributes.of(storeKey, store);
+        boolean enabled = reportMetaStore || !metaStore.equals(store);
+        if (enabled) {
+          expected.add(storeAttributes);
+        }
+        MetricEntityStateBase countState =
+            MetricEntityStateBase.create(counter, repository, storeDimensions, storeAttributes);
+        assertEquals(countState.getAttributes(), enabled ? storeAttributes : null);
+        countState.record(1L);
+        LongSupplier readGauge = metaStore.equals(store) ? metaGaugeReads::incrementAndGet : () -> 1L;
+        AsyncMetricEntityStateBase.create(gauge, repository, storeDimensions, storeAttributes, readGauge);
+      }
+      repository.registerObservableLongGauge(gauge, measurement -> measurement.record(5L));
+      Map<String, MetricData> metrics =
+          reader.collectAllMetrics().stream().collect(Collectors.toMap(MetricData::getName, data -> data));
+      Collection<LongPointData> counts =
+          metrics.get(repository.getFullMetricName(counter)).getLongSumData().getPoints();
+      assertEquals(counts.stream().map(PointData::getAttributes).collect(Collectors.toSet()), expected);
+      assertTrue(counts.stream().allMatch(point -> point.getValue() == 1L));
+      expected.add(Attributes.empty());
+      Collection<LongPointData> gauges =
+          metrics.get(repository.getFullMetricName(gauge)).getLongGaugeData().getPoints();
+      assertEquals(gauges.stream().map(PointData::getAttributes).collect(Collectors.toSet()), expected);
+      assertEquals(metaGaugeReads.get() > 0, reportMetaStore, "A disabled gauge should not invoke its supplier");
+    } finally {
+      repository.close();
+    }
   }
 
   @Test

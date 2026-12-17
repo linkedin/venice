@@ -1,18 +1,28 @@
 package com.linkedin.davinci.kafka.consumer;
 
+import static com.linkedin.venice.stats.dimensions.VeniceAdaptiveThrottlerType.NON_CURRENT_VERSION_AA_WC_LEADER_RECORDS_COUNT;
+import static com.linkedin.venice.stats.dimensions.VeniceAdaptiveThrottlerType.NON_CURRENT_VERSION_NON_AA_WC_LEADER_RECORDS_COUNT;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
 import com.linkedin.davinci.config.VeniceServerConfig;
+import com.linkedin.davinci.stats.AdaptiveThrottlingServiceStats;
+import com.linkedin.venice.stats.dimensions.VeniceAdaptiveThrottlerType;
 import com.linkedin.venice.throttle.EventThrottler;
 import com.linkedin.venice.utils.TestUtils;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
 
@@ -145,6 +155,61 @@ public class IngestionThrottlerTest {
     doReturn(-1).when(serverConfig).getCurrentVersionNonAAWCLeaderQuotaRecordsPerSecond();
     doReturn(-1).when(serverConfig).getNonCurrentVersionAAWCLeaderQuotaRecordsPerSecond();
     doReturn(-1).when(serverConfig).getNonCurrentVersionNonAAWCLeaderQuotaRecordsPerSecond();
+  }
+
+  @Test
+  public void testNonCurrentVersionAdaptiveThrottlersUseIndependentFactors() throws IOException {
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    doReturn(true).when(serverConfig).isAdaptiveThrottlerEnabled();
+    doReturn(1).when(serverConfig).getAdaptiveThrottlerSignalIdleThreshold();
+    doReturn(100L).when(serverConfig).getKafkaFetchQuotaRecordPerSecond();
+    doReturn(60L).when(serverConfig).getKafkaFetchQuotaTimeWindow();
+    doReturn(1024L).when(serverConfig).getKafkaFetchQuotaBytesPerSecond();
+    doReturn(Collections.singletonList(1.0D)).when(serverConfig).getKafkaFetchThrottlerFactorsPerSecond();
+    doReturn(Collections.singletonList(1.0D)).when(serverConfig).getThrottlerFactorsForCurrentVersionAAWCLeader();
+    doReturn(Collections.singletonList(1.0D)).when(serverConfig).getThrottlerFactorsForCurrentVersionNonAAWCLeader();
+    mockThottlerRate(serverConfig);
+    doReturn(6000).when(serverConfig).getNonCurrentVersionAAWCLeaderQuotaRecordsPerSecond();
+    doReturn(250000).when(serverConfig).getNonCurrentVersionNonAAWCLeaderQuotaRecordsPerSecond();
+    doReturn(Arrays.asList(0.4D, 1.0D, 1.2D)).when(serverConfig).getThrottlerFactorsForNonCurrentVersionAAWCLeader();
+    doReturn(Arrays.asList(0.24D, 1.0D, 1.6D)).when(serverConfig)
+        .getThrottlerFactorsForNonCurrentVersionNonAAWCLeader();
+
+    AdaptiveThrottlerSignalService signalService = mock(AdaptiveThrottlerSignalService.class);
+    doReturn(mock(AdaptiveThrottlingServiceStats.class)).when(signalService).getAdaptiveThrottlingServiceStats();
+    doReturn(true).when(signalService).isReadLatencySignalActive();
+
+    try (IngestionThrottler ingestionThrottler =
+        new IngestionThrottler(false, serverConfig, Collections::emptyMap, signalService)) {
+      ArgumentCaptor<VeniceAdaptiveIngestionThrottler> captor =
+          ArgumentCaptor.forClass(VeniceAdaptiveIngestionThrottler.class);
+      verify(signalService, atLeastOnce()).registerThrottler(captor.capture());
+      Map<VeniceAdaptiveThrottlerType, VeniceAdaptiveIngestionThrottler> throttlers =
+          new EnumMap<>(VeniceAdaptiveThrottlerType.class);
+      for (VeniceAdaptiveIngestionThrottler throttler: captor.getAllValues()) {
+        throttlers.put(throttler.getThrottlerType(), throttler);
+      }
+      VeniceAdaptiveIngestionThrottler aaThrottler = throttlers.get(NON_CURRENT_VERSION_AA_WC_LEADER_RECORDS_COUNT);
+      VeniceAdaptiveIngestionThrottler nonAaThrottler =
+          throttlers.get(NON_CURRENT_VERSION_NON_AA_WC_LEADER_RECORDS_COUNT);
+      assertEquals(aaThrottler.getCurrentThrottlerRate(), 6000L);
+      assertEquals(nonAaThrottler.getCurrentThrottlerRate(), 250000L);
+
+      for (int i = 0; i < 2; i++) {
+        aaThrottler.checkSignalAndAdjustThrottler();
+        nonAaThrottler.checkSignalAndAdjustThrottler();
+        assertEquals(aaThrottler.getCurrentThrottlerRate(), 2400L);
+        assertEquals(nonAaThrottler.getCurrentThrottlerRate(), 60000L);
+      }
+
+      doReturn(false).when(signalService).isReadLatencySignalActive();
+      for (int i = 0; i < 3; i++) {
+        aaThrottler.checkSignalAndAdjustThrottler();
+        nonAaThrottler.checkSignalAndAdjustThrottler();
+      }
+      assertEquals(aaThrottler.getCurrentThrottlerRate(), 7200L);
+      assertEquals(nonAaThrottler.getCurrentThrottlerRate(), 400000L);
+    }
   }
 
   @Test

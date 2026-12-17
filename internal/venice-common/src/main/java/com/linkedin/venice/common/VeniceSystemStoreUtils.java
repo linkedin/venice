@@ -1,5 +1,6 @@
 package com.linkedin.venice.common;
 
+import com.linkedin.venice.VeniceConstants;
 import com.linkedin.venice.controllerapi.UpdateStoreQueryParams;
 import com.linkedin.venice.meta.Store;
 import java.util.concurrent.TimeUnit;
@@ -10,7 +11,7 @@ public class VeniceSystemStoreUtils {
   public static final String PUSH_JOB_DETAILS_STORE = "push_job_details_store";
   public static final String DAVINCI_PUSH_STATUS_STORE_STR =
       String.format(Store.SYSTEM_STORE_FORMAT, "davinci_push_status_store");
-  public static final String META_STORE_STR = String.format(Store.SYSTEM_STORE_FORMAT, "meta_store");
+  public static final String META_STORE_STR = VeniceConstants.META_STORE_NAME_PREFIX;
 
   public static final String PARENT_CONTROLLER_METADATA_STORE = "parent_controller_metadata_store";
 

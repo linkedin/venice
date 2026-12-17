@@ -237,6 +237,7 @@ public class ZKStore extends AbstractStore implements DataModelBackedStructure<S
     setViewConfigs(store.getViewConfigs());
     setStorageNodeReadQuotaEnabled(store.isStorageNodeReadQuotaEnabled());
     setWriteQuotaEnabled(store.isWriteQuotaEnabled());
+    setBlobTransferDisabledTimeLagThresholdInMinutes(store.getBlobTransferDisabledTimeLagThresholdInMinutes());
     setUnusedSchemaDeletionEnabled(store.isUnusedSchemaDeletionEnabled());
     setCompactionEnabled(store.isCompactionEnabled());
     setCompactionThresholdMilliseconds(store.getCompactionThresholdMilliseconds());
@@ -990,6 +991,16 @@ public class ZKStore extends AbstractStore implements DataModelBackedStructure<S
   @Override
   public void setWriteQuotaEnabled(boolean writeQuotaEnabled) {
     this.storeProperties.writeQuotaEnabled = writeQuotaEnabled;
+  }
+
+  @Override
+  public int getBlobTransferDisabledTimeLagThresholdInMinutes() {
+    return this.storeProperties.blobTransferDisabledTimeLagThresholdInMinutes;
+  }
+
+  @Override
+  public void setBlobTransferDisabledTimeLagThresholdInMinutes(int blobTransferDisabledTimeLagThresholdInMinutes) {
+    this.storeProperties.blobTransferDisabledTimeLagThresholdInMinutes = blobTransferDisabledTimeLagThresholdInMinutes;
   }
 
   @Override

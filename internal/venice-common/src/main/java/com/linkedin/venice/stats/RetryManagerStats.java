@@ -37,7 +37,7 @@ public class RetryManagerStats extends AbstractVeniceStats {
       String storeName,
       RequestType requestType,
       RetryManager retryManager) {
-    super(metricsRepository, name);
+    super(metricsRepository, name, VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, storeName));
     this.storeName = storeName;
 
     // We use requestType == null indicates Router usage; non-null indicates FastClient usage.

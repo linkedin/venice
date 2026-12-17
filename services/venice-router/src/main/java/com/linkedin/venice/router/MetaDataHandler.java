@@ -1,9 +1,7 @@
 package com.linkedin.venice.router;
 
-import static com.linkedin.venice.VeniceConstants.TYPE_PUSH_STATUS;
 import static com.linkedin.venice.VeniceConstants.TYPE_STORE_STATE;
 import static com.linkedin.venice.VeniceConstants.TYPE_STREAM_HYBRID_STORE_QUOTA;
-import static com.linkedin.venice.VeniceConstants.TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.NAME;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.PARTITIONERS;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.STORE_PARTITION;
@@ -60,7 +58,6 @@ import com.linkedin.venice.router.api.RouterResourceType;
 import com.linkedin.venice.router.api.VenicePathParserHelper;
 import com.linkedin.venice.router.api.VeniceVersionFinder;
 import com.linkedin.venice.routerapi.HybridStoreQuotaStatusResponse;
-import com.linkedin.venice.routerapi.PushStatusResponse;
 import com.linkedin.venice.routerapi.ReplicaState;
 import com.linkedin.venice.routerapi.ResourceStateResponse;
 import com.linkedin.venice.schema.SchemaData;
@@ -239,15 +236,8 @@ public class MetaDataHandler extends SimpleChannelInboundHandler<HttpRequest> {
           // URI: /resource_state
           handleResourceStateLookup(ctx, helper);
           break;
-        case TYPE_PUSH_STATUS:
-          // URI: /push_status
-          handlePushStatusLookUp(ctx, helper);
-          break;
         case TYPE_STREAM_HYBRID_STORE_QUOTA:
           handleStreamHybridStoreQuotaStatusLookup(ctx, helper);
-          break;
-        case TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA:
-          handleStreamReprocessingHybridStoreQuotaStatusLookup(ctx, helper);
           break;
         case TYPE_STORE_STATE:
           handleStoreStateLookup(ctx, helper);
@@ -778,26 +768,6 @@ public class MetaDataHandler extends SimpleChannelInboundHandler<HttpRequest> {
   }
 
   /**
-   * Get push status for STREAM_REPROCESSING job via router.
-   */
-  private void handlePushStatusLookUp(ChannelHandlerContext ctx, VenicePathParserHelper helper) throws IOException {
-    String resourceName = helper.getResourceName();
-    checkResourceName(resourceName, "/" + TYPE_PUSH_STATUS + "/${resourceName}");
-
-    if (!storeConfigRepo.getStoreConfig(Version.parseStoreFromKafkaTopicName(resourceName)).isPresent()) {
-      byte[] errBody = ("Cannot fetch the push status for resource: " + resourceName + " because the store: "
-          + Version.parseStoreFromKafkaTopicName(resourceName) + " cannot be found").getBytes();
-      setupResponseAndFlush(NOT_FOUND, errBody, false, ctx);
-      return;
-    }
-    // TODO: Add push status look up support in HelixCustomizedViewOfflinePushRepository.
-    PushStatusResponse pushStatusResponse = new PushStatusResponse();
-    pushStatusResponse.setName(resourceName);
-    pushStatusResponse.setError("Only support getting push status for stores running in Leader/Follower mode");
-    setupResponseAndFlush(BAD_REQUEST, OBJECT_MAPPER.writeValueAsBytes(pushStatusResponse), true, ctx);
-  }
-
-  /**
    * Get hybrid store quota status from {@link HelixHybridStoreQuotaRepository} for stores.
    */
   private void handleStreamHybridStoreQuotaStatusLookup(ChannelHandlerContext ctx, VenicePathParserHelper helper)
@@ -813,24 +783,6 @@ public class MetaDataHandler extends SimpleChannelInboundHandler<HttpRequest> {
     }
     String topicName = Version.composeKafkaTopic(storeName, store.getCurrentVersion());
     prepareHybridStoreQuotaStatusResponse(topicName, ctx);
-  }
-
-  /**
-   * Get hybrid store quota status from {@link HelixHybridStoreQuotaRepository} for stores.
-   */
-  private void handleStreamReprocessingHybridStoreQuotaStatusLookup(
-      ChannelHandlerContext ctx,
-      VenicePathParserHelper helper) throws IOException {
-    String resourceName = helper.getResourceName();
-    checkResourceName(resourceName, "/" + TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA + "/${resourceName}");
-    if (!storeConfigRepo.getStoreConfig(Version.parseStoreFromKafkaTopicName(resourceName)).isPresent()) {
-      byte[] errBody =
-          ("Cannot fetch the hybrid store quota status for resource: " + resourceName + " because the store: "
-              + Version.parseStoreFromKafkaTopicName(resourceName) + " cannot be found").getBytes();
-      setupResponseAndFlush(NOT_FOUND, errBody, false, ctx);
-      return;
-    }
-    prepareHybridStoreQuotaStatusResponse(resourceName, ctx);
   }
 
   /**

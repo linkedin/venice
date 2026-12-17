@@ -373,6 +373,10 @@ public enum Arg {
       "blob-transfer-in-server-enabled", "bts", true,
       "Flag to indicate if the blob transfer is allowed or not in server. Values can be 'NOT_SPECIFIED' as default, 'ENABLED', or 'DISABLED'."
   ),
+  BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES(
+      "blob-transfer-disabled-time-lag-threshold-in-minutes", "btlt", true,
+      "Store-level override of the server's blob transfer time lag threshold in minutes. A restarted hybrid replica whose persisted heartbeat is older than this threshold bootstraps via blob transfer. Non-positive (default -1) means use the server config."
+  ),
   BLOB_DB_ENABLED(
       "blob-db-enabled", "bdb", true,
       "Flag to indicate if the RocksDB BlobDB feature is enabled or not. Values can be 'NOT_SPECIFIED' (default, follows cluster level config), 'ENABLED', or 'DISABLED'."

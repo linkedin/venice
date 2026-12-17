@@ -212,9 +212,6 @@
       <Class name="com.linkedin.venice.endToEnd.TestBatch$StatCounter">
         <Field name="accumulator"/>
       </Class>
-      <Class name="com.linkedin.venice.samza.VeniceSystemFactory">
-        <Field name="systemProducerStatues"/>
-      </Class>
       <Class name="com.linkedin.venice.serialization.avro.AvroProtocolDefinition">
         <Field name="currentProtocolVersion"/>
         <Field name="magicByte"/>

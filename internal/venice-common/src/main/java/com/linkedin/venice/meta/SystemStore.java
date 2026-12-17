@@ -708,6 +708,16 @@ public class SystemStore extends AbstractStore {
   }
 
   @Override
+  public int getBlobTransferDisabledTimeLagThresholdInMinutes() {
+    return zkSharedStore.getBlobTransferDisabledTimeLagThresholdInMinutes();
+  }
+
+  @Override
+  public void setBlobTransferDisabledTimeLagThresholdInMinutes(int blobTransferDisabledTimeLagThresholdInMinutes) {
+    throwUnsupportedOperationException("setBlobTransferDisabledTimeLagThresholdInMinutes");
+  }
+
+  @Override
   public void setStorageNodeReadQuotaEnabled(boolean storageNodeReadQuotaEnabled) {
     throwUnsupportedOperationException("setStorageNodeReadQuotaEnabled");
   }

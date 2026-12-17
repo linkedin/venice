@@ -34,8 +34,7 @@ import org.apache.logging.log4j.Logger;
 
 
 /**
- * Class which implements the process of switching from a batch topic (e.g. version-topic or stream reprocessing topic)
- * to a real-time topic, including:
+ * Implements the process of switching from a version topic to a real-time topic, including:
  *
  * 1. Ensuring the pre-conditions are met,
  * 2. Determining the start timestamp to rewind to,
@@ -314,9 +313,6 @@ public class RealTimeTopicSwitcher {
       hybridStoreConfig = Optional.ofNullable(store.getHybridStoreConfig());
     }
     long rewindStartTimestamp = getRewindStartTime(version, hybridStoreConfig, version.getCreatedTime());
-    PubSubTopic finalTopicWhereToSendTheTopicSwitch = version.getPushType().isStreamReprocessing()
-        ? pubSubTopicRepository.getTopic(Version.composeStreamReprocessingTopic(store.getName(), version.getNumber()))
-        : topicWhereToSendTheTopicSwitch;
     List<String> remoteKafkaUrls = new ArrayList<>(Math.max(1, activeActiveRealTimeSourceKafkaURLs.size()));
 
     if (version.isActiveActiveReplicationEnabled()) {
@@ -328,7 +324,7 @@ public class RealTimeTopicSwitcher {
         topicWhereToSendTheTopicSwitch,
         realTimeTopic,
         rewindStartTimestamp);
-    sendTopicSwitch(realTimeTopic, finalTopicWhereToSendTheTopicSwitch, rewindStartTimestamp, remoteKafkaUrls);
+    sendTopicSwitch(realTimeTopic, topicWhereToSendTheTopicSwitch, rewindStartTimestamp, remoteKafkaUrls);
   }
 
   /**

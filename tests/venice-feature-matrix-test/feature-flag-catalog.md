@@ -763,7 +763,7 @@ See Section 2.1 for `CONTROLLER_AUTO_MATERIALIZE_META_SYSTEM_STORE` and
 #### `pushType`
 
 - **Source**: Version.java
-- **Type**: enum (BATCH, INCREMENTAL, STREAM, STREAM_REPROCESSING)
+- **Type**: enum (BATCH, INCREMENTAL, STREAM)
 - **Default**: BATCH
 - **Scope**: Version
 
@@ -930,7 +930,7 @@ Store.chunkingEnabled = true
 | Dimension              | Possible Values                                 | Notes               |
 | ---------------------- | ----------------------------------------------- | ------------------- |
 | CompressionStrategy    | NO_OP, GZIP, ZSTD_WITH_DICT                     | Only one per store  |
-| PushType               | BATCH, INCREMENTAL, STREAM, STREAM_REPROCESSING | Per version         |
+| PushType               | BATCH, INCREMENTAL, STREAM                      | Per version         |
 | DaVinci StorageClass   | DISK, MEMORY_BACKED_BY_DISK, MEMORY             | Per client instance |
 | StoreMetadataFetchMode | SERVER_BASED_METADATA, CLIENT_CACHED_METADATA   | Per client          |
 | BackupStrategy         | KEEP_MIN_VERSIONS, DELETE_ON_NEW_PUSH_START     | Per store           |

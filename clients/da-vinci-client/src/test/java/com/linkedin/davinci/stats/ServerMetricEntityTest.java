@@ -22,7 +22,7 @@ import org.testng.annotations.Test;
 public class ServerMetricEntityTest {
   @Test
   public void testServerMetricEntitiesCount() {
-    assertEquals(SERVER_METRIC_ENTITIES.size(), 191, "Expected 191 unique metric entities");
+    assertEquals(SERVER_METRIC_ENTITIES.size(), 196, "Expected 196 unique metric entities");
   }
 
   /**

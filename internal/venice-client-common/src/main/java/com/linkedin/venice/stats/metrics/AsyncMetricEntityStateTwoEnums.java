@@ -81,9 +81,7 @@ public class AsyncMetricEntityStateTwoEnums<E1 extends Enum<E1> & VeniceDimensio
               + " for metric: " + metricEntity.getMetricName());
     }
 
-    // If OTel is disabled (or no repo supplied), short-circuit
-    boolean emitOtel = otelRepository != null && otelRepository.emitOpenTelemetryMetrics();
-    if (!emitOtel) {
+    if (!AsyncMetricEntityState.shouldRegisterOtelMetrics(otelRepository, baseDimensionsMap, metricEntity)) {
       return new AsyncMetricEntityStateTwoEnums<>(false, null, null);
     }
 

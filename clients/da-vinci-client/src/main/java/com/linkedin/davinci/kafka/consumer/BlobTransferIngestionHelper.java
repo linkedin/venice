@@ -90,6 +90,7 @@ public class BlobTransferIngestionHelper {
       return false;
     }
     if (!isReplicaLaggedAndNeedBlobTransfer(
+        store,
         storeName,
         versionNumber,
         partition,
@@ -166,6 +167,7 @@ public class BlobTransferIngestionHelper {
    * Checks if the replica is lagged enough to warrant blob transfer instead of Kafka bootstrap.
    */
   public boolean isReplicaLaggedAndNeedBlobTransfer(
+      Store store,
       String storeName,
       int versionNumber,
       int partition,
@@ -190,7 +192,7 @@ public class BlobTransferIngestionHelper {
       }
       return true;
     }
-    int timeLagThresholdMinutes = serverConfig.getBlobTransferDisabledTimeLagThresholdInMinutes();
+    int timeLagThresholdMinutes = getTimeLagThresholdInMinutes(store);
     if (timeLagThresholdMinutes > 0) {
       long timeLagMs = LatencyUtils.getElapsedTimeFromMsToMs(offsetRecord.getHeartbeatTimestamp());
       long thresholdMs = TimeUnit.MINUTES.toMillis(timeLagThresholdMinutes);
@@ -217,6 +219,16 @@ public class BlobTransferIngestionHelper {
       return false;
     }
     return true;
+  }
+
+  /**
+   * A positive store-level threshold overrides the server config; otherwise the server config applies.
+   */
+  int getTimeLagThresholdInMinutes(Store store) {
+    int storeThresholdMinutes = store.getBlobTransferDisabledTimeLagThresholdInMinutes();
+    return storeThresholdMinutes > 0
+        ? storeThresholdMinutes
+        : serverConfig.getBlobTransferDisabledTimeLagThresholdInMinutes();
   }
 
   /**

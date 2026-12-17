@@ -20,9 +20,7 @@ import org.testng.annotations.Test;
 public class StaleTopicCheckerTest {
   @Test
   public void testMetadataBasedTopicExistenceChecker() {
-    String existingTopic1 = "existingTopic_v123";
-    String existingTopic2 = "existingTopic_v123_sr";
-
+    String existingTopic = "existingTopic_v123";
     String nonExistingTopic = "non-existingTopic_v123";
 
     ReadOnlyStoreRepository repository = mock(ReadOnlyStoreRepository.class);
@@ -34,8 +32,8 @@ public class StaleTopicCheckerTest {
     doReturn(true).when(store).isHybrid();
     MetadataRepoBasedStaleTopicCheckerImpl staleTopicChecker = new MetadataRepoBasedStaleTopicCheckerImpl(repository);
 
-    Assert.assertTrue(staleTopicChecker.shouldTopicExist(existingTopic1));
-    Assert.assertTrue(staleTopicChecker.shouldTopicExist(existingTopic2));
+    Assert.assertTrue(staleTopicChecker.shouldTopicExist(existingTopic));
+    Assert.assertFalse(staleTopicChecker.shouldTopicExist("existingTopic_v124"));
     Assert.assertFalse(staleTopicChecker.shouldTopicExist(nonExistingTopic));
   }
 

@@ -16,7 +16,7 @@ import org.apache.zookeeper.data.Stat;
  * This service is in charge of removing stores under /venice/<cluster>/StoreGraveyard zk path.
  *
  * A store is removable from graveyard when the following resources do not exist:
- * 1. Kafka topics, including user store and its system stores version, streaming reprocessing and real-time topics.
+ * 1. Kafka topics for the user store and its system stores, including version and real-time topics.
  * 2. Helix resources, including resources created by Helix for user store and its system stores versions.
  * 3. Offline pushes, including OfflinePushes zk nodes created by Venice for user store and its system stores versions.
  *

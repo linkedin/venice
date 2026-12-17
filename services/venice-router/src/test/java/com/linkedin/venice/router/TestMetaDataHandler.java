@@ -4,7 +4,6 @@ import static com.linkedin.venice.HttpConstants.JSON;
 import static com.linkedin.venice.HttpConstants.TEXT_PLAIN;
 import static com.linkedin.venice.VeniceConstants.TYPE_STORE_STATE;
 import static com.linkedin.venice.VeniceConstants.TYPE_STREAM_HYBRID_STORE_QUOTA;
-import static com.linkedin.venice.VeniceConstants.TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.PARTITIONERS;
 import static com.linkedin.venice.router.MetaDataHandler.REQUEST_BLOB_DISCOVERY_ERROR_INVALID_SETTINGS;
 import static com.linkedin.venice.router.MetaDataHandler.REQUEST_BLOB_DISCOVERY_ERROR_PUSH_STORE;
@@ -914,48 +913,6 @@ public class TestMetaDataHandler {
         .getHybridStoreQuotaStatus(resourceName);
     response = passRequestToMetadataHandler(
         "http://myRouterHost:4567/" + TYPE_STREAM_HYBRID_STORE_QUOTA + "/" + storeName,
-        routingDataRepository,
-        null,
-        storeConfigRepository,
-        Collections.emptyMap(),
-        Collections.emptyMap());
-    Assert.assertEquals(response.status(), HttpResponseStatus.OK);
-    pushStatusResponse = OBJECT_MAPPER.readValue(response.content().array(), HybridStoreQuotaStatusResponse.class);
-    Assert.assertEquals(pushStatusResponse.getQuotaStatus(), HybridStoreQuotaStatus.QUOTA_VIOLATED);
-  }
-
-  @Test
-  public void testStreamReprocessingHybridQuotaInRouter() throws IOException {
-    String resourceName = "test-store_v3";
-    String storeName = Version.parseStoreFromKafkaTopicName(resourceName);
-    HelixCustomizedViewOfflinePushRepository routingDataRepository =
-        Mockito.mock(HelixCustomizedViewOfflinePushRepository.class);
-    HelixReadOnlyStoreConfigRepository storeConfigRepository = Mockito.mock(HelixReadOnlyStoreConfigRepository.class);
-    Mockito.doReturn(Optional.of(new StoreConfig(storeName))).when(storeConfigRepository).getStoreConfig(storeName);
-    Mockito.doReturn(2).when(routingDataRepository).getNumberOfPartitions(resourceName);
-
-    // Router returns QUOTA_NOT_VIOLATED state
-    Mockito.doReturn(HybridStoreQuotaStatus.QUOTA_NOT_VIOLATED)
-        .when(hybridStoreQuotaRepository)
-        .getHybridStoreQuotaStatus(resourceName);
-    FullHttpResponse response = passRequestToMetadataHandler(
-        "http://myRouterHost:4567/" + TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA + "/" + resourceName,
-        routingDataRepository,
-        null,
-        storeConfigRepository,
-        Collections.emptyMap(),
-        Collections.emptyMap());
-    Assert.assertEquals(response.status(), HttpResponseStatus.OK);
-    HybridStoreQuotaStatusResponse pushStatusResponse =
-        OBJECT_MAPPER.readValue(response.content().array(), HybridStoreQuotaStatusResponse.class);
-    Assert.assertEquals(pushStatusResponse.getQuotaStatus(), HybridStoreQuotaStatus.QUOTA_NOT_VIOLATED);
-
-    // Router returns QUOTA_VIOLATED state
-    Mockito.doReturn(HybridStoreQuotaStatus.QUOTA_VIOLATED)
-        .when(hybridStoreQuotaRepository)
-        .getHybridStoreQuotaStatus(resourceName);
-    response = passRequestToMetadataHandler(
-        "http://myRouterHost:4567/" + TYPE_STREAM_REPROCESSING_HYBRID_STORE_QUOTA + "/" + resourceName,
         routingDataRepository,
         null,
         storeConfigRepository,

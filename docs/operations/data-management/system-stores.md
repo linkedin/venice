@@ -59,6 +59,14 @@ These are stores created once per user store, and which do contain data. These i
 - Da Vinci Push Status Store
 - Meta Store
 
+Venice servers and routers report meta-store metrics by default (`venice.meta.store.metrics.enabled=true`). To suppress
+dedicated non-disk Tehuti and OpenTelemetry metrics for per-user meta stores, set the property to `false` in the startup
+configuration and restart the process. Disk metrics, regular-store metrics, Da Vinci push-status metrics, service
+totals, and meta-store operations are unchanged. Controllers and standalone clients do not read this setting.
+
+When supplying a custom server or router metrics repository, pass the setting to
+`VeniceMetricsConfig.Builder.setEmitMetaStoreMetrics`. The service name does not affect suppression.
+
 ## System Store List
 
 Below is a list of actual system stores, along with their type and function (excluding schema stores):

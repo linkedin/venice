@@ -11,7 +11,10 @@ public class D2Stats extends AbstractVeniceStats {
   private final Sensor storeDiscoveryFailureCount;
 
   public D2Stats(MetricsRepository metricsRepository, String storeName) {
-    super(metricsRepository, METRIC_PREFIX);
+    super(
+        metricsRepository,
+        METRIC_PREFIX,
+        VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, storeName));
     storeDiscoverySuccessCount = registerSensor(storeName + "-success_request_count", new Count());
     storeDiscoveryFailureCount = registerSensor(storeName + "-failure_request_count", new Count());
   }

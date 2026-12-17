@@ -13,6 +13,7 @@ import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_VENICE_METRICS_
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_VENICE_METRICS_EXPORT_TO_LOG;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_VENICE_METRICS_NAMING_FORMAT;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.TEHUTI_VENICE_METRICS_ENABLED;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.SNAKE_CASE;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -36,6 +37,19 @@ import org.testng.annotations.Test;
  * Unit tests for {@link VeniceMetricsConfig}.
  */
 public class VeniceMetricsConfigTest {
+  @Test
+  public void testMetaStoreOptOutUsesExplicitServerRouterConfiguration() {
+    String metaStore = "venice_system_store_meta_store_example";
+    Map<String, String> configs = Map.of(VENICE_META_STORE_METRICS_ENABLED, "false");
+    VeniceMetricsConfig genericConfig =
+        new Builder().setServiceName("venice-server").extractAndSetOtelConfigs(configs).build();
+    VeniceMetricsConfig serverConfig =
+        new Builder().setServiceName("VeniceServer").setEmitMetaStoreMetrics(false).build();
+    assertFalse(genericConfig.isStoreMetricsSuppressed(metaStore));
+    assertTrue(serverConfig.isStoreMetricsSuppressed(metaStore));
+    assertEquals(serverConfig.getServiceName(), "VeniceServer");
+  }
+
   @Test
   public void testDefaultValues() {
     new Builder().build();

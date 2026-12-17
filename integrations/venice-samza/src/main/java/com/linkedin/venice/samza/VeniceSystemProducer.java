@@ -38,7 +38,6 @@ import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.partitioner.VenicePartitioner;
 import com.linkedin.venice.pushmonitor.HybridStoreQuotaStatus;
 import com.linkedin.venice.pushmonitor.RouterBasedHybridStoreQuotaMonitor;
-import com.linkedin.venice.pushmonitor.RouterBasedPushMonitor;
 import com.linkedin.venice.schema.SchemaReader;
 import com.linkedin.venice.schema.writecompute.WriteComputeHandlerV1;
 import com.linkedin.venice.security.SSLFactory;
@@ -68,7 +67,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericDatumWriter;
@@ -93,8 +91,7 @@ import org.apache.samza.system.SystemProducer;
  * The "Primary Controller" term is used to refer to whichever controller the Samza job should talk to.
  *
  * The primary controller should be:
- * 1. The parent controller when the Venice system is deployed in a multi-colo mode and either:
- *     a. {@link Version.PushType} is {@link Version.PushType#BATCH} or {@link Version.PushType#STREAM_REPROCESSING};
+ * 1. The parent controller for {@link Version.PushType#BATCH} in a multi-colo deployment.
  * 2. The child controller when either:
  *     a. The Venice system is deployed in a single-colo mode; or
  *     b. The {@link Version.PushType} is {@link Version.PushType#STREAM} and the job is configured to write data in NON_AGGREGATE mode
@@ -132,7 +129,6 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
   private final String samzaJobId;
   private final Version.PushType pushType;
   private final Optional<SSLFactory> sslFactory;
-  private final VeniceSystemFactory factory;
   private final Optional<String> partitioners;
   private final Time time;
   private final String runningFabric;
@@ -159,7 +155,6 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
 
   private Optional<D2Client> providedChildColoD2Client = Optional.empty();
   private StoreSchemaFetcher schemaFetcher;
-  // It can be version topic, real-time topic or stream reprocessing topic, depending on push type
   private String topicName;
   private String kafkaBootstrapServers;
 
@@ -175,7 +170,6 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
   private final VeniceWriterHook writerHook;
   // Non-null only for async STREAM dispatch; null keeps the fully-inline legacy path.
   private VeniceSystemProducerWriteDispatcher writeDispatcher = null;
-  private Optional<RouterBasedPushMonitor> pushMonitor = Optional.empty();
   private Optional<RouterBasedHybridStoreQuotaMonitor> hybridStoreQuotaMonitor = Optional.empty();
 
   private Map<String, String> additionalConfigs = new HashMap<>();
@@ -191,7 +185,6 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
     this.samzaJobId = config.getSamzaJobId();
     this.runningFabric = config.getRunningFabric();
     this.verifyLatestProtocolPresent = config.isVerifyLatestProtocolPresent();
-    this.factory = config.getFactory();
     this.sslFactory = config.getSslFactory();
     this.partitioners = config.getPartitioners();
     this.time = config.getTime();
@@ -321,7 +314,7 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
     // Default the Kafka producer delivery timeout to 20 days (unless the job configured its own) so that nearline
     // writes are retried rather than dropped during extended pub-sub unavailability.
     veniceWriterProperties.putIfAbsent(KAFKA_PRODUCER_DELIVERY_TIMEOUT_MS, Integer.toString(20 * Time.MS_PER_DAY));
-    Integer partitionCount = pushType.isBatchOrStreamReprocessing()
+    Integer partitionCount = pushType.isBatch()
         ? (store.getPartitions())
         /**
          * N.B. There is an issue in the controller where the partition count inside a {@link VersionCreationResponse}
@@ -517,20 +510,14 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
     // Load Schemas from Venice
     refreshSchemaCache();
 
-    if (pushType.equals(Version.PushType.STREAM_REPROCESSING)) {
-      String versionTopic = Version.composeVersionTopicFromStreamReprocessingTopic(topicName);
-      pushMonitor = Optional.of(new RouterBasedPushMonitor(transportClient, versionTopic, factory, this));
-      pushMonitor.get().start();
-    }
-
-    if (pushType.isBatchOrStreamReprocessing()) {
+    if (pushType.isBatch()) {
       int versionNumber = versionCreationResponse.getVersion();
       Version version = storeResponse.getStore()
           .getVersion(versionNumber)
           .orElseThrow(
               () -> new VeniceException(
                   "Version info for version " + versionNumber + " not available in store response"));
-      // For pushes made to VT or SR topic, the producer should chunk the data
+      // Batch pushes use the version's chunking settings.
       this.isChunkingEnabled = version.isChunkingEnabled();
     } else {
       // For pushes made to RT, the producer should not chunk the data
@@ -539,18 +526,7 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
 
     this.veniceWriter = getVeniceWriter(versionCreationResponse);
     this.writeDispatcher = maybeCreateWriteDispatcher(validatedDispatcherConfig);
-    if (pushMonitor.isPresent()) {
-      /**
-       * If the stream reprocessing job has finished, push monitor will exit the Samza process directly.
-       */
-      if (pushMonitor.get().getCurrentStatus().isError()) {
-        throw new VeniceException(
-            "Push job for resource " + topicName + " is in error state; please reach out to Venice team.");
-      }
-    }
-
-    if ((pushType.equals(Version.PushType.STREAM) || pushType.equals(Version.PushType.STREAM_REPROCESSING))
-        && hybridStoreDiskQuotaEnabled) {
+    if (pushType == Version.PushType.STREAM && hybridStoreDiskQuotaEnabled) {
       hybridStoreQuotaMonitor = Optional
           .of(new RouterBasedHybridStoreQuotaMonitor(transportClient, storeName, pushType, topicName, reinitProvider));
       hybridStoreQuotaMonitor.get().start();
@@ -586,30 +562,6 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
         interrupted |= writeDispatcher.stop();
       }
       Utils.closeQuietlyWithErrorLogged(veniceWriter);
-      if (Version.PushType.STREAM_REPROCESSING.equals(pushType) && pushMonitor.isPresent()) {
-        String versionTopic = Version.composeVersionTopicFromStreamReprocessingTopic(topicName);
-        switch (pushMonitor.get().getCurrentStatus().getRootStatus()) {
-          case COMPLETED:
-            LOGGER.info("Push job for {} is COMPLETED.", topicName);
-            break;
-          case END_OF_PUSH_RECEIVED:
-            LOGGER.info("Batch load for {} has finished.", topicName);
-            break;
-          case ERROR:
-            LOGGER.info("Push job for {} encountered error.", topicName);
-            break;
-          default:
-            LOGGER.warn("Push job in Venice backend is still in progress... Will clean up resources in Venice");
-            /**
-             * Consider there could be hundreds of Samza containers for stream reprocessing job, we shouldn't let all
-             * the containers send kill requests to controller at the same time to avoid hammering on controller.
-             */
-            Utils.sleep(ThreadLocalRandom.current().nextInt(30000));
-            this.controllerClient.retryableRequest(3, c -> c.killOfflinePushJob(versionTopic));
-            LOGGER.info("Offline push job has been killed, topic: {}", versionTopic);
-        }
-        Utils.closeQuietlyWithErrorLogged(pushMonitor.get());
-      }
       Utils.closeQuietlyWithErrorLogged(this.controllerClient);
       hybridStoreQuotaMonitor.ifPresent(Utils::closeQuietlyWithErrorLogged);
       // After the quota monitor, whose transport re-initialization discovers the cluster through this client.
@@ -639,25 +591,7 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
               + storeName);
     }
 
-    if (pushMonitor.isPresent() && Version.PushType.STREAM_REPROCESSING.equals(pushType)) {
-      switch (pushMonitor.get().getCurrentStatus().getRootStatus()) {
-        case ERROR:
-          /**
-           * If there are multiple stream reprocessing SystemProducer in one Samza job, one failed push will
-           * also affect other push jobs.
-           */
-          throw new VeniceException(
-              "Push job for resource " + topicName + " is in error state; please reach out to Venice team.");
-        case END_OF_PUSH_RECEIVED:
-        case COMPLETED:
-          LOGGER.info("Stream reprocessing for resource {} has finished. No message will be sent.", topicName);
-          return;
-        default:
-          // no-op
-      }
-    }
-    if (hybridStoreQuotaMonitor.isPresent()
-        && (Version.PushType.STREAM.equals(pushType) || Version.PushType.STREAM_REPROCESSING.equals(pushType))) {
+    if (hybridStoreQuotaMonitor.isPresent()) {
       HybridStoreQuotaStatus currentStatus = hybridStoreQuotaMonitor.get().getCurrentStatus();
       switch (currentStatus) {
         case QUOTA_VIOLATED:
@@ -734,7 +668,7 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
     });
 
     if (Version.isATopicThatIsVersioned(topicName) && valueSchemaIdPair.getSecond() != -1) {
-      // This is a write compute request getting published to a version topic or reprocessing topic. We don't
+      // This is a write compute request getting published to a version topic. We don't
       // support partial records in the Venice version topic, so we will convert this request
       // to a full put with default fields applied
       int baseSchemaId = valueSchemaIdPair.getFirst();
@@ -949,12 +883,6 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
     return writeComputeHandlerV1.updateValueRecord(baseSchema, null, (GenericRecord) incomingWriteValueObject);
   }
 
-  public void setExitMode(SamzaExitMode exitMode) {
-    if (pushMonitor.isPresent()) {
-      pushMonitor.get().setStreamReprocessingExitMode(exitMode);
-    }
-  }
-
   /**
    * Test methods
    */
@@ -1048,10 +976,5 @@ public class VeniceSystemProducer implements SystemProducer, Closeable {
   // used only for testing
   RouterBasedHybridStoreQuotaMonitor.TransportClientReinitProvider getReinitProvider() {
     return this.reinitProvider;
-  }
-
-  // used only for testing
-  void setPushMonitor(RouterBasedPushMonitor pushMonitor) {
-    this.pushMonitor = Optional.of(pushMonitor);
   }
 }

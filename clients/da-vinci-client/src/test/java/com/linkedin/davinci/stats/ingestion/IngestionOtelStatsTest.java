@@ -17,7 +17,13 @@ import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_LOOKUP_TIME;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_MERGE_TIME;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DCR_TOTAL_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DISK_QUOTA_USED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.DUPLICATE_KEY_UPDATE_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_ERROR_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_LOAD_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_PERSIST_COUNT;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_SEND_SIZE;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_CONSUMED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_BYTES_PRODUCED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_FAILURE_COUNT;
@@ -28,6 +34,7 @@ import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.ING
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_RECORDS_CONSUMED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_RECORDS_PRODUCED;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_SUBSCRIBE_PREP_TIME;
+import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_TASK_ERROR_COUNT;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_TIME;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.INGESTION_TIME_BETWEEN_COMPONENTS;
 import static com.linkedin.davinci.stats.ingestion.IngestionOtelMetricEntity.LONG_RUNNING_TASK_CHECK_TIME;
@@ -56,6 +63,8 @@ import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENIC
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DCR_EVENT;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DCR_OPERATION;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_DESTINATION_REGION;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_GLOBAL_RT_DIV_ERROR_TYPE;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_GLOBAL_RT_DIV_LOAD_OUTCOME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_DESTINATION_COMPONENT;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_FAILURE_REASON;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_INGESTION_SOURCE_COMPONENT;
@@ -66,6 +75,7 @@ import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENIC
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_SOURCE_REGION;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_VERSION_ROLE;
+import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateExponentialHistogramPointData;
 import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateHistogramPointData;
 import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateLongPointDataFromCounter;
 import static com.linkedin.venice.utils.OpenTelemetryDataTestUtils.validateObservableCounterValue;
@@ -79,8 +89,10 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
+import com.linkedin.davinci.kafka.consumer.StorageUtilizationManager;
 import com.linkedin.davinci.kafka.consumer.StoreIngestionTask;
 import com.linkedin.davinci.stats.OtelVersionedStatsUtils;
+import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.server.VersionRole;
 import com.linkedin.venice.stats.VeniceMetricsConfig;
 import com.linkedin.venice.stats.VeniceMetricsRepository;
@@ -88,6 +100,8 @@ import com.linkedin.venice.stats.dimensions.ReplicaType;
 import com.linkedin.venice.stats.dimensions.VeniceDCREvent;
 import com.linkedin.venice.stats.dimensions.VeniceDCROperation;
 import com.linkedin.venice.stats.dimensions.VeniceDimensionInterface;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivErrorType;
+import com.linkedin.venice.stats.dimensions.VeniceGlobalRtDivLoadOutcome;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionDestinationComponent;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionFailureReason;
 import com.linkedin.venice.stats.dimensions.VeniceIngestionSourceComponent;
@@ -96,6 +110,7 @@ import com.linkedin.venice.stats.dimensions.VenicePartialUpdateOperation;
 import com.linkedin.venice.stats.dimensions.VeniceRecordType;
 import com.linkedin.venice.stats.dimensions.VeniceRegionLocality;
 import com.linkedin.venice.utils.OpenTelemetryDataTestUtils;
+import com.linkedin.venice.utils.metrics.MetricsRepositoryUtils;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.sdk.metrics.data.LongPointData;
 import io.opentelemetry.sdk.metrics.data.MetricData;
@@ -126,10 +141,18 @@ public class IngestionOtelStatsTest {
   private IngestionOtelStats ingestionOtelStats;
 
   private static VeniceMetricsRepository createOtelEnabledRepo(InMemoryMetricReader reader) {
+    return createOtelEnabledRepo(reader, true);
+  }
+
+  private static VeniceMetricsRepository createOtelEnabledRepo(
+      InMemoryMetricReader reader,
+      boolean emitMetaStoreMetrics) {
     return new VeniceMetricsRepository(
         new VeniceMetricsConfig.Builder().setMetricEntities(SERVER_METRIC_ENTITIES)
             .setMetricPrefix(TEST_PREFIX)
             .setEmitOtelMetrics(true)
+            .setEmitMetaStoreMetrics(emitMetaStoreMetrics)
+            .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
             .setOtelAdditionalMetricsReader(reader)
             .build());
   }
@@ -155,6 +178,41 @@ public class IngestionOtelStatsTest {
   @Test
   public void testConstructorWithOtelEnabled() {
     assertTrue(ingestionOtelStats.emitOtelMetrics(), "OTel metrics should be enabled");
+  }
+
+  @Test
+  public void testMetaStoreOptOutKeepsDiskQuotaGauge() {
+    String metaStore = VeniceSystemStoreUtils.getMetaStoreName(STORE_NAME);
+    double quotaUsed = 0.75;
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    try (VeniceMetricsRepository repository = createOtelEnabledRepo(reader, false)) {
+      IngestionOtelStats stats =
+          new IngestionOtelStats(repository, metaStore, CLUSTER_NAME, LOCAL_REGION, true, true, true);
+      StorageUtilizationManager storageManager = mock(StorageUtilizationManager.class);
+      StoreIngestionTask task = mock(StoreIngestionTask.class);
+      when(task.isRunning()).thenReturn(true);
+      when(task.getStorageUtilizationManager()).thenReturn(storageManager);
+      when(storageManager.getDiskQuotaUsage()).thenReturn(quotaUsed);
+      stats.updateVersionInfo(CURRENT_VERSION, NON_EXISTING_VERSION);
+      stats.setIngestionTask(CURRENT_VERSION, task);
+
+      Attributes current = buildAttributesWithVersionRole(VersionRole.CURRENT).toBuilder()
+          .put(VENICE_STORE_NAME.getDimensionNameInDefaultFormat(), metaStore)
+          .build();
+      OpenTelemetryDataTestUtils.validateDoublePointDataFromGauge(
+          reader,
+          quotaUsed,
+          0.0,
+          current,
+          DISK_QUOTA_USED.getMetricEntity().getMetricName(),
+          TEST_PREFIX);
+      assertNull(
+          OpenTelemetryDataTestUtils.getLongPointDataFromGaugeIfPresent(
+              reader.collectAllMetrics(),
+              INGESTION_TASK_ERROR_COUNT.getMetricEntity().getMetricName(),
+              TEST_PREFIX,
+              current));
+    }
   }
 
   @Test
@@ -513,6 +571,93 @@ public class IngestionOtelStatsTest {
         buildAttributesWithVersionRole(VersionRole.CURRENT),
         BATCH_PROCESSING_REQUEST_ERROR_COUNT.getMetricEntity().getMetricName(),
         TEST_PREFIX);
+  }
+
+  // Global RT DIV metrics
+
+  @Test
+  public void testRecordGlobalRtDivSendSize() {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    ingestionOtelStats.recordGlobalRtDivSendSize(CURRENT_VERSION, 256);
+    ingestionOtelStats.recordGlobalRtDivSendSize(CURRENT_VERSION, 1024);
+    validateHistogramPointData(
+        inMemoryMetricReader,
+        256,
+        1024,
+        2,
+        1280,
+        buildAttributesWithVersionRole(VersionRole.CURRENT),
+        GLOBAL_RT_DIV_SEND_SIZE.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+  }
+
+  @Test
+  public void testRecordGlobalRtDivShutdownCheckpointAge() {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    ingestionOtelStats.recordGlobalRtDivShutdownCheckpointAge(FUTURE_VERSION, 30_000);
+    ingestionOtelStats.recordGlobalRtDivShutdownCheckpointAge(FUTURE_VERSION, 360_000);
+    validateExponentialHistogramPointData(
+        inMemoryMetricReader,
+        30_000,
+        360_000,
+        2,
+        390_000,
+        buildAttributesWithVersionRole(VersionRole.FUTURE),
+        GLOBAL_RT_DIV_SHUTDOWN_CHECKPOINT_AGE.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+  }
+
+  @Test
+  public void testRecordGlobalRtDivPersisted() {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    ingestionOtelStats.recordGlobalRtDivPersisted(CURRENT_VERSION, ReplicaType.LEADER);
+    ingestionOtelStats.recordGlobalRtDivPersisted(CURRENT_VERSION, ReplicaType.FOLLOWER);
+    ingestionOtelStats.recordGlobalRtDivPersisted(CURRENT_VERSION, ReplicaType.FOLLOWER);
+    validateLongPointDataFromCounter(
+        inMemoryMetricReader,
+        1,
+        buildAttributesWithVersionRoleAndReplicaType(VersionRole.CURRENT, ReplicaType.LEADER),
+        GLOBAL_RT_DIV_PERSIST_COUNT.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+    validateLongPointDataFromCounter(
+        inMemoryMetricReader,
+        2,
+        buildAttributesWithVersionRoleAndReplicaType(VersionRole.CURRENT, ReplicaType.FOLLOWER),
+        GLOBAL_RT_DIV_PERSIST_COUNT.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+  }
+
+  @DataProvider(name = "globalRtDivErrorTypeProvider")
+  public Object[][] globalRtDivErrorTypeProvider() {
+    return new Object[][] { { VeniceGlobalRtDivErrorType.SEND }, { VeniceGlobalRtDivErrorType.PERSIST },
+        { VeniceGlobalRtDivErrorType.VT_SYNC }, { VeniceGlobalRtDivErrorType.DELETE },
+        { VeniceGlobalRtDivErrorType.LOAD } };
+  }
+
+  @Test(dataProvider = "globalRtDivErrorTypeProvider")
+  public void testAllGlobalRtDivErrorTypes(VeniceGlobalRtDivErrorType errorType) {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    ingestionOtelStats.recordGlobalRtDivError(CURRENT_VERSION, errorType);
+    validateLongPointDataFromCounter(
+        inMemoryMetricReader,
+        1,
+        buildAttributesWithVersionRoleAndSecondEnum(VersionRole.CURRENT, VENICE_GLOBAL_RT_DIV_ERROR_TYPE, errorType),
+        GLOBAL_RT_DIV_ERROR_COUNT.getMetricEntity().getMetricName(),
+        TEST_PREFIX);
+  }
+
+  @Test
+  public void testRecordGlobalRtDivLoadOutcomesSeparately() {
+    ingestionOtelStats.updateVersionInfo(CURRENT_VERSION, FUTURE_VERSION);
+    for (VeniceGlobalRtDivLoadOutcome outcome: VeniceGlobalRtDivLoadOutcome.values()) {
+      ingestionOtelStats.recordGlobalRtDivLoadOutcome(CURRENT_VERSION, outcome);
+      validateLongPointDataFromCounter(
+          inMemoryMetricReader,
+          1,
+          buildAttributesWithVersionRoleAndSecondEnum(VersionRole.CURRENT, VENICE_GLOBAL_RT_DIV_LOAD_OUTCOME, outcome),
+          GLOBAL_RT_DIV_LOAD_COUNT.getMetricEntity().getMetricName(),
+          TEST_PREFIX);
+    }
   }
 
   @Test

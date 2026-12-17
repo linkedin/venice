@@ -84,15 +84,13 @@ public class VeniceAdminStatsOtelTest {
 
   @Test
   public void testRecordPushRetryCooldownRejection() {
-    stats.recordPushRetryCooldownRejection(PushType.STREAM_REPROCESSING);
+    stats.recordPushRetryCooldownRejection(PushType.BATCH);
     validateCounter(
         VeniceAdminStats.VeniceAdminOtelMetricEntity.ADMIN_PUSH_RETRY_COOLDOWN_REJECTION_COUNT.getMetricName(),
         1,
         Attributes.builder()
             .put(VENICE_CLUSTER_NAME.getDimensionNameInDefaultFormat(), TEST_CLUSTER_NAME)
-            .put(
-                VENICE_PUSH_JOB_TYPE.getDimensionNameInDefaultFormat(),
-                PushType.STREAM_REPROCESSING.getDimensionValue())
+            .put(VENICE_PUSH_JOB_TYPE.getDimensionNameInDefaultFormat(), PushType.BATCH.getDimensionValue())
             .build());
   }
 

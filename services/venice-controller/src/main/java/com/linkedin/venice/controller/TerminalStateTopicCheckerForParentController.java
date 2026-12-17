@@ -123,7 +123,7 @@ public class TerminalStateTopicCheckerForParentController implements Runnable, C
     for (Map.Entry<PubSubTopic, Long> entry: topicRetentions.entrySet()) {
       String topic = entry.getKey().getName();
       try {
-        if (!Version.isRealTimeTopic(topic) && Version.isVersionTopicOrStreamReprocessingTopic(topic)) {
+        if (!Version.isRealTimeTopic(topic) && Version.isVersionTopic(topic)) {
           String storeName = Version.parseStoreFromKafkaTopicName(topic);
           Optional<StoreConfig> storeConfig = storeConfigRepository.getStoreConfig(storeName);
           if (!storeConfig.isPresent()) {

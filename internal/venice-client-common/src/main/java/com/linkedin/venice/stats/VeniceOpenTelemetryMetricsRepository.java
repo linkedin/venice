@@ -588,6 +588,12 @@ public class VeniceOpenTelemetryMetricsRepository {
     }
   }
 
+  public boolean isStoreMetricsSuppressed(String storeName, MetricEntity metricEntity) {
+    return metricsConfig.isStoreMetricsSuppressed(storeName)
+        && !"ingestion.disk.used".equals(metricEntity.getMetricName())
+        && !"ingestion.disk_quota.used".equals(metricEntity.getMetricName());
+  }
+
   /**
    * Unregisters an observable instrument previously returned by one of the {@code registerObservable*}
    * methods, so the OTel SDK stops invoking its callback. The SDK retains every callback until the

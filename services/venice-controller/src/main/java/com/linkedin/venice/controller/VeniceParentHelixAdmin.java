@@ -285,11 +285,7 @@ public class VeniceParentHelixAdmin implements Admin {
   private ParentHelixOfflinePushAccessor offlinePushAccessor;
 
   /**
-   * The parent controller no longer writes or truncates version topics, so errored version topics are
-   * neither retained nor cleaned up here. {@link #maxErroredTopicNumToKeep} now only gates: cleanup of
-   * the corresponding stream-reprocessing topic in {@link #killOfflinePush(String, String, boolean)}
-   * (when it is 0); and, in {@link #truncateTopicsOptionally}, whether an errored push's stream-reprocessing
-   * topic is skipped for truncation and reported as such in the status details (when it is greater than 0).
+   * Positive values add a retention diagnostic to failed pushes; the parent does not truncate version topics.
    */
   private int maxErroredTopicNumToKeep;
 
@@ -1621,7 +1617,7 @@ public class VeniceParentHelixAdmin implements Admin {
     Store store = getStore(clusterName, storeName);
 
     if (store != null) {
-      // Reject version-creating pushes (BATCH / INCREMENTAL / STREAM_REPROCESSING) while ingestion
+      // Reject BATCH and INCREMENTAL requests on this path while ingestion
       // is paused. Nearline STREAM writers do not flow through this method, so they can continue
       // producing to RT — the paused servers will pick up the accumulated data on resume.
       IngestionPauseMode pauseMode = store.getIngestionPauseMode();
@@ -1689,7 +1685,7 @@ public class VeniceParentHelixAdmin implements Admin {
         // This allows user-initiated pushes to preempt system pushes.
         LOGGER.info(
             "Found running system push job (repush/compliance) with push id: {} and incoming push is a "
-                + "user-initiated batch job or stream reprocessing job with push id: {}. Killing the system push for store: {}",
+                + "user-initiated batch job with push id: {}. Killing the system push for store: {}",
             existingPushJobId,
             pushJobId,
             storeName);
@@ -1769,7 +1765,7 @@ public class VeniceParentHelixAdmin implements Admin {
     }
 
     // Auto-convert to targeted region push if degraded mode is enabled and DCs are degraded.
-    // Applies to batch and stream reprocessing (repush) pushes on non-hybrid user stores.
+    // Applies to batch pushes (including repushes) on non-hybrid user stores.
     // System stores are excluded — they don't support targeted region push with deferred swap.
     //
     // Two cases handled here:
@@ -2024,7 +2020,7 @@ public class VeniceParentHelixAdmin implements Admin {
   @VisibleForTesting
   void checkAndRecordPushAttempt(String clusterName, String storeName, String pushJobId, Version.PushType pushType) {
     long cooldownMs = getMultiClusterConfigs().getControllerConfig(clusterName).getPushRetryCooldownMs();
-    if (cooldownMs <= 0 || !pushType.isBatchOrStreamReprocessing() || VeniceSystemStoreUtils.isSystemStore(storeName)) {
+    if (cooldownMs <= 0 || !pushType.isBatch() || VeniceSystemStoreUtils.isSystemStore(storeName)) {
       return;
     }
 
@@ -3734,39 +3730,21 @@ public class VeniceParentHelixAdmin implements Admin {
         LOGGER.info("Received terminal status: {} for topic: {}", currentReturnStatus, kafkaTopic);
         clearPushRetryCooldownAttemptIfSucceeded(clusterName, storeName, version, currentReturnStatus);
 
-        // Do not truncate the parent version topic if it is a push w/ deferred swap to prevent concurrent pushes
-        // Otherwise, truncate the parent version topic and update the version status
         boolean isDeferredSwap = version != null && version.isVersionSwapDeferred();
         if (!isDeferredSwap) {
           handleTerminalJobStatus(
-              clusterName,
               kafkaTopic,
-              incrementalPushVersion,
               targetedRegions,
               parentStore,
-              version,
               versionNum,
               currentReturnStatus,
               currentReturnStatusDetails,
               repository);
         }
 
-        if (isTargetRegionPushWithDeferredSwap) {
-          VersionStatus versionStatus = getParentVersionStatus(parentStore, version, versionNum);
-          boolean isVersionTerminal = TERMINAL_VERSION_SWAP_STATUSES.contains(versionStatus);
-          if (isVersionTerminal) {
-            LOGGER.info(
-                "Truncating parent VT {} after push status {} and version status {}",
-                kafkaTopic,
-                currentReturnStatus.getRootStatus(),
-                versionStatus);
-            truncateTopicsOptionally(
-                clusterName,
-                kafkaTopic,
-                incrementalPushVersion,
-                currentReturnStatus,
-                currentReturnStatusDetails);
-          }
+        if (isTargetRegionPushWithDeferredSwap
+            && TERMINAL_VERSION_SWAP_STATUSES.contains(getParentVersionStatus(parentStore, version, versionNum))) {
+          appendParentTopicRetentionDetails(kafkaTopic, currentReturnStatus, currentReturnStatusDetails);
         }
       } else {
         // If the aggregate status is not terminal, but the parent version status is marked as KILLED (or the version
@@ -3862,31 +3840,13 @@ public class VeniceParentHelixAdmin implements Admin {
   }
 
   /**
-   * For a job with a terminal status, the following tasks are performed:
-   * 1. Truncate the parent topic so that we can start another push. Truncation happens if
-   *    a. It is a hybrid store or regular push. (Hybrid store target push uses repush where isTargetRegionPush == false)
-   *    b. If target region push w/o deferred swap is enabled and job to push data to all regions have reached terminal status
-   *    c. If it is a target region push with deferred swap and a majority of regions have reached terminal status
-   * 2. Update the parent version status to either ONLINE or PUSHED if currentReturnStatus is COMPLETED for non target region pushes w/ deferred swap.
-   *    a. PUSHED is set if only the target region in a target region push is complete and serving traffic
-   *    b. ONLINE is set if all regions have completed their push and are serving traffic
-   * @param clusterName
-   * @param kafkaTopic
-   * @param incrementalPushVersion
-   * @param targetedRegions
-   * @param parentStore
-   * @param version
-   * @param currentReturnStatus
-   * @param currentReturnStatusDetails
-   * @param repository
+   * Sets a completed parent version to PUSHED when only the targeted regions are serving it, or to ONLINE
+   * when all regions are serving it. Deferred swaps are managed separately.
    */
   private void handleTerminalJobStatus(
-      String clusterName,
       String kafkaTopic,
-      Optional<String> incrementalPushVersion,
       String targetedRegions,
       Store parentStore,
-      Version version,
       int versionNum,
       ExecutionStatus currentReturnStatus,
       StringBuilder currentReturnStatusDetails,
@@ -3903,13 +3863,7 @@ public class VeniceParentHelixAdmin implements Admin {
                                                          // deferred swap
         || isHybridStore // Push is to a hybrid store
     ) {
-      LOGGER.info("Truncating parent VT {} after push status {}", kafkaTopic, currentReturnStatus.getRootStatus());
-      truncateTopicsOptionally(
-          clusterName,
-          kafkaTopic,
-          incrementalPushVersion,
-          currentReturnStatus,
-          currentReturnStatusDetails);
+      appendParentTopicRetentionDetails(kafkaTopic, currentReturnStatus, currentReturnStatusDetails);
     }
 
     // Update the parent version status for all pushes except for target region push w/ deferred swap as it's handled
@@ -3934,57 +3888,15 @@ public class VeniceParentHelixAdmin implements Admin {
     }
   }
 
-  /**
-   * Based on the control configs and push information to decide whether to truncate the Kafka topic or not.
-   * @param clusterName
-   * @param kafkaTopic， the kafka topic in the parent region
-   * @param incrementalPushVersion
-   * @param currentReturnStatus
-   * @param currentReturnStatusDetails
-   */
-  private void truncateTopicsOptionally(
-      String clusterName,
+  private void appendParentTopicRetentionDetails(
       String kafkaTopic,
-      Optional<String> incrementalPushVersion,
       ExecutionStatus currentReturnStatus,
       StringBuilder currentReturnStatusDetails) {
-    // TODO: Set parent controller's version status based on currentReturnStatus
-    // COMPLETED -> ONLINE
-    // ERROR -> ERROR
-    // TODO: remove this if statement since it was only for debugging purpose
     if (maxErroredTopicNumToKeep > 0 && currentReturnStatus.isError()) {
       currentReturnStatusDetails.append("Parent Kafka topic won't be truncated");
       LOGGER.info(
           "The errored kafka topic {} won't be truncated since it will be used to investigate some Kafka related issue",
           kafkaTopic);
-    } else {
-      /**
-       * truncate the topic if either
-       * 1. the store is not incremental push enabled and the push completed (no ERROR)
-       * 2. this is a failed batch push
-       * 3. the store is incremental push enabled and same incPushToRT and batch push finished
-       * 4. it is a target region push with deferred swap (targetRegions != null and deferVersionSwap == true)
-       */
-      Store store = getVeniceHelixAdmin().getStore(clusterName, Version.parseStoreFromKafkaTopicName(kafkaTopic));
-      boolean failedBatchPush = !incrementalPushVersion.isPresent() && currentReturnStatus.isError();
-      Version version = store.getVersion(Version.parseVersionFromKafkaTopicName(kafkaTopic));
-
-      boolean incPushEnabledBatchPushSuccess = !incrementalPushVersion.isPresent() && store.isIncrementalPushEnabled();
-      boolean nonIncPushBatchSuccess = !store.isIncrementalPushEnabled() && !currentReturnStatus.isError();
-      boolean isDeferredVersionSwap = version != null && version.isVersionSwapDeferred();
-      boolean isTargetRegionPushWithDeferredSwap =
-          isDeferredVersionSwap && !StringUtils.isEmpty(version.getTargetSwapRegion());
-
-      if ((failedBatchPush || nonIncPushBatchSuccess && !isDeferredVersionSwap || incPushEnabledBatchPushSuccess
-          || isTargetRegionPushWithDeferredSwap)
-          && !getMultiClusterConfigs().getCommonConfig().disableParentTopicTruncationUponCompletion()) {
-        if (version != null && version.getPushType().isStreamReprocessing()) {
-          String streamReprocessingTopic = Version.composeStreamReprocessingTopic(store.getName(), version.getNumber());
-          LOGGER.info("Truncating kafka topic: {} with job status: {}", streamReprocessingTopic, currentReturnStatus);
-          truncateKafkaTopic(streamReprocessingTopic);
-          currentReturnStatusDetails.append("Stream reprocessing topic truncated");
-        }
-      }
     }
   }
 
@@ -4341,20 +4253,6 @@ public class VeniceParentHelixAdmin implements Admin {
     try {
       getVeniceHelixAdmin().checkPreConditionForKillOfflinePush(clusterName, kafkaTopic);
       LOGGER.info("Killing offline push job for topic: {} in cluster: {}", kafkaTopic, clusterName);
-      /**
-       * When parent controller wants to keep some errored topics, this function won't remove topic,
-       * but relying on the next push to clean up this topic if it hasn't been removed by {@link #getOffLineJobStatus}.
-       *
-       * The reason is that every errored push will call this function.
-       */
-      if (maxErroredTopicNumToKeep == 0) {
-        PubSubTopic correspondingStreamReprocessingTopic =
-            pubSubTopicRepository.getTopic(Version.composeStreamReprocessingTopicFromVersionTopic(kafkaTopic));
-        if (getTopicManager().containsTopic(correspondingStreamReprocessingTopic)) {
-          truncateKafkaTopic(correspondingStreamReprocessingTopic.getName());
-        }
-      }
-
       HelixVeniceClusterResources resources = getVeniceHelixAdmin().getHelixVeniceClusterResources(clusterName);
       try (AutoCloseableLock ignore = resources.getClusterLockManager().createStoreWriteLock(storeName)) {
         ReadWriteStoreRepository repository = resources.getStoreMetadataRepository();

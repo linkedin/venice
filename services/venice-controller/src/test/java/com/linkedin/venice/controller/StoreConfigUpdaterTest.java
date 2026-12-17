@@ -5,6 +5,7 @@ import static com.linkedin.venice.controllerapi.ControllerApiConstants.AUTO_SCHE
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BACKUP_STRATEGY;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BACKUP_VERSION_RETENTION_MS;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BATCH_GET_LIMIT;
+import static com.linkedin.venice.controllerapi.ControllerApiConstants.BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.BOOTSTRAP_TO_ONLINE_TIMEOUT_IN_HOURS;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.CLIENT_DECOMPRESSION_ENABLED;
 import static com.linkedin.venice.controllerapi.ControllerApiConstants.COMPRESSION_STRATEGY;
@@ -189,8 +190,9 @@ public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
         Arrays.asList(
             new SchemaEntry(1, first),
             new SchemaEntry(274, first),
-            new SchemaEntry(315, first.replace("\"a\"", "\"b\"")))).when(internalAdmin)
-                .getValueSchemas(clusterName, storeName);
+            new SchemaEntry(315, first.replace("\"a\"", "\"b\""))))
+        .when(internalAdmin)
+        .getValueSchemas(clusterName, storeName);
     parentAdmin.initStorageCluster(clusterName);
     VeniceException exception = expectThrows(
         VeniceException.class,
@@ -554,6 +556,50 @@ public class StoreConfigUpdaterTest extends AbstractTestVeniceParentHelixAdmin {
 
     assertTrue(store.isHybrid());
     assertFalse(store.isWriteQuotaEnabled());
+  }
+
+  @Test
+  public void testApplyOnParent_BlobTransferDisabledTimeLagThreshold() {
+    String storeName = Utils.getUniqueString("blob-transfer-time-lag-parent");
+    Store store = TestUtils.createTestStore(storeName, "owner", 1L);
+    doReturn(store).when(internalAdmin).getStore(clusterName, storeName);
+    parentAdmin.initStorageCluster(clusterName);
+
+    parentAdmin.updateStore(
+        clusterName,
+        storeName,
+        new UpdateStoreQueryParams().setBlobTransferDisabledTimeLagThresholdInMinutes(1440));
+
+    UpdateStore message = captureLastUpdateStore();
+    assertEquals(message.blobTransferDisabledTimeLagThresholdInMinutes, 1440);
+    assertEquals(
+        message.updatedConfigsList.stream().map(CharSequence::toString).collect(Collectors.toSet()),
+        Collections.singleton(BLOB_TRANSFER_DISABLED_TIME_LAG_THRESHOLD_IN_MINUTES));
+
+    store.setBlobTransferDisabledTimeLagThresholdInMinutes(1440);
+    parentAdmin.updateStore(clusterName, storeName, new UpdateStoreQueryParams().setOwner(NEW_OWNER));
+    assertEquals(captureLastUpdateStore().blobTransferDisabledTimeLagThresholdInMinutes, 1440);
+  }
+
+  @Test
+  public void testApplyOnChild_BlobTransferDisabledTimeLagThresholdPersistsAndSurvivesUnrelatedUpdate() {
+    String storeName = Utils.getUniqueString("blob-transfer-time-lag-child");
+    VeniceHelixAdmin admin = newChildAdminMock(storeName);
+    Store store = admin.getStore(clusterName, storeName);
+    doAnswer(invocation -> {
+      VeniceHelixAdmin.StoreMetadataOperation operation = invocation.getArgument(2);
+      operation.update(store, null);
+      return null;
+    }).when(admin).storeMetadataUpdate(eq(clusterName), eq(storeName), any());
+
+    StoreConfigUpdater.applyOnChild(
+        admin,
+        clusterName,
+        storeName,
+        new UpdateStoreQueryParams().setBlobTransferDisabledTimeLagThresholdInMinutes(1440));
+    assertEquals(store.getBlobTransferDisabledTimeLagThresholdInMinutes(), 1440);
+    StoreConfigUpdater.applyOnChild(admin, clusterName, storeName, new UpdateStoreQueryParams().setOwner(NEW_OWNER));
+    assertEquals(store.getBlobTransferDisabledTimeLagThresholdInMinutes(), 1440);
   }
 
   private static final String NEW_OWNER = "new-owner-for-trivial-test";

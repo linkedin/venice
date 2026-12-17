@@ -989,7 +989,7 @@
             },
             {
               "name": "pushType",
-              "doc": "The push type of the new version, 0 => BATCH, 1 => STREAM_REPROCESSING. Previous add version messages will default to BATCH and this is a safe because they were created when BATCH was the only version type",
+              "doc": "The push type of the new version. Records written before this field was added default to BATCH (0).",
               "type": "int",
               "default": 0
             },

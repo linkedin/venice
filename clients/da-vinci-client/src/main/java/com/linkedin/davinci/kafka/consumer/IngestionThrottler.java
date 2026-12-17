@@ -231,7 +231,7 @@ public class IngestionThrottler implements Closeable {
       adaptiveIngestionThrottler = new VeniceAdaptiveIngestionThrottler(
           serverConfig.getAdaptiveThrottlerSignalIdleThreshold(),
           serverConfig.getNonCurrentVersionNonAAWCLeaderQuotaRecordsPerSecond(),
-          serverConfig.getThrottlerFactorsForNonCurrentVersionAAWCLeader(),
+          serverConfig.getThrottlerFactorsForNonCurrentVersionNonAAWCLeader(),
           serverConfig.getKafkaFetchQuotaTimeWindow(),
           NON_CURRENT_VERSION_NON_AA_WC_LEADER_RECORDS_COUNT,
           adaptiveThrottlerSignalService.getAdaptiveThrottlingServiceStats());
