@@ -40,7 +40,6 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
 log = "0.4.33"
 md5 = "0.8"
-num_cpus = "1.17"
 opentelemetry = { version = "0.24", default-features = false, features = ["metrics"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1.0", features = ["derive"] }

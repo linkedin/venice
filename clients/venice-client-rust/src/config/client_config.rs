@@ -252,10 +252,6 @@ pub struct ClientConfig {
     /// Accept multiplier for load controller
     pub store_load_controller_accept_multiplier: f64,
 
-    // Executor configuration
-    /// Number of deserialization threads
-    pub deserialization_executor_thread_count: usize,
-
     // Health monitoring configuration
     /// Settings for the instance health monitor. Each client builds its own monitor from them,
     /// so clients built from clones of one config never share health state.
@@ -506,10 +502,6 @@ impl std::fmt::Debug for ClientConfig {
                 &self.store_load_controller_accept_multiplier,
             )
             .field(
-                "deserialization_executor_thread_count",
-                &self.deserialization_executor_thread_count,
-            )
-            .field(
                 "instance_health_monitor_config",
                 &self.instance_health_monitor_config,
             )
@@ -733,12 +725,10 @@ mod tests {
     fn test_config_with_zero_values() {
         // Test edge case with 0 values
         let config = ClientConfig::test_builder()
-            .deserialization_executor_thread_count(0)
             .routing_pending_request_counter_instance_block_threshold(0)
             .build()
             .expect("Failed to build config");
 
-        assert_eq!(config.deserialization_executor_thread_count, 0);
         assert_eq!(
             config
                 .instance_health_monitor_config

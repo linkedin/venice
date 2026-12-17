@@ -100,9 +100,6 @@ pub struct ClientConfigBuilder {
     store_load_controller_max_rejection_ratio: Option<f64>,
     store_load_controller_accept_multiplier: Option<f64>,
 
-    // Executor configuration
-    deserialization_executor_thread_count: Option<usize>,
-
     // HTTP client for direct HTTP/HTTPS requests (health checks, connection warmup, etc.).
     // Java: `r2Client` (ClientConfig.java)
     http_client: Option<Arc<HyperHttpClient>>,
@@ -501,14 +498,6 @@ impl ClientConfigBuilder {
     /// Set the store load controller accept multiplier
     pub fn store_load_controller_accept_multiplier(mut self, multiplier: f64) -> Self {
         self.store_load_controller_accept_multiplier = Some(multiplier);
-        self
-    }
-
-    // Executor configuration methods
-
-    /// Set the number of deserialization threads
-    pub fn deserialization_executor_thread_count(mut self, count: usize) -> Self {
-        self.deserialization_executor_thread_count = Some(count);
         self
     }
 
@@ -1005,10 +994,6 @@ impl ClientConfigBuilder {
                     crate::meta::instance_health_monitor_config::DEFAULT_LOAD_CONTROLLER_ACCEPT_MULTIPLIER,
                 ),
 
-            deserialization_executor_thread_count: self
-                .deserialization_executor_thread_count
-                .unwrap_or_else(num_cpus::get),
-
             instance_health_monitor_config: monitor_config,
             request_timeout,
             get_client_pool_size,
@@ -1260,16 +1245,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{routing:?}: {e:?}"));
             assert!(config.least_loaded_routing_strategy_for_helix_group_routing);
         }
-    }
-
-    #[test]
-    fn test_deserialization_thread_count() {
-        let config = ClientConfig::test_builder()
-            .deserialization_executor_thread_count(8)
-            .build()
-            .expect("Failed to build config");
-
-        assert_eq!(config.deserialization_executor_thread_count, 8);
     }
 
     #[test]
