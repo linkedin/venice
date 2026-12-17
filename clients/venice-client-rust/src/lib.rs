@@ -148,7 +148,9 @@ pub use client::{
 pub use compression::CompressionStrategy;
 pub use error::{VeniceError, VeniceResult};
 pub use meta::{RequestBasedMetadata, StoreMetadata, StoreMetadataFetchMode};
-pub use partitioner::{DefaultVenicePartitioner, VenicePartitioner, VenicePartitionerType};
+pub use partitioner::{
+    DefaultVenicePartitioner, VenicePartitioner, VenicePartitionerFactory, VenicePartitionerType,
+};
 pub use transport::{
     CallContext, NoContext, RequestExtension, TransportClient, TransportClientResponse,
 };

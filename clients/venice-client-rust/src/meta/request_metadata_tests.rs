@@ -587,11 +587,11 @@ fn test_create_partitioner_with_unknown_class() {
     );
     assert!(result.is_err());
     match result {
-        Err(VeniceError::ClientException(msg)) => {
+        Err(VeniceError::ConfigError(msg)) => {
             assert!(msg.contains("Unknown or unsupported"));
             assert!(msg.contains("UnknownPartitioner"));
         }
-        _ => panic!("Expected ClientException error"),
+        _ => panic!("Expected ConfigError"),
     }
 }
 
@@ -611,6 +611,136 @@ fn test_create_partitioner_with_default_class() {
         &HashMap::new(),
     );
     assert!(result.is_ok());
+}
+
+/// Puts every key in the partition named by its `partition` parameter, so a test can tell
+/// whether keys were routed with it.
+struct FixedPartitioner(i32);
+
+impl crate::partitioner::VenicePartitioner for FixedPartitioner {
+    fn get_partition_id(&self, _key_bytes: &[u8], _num_partitions: i32) -> i32 {
+        self.0
+    }
+}
+
+const FIXED_PARTITIONER_CLASS: &str = "com.example.FixedPartitioner";
+
+/// Serves a store whose metadata names [`FIXED_PARTITIONER_CLASS`] with `partition=1`.
+struct CustomPartitionerMetadataClient;
+
+#[async_trait]
+impl TransportClient for CustomPartitionerMetadataClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let body = if request_path.contains("discover_cluster") {
+            serde_json::to_vec(&D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: Some("test_store".to_string()),
+                error: None,
+                error_type: None,
+                d2_service: Some(DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME.to_string()),
+                server_d2_service: Some("venice-server".to_string()),
+                zk_address: None,
+                kafka_bootstrap_servers: None,
+            })
+            .unwrap()
+        } else if request_path.contains("/metadata/") {
+            let routing_info = (0..2)
+                .map(|p| (p.to_string(), vec![format!("http://host{p}:8080")]))
+                .collect();
+            serde_json::to_vec(&MetadataResponseRecord {
+                version_properties: Some(VersionProperties {
+                    current_version: 1,
+                    compression_strategy: CompressionStrategy::NoOp as i32,
+                    partition_count: 2,
+                    partitioner_class: FIXED_PARTITIONER_CLASS.to_string(),
+                    partitioner_params: HashMap::from([("partition".to_string(), "1".to_string())]),
+                    amplification_factor: 1,
+                    storage_mode: 0,
+                }),
+                versions: vec![1],
+                key_schema: Some(HashMap::from([("1".to_string(), "\"string\"".to_string())])),
+                value_schemas: Some(HashMap::from([("1".to_string(), "\"int\"".to_string())])),
+                routing_info: Some(routing_info),
+                helix_group_info: None,
+                batch_get_limit: 100,
+                latest_super_set_value_schema_id: 1,
+                external_storage_read_mode: 0,
+            })
+            .unwrap()
+        } else {
+            Vec::new()
+        };
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            body,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_registered_partitioner_factory_routes_a_store_that_names_its_class() {
+    let seen_params = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen_params);
+    let config = ClientConfig::test_builder()
+        .is_metadata_conn_warmup_enabled(false)
+        .partitioner_factory(FIXED_PARTITIONER_CLASS, move |params| {
+            recorded.lock().unwrap().push(params.clone());
+            let partition = params["partition"].parse().expect("numeric partition");
+            Ok(Arc::new(FixedPartitioner(partition))
+                as Arc<dyn crate::partitioner::VenicePartitioner>)
+        })
+        .build()
+        .expect("valid config");
+    let client: Arc<dyn TransportClient> = Arc::new(CustomPartitionerMetadataClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, Arc::clone(&client));
+    metadata.set_metadata_transport_client(client);
+    metadata.discover_d2_service().await.unwrap();
+
+    metadata
+        .update_cache(false)
+        .await
+        .expect("metadata refresh succeeds");
+
+    assert_eq!(
+        *seen_params.lock().unwrap(),
+        vec![HashMap::from([("partition".to_string(), "1".to_string())])],
+        "the factory receives the partitioner params from the metadata"
+    );
+    for key in [b"a".as_slice(), b"b", b"some other key"] {
+        assert_eq!(metadata.get_partition_id(1, key).unwrap(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_naming_a_partitioner_with_no_factory_fails_the_refresh() {
+    let client: Arc<dyn TransportClient> = Arc::new(CustomPartitionerMetadataClient);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        Arc::clone(&client),
+    );
+    metadata.set_metadata_transport_client(client);
+    metadata.discover_d2_service().await.unwrap();
+
+    let result = metadata.update_cache(true).await;
+
+    match result {
+        Err(VeniceError::ConfigError(msg)) => {
+            assert!(msg.contains(FIXED_PARTITIONER_CLASS), "{msg}");
+            assert!(msg.contains("partitioner_factory"), "{msg}");
+        }
+        other => panic!("expected the unknown class to fail the refresh, got {other:?}"),
+    }
+
+    // No refresh can register the factory, so start() returns the error instead of waiting.
+    let wait = Duration::from_secs(INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS * 3);
+    let started = tokio::time::timeout(wait, metadata.start()).await;
+    assert!(
+        matches!(started, Ok(Err(VeniceError::ConfigError(ref m))) if m.contains(FIXED_PARTITIONER_CLASS)),
+        "{started:?}"
+    );
+    assert!(!metadata.is_ready());
+    metadata.close().await;
 }
 
 #[test]

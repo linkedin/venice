@@ -38,6 +38,7 @@ use crate::meta::least_loaded_routing_strategy::LeastLoadedRoutingStrategy;
 use crate::meta::metadata_extension::MetadataExtension;
 use crate::meta::metadata_response::MetadataResponseRecord;
 use crate::meta::schema_data::{SchemaData, SchemaEntry};
+use crate::partitioner::DEFAULT_PARTITIONER_CLASS;
 use crate::schema::{load_multi_get_request_schema, load_multi_get_response_schema};
 use crate::transport::{CompressionStrategy, TransportClient, TransportClientResponse};
 use apache_avro::Schema;
@@ -72,8 +73,6 @@ const ZSTD_DICT_FETCH_TIMEOUT_SECS: u64 = 10;
 
 /// Java: `VERSION_PARTITION_SEPARATOR = "_"` (line 72)
 const VERSION_PARTITION_SEPARATOR: &str = "_";
-
-const DEFAULT_PARTITIONER_CLASS: &str = "com.linkedin.venice.partitioner.DefaultVenicePartitioner";
 
 /// The store whose value schemas are the `MetadataResponseRecord` versions. Routers serve them like
 /// the value schemas of any other store.
@@ -533,18 +532,24 @@ impl RequestBasedMetadata {
         partitioner_params: &HashMap<String, String>,
     ) -> VeniceResult<Arc<dyn crate::partitioner::VenicePartitioner>> {
         // Java: VenicePartitioner partitioner = ReflectUtils.callConstructor(...)
-        // In Rust, we don't have runtime reflection, so we use pattern matching on class name
+        // Rust cannot load a class by name: the default partitioner is built in, and the
+        // application registers a factory for any other class.
         if partitioner_class == DEFAULT_PARTITIONER_CLASS {
             // Create with properties
             let props = partitioner_params.clone();
             let partitioner = crate::partitioner::DefaultVenicePartitioner::with_properties(props);
             return Ok(Arc::new(partitioner));
         }
+        if let Some(factory) = self.config.partitioner_factories.get(partitioner_class) {
+            return factory(partitioner_params);
+        }
 
-        // Unknown partitioner class - return error
-        Err(VeniceError::ClientException(format!(
+        // Unknown partitioner class. No refresh can fix a factory the application did not
+        // register, so this is a configuration error, which ends start().
+        Err(VeniceError::ConfigError(format!(
             "Unknown or unsupported partitioner class '{}' while creating metadata partitioner. \
-            Only '{}' is supported. Partitioner params: {:?}",
+            Only '{}' is built in; register a factory for other classes with \
+            ClientConfigBuilder::partitioner_factory. Partitioner params: {:?}",
             partitioner_class, DEFAULT_PARTITIONER_CLASS, partitioner_params
         )))
     }

@@ -2,13 +2,14 @@
 //
 // Migrated from: com.linkedin.venice.fastclient.ClientConfig
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::config::client_config_builder::ClientConfigBuilder;
 use crate::meta::instance_health_monitor::InstanceHealthMonitor;
 use crate::meta::{ClientRoutingStrategyType, MetadataExtensionFactory};
 use crate::metrics::{MetricNamingFormat, MetricsSettings};
+use crate::partitioner::VenicePartitionerFactory;
 use crate::transport::{HttpMiddleware, HttpProtocol, HyperHttpClient, ServiceTransportFactory};
 use std::sync::Arc;
 
@@ -196,6 +197,11 @@ pub struct ClientConfig {
     /// Set of HAR cluster names. The builder rejects a non-empty set, because this client does
     /// not switch to `HelixAssisted` routing for them (see `ClientConfigBuilder::har_clusters`).
     pub har_clusters: HashSet<String>,
+
+    /// Partitioners for stores whose metadata names a class other than
+    /// [`DEFAULT_PARTITIONER_CLASS`](crate::partitioner::DEFAULT_PARTITIONER_CLASS), keyed by that
+    /// class name. See `ClientConfigBuilder::partitioner_factory`.
+    pub partitioner_factories: HashMap<String, VenicePartitionerFactory>,
 
     // Routing configuration
     /// Client routing strategy type
@@ -464,6 +470,10 @@ impl std::fmt::Debug for ClientConfig {
                 &self.metadata_conn_warmup_timeout,
             )
             .field("har_clusters", &self.har_clusters)
+            .field(
+                "partitioner_factories",
+                &self.partitioner_factories.keys().collect::<Vec<_>>(),
+            )
             .field(
                 "client_routing_strategy_type",
                 &self.client_routing_strategy_type,

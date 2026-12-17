@@ -29,6 +29,9 @@
 //! Based on: `com.linkedin.venice.partitioner`
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::error::VeniceResult;
 
 pub mod default;
 
@@ -36,6 +39,22 @@ pub use default::DefaultVenicePartitioner;
 
 /// Type alias for Venice properties (key-value configuration map)
 pub type VeniceProperties = HashMap<String, String>;
+
+/// The class name store metadata gives for [`DefaultVenicePartitioner`], which every store uses
+/// unless it was created with another partitioner.
+pub const DEFAULT_PARTITIONER_CLASS: &str =
+    "com.linkedin.venice.partitioner.DefaultVenicePartitioner";
+
+/// Builds the partitioner for a store whose metadata names a partitioner class other than
+/// [`DEFAULT_PARTITIONER_CLASS`], from the partitioner parameters in that metadata. Register one
+/// per class name with
+/// [`ClientConfigBuilder::partitioner_factory`](crate::config::ClientConfigBuilder::partitioner_factory).
+///
+/// **Java**: `PartitionUtils.getVenicePartitioner(partitionerClass, params)` loads the class named
+/// in the metadata and calls its `(VeniceProperties, Schema)` constructor. Rust cannot load a
+/// class by name, so the application supplies the constructor.
+pub type VenicePartitionerFactory =
+    Arc<dyn Fn(&VeniceProperties) -> VeniceResult<Arc<dyn VenicePartitioner>> + Send + Sync>;
 
 /// Partitioner type enumeration
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

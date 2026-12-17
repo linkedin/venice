@@ -2,7 +2,7 @@
 //
 // Migrated from: com.linkedin.venice.fastclient.ClientConfig.ClientConfigBuilder
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +15,14 @@ use crate::config::client_config::{
     DEFAULT_REFRESH_INTERVAL_SECS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_RETRY_BUDGET_PERCENTAGE,
     StoreMetadataFetchMode,
 };
+use crate::error::VeniceResult;
 use crate::meta::instance_health_monitor::InstanceHealthMonitor;
 use crate::meta::instance_health_monitor_config::InstanceHealthMonitorConfig;
 use crate::meta::{ClientRoutingStrategyType, MetadataExtensionFactory};
 use crate::metrics::{DEFAULT_METER_NAME, MetricNamingFormat};
+use crate::partitioner::{
+    DEFAULT_PARTITIONER_CLASS, VenicePartitioner, VenicePartitionerFactory, VeniceProperties,
+};
 use crate::transport::{
     HttpClientOptions, HttpMiddleware, HttpProtocol, HyperHttpClient, ServiceTransportFactory,
 };
@@ -79,6 +83,7 @@ pub struct ClientConfigBuilder {
 
     // HAR configuration
     har_clusters: Option<HashSet<String>>,
+    partitioner_factories: HashMap<String, VenicePartitionerFactory>,
 
     // Routing configuration
     client_routing_strategy_type: Option<ClientRoutingStrategyType>,
@@ -328,6 +333,32 @@ impl ClientConfigBuilder {
             .filter(|s| !s.is_empty())
             .collect();
         self.har_clusters = Some(clusters);
+        self
+    }
+
+    /// Register the partitioner for stores whose metadata names partitioner class `class_name`.
+    ///
+    /// Stores use [`DefaultVenicePartitioner`](crate::partitioner::DefaultVenicePartitioner)
+    /// unless they were created with another partitioner. For a store that names another class,
+    /// the client calls `factory` with the partitioner parameters from the store's metadata at
+    /// each metadata refresh, and routes keys with the partitioner it returns. That partitioner
+    /// has to put every key in the partition the store's writers used. Without a factory for the
+    /// class, [`start`](crate::client::AvroFastClient::start) fails with
+    /// [`VeniceError::ConfigError`](crate::VeniceError::ConfigError), and a later metadata refresh
+    /// that meets such a class fails and is retried, as any refresh failure is.
+    ///
+    /// **Java**: `PartitionUtils.getVenicePartitioner` loads the class named in the metadata. The
+    /// default partitioner is built in, so [`build`](Self::build) rejects a factory for
+    /// [`DEFAULT_PARTITIONER_CLASS`].
+    pub fn partitioner_factory<F>(mut self, class_name: impl Into<String>, factory: F) -> Self
+    where
+        F: Fn(&VeniceProperties) -> VeniceResult<Arc<dyn VenicePartitioner>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.partitioner_factories
+            .insert(class_name.into(), Arc::new(factory));
         self
     }
 
@@ -768,6 +799,14 @@ impl ClientConfigBuilder {
                 "vson_store(true) is not supported".to_string(),
             ));
         }
+        if self
+            .partitioner_factories
+            .contains_key(DEFAULT_PARTITIONER_CLASS)
+        {
+            return Err(ConfigError::InvalidConfig(format!(
+                "partitioner_factory cannot replace the built-in {DEFAULT_PARTITIONER_CLASS}"
+            )));
+        }
         if self.har_clusters.as_ref().is_some_and(|c| !c.is_empty()) {
             return Err(ConfigError::InvalidConfig(
                 "har_clusters is not supported: this client does not switch to HelixAssisted \
@@ -945,6 +984,7 @@ impl ClientConfigBuilder {
                 .unwrap_or(crate::config::client_config::DEFAULT_CONN_WARMUP_TIMEOUT),
 
             har_clusters: self.har_clusters.unwrap_or_default(),
+            partitioner_factories: self.partitioner_factories,
 
             client_routing_strategy_type: self.client_routing_strategy_type.unwrap_or_default(), // LeastLoaded, as in Java
 
@@ -1764,5 +1804,43 @@ mod load_controller_validation_tests {
             .load_controller_rejection_ratio_update_interval_secs(3)
             .build()
             .expect("a valid window/interval pair must build");
+    }
+}
+
+#[cfg(test)]
+mod partitioner_factory_tests {
+    use super::*;
+    use crate::partitioner::DefaultVenicePartitioner;
+
+    fn default_partitioner(_params: &VeniceProperties) -> VeniceResult<Arc<dyn VenicePartitioner>> {
+        Ok(Arc::new(DefaultVenicePartitioner::new()))
+    }
+
+    #[test]
+    fn a_factory_is_kept_under_its_class_name() {
+        let config = ClientConfigBuilder::default()
+            .store_name("test_store")
+            .partitioner_factory("com.example.CustomPartitioner", default_partitioner)
+            .build()
+            .expect("valid config");
+        assert!(
+            config
+                .partitioner_factories
+                .contains_key("com.example.CustomPartitioner")
+        );
+    }
+
+    #[test]
+    fn a_factory_cannot_replace_the_default_partitioner() {
+        let result = ClientConfigBuilder::default()
+            .store_name("test_store")
+            .partitioner_factory(DEFAULT_PARTITIONER_CLASS, default_partitioner)
+            .build();
+        match result {
+            Err(ConfigError::InvalidConfig(msg)) => {
+                assert!(msg.contains(DEFAULT_PARTITIONER_CLASS), "{msg}");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
     }
 }
