@@ -142,7 +142,9 @@ impl ServiceTransportClient {
             service_name: service_name.into(),
             endpoints,
             http_client,
-            next_ticket: AtomicU64::new(0),
+            // A random start, so that clients sharing a host list, such as after a coordinated
+            // restart, do not all send their first request to the same host.
+            next_ticket: AtomicU64::new(crate::meta::load_controller::next_rng_seed()),
             max_attempts: Self::DEFAULT_MAX_ATTEMPTS,
             _background: None,
         }
@@ -458,6 +460,23 @@ pub(crate) mod tests {
             "{error}"
         );
         assert!(http.urls().is_empty());
+    }
+
+    /// Transports over the same host list start on different hosts.
+    #[tokio::test]
+    async fn new_transports_do_not_all_start_on_the_same_host() {
+        let hosts: Vec<_> = (0..4)
+            .map(|i| Endpoint::new(format!("http://h{i}:1"), 1.0))
+            .collect();
+        let http = Arc::new(RecordingHttp::default());
+        for _ in 0..32 {
+            transport(hosts.clone(), http.clone())
+                .get("/x")
+                .await
+                .unwrap();
+        }
+        let first_hosts: std::collections::HashSet<_> = http.urls().into_iter().collect();
+        assert!(first_hosts.len() > 1, "{first_hosts:?}");
     }
 
     #[tokio::test]
