@@ -89,6 +89,7 @@ import static org.testng.Assert.fail;
 
 import com.linkedin.davinci.client.DaVinciRecordTransformerConfig;
 import com.linkedin.davinci.client.DaVinciRecordTransformerFunctionalInterface;
+import com.linkedin.davinci.client.DaVinciRecordTransformerRecordMetadata;
 import com.linkedin.davinci.client.InternalDaVinciRecordTransformerConfig;
 import com.linkedin.davinci.compression.StorageEngineBackedCompressorFactory;
 import com.linkedin.davinci.config.VeniceServerConfig;
@@ -3582,8 +3583,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopicCached(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopicCached(any());
@@ -3824,8 +3825,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -3975,8 +3976,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     doReturn(true).when(mockTopicManager).containsTopic(any());
     doReturn(true).when(mockTopicManagerRemote).containsTopic(any());
@@ -4189,8 +4190,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(nodeType == DA_VINCI)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());
@@ -5815,16 +5816,33 @@ public abstract class StoreIngestionTaskTest {
   public void testChunkDeletesBypassRecordTransformer(boolean storeRecords) throws Exception {
     byte[] divKey = LeaderFollowerStoreIngestionTask.getGlobalRtDivKeyName(PARTITION_FOO, "broker:1234")
         .getBytes(StandardCharsets.UTF_8);
-    byte[] chunkKey = Arrays.copyOf(putKeyFoo, putKeyFoo.length + 1);
+    Schema keySchema = Schema.create(Schema.Type.INT);
+    RecordSerializer<Integer> keySerializer = FastSerializerDeserializerFactory.getFastAvroGenericSerializer(keySchema);
+    byte[] userKey = keySerializer.serialize(1);
+    byte[] chunkUserKey = keySerializer.serialize(2);
+    byte[] chunkKey = Arrays.copyOf(chunkUserKey, chunkUserKey.length + 1);
+    List<Integer> deletedKeys = new ArrayList<>();
     int chunkSchemaId = AvroProtocolDefinition.CHUNK.getCurrentProtocolVersion();
-    when(mockSchemaRepo.getKeySchema(storeNameWithoutVersionInfo))
-        .thenReturn(new SchemaEntry(SCHEMA_ID, Schema.create(Schema.Type.INT)));
+    when(mockSchemaRepo.getKeySchema(storeNameWithoutVersionInfo)).thenReturn(new SchemaEntry(SCHEMA_ID, keySchema));
     when(mockSchemaRepo.getSupersetOrLatestValueSchema(storeNameWithoutVersionInfo))
         .thenReturn(new SchemaEntry(SCHEMA_ID, Schema.create(Schema.Type.STRING)));
     DaVinciRecordTransformerConfig transformerConfig =
-        new DaVinciRecordTransformerConfig.Builder().setRecordTransformerFunction(TestStringRecordTransformer::new)
-            .setStoreRecordsInDaVinci(storeRecords)
-            .build();
+        new DaVinciRecordTransformerConfig.Builder().setRecordTransformerFunction(
+            (store, version, key, input, output, transformer) -> new TestStringRecordTransformer(
+                store,
+                version,
+                key,
+                input,
+                output,
+                transformer) {
+              @Override
+              public void processDelete(
+                  Lazy<Integer> key,
+                  int partitionId,
+                  DaVinciRecordTransformerRecordMetadata recordMetadata) {
+                deletedKeys.add(key.get());
+              }
+            }).setStoreRecordsInDaVinci(storeRecords).build();
 
     StoreIngestionTaskTestConfig config = new StoreIngestionTaskTestConfig(Collections.singleton(PARTITION_FOO), () -> {
       TestUtils.waitForNonDeterministicAssertion(
@@ -5843,12 +5861,11 @@ public abstract class StoreIngestionTaskTest {
           10);
       processDeleteRecord(divKafkaKey, chunkSchemaId, 11);
       processDeleteRecord(new KafkaKey(MessageType.DELETE, chunkKey), chunkSchemaId, 12);
-      processDeleteRecord(new KafkaKey(MessageType.DELETE, putKeyFoo), SCHEMA_ID, 13);
+      processDeleteRecord(new KafkaKey(MessageType.DELETE, userKey), SCHEMA_ID, 13);
 
       verify(mockAbstractStorageEngine).deleteGlobalRtDivMetadata(divKey);
       verify(mockAbstractStorageEngine, times(storeRecords ? 1 : 0)).delete(PARTITION_FOO, chunkKey);
-      verify(mockDaVinciRecordTransformerStats)
-          .recordDeleteLatency(eq(storeNameWithoutVersionInfo), anyInt(), anyDouble(), anyLong());
+      assertEquals(deletedKeys, Collections.singletonList(1));
       assertEquals(
           storeIngestionTaskUnderTest.getPartitionConsumptionState(PARTITION_FOO).getEstimatedUniqueIngestedKeyCount(),
           storeRecords ? 1L : 0L);
@@ -6569,8 +6586,8 @@ public abstract class StoreIngestionTaskTest {
         null,
         null,
         this.mockStorageService).setIsDaVinciClient(isDaVinci)
-            .setAggKafkaConsumerService(aggKafkaConsumerService)
-            .build();
+        .setAggKafkaConsumerService(aggKafkaConsumerService)
+        .build();
 
     Properties kafkaProps = new Properties();
     kafkaProps.put(KAFKA_BOOTSTRAP_SERVERS, inMemoryLocalKafkaBroker.getPubSubBrokerAddress());

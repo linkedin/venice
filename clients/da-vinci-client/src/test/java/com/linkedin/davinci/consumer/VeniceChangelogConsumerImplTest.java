@@ -595,8 +595,8 @@ public class VeniceChangelogConsumerImplTest {
     doReturn(
         Collections
             .singletonMap(newPartition, Collections.singletonList(constructEndOfPushMessage(newVersionTopic, 0, 11L))))
-                .when(mockInternalSeekConsumer)
-                .poll(anyLong());
+        .when(mockInternalSeekConsumer)
+        .poll(anyLong());
     VeniceAfterImageConsumerImpl<String, Utf8> consumer = new VeniceAfterImageConsumerImpl<>(
         changelogClientConfig,
         mockPubSubConsumer,
@@ -710,8 +710,8 @@ public class VeniceChangelogConsumerImplTest {
     doReturn(
         Collections
             .singletonMap(newPartition, Collections.singletonList(constructEndOfPushMessage(newViewTopic, 0, 11L))))
-                .when(mockInternalSeekConsumer)
-                .poll(anyLong());
+        .when(mockInternalSeekConsumer)
+        .poll(anyLong());
     VeniceAfterImageConsumerImpl<String, Utf8> consumer = new VeniceAfterImageConsumerImpl<>(
         changelogClientConfig,
         mockPubSubConsumer,
