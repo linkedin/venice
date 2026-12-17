@@ -574,8 +574,10 @@ async fn batch_get_typed_fails_when_one_value_cannot_be_read() {
         .batch_get_typed::<_, EvolvedEntity>(keys, &evolved_entity_schema(), &NoContext)
         .await;
     assert!(
-        matches!(result, Err(VeniceError::DeserializationError(_))),
-        "expected the truncated value to fail the call, got {result:?}"
+        matches!(result, Err(VeniceError::ClientException(ref msg))
+            if msg.contains("At least one route did not complete")
+                && msg.contains("value schema id 1")),
+        "expected the truncated value to fail its route and the call, got {result:?}"
     );
 }
 
@@ -635,57 +637,123 @@ async fn stream_batch_get_typed_delivers_each_value_read_into_the_requested_type
     assert_eq!(missing, vec![VeniceKey::from_string("absent".to_string())]);
 }
 
-#[tokio::test]
-async fn a_value_the_stream_cannot_read_is_an_error_item_and_the_rest_still_arrive() {
-    // Built by hand so the unreadable value comes first, ahead of the values that must still arrive.
-    let client = make_client(
-        ClientConfig::for_test(),
-        Arc::new(MultiGetTransport {
-            values: HashMap::new(),
-        }),
-    );
-    let entity = |avro_value: Vec<u8>| EntityResponse {
-        avro_key: Vec::new(),
-        venice_avro_schema_id: 1,
-        avro_value: avro_value.into(),
+/// Serves the first batch request from `first` and every later one from `rest`.
+struct FirstBatchThenTransport {
+    first: MultiGetTransport,
+    rest: MultiGetTransport,
+    posts: AtomicUsize,
+}
+
+#[async_trait]
+impl TransportClient for FirstBatchThenTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Err(VeniceError::KeyNotFound)
+    }
+
+    async fn post(
+        &self,
+        request_path: &str,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        if self.posts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.first.post(request_path, headers, body).await
+        } else {
+            self.rest.post(request_path, headers, body).await
+        }
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        _ctx: &CallContext,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(request_path, headers, body).await
+    }
+}
+
+/// A client with batch-get retry on whose first batch request returns an unreadable value for
+/// `k2`, and whose later requests return readable values for `k1` to `k3`.
+fn client_with_an_unreadable_first_answer() -> (AvroFastClient, HashSet<VeniceKey<String>>) {
+    let readable: HashMap<String, Vec<u8>> = (1..=3)
+        .map(|i| {
+            (
+                format!("k{i}"),
+                encoded_entity(format!("k{i}").into_bytes(), i),
+            )
+        })
+        .collect();
+    let mut first = readable.clone();
+    first.insert("k2".to_string(), vec![0x02]);
+    let transport = FirstBatchThenTransport {
+        first: MultiGetTransport { values: first },
+        rest: MultiGetTransport { values: readable },
+        posts: AtomicUsize::new(0),
     };
-    let key = |k: &str| VeniceKey::from_string(k.to_string());
-    let (tx, source) = mpsc::channel(4);
-    for item in [
-        (key("bad"), Some(entity(vec![0x02]))),
-        (key("good"), Some(entity(encoded_entity(vec![0x01], 1)))),
-        (key("absent"), None),
-    ] {
-        tx.send(Ok(item)).await.expect("send");
-    }
-    drop(tx);
-
-    let StreamingHandle { mut rx, task } = read_stream_as::<_, EvolvedEntity>(
-        StreamingHandle::new(source, tokio::spawn(async {})),
-        Arc::clone(client.metadata()),
-        evolved_entity_schema(),
-        4,
+    let client = make_client(
+        config_with_retry_flags(false, true, false),
+        Arc::new(transport),
     );
-    let mut items = Vec::new();
+    let keys = ["k1", "k2", "k3", "absent"]
+        .into_iter()
+        .map(|k| VeniceKey::from_string(k.to_string()))
+        .collect();
+    (client, keys)
+}
+
+/// Values are read inside their route, so a value that does not read fails the route and the
+/// retry asks for its keys again, as in Java. Reading after the call would have let the
+/// unreadable value through as the key's answer.
+#[tokio::test(start_paused = true)]
+async fn a_value_that_does_not_read_is_asked_for_again_by_the_batch_retry() {
+    let expected = |i: i32| evolved_entity(format!("k{i}").into_bytes(), i64::from(i));
+
+    let (client, keys) = client_with_an_unreadable_first_answer();
+    let values = client
+        .batch_get(keys, &NoContext)
+        .await
+        .expect("the retry reads every value");
+    assert_eq!(values.len(), 3);
+
+    let (client, keys) = client_with_an_unreadable_first_answer();
+    let entities: HashMap<_, EvolvedEntity> = client
+        .batch_get_typed(keys, &evolved_entity_schema(), &NoContext)
+        .await
+        .expect("the retry reads every value");
+    assert_eq!(
+        entities.get(&VeniceKey::from_string("k2".to_string())),
+        Some(&expected(2))
+    );
+    assert_eq!(entities.len(), 3);
+
+    let (client, keys) = client_with_an_unreadable_first_answer();
+    let StreamingHandle { mut rx, task } = client
+        .stream_batch_get_typed_with_receiver::<_, EvolvedEntity>(
+            keys,
+            &evolved_entity_schema(),
+            &NoContext,
+        )
+        .await
+        .expect("stream starts");
+    let mut found = HashMap::new();
+    let mut missing = Vec::new();
     while let Some(item) = rx.recv().await {
-        items.push(item);
+        match item.expect("no error items") {
+            (key, Some(value)) => {
+                found.insert(key, value);
+            }
+            (key, None) => missing.push(key),
+        }
     }
-    task.await.expect("mapper finishes cleanly");
-
-    assert_eq!(items.len(), 3, "one item per key: {items:?}");
-    assert!(
-        matches!(items[0], Err(VeniceError::DeserializationError(_))),
-        "expected the truncated value to arrive as an error item, got {:?}",
-        items[0]
-    );
+    task.await.expect("producer finishes cleanly");
     assert_eq!(
-        items[1].as_ref().expect("good value"),
-        &(key("good"), Some(evolved_entity(vec![0x01], 1)))
+        found.get(&VeniceKey::from_string("k2".to_string())),
+        Some(&expected(2))
     );
-    assert_eq!(
-        items[2].as_ref().expect("absent key"),
-        &(key("absent"), None)
-    );
+    assert_eq!(found.len(), 3);
+    assert_eq!(missing, vec![VeniceKey::from_string("absent".to_string())]);
 }
 
 #[tokio::test]
@@ -712,7 +780,7 @@ async fn stream_batch_get_typed_collects_values_and_the_keys_the_store_does_not_
 }
 
 #[tokio::test]
-async fn stream_batch_get_typed_fails_when_one_value_cannot_be_read() {
+async fn a_value_the_collected_stream_cannot_read_leaves_its_route_out() {
     let values = [
         ("good".to_string(), encoded_entity(vec![0x01], 1)),
         ("bad".to_string(), vec![0x02]),
@@ -728,13 +796,19 @@ async fn stream_batch_get_typed_fails_when_one_value_cannot_be_read() {
         .map(|k| VeniceKey::from_string(k.to_string()))
         .collect();
 
-    let result = client
+    // Without retry, the failed route's keys get no answer, as a failed route's keys get none
+    // in Java's partial streaming, so the response is not full.
+    let response = client
         .stream_batch_get_typed::<_, EvolvedEntity>(keys, &evolved_entity_schema(), &NoContext)
-        .await;
+        .await
+        .expect("a partial stream does not fail on a failed route");
+    assert!(!response.is_full_response);
     assert!(
-        matches!(result, Err(VeniceError::DeserializationError(_))),
-        "expected the truncated value to fail the call, got {result:?}"
+        !response
+            .value_map
+            .contains_key(&VeniceKey::from_string("bad".to_string()))
     );
+    assert!(response.non_existing_keys.is_empty());
 }
 
 // ---------------------------------------------------------------------------

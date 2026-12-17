@@ -7,7 +7,7 @@
 
 use super::serialize_compute_request;
 use super::serialize_multi_get_request;
-use super::types::{EntityResponse, VeniceResponseMap, raw_entity};
+use super::types::{EntityResponse, ValueRead, VeniceResponseMap, raw_entity};
 use crate::client::StreamingHandle;
 use crate::client::VeniceKeyBound;
 use crate::client::request_context::{
@@ -803,7 +803,18 @@ impl AvroGenericStoreClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, EntityResponse>> {
-        let call_context = CallContext::new(ctx);
+        self.batch_get_read(keys, &CallContext::new(ctx), raw_entity())
+            .await
+    }
+
+    /// [`batch_get`](Self::batch_get), with each value read by `read` inside its route (see
+    /// [`ValueRead`]). A value that does not read fails its route.
+    pub(crate) async fn batch_get_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        call_context: &CallContext,
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<HashMap<K, T>> {
         // Java: new BatchGetRequestContext<>(keys.size(), false) (line 45)
         let ctx = BatchGetRequestContext::<K>::new(keys.len(), false);
         let (mut rx, task, _) = self
@@ -811,8 +822,9 @@ impl AvroGenericStoreClient {
                 keys,
                 ctx,
                 RequestType::MultiGetStreaming,
-                &call_context,
+                call_context,
                 None,
+                read,
             )
             .await?;
 
@@ -878,7 +890,22 @@ impl AvroGenericStoreClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, EntityResponse>> {
-        let call_context = CallContext::new(ctx);
+        self.stream_batch_get_with_receiver_read(keys, &CallContext::new(ctx), raw_entity())
+            .await
+    }
+
+    /// [`stream_batch_get_with_receiver`](Self::stream_batch_get_with_receiver), with each value
+    /// read by `read` inside its route (see [`ValueRead`]). A value that does not read fails its
+    /// route.
+    pub(crate) async fn stream_batch_get_with_receiver_read<
+        K: VeniceKeyBound,
+        T: Send + 'static,
+    >(
+        &self,
+        keys: HashSet<K>,
+        call_context: &CallContext,
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<StreamingHandle<K, T>> {
         // Java: new BatchGetRequestContext<>(keys.size(), true) (line 65)
         let ctx = BatchGetRequestContext::<K>::new(keys.len(), true);
         let (rx, task, _) = self
@@ -886,8 +913,9 @@ impl AvroGenericStoreClient {
                 keys,
                 ctx,
                 RequestType::MultiGetStreaming,
-                &call_context,
+                call_context,
                 None,
+                read,
             )
             .await?;
         Ok(StreamingHandle::new(rx, task))
@@ -916,6 +944,7 @@ impl AvroGenericStoreClient {
                 RequestType::MultiGetStreaming,
                 &call_context,
                 None,
+                raw_entity(),
             )
             .await?;
 
@@ -1329,15 +1358,16 @@ impl AvroGenericStoreClient {
     /// | Rust                        | Java method / lines                                                  |
     /// |-----------------------------|----------------------------------------------------------------------|
     /// | `stream_batch_get_internal` | `streamingBatchGet()` (lines 293-309) → `multiKeyStreamingRequest()` |
-    pub(crate) async fn stream_batch_get_internal<K: VeniceKeyBound>(
+    pub(crate) async fn stream_batch_get_internal<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         keys: HashSet<K>,
         request_context: BatchGetRequestContext<K>,
         request_type: RequestType,
         call_context: &CallContext,
         abandon_signal: Option<&AbandonSignal>,
+        read: ValueRead<EntityResponse, T>,
     ) -> VeniceResult<(
-        mpsc::Receiver<VeniceResult<(K, Option<EntityResponse>)>>,
+        mpsc::Receiver<VeniceResult<(K, Option<T>)>>,
         tokio::task::JoinHandle<()>,
         Option<BatchGetRequestContext<K>>,
     )> {
@@ -1386,112 +1416,126 @@ impl AvroGenericStoreClient {
             serialize_multi_get_request(&request_schema, route_keys)
         };
 
-        // Response handler: decompress + return EntityResponse per record.
+        // Response handler: decompress each record and read it into `T`.
         // Capture metadata for decompression (needs compressor lookup by version).
         // current_version is captured from the request context BEFORE dispatch so
         // that in-flight version transitions don't cause wrong-dictionary decompression.
         let metadata_for_handler = Arc::clone(&self.metadata);
         let decompression_ns = request_context.inner().decompression_ns_accumulator();
         let deserialization_ns = request_context.inner().deserialization_ns_accumulator();
-        let route_response_handler =
-            move |route_keys: &[KeyInfo<K>],
-                  response: &TransportClientResponse,
-                  store_name: &str,
-                  current_version: i32|
-                  -> RouteResponseResult<K, Option<EntityResponse>> {
-                let deserialization_start = Instant::now();
-                let records = match deserialize_multi_get_response(&response_schema, &response.body)
+        let route_response_handler = move |route_keys: &[KeyInfo<K>],
+                                           response: &TransportClientResponse,
+                                           store_name: &str,
+                                           current_version: i32|
+              -> RouteResponseResult<K, Option<T>> {
+            let deserialization_start = Instant::now();
+            let records = match deserialize_multi_get_response(&response_schema, &response.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    error!("Failed to deserialize batch-get response: {}", e);
+                    return RouteResponseResult::RouteError(VeniceError::DeserializationError(
+                        format!("Failed to deserialize batch-get response: {}", e),
+                    ));
+                }
+            };
+            deserialization_ns.fetch_add(
+                deserialization_start.elapsed().as_nanos() as i64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let mut items = Vec::new();
+            let mut keys_seen = std::collections::HashSet::new();
+            let mut success_key_count = 0u32;
+
+            for record in records {
+                // Java batch_get uses keyIndex as a direct non-negative index into
+                // the route's key list. Negative keyIndex handling only exists in
+                // the compute path (via AbstractRecordStreamDecoder).
+                // Java: batchGetTransportRequestCompletionHandler uses record.keyIndex
+                // directly — no Math.abs(), no negative-index protocol.
+                let idx = record.key_index as usize;
+                if idx >= route_keys.len() {
+                    continue;
+                }
+                keys_seen.insert(idx);
+                let ki = &route_keys[idx];
+
+                let decompression_start = Instant::now();
+                let decompressed_value = if response.compression_strategy
+                    == CompressionStrategy::NoOp
                 {
-                    Ok(r) => r,
-                    Err(e) => {
-                        error!("Failed to deserialize batch-get response: {}", e);
-                        return RouteResponseResult::RouteError(VeniceError::DeserializationError(
-                            format!("Failed to deserialize batch-get response: {}", e),
-                        ));
+                    record.value
+                } else {
+                    match metadata_for_handler
+                        .get_compressor(response.compression_strategy, current_version)
+                        .and_then(|c| c.decompress(&record.value))
+                    {
+                        Ok(d) => d,
+                        // A value that cannot be decompressed is not a miss. The
+                        // route fails, as in Java's `decompressRecord`, so the key
+                        // is not reported as missing and stays retriable.
+                        Err(e) => {
+                            return RouteResponseResult::RouteErrorAfterRecords {
+                                items,
+                                success_key_count,
+                                error: VeniceError::ClientException(format!(
+                                    "Unable to decompress the record, \
+                                             compressionStrategy:{} store:{} version:{}: {}",
+                                    response.compression_strategy, store_name, current_version, e
+                                )),
+                            };
+                        }
+                    }
+                };
+                decompression_ns.fetch_add(
+                    decompression_start.elapsed().as_nanos() as i64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+
+                // Read the value here, inside the route, as Java's decodeBatchGetResponse
+                // deserializes each record: a value that does not read fails the route like
+                // a decompression failure, leaving its keys for the retry layer. The time
+                // counts toward the response's deserialization time, as Java's
+                // recordRecordDeserializationTime does.
+                let read_start = Instant::now();
+                let value = match read(EntityResponse {
+                    avro_key: ki.get_serialized_key().to_vec(),
+                    venice_avro_schema_id: record.schema_id,
+                    // Vec<u8> -> Bytes is a no-cost move (Bytes::from(Vec)
+                    // takes ownership of the existing allocation). The
+                    // batch-get path produces decompressed_value via Avro
+                    // decoding, which already allocated; wrapping into
+                    // Bytes adds zero overhead.
+                    avro_value: decompressed_value.into(),
+                }) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return RouteResponseResult::RouteErrorAfterRecords {
+                            items,
+                            success_key_count,
+                            error,
+                        };
                     }
                 };
                 deserialization_ns.fetch_add(
-                    deserialization_start.elapsed().as_nanos() as i64,
+                    read_start.elapsed().as_nanos() as i64,
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                let mut items = Vec::new();
-                let mut keys_seen = std::collections::HashSet::new();
-                let mut success_key_count = 0u32;
 
-                for record in records {
-                    // Java batch_get uses keyIndex as a direct non-negative index into
-                    // the route's key list. Negative keyIndex handling only exists in
-                    // the compute path (via AbstractRecordStreamDecoder).
-                    // Java: batchGetTransportRequestCompletionHandler uses record.keyIndex
-                    // directly — no Math.abs(), no negative-index protocol.
-                    let idx = record.key_index as usize;
-                    if idx >= route_keys.len() {
-                        continue;
-                    }
-                    keys_seen.insert(idx);
-                    let ki = &route_keys[idx];
+                success_key_count += 1;
+                items.push((ki.get_key().clone(), Some(value)));
+            }
 
-                    let decompression_start = Instant::now();
-                    let decompressed_value =
-                        if response.compression_strategy == CompressionStrategy::NoOp {
-                            record.value
-                        } else {
-                            match metadata_for_handler
-                                .get_compressor(response.compression_strategy, current_version)
-                                .and_then(|c| c.decompress(&record.value))
-                            {
-                                Ok(d) => d,
-                                // A value that cannot be decompressed is not a miss. The
-                                // route fails, as in Java's `decompressRecord`, so the key
-                                // is not reported as missing and stays retriable.
-                                Err(e) => {
-                                    return RouteResponseResult::RouteErrorAfterRecords {
-                                        items,
-                                        success_key_count,
-                                        error: VeniceError::ClientException(format!(
-                                            "Unable to decompress the record, \
-                                             compressionStrategy:{} store:{} version:{}: {}",
-                                            response.compression_strategy,
-                                            store_name,
-                                            current_version,
-                                            e
-                                        )),
-                                    };
-                                }
-                            }
-                        };
-                    decompression_ns.fetch_add(
-                        decompression_start.elapsed().as_nanos() as i64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-
-                    success_key_count += 1;
-                    items.push((
-                        ki.get_key().clone(),
-                        Some(EntityResponse {
-                            avro_key: ki.get_serialized_key().to_vec(),
-                            venice_avro_schema_id: record.schema_id,
-                            // Vec<u8> -> Bytes is a no-cost move (Bytes::from(Vec)
-                            // takes ownership of the existing allocation). The
-                            // batch-get path produces decompressed_value via Avro
-                            // decoding, which already allocated; wrapping into
-                            // Bytes adds zero overhead.
-                            avro_value: decompressed_value.into(),
-                        }),
-                    ));
+            // Keys not in response -> not found
+            for (i, ki) in route_keys.iter().enumerate() {
+                if !keys_seen.contains(&i) {
+                    items.push((ki.get_key().clone(), None));
                 }
-
-                // Keys not in response -> not found
-                for (i, ki) in route_keys.iter().enumerate() {
-                    if !keys_seen.contains(&i) {
-                        items.push((ki.get_key().clone(), None));
-                    }
-                }
-                RouteResponseResult::Ok {
-                    items,
-                    success_key_count,
-                }
-            };
+            }
+            RouteResponseResult::Ok {
+                items,
+                success_key_count,
+            }
+        };
 
         let (rx, task, retry_inner) = self
             .multi_key_streaming_request(

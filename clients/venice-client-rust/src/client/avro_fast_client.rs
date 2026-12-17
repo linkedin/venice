@@ -229,23 +229,19 @@ impl AvroFastClient {
     /// Batch counterpart of [`get`](Self::get).
     ///
     /// Keys not found in the store are absent from the returned map. Partial
-    /// success is NOT allowed: if any route fails, the call fails, and a single
-    /// undecodable value fails the whole call.
+    /// success is NOT allowed: if any route fails, the call fails.
+    ///
+    /// Each value is decoded inside the route that fetched it, as in Java: a value that does not
+    /// decode fails its route. With batch-get long-tail retry enabled, the route's unanswered keys
+    /// are retried when the threshold fires; otherwise the call fails.
     #[tracing::instrument(skip(self, keys, ctx), fields(store_name = %self.inner.get_store_name(), num_keys = keys.len(), operation = "batch_get"))]
     pub async fn batch_get<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, AvroValue>> {
-        let raw = self.batch_get_entities(keys, ctx).await?;
-        let mut out = HashMap::with_capacity(raw.len());
-        for (key, response) in raw {
-            out.insert(
-                key,
-                decode_entity_response(self.inner.metadata(), &response)?,
-            );
-        }
-        Ok(out)
+        self.read_many(keys, ctx, Arc::clone(&self.generic_read))
+            .await
     }
 
     /// Read one key into `V`, any type implementing serde's `Deserialize`. Returns `Ok(None)`
@@ -312,13 +308,9 @@ impl AvroFastClient {
             match self.retry_for_single_get() {
                 // The retry layer runs each attempt on its own task, so the read owns its schema.
                 Some(retry) => {
-                    let metadata = Arc::clone(metadata);
-                    let reader_schema = reader_schema.clone();
-                    let read: ValueRead<EntityResponse, V> =
-                        Arc::new(move |entity: EntityResponse| {
-                            decode_entity_response_as(&metadata, &entity, &reader_schema)
-                        });
-                    retry.get_read(key, ctx, read).await
+                    retry
+                        .get_read(key, ctx, self.typed_read(reader_schema))
+                        .await
                 }
                 None => {
                     let read = |entity: EntityResponse| {
@@ -336,24 +328,20 @@ impl AvroFastClient {
     /// Batch counterpart of [`get_typed`](Self::get_typed).
     ///
     /// Keys not found in the store are absent from the returned map. Partial
-    /// success is NOT allowed: if any route fails, the call fails, and a single
-    /// value that cannot be read into `V` fails the whole call.
+    /// success is NOT allowed: if any route fails, the call fails.
+    ///
+    /// As in [`batch_get`](Self::batch_get), each value is read inside its route, so a value that
+    /// cannot be read into `V` fails its route, and its keys are retried when batch-get long-tail
+    /// retry is enabled.
     #[tracing::instrument(skip(self, keys, reader_schema, ctx), fields(store_name = %self.inner.get_store_name(), num_keys = keys.len(), operation = "batch_get_typed"))]
-    pub async fn batch_get_typed<K: VeniceKeyBound, V: DeserializeOwned>(
+    pub async fn batch_get_typed<K: VeniceKeyBound, V: DeserializeOwned + Send + 'static>(
         &self,
         keys: HashSet<K>,
         reader_schema: &Schema,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, V>> {
-        let raw = self.batch_get_entities(keys, ctx).await?;
-        let mut out = HashMap::with_capacity(raw.len());
-        for (key, response) in raw {
-            out.insert(
-                key,
-                decode_entity_response_as(self.inner.metadata(), &response, reader_schema)?,
-            );
-        }
-        Ok(out)
+        self.read_many(keys, ctx, self.typed_read(reader_schema))
+            .await
     }
 
     /// Streaming counterpart of [`batch_get_typed`](Self::batch_get_typed): keys arrive on the
@@ -361,10 +349,12 @@ impl AvroFastClient {
     /// [`stream_batch_get_entities_with_receiver`](Self::stream_batch_get_entities_with_receiver)
     /// delivers raw values.
     ///
-    /// Partial success IS allowed, as for the raw stream: a route that fails sends an error item
-    /// and the other routes keep delivering. A value that cannot be read into `V` arrives as an
-    /// error item in its key's place, and the rest of the stream continues. A key not found in
-    /// the store arrives with `None`.
+    /// Partial success IS allowed, as for the raw stream. A key not found in the store arrives
+    /// with `None`.
+    ///
+    /// Values are read inside their route, as in Java: a value that cannot be read into `V` fails
+    /// its route like any other route failure. The values read before it still arrive, and with
+    /// batch-get long-tail retry enabled the route's other keys are asked for again.
     pub async fn stream_batch_get_typed_with_receiver<K, V>(
         &self,
         keys: HashSet<K>,
@@ -375,22 +365,18 @@ impl AvroFastClient {
         K: VeniceKeyBound,
         V: DeserializeOwned + Send + 'static,
     {
-        let capacity = keys.len().max(1) + 1;
-        let source = self
-            .stream_batch_get_entities_with_receiver(keys, ctx)
-            .await?;
-        Ok(read_stream_as(
-            source,
-            Arc::clone(self.inner.metadata()),
-            reader_schema.clone(),
-            capacity,
-        ))
+        let key_count = keys.len();
+        self.load_controlled_stream(
+            RequestType::MultiGetStreaming,
+            key_count,
+            self.dispatch_stream_read(keys, ctx, self.typed_read(reader_schema)),
+        )
+        .await
     }
 
     /// [`stream_batch_get_typed_with_receiver`](Self::stream_batch_get_typed_with_receiver),
     /// collected into a [`ResponseMap`]: the values found, the keys the store does not have, and
-    /// whether every key got an answer. Any error item, from a route or from a value that cannot
-    /// be read into `V`, fails the call, as it does for
+    /// whether every key got an answer. Any error item fails the call, as it does for
     /// [`stream_batch_get_entities`](Self::stream_batch_get_entities).
     pub async fn stream_batch_get_typed<K, V>(
         &self,
@@ -514,14 +500,42 @@ impl AvroFastClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, EntityResponse>> {
+        self.read_many(keys, ctx, raw_entity()).await
+    }
+
+    /// A batch get whose values `read` turns into `T` inside their routes, through the retry
+    /// client when batch-get long-tail retry is enabled.
+    async fn read_many<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<HashMap<K, T>> {
         let key_count = keys.len();
         self.load_controlled(RequestType::MultiGetStreaming, key_count, async move {
             match self.retry_for_batch_get() {
-                Some(retry) => retry.batch_get(keys, ctx).await,
-                None => self.inner.batch_get(keys, ctx).await,
+                Some(retry) => retry.batch_get_read(keys, ctx, read).await,
+                None => {
+                    self.inner
+                        .batch_get_read(keys, &CallContext::new(ctx), read)
+                        .await
+                }
             }
         })
         .await
+    }
+
+    /// A read of each value into `V` through `reader_schema`. It owns a copy of the schema, since
+    /// routes and retry attempts read on tasks of their own.
+    fn typed_read<V: DeserializeOwned + Send + 'static>(
+        &self,
+        reader_schema: &Schema,
+    ) -> ValueRead<EntityResponse, V> {
+        let metadata = Arc::clone(self.inner.metadata());
+        let reader_schema = reader_schema.clone();
+        Arc::new(move |entity: EntityResponse| {
+            decode_entity_response_as(&metadata, &entity, &reader_schema)
+        })
     }
 
     /// Streaming batch get collecting raw [`EntityResponse`]s into a
@@ -557,19 +571,29 @@ impl AvroFastClient {
         self.load_controlled_stream(
             RequestType::MultiGetStreaming,
             key_count,
-            self.dispatch_stream_batch_get_with_receiver(keys, ctx),
+            self.dispatch_stream_read(keys, ctx, raw_entity()),
         )
         .await
     }
 
-    async fn dispatch_stream_batch_get_with_receiver<K: VeniceKeyBound>(
+    /// A streaming batch get whose values `read` turns into `T` inside their routes.
+    async fn dispatch_stream_read<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
-    ) -> VeniceResult<StreamingHandle<K, EntityResponse>> {
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<StreamingHandle<K, T>> {
         match self.retry_for_batch_get() {
-            Some(retry) => retry.stream_batch_get_with_receiver(keys, ctx).await,
-            None => self.inner.stream_batch_get_with_receiver(keys, ctx).await,
+            Some(retry) => {
+                retry
+                    .stream_batch_get_with_receiver_read(keys, ctx, read)
+                    .await
+            }
+            None => {
+                self.inner
+                    .stream_batch_get_with_receiver_read(keys, &CallContext::new(ctx), read)
+                    .await
+            }
         }
     }
 
@@ -856,24 +880,6 @@ fn decode_with_writer_schema(
     })?;
     schema::decode_avro_checked(&writer_schema, bytes).map_err(|e| {
         VeniceError::DeserializationError(format!("{e} (value schema id {schema_id})"))
-    })
-}
-
-/// Read each value of a raw entity stream into `V` as it arrives, sending the result on a new
-/// stream. A value that cannot be read becomes an error item in its key's place, and the rest of
-/// the stream continues.
-fn read_stream_as<K, V>(
-    source: StreamingHandle<K, EntityResponse>,
-    metadata: Arc<RequestBasedMetadata>,
-    reader_schema: Schema,
-    capacity: usize,
-) -> StreamingHandle<K, V>
-where
-    K: VeniceKeyBound,
-    V: DeserializeOwned + Send + 'static,
-{
-    map_stream(source, capacity, move |response: EntityResponse| {
-        decode_entity_response_as(&metadata, &response, &reader_schema)
     })
 }
 

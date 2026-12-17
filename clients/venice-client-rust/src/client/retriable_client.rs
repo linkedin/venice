@@ -1211,13 +1211,14 @@ impl RetriableAvroGenericStoreClient {
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
     /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
-    async fn batch_get_with_retry<K: VeniceKeyBound>(
+    async fn batch_get_with_retry<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         keys: HashSet<K>,
         threshold: Duration,
         call_context: &CallContext,
         is_partial_success_allowed: bool,
-    ) -> VeniceResult<(HashMap<K, EntityResponse>, HashSet<K>)> {
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<(HashMap<K, T>, HashSet<K>)> {
         debug!(
             "Retriable batch-get: num_keys={}, threshold={:?}, retry_manager={}",
             keys.len(),
@@ -1257,6 +1258,7 @@ impl RetriableAvroGenericStoreClient {
                     RequestType::MultiGetStreaming,
                     call_context,
                     Some(&original_abandon_signal),
+                    Arc::clone(&read),
                 )
                 .await?;
             // Retry context should be Some because we called init_retry_context.
@@ -1303,6 +1305,7 @@ impl RetriableAvroGenericStoreClient {
                                 RequestType::MultiGetStreaming,
                                 &li,
                                 Some(&retry_abandon_signal_inner),
+                                read,
                             )
                             .await?;
                         let _retry_orchestrator_guard = AbortOnDrop::new(task.abort_handle());
@@ -1353,23 +1356,24 @@ impl RetriableAvroGenericStoreClient {
             )
             .await;
 
-        let initial_panic = match result.as_ref() {
+        // Decided before awaiting, so no borrow of the result is held across the await.
+        let retry_answered = matches!(
+            result.as_ref(),
             Ok(result)
-                if result.retry_dispatched
-                    && !result.original_drained
-                    && !result.retry_abandoned =>
-            {
-                // The retry answered the caller. Detach the original instead of cancelling it:
-                // it keeps its RequestTracker, so the routing timeout and the instance's
-                // pending-request counter still see the slow route.
-                original_abandon_signal.mark();
-                initial_guard.disarm();
-                Ok(())
-            }
-            _ => AvroGenericStoreClient::surface_orchestrator_panic(
+                if result.retry_dispatched && !result.original_drained && !result.retry_abandoned
+        );
+        let initial_panic = if retry_answered {
+            // The retry answered the caller. Detach the original instead of cancelling it:
+            // it keeps its RequestTracker, so the routing timeout and the instance's
+            // pending-request counter still see the slow route.
+            original_abandon_signal.mark();
+            initial_guard.disarm();
+            Ok(())
+        } else {
+            AvroGenericStoreClient::surface_orchestrator_panic(
                 initial_task.await,
                 "batch_get_with_retry initial",
-            ),
+            )
         };
 
         // Record retry metrics.
@@ -1405,17 +1409,30 @@ impl RetriableAvroGenericStoreClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, EntityResponse>> {
+        self.batch_get_read(keys, ctx, raw_entity()).await
+    }
+
+    /// [`batch_get`](Self::batch_get), with each value read by `read` inside its route (see
+    /// [`ValueRead`]). A value that does not read fails its route, so its keys are retried with
+    /// the other pending keys when the threshold fires, as a record that fails to deserialize is
+    /// in Java.
+    pub(crate) async fn batch_get_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<HashMap<K, T>> {
         let call_context = &CallContext::new(ctx);
         // **Java**: `getLongTailRetryThresholdForBatchGetInMicroSeconds(keys.size())`
         // (RetriableAvroGenericStoreClient.java line 262-263)
         match self.get_batch_get_retry_threshold(keys.len()) {
             Some(threshold) => {
                 let (found, _non_existing) = self
-                    .batch_get_with_retry(keys, threshold, call_context, false)
+                    .batch_get_with_retry(keys, threshold, call_context, false, read)
                     .await?;
                 Ok(found)
             }
-            None => self.delegate.batch_get(keys, call_context).await,
+            None => self.delegate.batch_get_read(keys, call_context, read).await,
         }
     }
 
@@ -1435,7 +1452,7 @@ impl RetriableAvroGenericStoreClient {
         };
         let total_keys = keys.len();
         let (found, non_existing) = self
-            .batch_get_with_retry(keys, threshold, call_context, true)
+            .batch_get_with_retry(keys, threshold, call_context, true, raw_entity())
             .await?;
         let non_existing_keys: Vec<K> = non_existing.into_iter().collect();
         let is_full = found.len() + non_existing_keys.len() == total_keys;
@@ -1468,13 +1485,28 @@ impl RetriableAvroGenericStoreClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, EntityResponse>> {
+        self.stream_batch_get_with_receiver_read(keys, ctx, raw_entity())
+            .await
+    }
+
+    /// [`stream_batch_get_with_receiver`](Self::stream_batch_get_with_receiver), with each value
+    /// read by `read` inside its route (see [`ValueRead`]).
+    pub(crate) async fn stream_batch_get_with_receiver_read<
+        K: VeniceKeyBound,
+        T: Send + 'static,
+    >(
+        &self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<StreamingHandle<K, T>> {
         let call_context = &CallContext::new(ctx);
         let threshold = match self.get_batch_get_retry_threshold(keys.len()) {
             Some(t) => t,
             None => {
                 return self
                     .delegate
-                    .stream_batch_get_with_receiver(keys, call_context)
+                    .stream_batch_get_with_receiver_read(keys, call_context, read)
                     .await;
             }
         };
@@ -1484,7 +1516,7 @@ impl RetriableAvroGenericStoreClient {
         let call_context = call_context.clone();
         let task = tokio::spawn(async move {
             let result = retry_client
-                .batch_get_with_retry(keys, threshold, &call_context, true)
+                .batch_get_with_retry(keys, threshold, &call_context, true, read)
                 .await;
             match result {
                 Ok((found, non_existing)) => {
