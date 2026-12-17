@@ -111,15 +111,14 @@ async fn test_discover_d2_service() {
     // Pre-set metadata transport client so discover_d2_service skips real D2TransportClient creation
     metadata.set_metadata_transport_client(client);
 
-    // Before discovery, server D2 service name should be empty
+    // Before discovery, the cluster name is empty
     assert_eq!(metadata.get_cluster_name(), "");
 
     // Perform D2 service discovery
     metadata.discover_d2_service().await.unwrap();
 
-    // After discovery, server D2 service name should be set
-    // Note: serverClusterName in Java actually stores the serverD2Service, not the cluster
-    assert_eq!(metadata.get_cluster_name(), "venice-server");
+    // After discovery, the cluster name is the Venice cluster, as in Java, not the server service
+    assert_eq!(metadata.get_cluster_name(), "test-cluster");
 }
 
 struct MockEmptyServerD2ServiceHttpClient;
@@ -744,10 +743,11 @@ async fn a_store_naming_a_partitioner_with_no_factory_fails_the_refresh() {
     metadata.close().await;
 }
 
-/// Serves a store whose metadata advertises a retry policy, from a server cluster and with a
-/// partitioner class that a test can change between refreshes.
+/// Serves a store whose metadata advertises a retry policy, from a cluster and server service
+/// and with a partitioner class that a test can change between refreshes.
 struct RetryPolicyMetadataClient {
     policy: std::sync::Mutex<String>,
+    cluster: std::sync::Mutex<String>,
     server_d2_service: std::sync::Mutex<String>,
     partitioner_class: std::sync::Mutex<String>,
 }
@@ -756,6 +756,7 @@ impl RetryPolicyMetadataClient {
     fn new(policy: &str) -> Self {
         Self {
             policy: std::sync::Mutex::new(policy.to_string()),
+            cluster: std::sync::Mutex::new("test-cluster".to_string()),
             server_d2_service: std::sync::Mutex::new("venice-server-1".to_string()),
             partitioner_class: std::sync::Mutex::new(DEFAULT_PARTITIONER_CLASS.to_string()),
         }
@@ -771,7 +772,7 @@ impl TransportClient for RetryPolicyMetadataClient {
     async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
         let body = if request_path.contains("discover_cluster") {
             serde_json::to_vec(&D2ServiceDiscoveryResponse {
-                cluster: Some("test-cluster".to_string()),
+                cluster: Some(self.cluster.lock().unwrap().clone()),
                 name: Some("test_store".to_string()),
                 error: None,
                 error_type: None,
@@ -881,6 +882,7 @@ async fn the_advertised_retry_policy_follows_refreshes_and_stays_with_its_cluste
         advertised_threshold(&metadata, 1),
         Some(Duration::from_millis(30))
     );
+    *client.cluster.lock().unwrap() = "test-cluster-2".to_string();
     *client.server_d2_service.lock().unwrap() = "venice-server-2".to_string();
     metadata.discover_d2_service().await.unwrap();
     assert!(metadata.multi_key_long_tail_retry_thresholds().is_none());
@@ -3246,15 +3248,20 @@ async fn clients_built_from_one_config_do_not_share_health_state() {
 
 /// Serves discovery and metadata from records a test can change between refreshes.
 struct ScriptedMetadataClient {
+    cluster: std::sync::Mutex<String>,
     server_d2_service: std::sync::Mutex<String>,
     metadata: std::sync::Mutex<MetadataResponseRecord>,
+    /// When set, metadata requests fail with this status.
+    metadata_status: std::sync::Mutex<Option<u16>>,
 }
 
 impl ScriptedMetadataClient {
     /// Version 1 over two partitions, served by `http://host0:8080` and `http://host1:8080`.
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            cluster: std::sync::Mutex::new("test-cluster".to_string()),
             server_d2_service: std::sync::Mutex::new("venice-server".to_string()),
+            metadata_status: std::sync::Mutex::new(None),
             metadata: std::sync::Mutex::new(MetadataResponseRecord {
                 version_properties: Some(VersionProperties {
                     current_version: 1,
@@ -3285,6 +3292,12 @@ impl ScriptedMetadataClient {
     fn edit(&self, change: impl FnOnce(&mut MetadataResponseRecord)) {
         change(&mut self.metadata.lock().unwrap());
     }
+
+    /// Discovery answers that the store lives in `cluster`, served by `service`.
+    fn move_to(&self, cluster: &str, service: &str) {
+        *self.cluster.lock().unwrap() = cluster.to_string();
+        *self.server_d2_service.lock().unwrap() = service.to_string();
+    }
 }
 
 #[async_trait]
@@ -3292,7 +3305,7 @@ impl TransportClient for ScriptedMetadataClient {
     async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
         let body = if request_path.contains("discover_cluster") {
             serde_json::to_vec(&D2ServiceDiscoveryResponse {
-                cluster: Some("test-cluster".to_string()),
+                cluster: Some(self.cluster.lock().unwrap().clone()),
                 name: Some("test_store".to_string()),
                 error: None,
                 error_type: None,
@@ -3303,6 +3316,12 @@ impl TransportClient for ScriptedMetadataClient {
             })
             .unwrap()
         } else if request_path.contains("/metadata/") {
+            if let Some(status) = *self.metadata_status.lock().unwrap() {
+                return Err(VeniceError::HttpStatus {
+                    status,
+                    request_path: request_path.to_string(),
+                });
+            }
             serde_json::to_vec(&*self.metadata.lock().unwrap()).unwrap()
         } else {
             Vec::new()
@@ -3325,6 +3344,71 @@ async fn discovered_over(client: &Arc<ScriptedMetadataClient>) -> RequestBasedMe
     metadata.set_metadata_transport_client(transport);
     metadata.discover_d2_service().await.unwrap();
     metadata
+}
+
+/// Hands out the transport registered for each service name.
+struct ServiceMapFactory(HashMap<&'static str, Arc<dyn TransportClient>>);
+
+#[async_trait]
+impl ServiceTransportFactory for ServiceMapFactory {
+    async fn create(
+        &self,
+        service_name: &str,
+        _http_client: Arc<dyn TransportClient>,
+    ) -> VeniceResult<Arc<dyn TransportClient>> {
+        self.0.get(service_name).cloned().ok_or_else(|| {
+            VeniceError::ClientException(format!("no transport for service {service_name}"))
+        })
+    }
+}
+
+/// A store that moves is followed: once the old cluster stops serving its metadata, the
+/// refresh runs discovery again and fetches from the new cluster's service, and the cluster
+/// name used by request metrics and the retry policy becomes the new cluster.
+#[tokio::test]
+async fn metadata_follows_a_store_to_its_new_cluster() {
+    let discovery = ScriptedMetadataClient::new();
+    discovery.move_to("cluster-a", "venice-server-a");
+    let source = ScriptedMetadataClient::new();
+    let destination = ScriptedMetadataClient::new();
+    destination.edit(|m| m.batch_get_limit = 200);
+    let factory = ServiceMapFactory(HashMap::from([
+        (
+            DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME,
+            Arc::clone(&discovery) as Arc<dyn TransportClient>,
+        ),
+        (
+            "venice-server-a",
+            Arc::clone(&source) as Arc<dyn TransportClient>,
+        ),
+        (
+            "venice-server-b",
+            Arc::clone(&destination) as Arc<dyn TransportClient>,
+        ),
+    ]));
+    let config = ClientConfig::test_builder()
+        .is_metadata_conn_warmup_enabled(false)
+        .service_transport_factory(Arc::new(factory))
+        .build()
+        .unwrap();
+    let metadata = RequestBasedMetadata::from_config(config).await.unwrap();
+    metadata.discover_d2_service().await.unwrap();
+    metadata.update_cache(false).await.unwrap();
+    assert_eq!(metadata.get_batch_get_limit(), 100);
+    assert_eq!(metadata.get_cluster_name(), "cluster-a");
+
+    discovery.move_to("cluster-b", "venice-server-b");
+    *source.metadata_status.lock().unwrap() = Some(404);
+    metadata
+        .update_cache(false)
+        .await
+        .expect("the refresh follows the store");
+    assert_eq!(
+        metadata.get_batch_get_limit(),
+        200,
+        "served by the new cluster"
+    );
+    assert_eq!(metadata.get_cluster_name(), "cluster-b");
 }
 
 /// A partition left with no ready-to-serve replica loses its route on the next refresh,

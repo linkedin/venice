@@ -43,7 +43,7 @@ use crate::partitioner::DEFAULT_PARTITIONER_CLASS;
 use crate::schema::{load_multi_get_request_schema, load_multi_get_response_schema};
 use crate::transport::{CompressionStrategy, TransportClient, TransportClientResponse};
 use apache_avro::Schema;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
@@ -97,6 +97,14 @@ struct RouterSchemaResponse {
 /// A cluster's advertised retry policy, kept with the cluster it came from.
 ///
 /// **Java**: `RequestBasedMetadata.RetryPolicySnapshot`
+/// The transport for metadata and dictionary fetches.
+struct MetadataTransport {
+    /// The server service the transport was created for, or `None` when a test injected it
+    /// with `set_metadata_transport_client`, which discovery then keeps.
+    service: Option<String>,
+    client: Arc<dyn TransportClient>,
+}
+
 #[derive(Debug, Default)]
 struct RetryPolicySnapshot {
     cluster: String,
@@ -138,7 +146,11 @@ pub struct RequestBasedMetadata {
     /// **Java**: `private volatile boolean closed`
     closed: Arc<AtomicBool>,
 
-    /// **Java**: `private AtomicReference<String> serverClusterName` (line 115)
+    /// The Venice cluster that serves the store, from the `cluster` field of the discovery
+    /// response. Request metrics and the retry policy are keyed on it.
+    ///
+    /// **Java**: `private AtomicReference<String> serverClusterName`, set to
+    /// `discoveryResponse.getCluster()`
     ///
     /// Published via atomic Arc swap so readers on the hot path never block
     /// against background refresh / re-discovery.
@@ -238,9 +250,11 @@ pub struct RequestBasedMetadata {
     /// **Java**: `private final InstanceHealthMonitor instanceHealthMonitor` (line 36)
     instance_health_monitor: Arc<InstanceHealthMonitor>,
 
-    /// Transport client for metadata fetches, targeting the discovered server D2 service.
-    /// Set once during `discover_d2_service()`. OnceCell enforces the set-once semantics
-    metadata_transport_client: Arc<tokio::sync::OnceCell<Arc<dyn TransportClient>>>,
+    /// Transport for metadata and dictionary fetches, targeting the discovered server service.
+    /// `discover_d2_service()` replaces it when the store moves to another service.
+    ///
+    /// **Java**: `d2TransportClient.setServiceName(serverD2ServiceName)` on every discovery
+    metadata_transport: Arc<ArcSwapOption<MetadataTransport>>,
 
     /// Pre-parsed Avro schema for multi-get request serialization.
     /// Initialized once during `update_cache`, reused for every batch-get call.
@@ -427,7 +441,7 @@ impl RequestBasedMetadata {
             refresh_interval_secs: Arc::new(AtomicU64::new(refresh_interval_secs)),
             routing_strategy,
             instance_health_monitor,
-            metadata_transport_client: Arc::new(tokio::sync::OnceCell::new()),
+            metadata_transport: Arc::new(ArcSwapOption::empty()),
             multi_get_request_schema: Arc::new(std::sync::OnceLock::new()),
             multi_get_response_schema: Arc::new(std::sync::OnceLock::new()),
             extension,
@@ -1379,24 +1393,24 @@ impl RequestBasedMetadata {
     /// **Java method**: `void discoverD2Service()`
     /// (RequestBasedMetadata.java lines 221-242)
     ///
-    /// Makes an HTTP request to the Venice discovery service to determine the actual
-    /// cluster name for the store: `GET /discover_cluster/{store_name}` on the
-    /// cluster discovery service's transport.
+    /// Asks the Venice discovery service where the store lives:
+    /// `GET /discover_cluster/{store_name}` on the cluster discovery service's transport.
     ///
     /// # Discovery Flow
     ///
-    /// 1. Construct discovery URL from cluster_discovery_d2_service and store_name
-    /// 2. Make HTTP GET request via TransportClient
-    /// 3. Parse JSON response to extract cluster name
-    /// 4. Validate cluster name is non-empty
-    /// 5. Store discovered cluster name atomically
-    /// 6. Log discovery result
+    /// 1. Find the server service and the Venice cluster that serve the store
+    /// 2. Point metadata and dictionary fetches at that service, creating a transport through
+    ///    the `ServiceTransportFactory` when there is none for it yet
+    /// 3. Publish the cluster, which keys request metrics and the retry policy
+    /// 4. Log discovery result
+    ///
+    /// A refresh that fails runs discovery again, so a store that moved is followed.
     ///
     /// # Error Handling
     ///
     /// - Returns `MetadataError` if HTTP request fails
     /// - Returns `MetadataError` if response parsing fails
-    /// - Returns `ServiceDiscovery` if cluster name is empty
+    /// - Returns `ServiceDiscovery` if the server service is missing or empty
     ///
     /// # Java Differences
     ///
@@ -1433,68 +1447,75 @@ impl RequestBasedMetadata {
             )));
         }
 
-        // Store the discovered server D2 service name
-        // **Java**: serverClusterName.set(serverD2ServiceName);
-        // (RequestBasedMetadata.java line 232)
-        //
+        // The Venice cluster keys request metrics and the retry policy. A response without one
+        // falls back to the server service, so the metrics still name where the store lives.
+        // **Java**: serverClusterName.set(discoveryResponse.getCluster())
+        let cluster = discovery_response
+            .get_cluster()
+            .ok()
+            .filter(|cluster| !cluster.is_empty())
+            .unwrap_or_else(|| server_d2_service_name.to_string());
+
+        // Point metadata and dictionary fetches at the discovered server service, replacing the
+        // transport when the store has moved. A transport a test injected stays.
+        // **Java**: d2TransportClient.setServiceName(serverD2ServiceName)
+        let current = self.metadata_transport.load_full();
+        let previous_service = current.as_ref().and_then(|t| t.service.clone());
+        let keep = current.as_ref().is_some_and(|t| {
+            t.service
+                .as_deref()
+                .is_none_or(|s| s == server_d2_service_name)
+        });
+        if !keep {
+            let factory = self
+                .config
+                .service_transport_factory
+                .clone()
+                .ok_or_else(|| {
+                    VeniceError::ConfigError(
+                    "service_transport_factory is required to create the transport for metadata \
+                     fetches"
+                        .to_string(),
+                )
+                })?;
+            let http_client = Arc::clone(&self.config.http_client) as Arc<dyn TransportClient>;
+            // A configuration error (e.g. a factory missing its settings) surfaces as is; any
+            // other failure to build the transport is reported as a client exception.
+            let client = factory
+                .create(server_d2_service_name, http_client)
+                .await
+                .map_err(|e| match e {
+                    VeniceError::ConfigError(_) => e,
+                    other => VeniceError::ClientException(other.to_string()),
+                })?;
+            self.metadata_transport
+                .store(Some(Arc::new(MetadataTransport {
+                    service: Some(server_d2_service_name.to_string()),
+                    client,
+                })));
+        }
+
         // Atomic publish: readers (`get_cluster_name`, `route_request`,
         // `route_batch_request`) see a consistent snapshot with zero
         // synchronization.
-        let old_cluster_name = (**self.server_cluster_name.load()).clone();
-        self.server_cluster_name
-            .store(Arc::new(server_d2_service_name.to_string()));
-
-        // Log successful discovery (Java: logger.info)
-        if old_cluster_name.is_empty() {
-            info!(
-                "[D2 Discovery] Successfully discovered server D2 service '{}' for store '{}' (initial discovery)",
-                server_d2_service_name, self.store_name
-            );
-        } else if old_cluster_name != server_d2_service_name {
-            warn!(
-                "[D2 Discovery] Server D2 service changed for store '{}': '{}' -> '{}' (re-discovery)",
-                self.store_name, old_cluster_name, server_d2_service_name
-            );
-        } else {
-            info!(
-                "[D2 Discovery] Confirmed server D2 service '{}' for store '{}' (refresh)",
-                server_d2_service_name, self.store_name
-            );
+        let old_cluster = self.server_cluster_name.swap(Arc::new(cluster.clone()));
+        match previous_service.as_deref() {
+            None => info!(
+                "[D2 Discovery] Discovered server service '{}' in cluster '{}' for store '{}'",
+                server_d2_service_name, cluster, self.store_name
+            ),
+            Some(previous) if previous != server_d2_service_name || *old_cluster != cluster => {
+                warn!(
+                    "[D2 Discovery] Store '{}' moved from service '{}' in cluster '{}' to service '{}' \
+                     in cluster '{}'",
+                    self.store_name, previous, old_cluster, server_d2_service_name, cluster
+                )
+            }
+            Some(_) => info!(
+                "[D2 Discovery] Confirmed server service '{}' in cluster '{}' for store '{}'",
+                server_d2_service_name, cluster, self.store_name
+            ),
         }
-
-        // Log cluster name for debugging (Java doesn't use this, but good to have)
-        if let Ok(cluster) = discovery_response.get_cluster() {
-            info!("[D2 Discovery]  Cluster: {}", cluster);
-        }
-
-        // Create and store a transport targeting the discovered server D2 service,
-        // unless one has already been set (e.g. by tests injecting a mock).
-        // get_or_try_init ensures only one caller creates the client even under concurrent calls.
-        // **Java**: d2TransportClient.setServiceName(serverD2ServiceName) (line 231)
-        let factory = self.config.service_transport_factory.clone();
-        let http_client = Arc::clone(&self.config.http_client) as Arc<dyn TransportClient>;
-        let service_name = server_d2_service_name.to_string();
-        self.metadata_transport_client
-            .get_or_try_init(|| async {
-                let factory = factory.ok_or_else(|| {
-                    VeniceError::ConfigError(
-                        "service_transport_factory is required to create the transport \
-                         for metadata fetches"
-                            .to_string(),
-                    )
-                })?;
-                // A configuration error (e.g. a factory missing its settings)
-                // surfaces as is; any other failure to build the transport is
-                // reported as a client exception.
-                factory
-                    .create(&service_name, http_client)
-                    .await
-                    .map_err(|e| match e {
-                        VeniceError::ConfigError(_) => e,
-                        other => VeniceError::ClientException(other.to_string()),
-                    })
-            })
-            .await?;
 
         Ok(())
     }
@@ -2036,9 +2057,10 @@ impl RequestBasedMetadata {
     /// Returns the transport that `discover_d2_service()` created (through the
     /// configured `ServiceTransportFactory`) for the discovered server service.
     fn get_metadata_client(&self) -> VeniceResult<Arc<dyn TransportClient>> {
-        self.metadata_transport_client
-            .get()
-            .cloned()
+        self.metadata_transport
+            .load()
+            .as_ref()
+            .map(|transport| Arc::clone(&transport.client))
             .ok_or_else(|| {
                 VeniceError::MetadataError(
                     "Cannot fetch metadata: D2 service discovery has not been completed yet"
@@ -2401,7 +2423,7 @@ impl RequestBasedMetadata {
             refresh_interval_secs: Arc::clone(&self.refresh_interval_secs),
             routing_strategy: Arc::clone(&self.routing_strategy),
             instance_health_monitor: Arc::clone(&self.instance_health_monitor),
-            metadata_transport_client: Arc::clone(&self.metadata_transport_client),
+            metadata_transport: Arc::clone(&self.metadata_transport),
             multi_get_request_schema: Arc::clone(&self.multi_get_request_schema),
             multi_get_response_schema: Arc::clone(&self.multi_get_response_schema),
             extension: self.extension.clone(),
@@ -2461,10 +2483,14 @@ impl RequestBasedMetadata {
 
     /// Inject a metadata transport client after construction.
     ///
-    /// **Test-only.** Production code should rely on the transport client resolved
-    /// during cluster discovery. No-op if already set (first writer wins).
+    /// **Test-only.** Production code should rely on the transport client resolved during
+    /// cluster discovery. Discovery keeps an injected transport instead of creating one.
     pub fn set_metadata_transport_client(&self, client: Arc<dyn TransportClient>) {
-        let _ = self.metadata_transport_client.set(client);
+        self.metadata_transport
+            .store(Some(Arc::new(MetadataTransport {
+                service: None,
+                client,
+            })));
     }
 
     /// Create a `RequestBasedMetadata` with a caller-supplied cluster discovery transport client.
