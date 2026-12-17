@@ -39,7 +39,7 @@
 use crate::client::internal::{AvroGenericStoreClient, EntityResponse, VeniceResponseMap};
 use crate::client::request_context::RequestType;
 use crate::client::retriable_client::RetriableAvroGenericStoreClient;
-use crate::client::types::{StreamingHandle, VeniceKeyBound};
+use crate::client::types::{ResponseMap, StreamingHandle, VeniceKeyBound};
 use crate::config::ClientConfig;
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::RequestBasedMetadata;
@@ -318,6 +318,82 @@ impl AvroFastClient {
             );
         }
         Ok(out)
+    }
+
+    /// Streaming counterpart of [`batch_get_typed`](Self::batch_get_typed): keys arrive on the
+    /// receiver with their values read into `V` as each route completes, as
+    /// [`stream_batch_get_entities_with_receiver`](Self::stream_batch_get_entities_with_receiver)
+    /// delivers raw values.
+    ///
+    /// Partial success IS allowed, as for the raw stream: a route that fails sends an error item
+    /// and the other routes keep delivering. A value that cannot be read into `V` arrives as an
+    /// error item in its key's place, and the rest of the stream continues. A key not found in
+    /// the store arrives with `None`.
+    pub async fn stream_batch_get_typed_with_receiver<K, V>(
+        &self,
+        keys: HashSet<K>,
+        reader_schema: &Schema,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<StreamingHandle<K, V>>
+    where
+        K: VeniceKeyBound,
+        V: DeserializeOwned + Send + 'static,
+    {
+        let capacity = keys.len().max(1) + 1;
+        let source = self
+            .stream_batch_get_entities_with_receiver(keys, ctx)
+            .await?;
+        Ok(read_stream_as(
+            source,
+            Arc::clone(self.inner.metadata()),
+            reader_schema.clone(),
+            capacity,
+        ))
+    }
+
+    /// [`stream_batch_get_typed_with_receiver`](Self::stream_batch_get_typed_with_receiver),
+    /// collected into a [`ResponseMap`]: the values found, the keys the store does not have, and
+    /// whether every key got an answer. Any error item, from a route or from a value that cannot
+    /// be read into `V`, fails the call, as it does for
+    /// [`stream_batch_get_entities`](Self::stream_batch_get_entities).
+    pub async fn stream_batch_get_typed<K, V>(
+        &self,
+        keys: HashSet<K>,
+        reader_schema: &Schema,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<ResponseMap<K, V>>
+    where
+        K: VeniceKeyBound,
+        V: DeserializeOwned + Send + 'static,
+    {
+        let key_count = keys.len();
+        let StreamingHandle { mut rx, task } = self
+            .stream_batch_get_typed_with_receiver(keys, reader_schema, ctx)
+            .await?;
+        let mut value_map = HashMap::new();
+        let mut non_existing_keys = Vec::new();
+        let mut first_error = None;
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok((key, Some(value))) => {
+                    value_map.insert(key, value);
+                }
+                Ok((key, None)) => non_existing_keys.push(key),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        AvroGenericStoreClient::surface_orchestrator_panic(task.await, "stream_batch_get_typed")?;
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        let is_full_response = value_map.len() + non_existing_keys.len() == key_count;
+        Ok(ResponseMap {
+            value_map,
+            non_existing_keys,
+            is_full_response,
+        })
     }
 
     /// Single-key get returning the raw [`EntityResponse`] (undecoded Avro
@@ -677,6 +753,53 @@ fn decode_with_writer_schema(
     schema::decode_avro_checked(&writer_schema, bytes).map_err(|e| {
         VeniceError::DeserializationError(format!("{e} (value schema id {schema_id})"))
     })
+}
+
+/// Read each value of a raw entity stream into `V` as it arrives, sending the result on a new
+/// stream. A value that cannot be read becomes an error item in its key's place, and the rest of
+/// the stream continues.
+fn read_stream_as<K, V>(
+    source: StreamingHandle<K, EntityResponse>,
+    metadata: Arc<RequestBasedMetadata>,
+    reader_schema: Schema,
+    capacity: usize,
+) -> StreamingHandle<K, V>
+where
+    K: VeniceKeyBound,
+    V: DeserializeOwned + Send + 'static,
+{
+    let StreamingHandle {
+        rx: mut source,
+        task: producer,
+    } = source;
+    let (tx, rx) = mpsc::channel(capacity);
+    let task = tokio::spawn(async move {
+        let mut caller_listening = true;
+        while let Some(item) = source.recv().await {
+            // Keep draining after the caller drops its receiver, so the producer finishes as it
+            // would for the raw stream.
+            if !caller_listening {
+                continue;
+            }
+            let item = item.and_then(|(key, response)| match response {
+                Some(response) => decode_entity_response_as(&metadata, &response, &reader_schema)
+                    .map(|value| (key, Some(value))),
+                None => Ok((key, None)),
+            });
+            if tx.send(item).await.is_err() {
+                caller_listening = false;
+            }
+        }
+        drop(tx);
+        // This task holds the producer's handle, so a producer panic has to resurface through
+        // this task's handle.
+        if let Err(e) = producer.await
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    });
+    StreamingHandle::new(rx, task)
 }
 
 /// [`decode_entity_response`], then resolution to `reader_schema` and deserialization into `V`.

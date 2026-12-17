@@ -513,6 +513,164 @@ async fn batch_get_typed_fails_when_one_value_cannot_be_read() {
     );
 }
 
+/// Keys `k1` to `k3` hold entities, and `absent` is a key the store does not have.
+fn typed_stream_client_and_keys() -> (AvroFastClient, HashSet<VeniceKey<String>>) {
+    let values = (1..=3)
+        .map(|i| {
+            (
+                format!("k{i}"),
+                encoded_entity(format!("k{i}").into_bytes(), i),
+            )
+        })
+        .collect();
+    let client = make_client(
+        ClientConfig::for_test(),
+        Arc::new(MultiGetTransport { values }),
+    );
+    let keys = ["k1", "k2", "k3", "absent"]
+        .into_iter()
+        .map(|k| VeniceKey::from_string(k.to_string()))
+        .collect();
+    (client, keys)
+}
+
+#[tokio::test]
+async fn stream_batch_get_typed_delivers_each_value_read_into_the_requested_type() {
+    let (client, keys) = typed_stream_client_and_keys();
+
+    let StreamingHandle { mut rx, task } = client
+        .stream_batch_get_typed_with_receiver::<_, EvolvedEntity>(
+            keys,
+            &evolved_entity_schema(),
+            &NoContext,
+        )
+        .await
+        .expect("stream starts");
+    let mut found = HashMap::new();
+    let mut missing = Vec::new();
+    while let Some(item) = rx.recv().await {
+        match item.expect("no error items") {
+            (key, Some(value)) => {
+                found.insert(key, value);
+            }
+            (key, None) => missing.push(key),
+        }
+    }
+    task.await.expect("producer finishes cleanly");
+
+    assert_eq!(found.len(), 3);
+    for i in 1..=3 {
+        assert_eq!(
+            found.get(&VeniceKey::from_string(format!("k{i}"))),
+            Some(&evolved_entity(format!("k{i}").into_bytes(), i64::from(i))),
+            "value for k{i}"
+        );
+    }
+    assert_eq!(missing, vec![VeniceKey::from_string("absent".to_string())]);
+}
+
+#[tokio::test]
+async fn a_value_the_stream_cannot_read_is_an_error_item_and_the_rest_still_arrive() {
+    // Built by hand so the unreadable value comes first, ahead of the values that must still arrive.
+    let client = make_client(
+        ClientConfig::for_test(),
+        Arc::new(MultiGetTransport {
+            values: HashMap::new(),
+        }),
+    );
+    let entity = |avro_value: Vec<u8>| EntityResponse {
+        avro_key: Vec::new(),
+        venice_avro_schema_id: 1,
+        avro_value: avro_value.into(),
+    };
+    let key = |k: &str| VeniceKey::from_string(k.to_string());
+    let (tx, source) = mpsc::channel(4);
+    for item in [
+        (key("bad"), Some(entity(vec![0x02]))),
+        (key("good"), Some(entity(encoded_entity(vec![0x01], 1)))),
+        (key("absent"), None),
+    ] {
+        tx.send(Ok(item)).await.expect("send");
+    }
+    drop(tx);
+
+    let StreamingHandle { mut rx, task } = read_stream_as::<_, EvolvedEntity>(
+        StreamingHandle::new(source, tokio::spawn(async {})),
+        Arc::clone(client.metadata()),
+        evolved_entity_schema(),
+        4,
+    );
+    let mut items = Vec::new();
+    while let Some(item) = rx.recv().await {
+        items.push(item);
+    }
+    task.await.expect("mapper finishes cleanly");
+
+    assert_eq!(items.len(), 3, "one item per key: {items:?}");
+    assert!(
+        matches!(items[0], Err(VeniceError::DeserializationError(_))),
+        "expected the truncated value to arrive as an error item, got {:?}",
+        items[0]
+    );
+    assert_eq!(
+        items[1].as_ref().expect("good value"),
+        &(key("good"), Some(evolved_entity(vec![0x01], 1)))
+    );
+    assert_eq!(
+        items[2].as_ref().expect("absent key"),
+        &(key("absent"), None)
+    );
+}
+
+#[tokio::test]
+async fn stream_batch_get_typed_collects_values_and_the_keys_the_store_does_not_have() {
+    let (client, keys) = typed_stream_client_and_keys();
+
+    let response = client
+        .stream_batch_get_typed::<_, EvolvedEntity>(keys, &evolved_entity_schema(), &NoContext)
+        .await
+        .expect("read succeeds");
+
+    assert_eq!(response.value_map.len(), 3);
+    assert_eq!(
+        response
+            .value_map
+            .get(&VeniceKey::from_string("k2".to_string())),
+        Some(&evolved_entity(b"k2".to_vec(), 2))
+    );
+    assert_eq!(
+        response.non_existing_keys,
+        vec![VeniceKey::from_string("absent".to_string())]
+    );
+    assert!(response.is_full_response);
+}
+
+#[tokio::test]
+async fn stream_batch_get_typed_fails_when_one_value_cannot_be_read() {
+    let values = [
+        ("good".to_string(), encoded_entity(vec![0x01], 1)),
+        ("bad".to_string(), vec![0x02]),
+    ]
+    .into_iter()
+    .collect();
+    let client = make_client(
+        ClientConfig::for_test(),
+        Arc::new(MultiGetTransport { values }),
+    );
+    let keys: HashSet<_> = ["good", "bad"]
+        .into_iter()
+        .map(|k| VeniceKey::from_string(k.to_string()))
+        .collect();
+
+    let result = client
+        .stream_batch_get_typed::<_, EvolvedEntity>(keys, &evolved_entity_schema(), &NoContext)
+        .await;
+    assert!(
+        matches!(result, Err(VeniceError::DeserializationError(_))),
+        "expected the truncated value to fail the call, got {result:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Retry selection
 //
