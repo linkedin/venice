@@ -346,6 +346,73 @@ async fn test_get_error_retry_wins() {
     // Retry context is now internal — verified by result + call count.
 }
 
+/// Answers each call with the next payload in order, repeating the last.
+struct PayloadPerCallTransport {
+    payloads: Vec<Vec<u8>>,
+    calls: AtomicUsize,
+}
+
+impl PayloadPerCallTransport {
+    fn new(payloads: Vec<Vec<u8>>) -> Self {
+        Self {
+            payloads,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TransportClient for PayloadPerCallTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let payload = &self.payloads[call.min(self.payloads.len() - 1)];
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: payload.clone().into(),
+        })
+    }
+}
+
+/// A value that does not read fails its attempt, so the original makes an error retry against
+/// the other replica, as a value that fails to deserialize does in Java. The raw entity read
+/// returns the same value without a retry.
+#[tokio::test(start_paused = true)]
+async fn a_value_that_does_not_read_makes_an_error_retry() {
+    let key = VeniceKey::from_string("test_key".to_string());
+    let read: ValueRead<EntityResponse, Vec<u8>> = Arc::new(|entity: EntityResponse| {
+        if entity.avro_value.as_ref() == b"unreadable" {
+            Err(VeniceError::DeserializationError(
+                "unreadable value".to_string(),
+            ))
+        } else {
+            Ok(entity.avro_value.to_vec())
+        }
+    });
+
+    let transport = Arc::new(PayloadPerCallTransport::new(vec![
+        b"unreadable".to_vec(),
+        b"test_value".to_vec(),
+    ]));
+    let client = make_retriable_client(transport.clone()).await;
+    let value = client.get_read(&key, &test_context(), read).await.unwrap();
+    assert_eq!(value.as_deref(), Some(&b"test_value"[..]));
+    assert_eq!(transport.calls(), 2);
+
+    let transport = Arc::new(PayloadPerCallTransport::new(vec![
+        b"unreadable".to_vec(),
+        b"test_value".to_vec(),
+    ]));
+    let client = make_retriable_client(transport.clone()).await;
+    let entity = client.get(&key, &test_context()).await.unwrap().unwrap();
+    assert_eq!(entity.avro_value.as_ref(), b"unreadable");
+    assert_eq!(transport.calls(), 1);
+}
+
 /// Exercises long-tail retry and the routing timeout together at production-like relative
 /// magnitudes (retry threshold well below the routing timeout), rather than isolating one
 /// from the other like the other tests in this file.
@@ -3122,6 +3189,7 @@ async fn test_neither_retry_type_reports_a_no_replica_rejection() {
                 exclude_route: Some(&excluded),
                 ..Default::default()
             },
+            &*raw_entity(),
         )
         .await;
     assert!(error_retry.is_err(), "routing had no candidate");
@@ -3150,6 +3218,7 @@ async fn test_neither_retry_type_reports_a_no_replica_rejection() {
                 exclude_route: Some(&excluded),
                 ..Default::default()
             },
+            &*raw_entity(),
         )
         .await;
     assert!(speculative.is_err(), "routing had no candidate");
@@ -3598,6 +3667,7 @@ async fn test_retry_waits_for_the_originals_replica_before_routing() {
                         exclude_route: Some(&slot),
                         ..Default::default()
                     },
+                    &*raw_entity(),
                 )
                 .await
         }
@@ -3651,6 +3721,7 @@ async fn test_attempt_that_never_routes_releases_its_sibling() {
                 exclude_route: Some(&blocked),
                 ..Default::default()
             },
+            &*raw_entity(),
         )
         .await;
     assert!(result.is_err(), "routing had no candidate: {result:?}");

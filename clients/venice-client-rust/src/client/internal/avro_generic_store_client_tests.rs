@@ -1929,6 +1929,59 @@ async fn test_batch_get_route_failure_preserves_an_explicit_app_status() {
     );
 }
 
+/// A single get whose value does not read fails, as a value that fails to deserialize does in
+/// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
+/// and the route, which answered, stays healthy.
+#[tokio::test]
+async fn a_single_get_whose_value_does_not_read_fails_the_request() {
+    const STORE: &str = "single_get_unreadable_value_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let client = make_batch_get_client_with_store_name_and_meter(
+        STORE,
+        Arc::new(ValueTransportClient(b"unreadable".to_vec())),
+        meter,
+    )
+    .await;
+
+    let read = |_: EntityResponse| -> VeniceResult<Vec<u8>> {
+        Err(VeniceError::DeserializationError(
+            "unreadable value".to_string(),
+        ))
+    };
+    let result = client
+        .get_read(
+            &VeniceKey::from_string("key".to_string()),
+            &CallContext::empty(),
+            &read,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(VeniceError::DeserializationError(_))),
+        "{result:?}"
+    );
+
+    let app_status = |status| {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            crate::metrics::METRIC_CALL_COUNT,
+            "http.response.status_code",
+            status,
+        )
+    };
+    assert_eq!((app_status("500"), app_status("200")), (1, 0));
+    let route_200 = crate::metrics::test_metrics::get_counter_value_with_dimension(
+        &reader,
+        crate::metrics::METRIC_ROUTE_CALL_COUNT,
+        "http.response.status_code",
+        "200",
+    );
+    assert_eq!(route_200, 1);
+}
+
 /// A failed batch fan-out reports the caller-facing failure with Java's app-level fallback, not
 /// the 503 its route metrics use. The two levels disagree by design — `BasicClientStats` maps a
 /// status-less throwable to 500 while `recordPerRouteMetrics` maps it to 503 — and asserting only

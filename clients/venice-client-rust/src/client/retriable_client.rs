@@ -12,6 +12,7 @@
 
 use crate::client::internal::AvroGenericStoreClient;
 use crate::client::internal::avro_generic_store_client::{SelectedRoute, SpeculativeAttempt};
+use crate::client::internal::types::{ValueRead, raw_entity};
 use crate::client::request_context::{BatchGetRequestContext, GetRequestContext, RequestType};
 use crate::client::types::VeniceKeyBound;
 use crate::client::{EntityResponse, StreamingHandle, VeniceResponseMap};
@@ -572,6 +573,18 @@ impl RetriableAvroGenericStoreClient {
         key: &K,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<Option<EntityResponse>> {
+        self.get_read(key, ctx, raw_entity()).await
+    }
+
+    /// [`get`](Self::get), with each attempt reading its value by `read` before the race takes
+    /// it (see [`ValueRead`]). A value that does not read fails its attempt, so a failed original
+    /// makes an error retry, as a value that fails to deserialize does in Java.
+    pub(crate) async fn get_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        key: &K,
+        ctx: &impl RequestExtension,
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<Option<T>> {
         let call_context = &CallContext::new(ctx);
         debug!(
             "Retriable single-get: threshold={:?}, retry_manager={}",
@@ -598,6 +611,7 @@ impl RetriableAvroGenericStoreClient {
         // The original publishes the replica it picked so the retry can avoid it.
         let original_route = SelectedRoute::new();
         let orig_route_slot = original_route.clone();
+        let orig_read = Arc::clone(&read);
         let original_handle = tokio::spawn(async move {
             orig_delegate
                 .get_speculative(
@@ -608,6 +622,7 @@ impl RetriableAvroGenericStoreClient {
                         publish_route: Some(&orig_route_slot),
                         exclude_route: None,
                     },
+                    &*orig_read,
                 )
                 .await
         });
@@ -669,6 +684,7 @@ impl RetriableAvroGenericStoreClient {
                                 publish_route: None,
                                 exclude_route: Some(&original_route),
                             },
+                            &*read,
                         )
                         .await
                     {
@@ -719,6 +735,7 @@ impl RetriableAvroGenericStoreClient {
         // selection skips the replica the original is still waiting on. The slot is passed rather
         // than read here, so the retry sees a replica the original publishes after this point.
         let excluded = original_route.clone();
+        let retry_read = Arc::clone(&read);
         let retry_handle = tokio::spawn(async move {
             retry_delegate
                 .get_speculative(
@@ -729,6 +746,7 @@ impl RetriableAvroGenericStoreClient {
                         publish_route: None,
                         exclude_route: Some(&excluded),
                     },
+                    &*retry_read,
                 )
                 .await
         });

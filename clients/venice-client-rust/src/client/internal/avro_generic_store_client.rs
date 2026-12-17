@@ -7,7 +7,7 @@
 
 use super::serialize_compute_request;
 use super::serialize_multi_get_request;
-use super::types::{EntityResponse, VeniceResponseMap};
+use super::types::{EntityResponse, VeniceResponseMap, raw_entity};
 use crate::client::StreamingHandle;
 use crate::client::VeniceKeyBound;
 use crate::client::request_context::{
@@ -378,7 +378,23 @@ impl AvroGenericStoreClient {
         key: &K,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<Option<EntityResponse>> {
-        self.get_speculative(key, &CallContext::new(ctx), SpeculativeAttempt::default())
+        self.get_speculative(
+            key,
+            &CallContext::new(ctx),
+            SpeculativeAttempt::default(),
+            &*raw_entity(),
+        )
+        .await
+    }
+
+    /// [`get`](Self::get), with the value read by `read` inside the request (see [`ValueRead`](super::types::ValueRead)).
+    pub(crate) async fn get_read<K: VeniceKeyBound, T>(
+        &self,
+        key: &K,
+        call_context: &CallContext,
+        read: &(dyn Fn(EntityResponse) -> VeniceResult<T> + Send + Sync),
+    ) -> VeniceResult<Option<T>> {
+        self.get_speculative(key, call_context, SpeculativeAttempt::default(), read)
             .await
     }
 
@@ -386,12 +402,13 @@ impl AvroGenericStoreClient {
     /// long-tail-retry race.
     ///
     /// See [`SpeculativeAttempt`] for what the race supplies.
-    pub(crate) async fn get_speculative<K: VeniceKeyBound>(
+    pub(crate) async fn get_speculative<K: VeniceKeyBound, T>(
         &self,
         key: &K,
         call_context: &CallContext,
         attempt: SpeculativeAttempt<'_>,
-    ) -> VeniceResult<Option<EntityResponse>> {
+        read: &(dyn Fn(EntityResponse) -> VeniceResult<T> + Send + Sync),
+    ) -> VeniceResult<Option<T>> {
         // A sibling may be waiting on this attempt's routing decision, so every exit path has to
         // release it. Metadata not being ready and key serialization failure both end the attempt
         // before a replica is chosen, publishing nothing, and the sibling would otherwise wait out
@@ -641,52 +658,64 @@ impl AvroGenericStoreClient {
                 // **Java**: routeRequestFutureFinal.complete(SC_OK); (line 242)
                 request_tracker.complete(SC_OK);
 
-                // 7. Decompress record
+                // 7. Decompress the value, then read it. Java completes the route with SC_OK
+                // first and, when either step throws, fails only the value future (lines
+                // 297-330), so the route stays healthy while this attempt fails. A retry layer
+                // above then makes an error retry instead of returning an unreadable value.
                 // **Java**: ByteBuffer data = decompressRecord(...) (line 245-249)
                 let decompression_start = Instant::now();
-                let decompressed_data = self.decompress_record(
+                let read_result = match self.decompress_record(
                     response.compression_strategy,
                     &response.body,
                     current_version,
-                )?;
+                ) {
+                    Ok(decompressed_data) => {
+                        // **Java**: requestContext.decompressionTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeDecompression); (line 250)
+                        request_context.base_mut().set_decompression_time(
+                            decompression_start.elapsed().as_secs_f64() * 1000.0,
+                        );
+                        // **Java**: V value = tryToDeserialize(deserializer, data, response.getSchemaId(), key); (line 253)
+                        read(EntityResponse {
+                            avro_key: request_context.get_serialized_key().to_vec(),
+                            venice_avro_schema_id: response.schema_id,
+                            avro_value: decompressed_data,
+                        })
+                    }
+                    Err(e) => Err(e),
+                };
 
-                // Track decompression time
-                // **Java**: requestContext.decompressionTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeDecompression); (line 250)
-                request_context
-                    .base_mut()
-                    .set_decompression_time(decompression_start.elapsed().as_secs_f64() * 1000.0);
+                match read_result {
+                    Ok(value) => {
+                        // **Java**: requestContext.successRequestKeyCount.incrementAndGet(); (line 256)
+                        request_context.base().increment_success_key_count();
 
-                // Deserialize the decompressed bytes using the schema ID from the response (Executed in response mapper)
-                // header once AvroStoreDeserializerCache is implemented. This requires:
-                //   1. get_data_record_deserializer(response.venice_avro_schema_id) to look up the deserializer
-                //   2. try_to_deserialize(deserializer, data, response.venice_avro_schema_id, key) to decode
-                //   3. Record responseDeserializationTime on the request context
-                // **Java**: RecordDeserializer<V> deserializer = getDataRecordDeserializer(response.getSchemaId()); (line 252)
-                // **Java**: V value = tryToDeserialize(deserializer, data, response.getSchemaId(), key); (line 253)
-                // **Java**: requestContext.responseDeserializationTime = LatencyUtils.getElapsedTimeFromNSToMS(...); (line 254)
+                        // Java: healthy request with keyCount>=1 → HTTP 200
+                        metrics_guard.complete(RequestOutcome {
+                            is_healthy: true,
+                            http_status: SC_OK as u16,
+                            request_key_count: 1,
+                            response_key_count: 1,
+                        });
 
-                // Increment success key count
-                // **Java**: requestContext.successRequestKeyCount.incrementAndGet(); (line 256)
-                request_context.base().increment_success_key_count();
-
-                // Java: healthy request with keyCount>=1 → HTTP 200
-                metrics_guard.complete(RequestOutcome {
-                    is_healthy: true,
-                    http_status: SC_OK as u16,
-                    request_key_count: 1,
-                    response_key_count: 1,
-                });
-
-                // **Java**: valueFuture.complete(value); (line 257)
-                (
-                    SC_OK as u16,
-                    true,
-                    Ok(Some(EntityResponse {
-                        avro_key: request_context.get_serialized_key().to_vec(),
-                        venice_avro_schema_id: response.schema_id,
-                        avro_value: decompressed_data,
-                    })),
-                )
+                        // **Java**: valueFuture.complete(value); (line 257)
+                        (SC_OK as u16, true, Ok(Some(value)))
+                    }
+                    Err(e) => {
+                        // **Java**: valueFuture.completeExceptionally(e); (line 330). The caller
+                        // sees an unhealthy request with Java's app-level fallback status.
+                        metrics_guard.complete(RequestOutcome {
+                            is_healthy: false,
+                            http_status: app_http_status_from_error(&e),
+                            request_key_count: 1,
+                            response_key_count: 0,
+                        });
+                        error!(
+                            "Failed to read the value returned by route {}: {}",
+                            route, e
+                        );
+                        (SC_OK as u16, true, Err(e))
+                    }
+                }
             }
         };
 

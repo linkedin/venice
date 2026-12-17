@@ -392,6 +392,71 @@ async fn get_typed_reads_the_value_into_the_requested_type() {
     assert!(missing.is_none());
 }
 
+/// Answers each GET with the next body in order, repeating the last, counting calls.
+struct SequenceTransport {
+    bodies: Vec<Vec<u8>>,
+    calls: AtomicUsize,
+}
+
+impl SequenceTransport {
+    fn new(bodies: Vec<Vec<u8>>) -> Arc<Self> {
+        Arc::new(Self {
+            bodies,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TransportClient for SequenceTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let body = &self.bodies[call.min(self.bodies.len() - 1)];
+        Ok(TransportClientResponse::new(
+            1,
+            CompressionStrategy::NoOp,
+            body.clone(),
+        ))
+    }
+}
+
+/// The value is decoded inside the attempt that fetched it, so with single-get retry enabled a
+/// value that does not decode makes an error retry against the other replica, as in Java, instead
+/// of winning the race as raw bytes and then failing the caller.
+#[tokio::test]
+async fn a_value_that_does_not_decode_is_read_from_the_other_replica() {
+    let key = VeniceKey::from_string("k".to_string());
+    let mut unreadable = encoded_entity(vec![0xbe], 42);
+    unreadable.push(0);
+    let readable = encoded_entity(vec![0xbe], 42);
+    let config = config_with_retry_flags(true, false, false);
+
+    let transport = SequenceTransport::new(vec![unreadable.clone(), readable.clone()]);
+    let client = make_client(config.clone(), transport.clone());
+    let value = client
+        .get(&key, &NoContext)
+        .await
+        .expect("the error retry reads the value");
+    match value {
+        Some(AvroValue::Record(fields)) => assert_eq!(fields[1].1, AvroValue::Int(42)),
+        other => panic!("expected a record, got {other:?}"),
+    }
+    assert_eq!(transport.calls(), 2);
+
+    let transport = SequenceTransport::new(vec![unreadable, readable]);
+    let client = make_client(config, transport.clone());
+    let entity: Option<EvolvedEntity> = client
+        .get_typed(&key, &evolved_entity_schema(), &NoContext)
+        .await
+        .expect("the error retry reads the value");
+    assert_eq!(entity, Some(evolved_entity(vec![0xbe], 42)));
+    assert_eq!(transport.calls(), 2);
+}
+
 /// Answers a batch get from `values`, keyed by string key: each requested key the map holds comes
 /// back at its key index under value schema 1, and the rest are left out, as a server leaves out a
 /// key it does not have.

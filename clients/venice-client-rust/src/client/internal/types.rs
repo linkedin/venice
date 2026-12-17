@@ -1,5 +1,7 @@
+use crate::error::VeniceResult;
 use bytes::Bytes;
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 /// Response returned by [`super::avro_generic_store_client::AvroGenericStoreClient::get`].
 ///
@@ -18,6 +20,21 @@ pub struct EntityResponse {
     /// bump, eliminating the per-request 10 KiB-class allocation that drove
     /// the BenchMediumStore deep-tail cgroup memory pressure.
     pub avro_value: Bytes,
+}
+
+/// Reads a value a replica returned into the caller's type, inside the attempt that fetched it.
+///
+/// The built-in readers decode Avro here instead of after the call, so a value that does not
+/// read fails its attempt before that attempt can win a long-tail retry race or count as a
+/// success. Java's dispatching client deserializes the value at the same point. The raw entity
+/// methods use [`raw_entity`] and leave decoding to the caller.
+pub(crate) type ValueRead<In, Out> = Arc<dyn Fn(In) -> VeniceResult<Out> + Send + Sync>;
+
+/// The read of the raw entity methods: the value as fetched.
+pub(crate) fn raw_entity() -> ValueRead<EntityResponse, EntityResponse> {
+    static RAW_ENTITY: LazyLock<ValueRead<EntityResponse, EntityResponse>> =
+        LazyLock::new(|| Arc::new(Ok));
+    Arc::clone(&RAW_ENTITY)
 }
 
 /// Response from a batch-get or streaming batch-get operation.

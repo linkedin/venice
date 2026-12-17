@@ -37,6 +37,7 @@
 //! ```
 
 use crate::client::compute_request::{ComputeRequestBuilder, ResultSchemaCache};
+use crate::client::internal::types::{ValueRead, raw_entity};
 use crate::client::internal::{AvroGenericStoreClient, EntityResponse, VeniceResponseMap};
 use crate::client::request_context::RequestType;
 use crate::client::retriable_client::RetriableAvroGenericStoreClient;
@@ -47,7 +48,7 @@ use crate::meta::RequestBasedMetadata;
 use crate::meta::load_controller::StoreLoadController;
 use crate::metrics::{RejectionReason, RequestOutcome, SC_TOO_MANY_REQUESTS};
 use crate::schema;
-use crate::transport::RequestExtension;
+use crate::transport::{CallContext, RequestExtension};
 use apache_avro::Schema;
 use apache_avro::types::Value as AvroValue;
 use serde::de::DeserializeOwned;
@@ -86,6 +87,9 @@ pub struct AvroFastClient {
     store_load_controller: Option<Arc<StoreLoadController>>,
     /// Result schemas built for [`compute`](Self::compute) requests.
     compute_result_schemas: ResultSchemaCache,
+    /// Decodes a value against the writer schema the server named, inside the request that
+    /// fetched it.
+    generic_read: ValueRead<EntityResponse, AvroValue>,
 }
 
 impl AvroFastClient {
@@ -119,6 +123,9 @@ impl AvroFastClient {
             None
         };
 
+        let metadata = Arc::clone(inner.metadata());
+        let generic_read: ValueRead<EntityResponse, AvroValue> =
+            Arc::new(move |entity: EntityResponse| decode_entity_response(&metadata, &entity));
         Self {
             inner,
             retry_client,
@@ -127,6 +134,7 @@ impl AvroFastClient {
             long_tail_retry_enabled_for_compute: config.long_tail_retry_enabled_for_compute,
             store_load_controller: StoreLoadController::from_config(config).map(Arc::new),
             compute_result_schemas: ResultSchemaCache::default(),
+            generic_read,
         }
     }
 
@@ -195,6 +203,10 @@ impl AvroFastClient {
     /// `AvroGenericStoreClient<K, GenericRecord>` returns a deserialized
     /// `GenericRecord`.
     ///
+    /// The value is decoded inside the request that fetched it, as in Java: a value that does
+    /// not decode fails that attempt, so with long-tail retry enabled the client makes an error
+    /// retry against another replica instead of returning the error.
+    ///
     /// # Errors
     /// * [`VeniceError::SchemaError`] — metadata holds no writer schema for the
     ///   id the server reported
@@ -210,10 +222,8 @@ impl AvroFastClient {
         key: &K,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<Option<AvroValue>> {
-        let Some(response) = self.get_entity(key, ctx).await? else {
-            return Ok(None);
-        };
-        decode_entity_response(self.inner.metadata(), &response).map(Some)
+        self.read_one(key, ctx, Arc::clone(&self.generic_read))
+            .await
     }
 
     /// Batch counterpart of [`get`](Self::get).
@@ -249,7 +259,9 @@ impl AvroFastClient {
     ///
     /// This is the counterpart of Java's specific-record client
     /// (`ClientConfig.setSpecificValueClass`), whose generated class supplies the reader schema.
-    /// Here the caller passes the schema with each read.
+    /// Here the caller passes the schema with each read. As with [`get`](Self::get), the value is
+    /// read inside the request that fetched it, so a value that cannot be read into `V` makes an
+    /// error retry when long-tail retry is enabled.
     ///
     /// `V` follows the reader schema: a record becomes a struct with the same field names, a
     /// union with `null` an `Option`, and an enum a Rust enum with unit variants named after
@@ -289,16 +301,36 @@ impl AvroFastClient {
     /// # }
     /// ```
     #[tracing::instrument(skip(self, key, reader_schema, ctx), fields(store_name = %self.inner.get_store_name(), operation = "get_typed"))]
-    pub async fn get_typed<K: VeniceKeyBound, V: DeserializeOwned>(
+    pub async fn get_typed<K: VeniceKeyBound, V: DeserializeOwned + Send + 'static>(
         &self,
         key: &K,
         reader_schema: &Schema,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<Option<V>> {
-        let Some(response) = self.get_entity(key, ctx).await? else {
-            return Ok(None);
-        };
-        decode_entity_response_as(self.inner.metadata(), &response, reader_schema).map(Some)
+        let metadata = self.inner.metadata();
+        self.load_controlled(RequestType::SingleGet, 1, async {
+            match self.retry_for_single_get() {
+                // The retry layer runs each attempt on its own task, so the read owns its schema.
+                Some(retry) => {
+                    let metadata = Arc::clone(metadata);
+                    let reader_schema = reader_schema.clone();
+                    let read: ValueRead<EntityResponse, V> =
+                        Arc::new(move |entity: EntityResponse| {
+                            decode_entity_response_as(&metadata, &entity, &reader_schema)
+                        });
+                    retry.get_read(key, ctx, read).await
+                }
+                None => {
+                    let read = |entity: EntityResponse| {
+                        decode_entity_response_as(metadata, &entity, reader_schema)
+                    };
+                    self.inner
+                        .get_read(key, &CallContext::new(ctx), &read)
+                        .await
+                }
+            }
+        })
+        .await
     }
 
     /// Batch counterpart of [`get_typed`](Self::get_typed).
@@ -389,6 +421,9 @@ impl AvroFastClient {
     /// deserializer per writer schema. [`batch_get_entities`](Self::batch_get_entities) and the
     /// streaming entity methods return the same [`EntityResponse`].
     ///
+    /// Your decoder runs after the call returns, so unlike the built-in decoding of
+    /// [`get`](Self::get), a value it cannot decode does not make a retry.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -448,10 +483,25 @@ impl AvroFastClient {
         key: &K,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<Option<EntityResponse>> {
+        self.read_one(key, ctx, raw_entity()).await
+    }
+
+    /// A single get whose value `read` turns into `T` inside the request, through the retry
+    /// client when single-get long-tail retry is enabled.
+    async fn read_one<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        key: &K,
+        ctx: &impl RequestExtension,
+        read: ValueRead<EntityResponse, T>,
+    ) -> VeniceResult<Option<T>> {
         self.load_controlled(RequestType::SingleGet, 1, async {
             match self.retry_for_single_get() {
-                Some(retry) => retry.get(key, ctx).await,
-                None => self.inner.get(key, ctx).await,
+                Some(retry) => retry.get_read(key, ctx, read).await,
+                None => {
+                    self.inner
+                        .get_read(key, &CallContext::new(ctx), &*read)
+                        .await
+                }
             }
         })
         .await
