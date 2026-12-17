@@ -193,8 +193,8 @@ pub struct ClientConfig {
     pub metadata_conn_warmup_timeout: Duration,
 
     // HAR (High Availability Routing) configuration
-    /// Set of HAR cluster names. Not read: this client does not switch routing strategies per
-    /// cluster (see `ClientConfigBuilder::har_clusters`).
+    /// Set of HAR cluster names. The builder rejects a non-empty set, because this client does
+    /// not switch to `HelixAssisted` routing for them (see `ClientConfigBuilder::har_clusters`).
     pub har_clusters: HashSet<String>,
 
     // Routing configuration
@@ -606,20 +606,13 @@ mod tests {
     }
 
     #[test]
-    fn test_config_har_clusters() {
-        use std::collections::HashSet;
-        let mut clusters = HashSet::new();
-        clusters.insert("cluster1".to_string());
-        clusters.insert("cluster2".to_string());
-
+    fn test_config_har_clusters_default_to_empty() {
         let config = ClientConfig::test_builder()
-            .har_clusters(clusters)
             .build()
             .expect("Failed to build config");
 
-        assert_eq!(config.har_clusters.len(), 2);
-        assert!(config.har_clusters.contains("cluster1"));
-        assert!(config.har_clusters.contains("cluster2"));
+        assert!(config.har_clusters.is_empty());
+        assert!(config.har_clusters().is_empty());
     }
 
     #[test]
@@ -642,15 +635,10 @@ mod tests {
 
     #[test]
     fn test_all_config_getter_methods() {
-        use std::collections::HashSet;
-        let mut clusters = HashSet::new();
-        clusters.insert("cluster1".to_string());
-
         let config = ClientConfig::test_builder()
             .long_tail_retry_enabled_for_single_get(true)
             .long_tail_retry_enabled_for_batch_get(false)
             .is_metadata_conn_warmup_enabled(true)
-            .har_clusters(clusters.clone())
             .least_loaded_routing_strategy_for_helix_group_routing(false)
             .store_metadata_fetch_mode(StoreMetadataFetchMode::DaVinciBased)
             .build()
@@ -663,7 +651,7 @@ mod tests {
         assert!(!config.is_long_tail_retry_enabled_for_batch_get());
         assert!(config.is_metadata_conn_warmup_enabled());
         assert!(!config.is_store_load_controller_enabled());
-        assert_eq!(config.har_clusters(), &clusters);
+        assert!(config.har_clusters().is_empty());
         assert!(!config.is_least_loaded_routing_strategy_for_helix_group_routing());
         assert_eq!(
             config.store_metadata_fetch_mode(),

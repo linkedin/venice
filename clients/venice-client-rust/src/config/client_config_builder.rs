@@ -309,8 +309,9 @@ impl ClientConfigBuilder {
     // HAR configuration methods
 
     /// Set the HAR clusters. The Java client switches to `HelixAssisted` routing when the store's
-    /// servers are in one of them. This client does not switch routing strategies, so the list
-    /// has no effect; with `HelixAssisted` routing, the default, that matches the Java client.
+    /// servers are in one of them. This client does not, so [`build`](Self::build) rejects a
+    /// non-empty set. To get Helix-assisted routing, set
+    /// [`client_routing_strategy_type`](Self::client_routing_strategy_type) to `HelixAssisted`.
     pub fn har_clusters(mut self, clusters: HashSet<String>) -> Self {
         self.har_clusters = Some(clusters);
         self
@@ -742,12 +743,21 @@ impl ClientConfigBuilder {
             }
         }
 
-        // VSON stores, a store-level load controller and least-loaded routing within Helix groups
-        // do not exist in this client, so enabling any of them would report a feature that is not
-        // there. The value checks above run first, so a bad value is still reported as such.
+        // VSON stores, a store-level load controller, least-loaded routing within Helix groups and
+        // the switch to Helix-assisted routing for HAR clusters do not exist in this client, so
+        // enabling any of them would report a feature that is not there. The value checks above
+        // run first, so a bad value is still reported as such.
         if self.vson_store.unwrap_or(false) {
             return Err(ConfigError::InvalidConfig(
                 "vson_store(true) is not supported".to_string(),
+            ));
+        }
+        if self.har_clusters.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Err(ConfigError::InvalidConfig(
+                "har_clusters is not supported: this client does not switch to HelixAssisted \
+                 routing for the clusters in it. Set \
+                 client_routing_strategy_type(ClientRoutingStrategyType::HelixAssisted) instead"
+                    .to_string(),
             ));
         }
         if self.store_load_controller_enabled.unwrap_or(false) {
@@ -1034,14 +1044,9 @@ mod tests {
 
     #[test]
     fn test_builder_with_custom_values() {
-        let mut har_clusters = HashSet::new();
-        har_clusters.insert("cluster1".to_string());
-        har_clusters.insert("cluster2".to_string());
-
         let config = ClientConfig::test_builder()
             .metadata_refresh_interval_secs(120)
             .long_tail_retry_enabled_for_single_get(false)
-            .har_clusters(har_clusters.clone())
             .store_load_controller_max_rejection_ratio(0.8)
             .build()
             .expect("Failed to build config");
@@ -1049,7 +1054,7 @@ mod tests {
         assert_eq!(config.store_name, "test_store");
         assert_eq!(config.metadata_refresh_interval, Duration::from_secs(120));
         assert!(!config.long_tail_retry_enabled_for_single_get);
-        assert_eq!(config.har_clusters, har_clusters);
+        assert!(config.har_clusters.is_empty());
         assert_eq!(config.store_load_controller_max_rejection_ratio, 0.8);
     }
 
@@ -1068,17 +1073,24 @@ mod tests {
         );
     }
 
+    /// The Java client switches to `HelixAssisted` routing for the clusters in `harClusters`.
+    /// This client does not, so a non-empty set fails the build instead of being ignored.
     #[test]
-    fn test_har_clusters_from_string() {
-        let config = ClientConfig::test_builder()
-            .har_clusters_from_string("cluster1, cluster2, cluster3")
-            .build()
-            .expect("Failed to build config");
-
-        assert_eq!(config.har_clusters.len(), 3);
-        assert!(config.har_clusters.contains("cluster1"));
-        assert!(config.har_clusters.contains("cluster2"));
-        assert!(config.har_clusters.contains("cluster3"));
+    fn test_non_empty_har_clusters_are_rejected() {
+        let set: HashSet<String> = ["cluster1".to_string()].into_iter().collect();
+        for builder in [
+            ClientConfig::test_builder().har_clusters(set),
+            ClientConfig::test_builder().har_clusters_from_string("cluster1, cluster2"),
+            ClientConfig::test_builder().har_clusters_from_string("  cluster1  ,  ,  "),
+        ] {
+            let err = builder
+                .build()
+                .expect_err("a non-empty har_clusters must be rejected");
+            assert!(
+                matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("har_clusters")),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1105,24 +1117,18 @@ mod tests {
 
     #[test]
     fn test_har_clusters_from_empty_string() {
+        for clusters in ["", "  ,  ,  "] {
+            let config = ClientConfig::test_builder()
+                .har_clusters_from_string(clusters)
+                .build()
+                .expect("an empty har_clusters is accepted");
+            assert!(config.har_clusters.is_empty(), "{clusters:?}");
+        }
         let config = ClientConfig::test_builder()
-            .har_clusters_from_string("")
+            .har_clusters(HashSet::new())
             .build()
-            .expect("Failed to build config");
-
-        assert_eq!(config.har_clusters.len(), 0);
-    }
-
-    #[test]
-    fn test_har_clusters_from_string_with_spaces() {
-        let config = ClientConfig::test_builder()
-            .har_clusters_from_string("  cluster1  ,  cluster2  ,  ")
-            .build()
-            .expect("Failed to build config");
-
-        assert_eq!(config.har_clusters.len(), 2);
-        assert!(config.har_clusters.contains("cluster1"));
-        assert!(config.har_clusters.contains("cluster2"));
+            .expect("an empty har_clusters is accepted");
+        assert!(config.har_clusters.is_empty());
     }
 
     #[test]
