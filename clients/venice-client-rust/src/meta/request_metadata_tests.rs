@@ -3244,6 +3244,113 @@ async fn clients_built_from_one_config_do_not_share_health_state() {
     );
 }
 
+/// Serves discovery and metadata from records a test can change between refreshes.
+struct ScriptedMetadataClient {
+    server_d2_service: std::sync::Mutex<String>,
+    metadata: std::sync::Mutex<MetadataResponseRecord>,
+}
+
+impl ScriptedMetadataClient {
+    /// Version 1 over two partitions, served by `http://host0:8080` and `http://host1:8080`.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            server_d2_service: std::sync::Mutex::new("venice-server".to_string()),
+            metadata: std::sync::Mutex::new(MetadataResponseRecord {
+                version_properties: Some(VersionProperties {
+                    current_version: 1,
+                    compression_strategy: CompressionStrategy::NoOp as i32,
+                    partition_count: 2,
+                    partitioner_class: DEFAULT_PARTITIONER_CLASS.to_string(),
+                    partitioner_params: HashMap::new(),
+                    amplification_factor: 1,
+                    storage_mode: 0,
+                }),
+                versions: vec![1],
+                key_schema: Some(HashMap::from([("1".to_string(), "\"string\"".to_string())])),
+                value_schemas: Some(HashMap::from([("1".to_string(), "\"int\"".to_string())])),
+                routing_info: Some(
+                    (0..2)
+                        .map(|p| (p.to_string(), vec![format!("http://host{p}:8080")]))
+                        .collect(),
+                ),
+                helix_group_info: None,
+                batch_get_limit: 100,
+                latest_super_set_value_schema_id: 1,
+                external_storage_read_mode: 0,
+                multi_key_long_tail_retry_thresholds_in_ms: String::new(),
+            }),
+        })
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut MetadataResponseRecord)) {
+        change(&mut self.metadata.lock().unwrap());
+    }
+}
+
+#[async_trait]
+impl TransportClient for ScriptedMetadataClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let body = if request_path.contains("discover_cluster") {
+            serde_json::to_vec(&D2ServiceDiscoveryResponse {
+                cluster: Some("test-cluster".to_string()),
+                name: Some("test_store".to_string()),
+                error: None,
+                error_type: None,
+                d2_service: Some(DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME.to_string()),
+                server_d2_service: Some(self.server_d2_service.lock().unwrap().clone()),
+                zk_address: None,
+                kafka_bootstrap_servers: None,
+            })
+            .unwrap()
+        } else if request_path.contains("/metadata/") {
+            serde_json::to_vec(&*self.metadata.lock().unwrap()).unwrap()
+        } else {
+            Vec::new()
+        };
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            body,
+        ))
+    }
+}
+
+/// A metadata instance for `test_store` that has discovered its cluster through `client`.
+async fn discovered_over(client: &Arc<ScriptedMetadataClient>) -> RequestBasedMetadata {
+    let transport = Arc::clone(client) as Arc<dyn TransportClient>;
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        Arc::clone(&transport),
+    );
+    metadata.set_metadata_transport_client(transport);
+    metadata.discover_d2_service().await.unwrap();
+    metadata
+}
+
+/// A partition left with no ready-to-serve replica loses its route on the next refresh,
+/// whether the server leaves it out or lists no replicas, instead of keeping the replicas it
+/// had for as long as the version stays active.
+#[tokio::test]
+async fn a_partition_with_no_ready_replica_loses_its_route() {
+    let client = ScriptedMetadataClient::new();
+    let metadata = discovered_over(&client).await;
+    metadata.update_cache(false).await.expect("first refresh");
+    assert_eq!(metadata.get_replicas(1, 0), vec!["http://host0:8080"]);
+    assert_eq!(metadata.get_replicas(1, 1), vec!["http://host1:8080"]);
+
+    client.edit(|m| {
+        let routes = m.routing_info.as_mut().unwrap();
+        routes.remove("0");
+        routes.insert("1".to_string(), Vec::new());
+    });
+    metadata.update_cache(false).await.expect("second refresh");
+    assert!(metadata.get_replicas(1, 0).is_empty(), "left out");
+    assert!(
+        metadata.get_replicas(1, 1).is_empty(),
+        "listed with no replicas"
+    );
+}
+
 /// `from_config` rejects intervals the builder would have rejected but that were set on the
 /// config after `build()`.
 #[tokio::test]

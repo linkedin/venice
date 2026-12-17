@@ -1626,8 +1626,11 @@ impl RequestBasedMetadata {
             .insert(fetched_current_version, partitioner);
 
         // 6. Update readyToServeInstancesMap
-        // Java: lines 418-432
-        if let Some(ref routing_info) = response.routing_info {
+        // Java: lines 532-558. A partition with no ready-to-serve replica loses its entry: the
+        // eviction below is by version, so an entry left here would keep routing requests to
+        // replicas that stopped serving the partition for as long as the version stays active.
+        let routing_info = response.routing_info.as_ref();
+        if let Some(routing_info) = routing_info {
             let route_count: usize = routing_info.values().map(Vec::len).sum();
             let sample_routes: Vec<&str> = routing_info
                 .values()
@@ -1642,14 +1645,16 @@ impl RequestBasedMetadata {
                 route_count,
                 sample_routes
             );
-            for partition_id in 0..partition_count {
-                let key =
-                    Self::get_version_partition_map_key(fetched_current_version, partition_id);
-                if let Some(replicas) = routing_info.get(&partition_id.to_string())
-                    && !replicas.is_empty()
-                {
+        }
+        for partition_id in 0..partition_count {
+            let key = Self::get_version_partition_map_key(fetched_current_version, partition_id);
+            match routing_info.and_then(|routes| routes.get(&partition_id.to_string())) {
+                Some(replicas) if !replicas.is_empty() => {
                     self.ready_to_serve_instances_map
                         .insert(key, replicas.clone());
+                }
+                _ => {
+                    self.ready_to_serve_instances_map.remove(&key);
                 }
             }
         }
