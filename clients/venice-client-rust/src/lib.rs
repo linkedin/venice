@@ -110,7 +110,13 @@
 //! - Routing table with partition-to-replica mapping
 //! - Helix group aware routing
 //! - Typed reads: values resolved to a reader schema and deserialized into serde types
-//!   ([`AvroFastClient::get_typed`])
+//!   ([`AvroFastClient::get_typed`], [`AvroFastClient::stream_batch_get_typed`])
+//! - Entity reads for a decoder of your own: value bytes with their writer schema id
+//!   ([`AvroFastClient::get_entity`])
+//! - Read compute run on the servers ([`AvroFastClient::compute`])
+//! - Partitioners for stores created with a custom one, registered by class name
+//!   ([`ClientConfigBuilder::partitioner_factory`](config::ClientConfigBuilder::partitioner_factory))
+//! - Batch-get and compute retry thresholds advertised by the store's cluster
 //! - Version switching with partition readiness checks
 //! - Connection warmup
 //! - Compression dictionary fetching (ZSTD_WITH_DICT)

@@ -39,9 +39,10 @@ A non-JVM Fast Client is acceptable only if:
 1. **What is in scope?**
 
    - The Fast Client read path, at parity with the Java Fast Client: single get, batch get (streaming), read compute,
-     routing strategies (including Helix group aware routing), long-tail retry, instance health tracking, load control
-     per replica and per store, metadata fetching and refresh, schema evolution, values read into application types, and
-     response decompression including ZSTD dictionaries.
+     routing strategies (including Helix group aware routing), custom partitioners, long-tail retry (including the
+     thresholds servers advertise), instance health tracking, load control per replica and per store, metadata fetching
+     and refresh, schema evolution, values read into application types or decoded by the application, and response
+     decompression including ZSTD dictionaries.
    - Service discovery through the D2 registry in ZooKeeper, and through static host lists.
    - OpenTelemetry metrics.
    - A Rust CI workflow in this repository and publishing to LinkedIn's JFrog Artifactory.
@@ -100,9 +101,12 @@ client.close().await?;
 
 Values are decoded with the schema they were written with, which the server reports with each value, as the Java Fast
 Client does. `get_typed` and `batch_get_typed` then resolve each value to a reader schema the caller passes and
-deserialize it into any serde type, as Java's specific-record client reads values into a generated class. Every call
-also takes a context value that the client attaches to each HTTP request it sends for that call, so that HTTP middleware
-(tracing, request headers) can read it; `NoContext` when there is none.
+deserialize it into any serde type, as Java's specific-record client reads values into a generated class. The entity
+reads return each value's bytes with the id of its writer schema instead, for applications that decode values
+themselves, as Java's `setValueDeserializerFactory` lets them. `compute()` builds a read compute request, as Java's
+`compute()` does: projections and vector operations that run on the servers, checked against the store's latest value
+schema before anything is sent. Every call also takes a context value that the client attaches to each HTTP request it
+sends for that call, so that HTTP middleware (tracing, request headers) can read it; `NoContext` when there is none.
 
 ### Configuration
 
@@ -202,10 +206,11 @@ LinkedIn's internal wrapper adds, on top of the published crate:
 - service discovery through LinkedIn's internal control plane, implemented as a `ServiceTransportFactory`;
 - workload identity and certificates, passed as a `rustls::ClientConfig`;
 - request context propagation, attached to requests through the crate's request extensions and HTTP middleware hooks;
-- integration with LinkedIn's schema registry, which converts values to protobuf for LinkedIn's applications.
+- integration with LinkedIn's schema registry, which converts values to protobuf for LinkedIn's applications, built on
+  the entity reads.
 
-The crate exposes these extension points as public, documented traits, so other users can plug in the equivalents from
-their own environment.
+The crate exposes these extension points as public, documented traits and methods, so other users can plug in the
+equivalents from their own environment.
 
 ### Versioning and publishing
 
@@ -263,9 +268,10 @@ checked by `cargo deny` (licenses and advisories) in CI.
    and reading metadata written with a version the client does not embed.
 4. **End-to-end tests** against `venice-standalone` built from the same commit, with ZooKeeper and Kafka: push an
    uncompressed store and a `ZSTD_WITH_DICT` store with VPJ, then read them with single gets, batch gets and streaming
-   batch gets and compare every value with what was pushed. Building the servers from the same commit, not a released
-   image, is what lets the test catch a protocol change: on its own pull request when it changes the server's or the
-   router's main code, and otherwise in the daily run on `main`.
+   batch gets and compare every value with what was pushed; push a store with read compute enabled and compare the
+   results of projections, vector operations and counts with values computed from the pushed records. Building the
+   servers from the same commit, not a released image, is what lets the test catch a protocol change: on its own pull
+   request when it changes the server's or the router's main code, and otherwise in the daily run on `main`.
 5. **Validation at LinkedIn**, where the internal wrapper runs on the published crate.
 
 ## References

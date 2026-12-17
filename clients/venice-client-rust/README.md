@@ -9,10 +9,14 @@ The API is not stable yet.
 ## Features
 
 - Single-key get, batch get and streaming batch get, with Avro key and value schemas and schema evolution
-- Values as Avro values or, through a reader schema, as any serde type
+- Values as Avro values, through a reader schema as any serde type (streaming too), or as bytes with their schema id for
+  a decoder of your own
+- Read compute: projections, dot product, cosine similarity, Hadamard product and count, run on the servers
 - Background metadata refresh, partition-aware routing (least-loaded, or by Helix group with least-loaded or round-robin
   group selection) and instance health tracking
-- Long-tail retry with a retry budget, and client-side load control per replica (529) and per store (429)
+- Stores with custom partitioners, through factories registered by class name
+- Long-tail retry with a retry budget and the thresholds a cluster advertises, and client-side load control per replica
+  (529) and per store (429)
 - NO_OP, GZIP and ZSTD_WITH_DICT compression
 - HTTP/2 or HTTP/1.1 over plaintext or TLS (`rustls`)
 - OpenTelemetry metrics, named as in the Java client (`venice.fast_client.call_count`, ...)

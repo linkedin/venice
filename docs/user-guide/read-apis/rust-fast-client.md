@@ -94,12 +94,58 @@ let reader_schema = venice_client::apache_avro::Schema::parse_str(ENTITY_SCHEMA)
 let entity: Option<Entity> = client.get_typed(&VeniceKey::new("1".to_string()), &reader_schema, &NoContext).await?;
 ```
 
+`stream_batch_get_typed_with_receiver` delivers the values as each route completes. A route that fails, or a value that
+cannot be read into the type, sends an error item, and the other keys keep arriving. `stream_batch_get_typed` collects
+the stream and fails on any error.
+
+### Decoding Values Yourself
+
+The entity reads, `get_entity`, `batch_get_entities` and their streaming counterparts, return each value's bytes with
+the id of the schema it was written with. They go through the same routing, retry and load control as `get`, so they are
+where a decoder of your own plugs in, as Java's `ClientConfig.setValueDeserializerFactory` does: look the writer schema
+up with `client.metadata().get_value_schema(id)` and build one decoder per schema id.
+
+### Read Compute
+
+`compute()` builds a read compute request, which the servers run on each value:
+
+```rust
+let keys = HashSet::from([VeniceKey::new("member1".to_string()), VeniceKey::new("member2".to_string())]);
+let results = client
+    .compute()
+    .project(["name"])
+    .dot_product("embedding", vec![0.1, 0.2, 0.3], "score")
+    .execute(keys, &NoContext)
+    .await?;
+for (key, result) in &results {
+    println!("{}: {} {}", key.inner(), result.get_string("name")?, result.get_float("score")?);
+}
+```
+
+`project` returns value fields as they are stored. `dot_product`, `cosine_similarity` and `hadamard_product` run on a
+field that holds an array of floats, and `count` on an array or a map, each writing its result into a new field. As in
+Java, the client checks the request against the store's latest value schema, and builds the result schema from it,
+before sending anything. A result field is null when the value's field is null. When a server cannot compute it, for
+example because a vector's length differs from the stored one, `ComputeResult::get` returns the server's error for that
+field. `streaming_execute_with_receiver` delivers each key's result as its route completes, and `streaming_execute`
+collects them with the keys the store does not have.
+
+The store needs read compute enabled, for example with the admin tool's `--update-store` and
+`--read-computation-enabled true`.
+
 ## Configuration
 
 `ClientConfig::builder()` mirrors the Java client's settings: routing strategy, long-tail retry, instance health
 tracking, metadata refresh interval and request timeouts, with the same defaults. Requests go to the least-loaded
 replica, and long-tail retry is on for single get, after 1 ms, and for batch get, after a threshold that grows with the
 number of keys.
+
+Servers can advertise batch-get and compute retry thresholds for their cluster, set with
+`server.fast.client.multi.key.long.tail.retry.thresholds.ms`. As in Java, the client then uses those in place of its
+default range, unless the application sets a fixed batch-get threshold with `long_tail_retry_threshold_for_batch_get` or
+a range of its own with `long_tail_range_based_retry_threshold_for_batch_get` or
+`long_tail_range_based_retry_threshold_for_compute`. A change to that server setting can therefore change when the
+client retries.
 
 `client_routing_strategy_type(ClientRoutingStrategyType::HelixAssisted)` routes each request to a Helix group instead,
 choosing a group with low recent latency for batch gets and compute and avoiding the original request's group on a
@@ -110,6 +156,11 @@ Two load controllers, both off by default, react to overload in the client. `loa
 requests to a replica that answers with 529. `store_load_controller_enabled` sheds a share of reads while the store's
 reads come back with 429 for exceeding its read quota; a shed read fails with `VeniceError::RateExceeded` without
 reaching a server.
+
+Stores use Venice's default partitioner unless they were created with another one. For a store whose metadata names
+another partitioner class, register a factory under that class name with `partitioner_factory`. The client calls it with
+the partitioner parameters from the store's metadata and routes keys with the partitioner it returns, where Java loads
+the class by name. Without a factory for the class, `start()` fails with a configuration error.
 
 The builder rejects settings the client does not support: VSON stores, and a non-empty `har_clusters`, with which the
 Java client switches to Helix-assisted routing for those clusters.
