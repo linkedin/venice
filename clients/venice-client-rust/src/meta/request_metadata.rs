@@ -69,8 +69,11 @@ pub(crate) const TYPE_DICTIONARY: &str = "dictionary";
 const INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS: u64 = 5;
 
 /// Java: `ZSTD_DICT_FETCH_TIMEOUT_IN_SECONDS = 10` (line 75)
-#[allow(dead_code)]
 const ZSTD_DICT_FETCH_TIMEOUT_SECS: u64 = 10;
+
+/// Most replicas one dictionary fetch tries.
+/// Java: `MAX_DICTIONARY_FETCH_ATTEMPTS = 3`
+const MAX_DICTIONARY_FETCH_ATTEMPTS: usize = 3;
 
 /// Java: `VERSION_PARTITION_SEPARATOR = "_"` (line 72)
 const VERSION_PARTITION_SEPARATOR: &str = "_";
@@ -189,6 +192,11 @@ pub struct RequestBasedMetadata {
 
     /// **Java**: `private final Map<Integer, ByteBuffer> versionZstdDictionaryMap` (line 101)
     version_zstd_dictionary_map: Arc<DashMap<i32, Vec<u8>>>,
+
+    /// Transport for requests to the store's replicas, which take absolute URLs: the client's
+    /// HTTP transport, as for reads.
+    /// **Java**: `r2TransportClient`
+    replica_transport: Arc<std::sync::RwLock<Arc<dyn TransportClient>>>,
 
     /// `MetadataResponseRecord` schemas this client does not embed, fetched from the routers by
     /// schema id.
@@ -409,6 +417,7 @@ impl RequestBasedMetadata {
             .map(|factory| factory.create(&store_name));
         let cluster_metrics =
             crate::metrics::ClusterMetrics::with_settings(&store_name, &config.metrics_settings());
+        let replica_transport = Arc::clone(&config.http_client) as Arc<dyn TransportClient>;
 
         Self {
             store_name: store_name.clone(),
@@ -428,6 +437,7 @@ impl RequestBasedMetadata {
             version_partitioner_map: Arc::new(DashMap::new()),
             version_partition_count_map: Arc::new(DashMap::new()),
             version_zstd_dictionary_map: Arc::new(DashMap::new()),
+            replica_transport: Arc::new(std::sync::RwLock::new(replica_transport)),
             metadata_response_schemas: Arc::new(DashMap::new()),
             version_compression_strategy_map: Arc::new(DashMap::new()),
             compressor_factory: Arc::new(CompressorFactory::new()),
@@ -1614,22 +1624,13 @@ impl RequestBasedMetadata {
         self.batch_get_limit
             .store(response.batch_get_limit, Ordering::Release);
 
-        // 4. Record the compression strategy for this version, then fetch the
-        // compression dictionary if the strategy is ZstdWithDict and not yet cached.
-        // Java: lines 402-406, 459-468
+        // 4. Record the compression strategy for this version. A ZstdWithDict dictionary is
+        // fetched below, from the replicas this response names.
         let compression_strategy =
             CompressionStrategy::from_i32(version_properties.compression_strategy)
                 .unwrap_or(CompressionStrategy::NoOp);
         self.version_compression_strategy_map
             .insert(fetched_current_version, compression_strategy);
-        if compression_strategy == CompressionStrategy::ZstdWithDict
-            && !self
-                .version_zstd_dictionary_map
-                .contains_key(&fetched_current_version)
-        {
-            self.fetch_compression_dictionary_with_timeout(fetched_current_version)
-                .await?;
-        }
 
         // 5. Update partition count map
         // Java: versionPartitionCountMap.put(fetchedCurrentVersion, partitionCount) (line 415)
@@ -1758,6 +1759,21 @@ impl RequestBasedMetadata {
         // Java: latestSuperSetValueSchemaId.set(...) (line 456)
         self.latest_super_set_value_schema_id
             .store(response.latest_super_set_value_schema_id, Ordering::Release);
+
+        // 9a. Fetch the compression dictionary if the strategy is ZstdWithDict and it is not yet
+        // cached. A server answers from the versions it hosts, so the request goes to the
+        // replicas of this version that the response names.
+        // Java: fetchCompressionDictionary(fetchedCurrentVersion, collectReplicas(routingInfo)),
+        // awaited for ZSTD_DICT_FETCH_TIMEOUT_IN_SECONDS before the warmup
+        if compression_strategy == CompressionStrategy::ZstdWithDict
+            && !self
+                .version_zstd_dictionary_map
+                .contains_key(&fetched_current_version)
+        {
+            let replicas = Self::collect_replicas(response.routing_info.as_ref());
+            self.fetch_compression_dictionary_with_timeout(fetched_current_version, replicas)
+                .await?;
+        }
 
         // 10. Warmup connections if enabled
         // Java: lines 472-475
@@ -2126,6 +2142,7 @@ impl RequestBasedMetadata {
     pub async fn fetch_compression_dictionary_with_timeout(
         &self,
         version: i32,
+        replicas: Vec<String>,
     ) -> VeniceResult<()> {
         info!(
             "Fetching compression dictionary for store {}, version {}",
@@ -2137,7 +2154,7 @@ impl RequestBasedMetadata {
         // logs and retries on the next cycle (mirrors Java's VeniceException throw).
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(ZSTD_DICT_FETCH_TIMEOUT_SECS),
-            self.fetch_compression_dictionary(version),
+            self.fetch_compression_dictionary(version, replicas),
         )
         .await;
 
@@ -2165,43 +2182,90 @@ impl RequestBasedMetadata {
         })?
     }
 
-    /// Fetch compression dictionary for a version
-    /// DICTIONARY use the same transport client as metadata
-    /// (`GET /dictionary/{store_name}/{version}` on the server service).
+    /// The distinct replicas in `routing_info`, in a random order, so that refreshes across a
+    /// fleet of clients do not all send their dictionary fetches to the same replica.
     ///
-    /// **Java method**: `private CompletableFuture<TransportClientResponse> fetchCompressionDictionary(int version)`
-    /// (RequestBasedMetadata.java lines 700-721)
-    async fn fetch_compression_dictionary(&self, version: i32) -> VeniceResult<()> {
-        let transport_client = self.get_metadata_client()?;
-
-        // Java: String url = QueryAction.DICTIONARY.toString().toLowerCase() + "/" + storeName + "/" + version;
-        let path = format!("/{}/{}/{}", TYPE_DICTIONARY, self.store_name, version);
-
-        // Java: LOGGER.debug("Fetching compression dictionary for version {} from URL {} ", version, url);
-        debug!(
-            "Fetching compression dictionary for version {} from URL {}",
-            version, path
-        );
-
-        match transport_client.get(&path).await {
-            Ok(response) => {
-                // Java: versionZstdDictionaryMap.put(version, ByteBuffer.wrap(dictionary));
-                // Cold-path conversion: dictionary is fetched once per zstd version
-                // and stored as Vec<u8> for the compressor cache. Not on the hot
-                // request path, so the to_vec copy here has no perf impact.
-                self.version_zstd_dictionary_map
-                    .insert(version, response.body.to_vec());
-                Ok(())
-            }
-            Err(e) => {
-                // Java: LOGGER.warn("Problem fetching zstd compression dictionary from URL:{} for store:{} , version:{}", url, storeName, version, throwable);
-                warn!(
-                    "Problem fetching zstd compression dictionary from URL:{} for store:{}, version:{}: {}",
-                    path, self.store_name, version, e
-                );
-                Err(e)
-            }
+    /// **Java**: `collectReplicas(routingInfo)`
+    fn collect_replicas(routing_info: Option<&HashMap<String, Vec<String>>>) -> Vec<String> {
+        let mut replicas: Vec<String> = routing_info
+            .into_iter()
+            .flat_map(HashMap::values)
+            .flatten()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // Fisher-Yates over the sorted replicas, so the order is random only by this shuffle.
+        let state = AtomicU64::new(crate::meta::load_controller::next_rng_seed());
+        for i in (1..replicas.len()).rev() {
+            let j = (crate::meta::load_controller::next_random(&state) * (i + 1) as f64) as usize;
+            replicas.swap(i, j.min(i));
         }
+        replicas
+    }
+
+    /// Fetch the ZstdWithDict dictionary of `version` from one of `replicas`, the replicas
+    /// that host the version.
+    ///
+    /// A server answers a dictionary request from the versions it hosts and returns 404 for
+    /// any other, so the request goes to the replicas in order, moving to the next after a
+    /// failure or an empty dictionary, up to `MAX_DICTIONARY_FETCH_ATTEMPTS` replicas.
+    /// `fetch_compression_dictionary_with_timeout` bounds the whole fetch by its deadline.
+    ///
+    /// **Java method**: `fetchCompressionDictionary(int version, List<String> replicas)`
+    async fn fetch_compression_dictionary(
+        &self,
+        version: i32,
+        replicas: Vec<String>,
+    ) -> VeniceResult<()> {
+        if replicas.is_empty() {
+            return Err(VeniceError::ClientException(format!(
+                "Cannot fetch the zstd compression dictionary for store {}, version {}: the \
+                 metadata response names no ready-to-serve replica",
+                self.store_name, version
+            )));
+        }
+        let transport = Arc::clone(
+            &self
+                .replica_transport
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let attempts = replicas.len().min(MAX_DICTIONARY_FETCH_ATTEMPTS);
+        let mut last_failure = None;
+        for (attempt, replica) in replicas.iter().take(attempts).enumerate() {
+            // Java: replica + "/" + QueryAction.DICTIONARY + "/" + storeName + "/" + version
+            let url = format!("{replica}/{TYPE_DICTIONARY}/{}/{version}", self.store_name);
+            debug!("Fetching compression dictionary for version {version} from URL {url}");
+            let failure = match transport.get(&url).await {
+                Ok(response) if !response.body.is_empty() => {
+                    // Java: versionZstdDictionaryMap.put(version, ByteBuffer.wrap(dictionary));
+                    self.version_zstd_dictionary_map
+                        .insert(version, response.body.to_vec());
+                    return Ok(());
+                }
+                Ok(_) => VeniceError::ClientException(format!(
+                    "Received an empty zstd compression dictionary from URL {url} for store {}, \
+                     version {version}",
+                    self.store_name
+                )),
+                Err(e) => e,
+            };
+            warn!(
+                "Problem fetching zstd compression dictionary from URL {url} for store {}, \
+                 version {version} (attempt {}/{attempts}): {failure}",
+                self.store_name,
+                attempt + 1
+            );
+            last_failure = Some(failure);
+        }
+        Err(last_failure.unwrap_or_else(|| {
+            VeniceError::ClientException(format!(
+                "No attempt was made to fetch the zstd compression dictionary for store {}, \
+                 version {version}",
+                self.store_name
+            ))
+        }))
     }
 
     /// Deserialize MetadataResponseRecord from transport response
@@ -2409,6 +2473,7 @@ impl RequestBasedMetadata {
             version_partitioner_map: Arc::clone(&self.version_partitioner_map),
             version_partition_count_map: Arc::clone(&self.version_partition_count_map),
             version_zstd_dictionary_map: Arc::clone(&self.version_zstd_dictionary_map),
+            replica_transport: Arc::clone(&self.replica_transport),
             metadata_response_schemas: Arc::clone(&self.metadata_response_schemas),
             version_compression_strategy_map: Arc::clone(&self.version_compression_strategy_map),
             compressor_factory: Arc::clone(&self.compressor_factory),
@@ -2479,6 +2544,18 @@ impl RequestBasedMetadata {
     #[cfg(test)]
     pub fn get_refresh_interval_secs(&self) -> u64 {
         self.refresh_interval_secs.load(Ordering::Acquire)
+    }
+
+    /// Send requests to the store's replicas, such as dictionary fetches, through `client`.
+    ///
+    /// **Test-only.** Production code uses the client's HTTP transport, as reads do.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn set_replica_transport(&self, client: Arc<dyn TransportClient>) {
+        *self
+            .replica_transport
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = client;
     }
 
     /// Inject a metadata transport client after construction.

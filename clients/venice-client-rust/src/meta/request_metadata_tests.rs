@@ -2306,9 +2306,11 @@ async fn test_fetch_compression_dictionary_success() {
     });
     let metadata =
         RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
-    metadata.set_metadata_transport_client(client);
+    metadata.set_replica_transport(client);
 
-    let result = metadata.fetch_compression_dictionary(5).await;
+    let result = metadata
+        .fetch_compression_dictionary(5, vec!["http://host1:8080".to_string()])
+        .await;
     assert!(result.is_ok());
 
     // Verify dictionary was stored in the map
@@ -2326,11 +2328,17 @@ async fn test_fetch_compression_dictionary_stores_correct_version() {
     });
     let metadata =
         RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
-    metadata.set_metadata_transport_client(client);
+    metadata.set_replica_transport(client);
 
     // Fetch dictionaries for two different versions
-    metadata.fetch_compression_dictionary(1).await.unwrap();
-    metadata.fetch_compression_dictionary(2).await.unwrap();
+    metadata
+        .fetch_compression_dictionary(1, vec!["http://host1:8080".to_string()])
+        .await
+        .unwrap();
+    metadata
+        .fetch_compression_dictionary(2, vec!["http://host1:8080".to_string()])
+        .await
+        .unwrap();
 
     // Both should be stored independently
     assert!(metadata.version_zstd_dictionary_map.contains_key(&1));
@@ -2345,9 +2353,11 @@ async fn test_fetch_compression_dictionary_transport_error() {
     let client: Arc<dyn TransportClient> = Arc::new(MockFailingDictionaryHttpClient);
     let metadata =
         RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
-    metadata.set_metadata_transport_client(client);
+    metadata.set_replica_transport(client);
 
-    let result = metadata.fetch_compression_dictionary(5).await;
+    let result = metadata
+        .fetch_compression_dictionary(5, vec!["http://host1:8080".to_string()])
+        .await;
     assert!(result.is_err());
     assert!(matches!(
         result.unwrap_err(),
@@ -2359,21 +2369,115 @@ async fn test_fetch_compression_dictionary_transport_error() {
 }
 
 #[tokio::test]
-async fn test_fetch_compression_dictionary_without_discovery() {
-    let config = ClientConfig::for_test();
+async fn test_fetch_compression_dictionary_without_replicas() {
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test(),
+        Arc::new(MockHttpClient),
+    );
+    let err = metadata
+        .fetch_compression_dictionary(1, Vec::new())
+        .await
+        .expect_err("no replica to ask");
+    assert!(
+        matches!(err, VeniceError::ClientException(ref m) if m.contains("no ready-to-serve replica")),
+        "{err:?}"
+    );
+}
 
-    let client = Arc::new(MockHttpClient);
-    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
-    // Do NOT set metadata_transport_client — simulates missing discovery
+/// Answers dictionary requests per replica: 404 from the replicas in `not_hosting`, an empty
+/// body from those in `empty`, the dictionary from any other, and records every URL.
+struct ReplicaDictionaryClient {
+    not_hosting: Vec<&'static str>,
+    empty: Vec<&'static str>,
+    requested: std::sync::Mutex<Vec<String>>,
+}
 
-    let result = metadata.fetch_compression_dictionary(1).await;
-    assert!(result.is_err());
-    match result.unwrap_err() {
-        VeniceError::MetadataError(msg) => {
-            assert!(msg.contains("D2 service discovery has not been completed"));
-        }
-        other => panic!("Expected MetadataError, got: {:?}", other),
+impl ReplicaDictionaryClient {
+    fn new(not_hosting: Vec<&'static str>, empty: Vec<&'static str>) -> Arc<Self> {
+        Arc::new(Self {
+            not_hosting,
+            empty,
+            requested: Default::default(),
+        })
     }
+
+    fn requested(&self) -> Vec<String> {
+        self.requested.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl TransportClient for ReplicaDictionaryClient {
+    async fn get(&self, url: &str) -> VeniceResult<TransportClientResponse> {
+        self.requested.lock().unwrap().push(url.to_string());
+        let replica = url.split("/dictionary/").next().unwrap_or_default();
+        if self.not_hosting.contains(&replica) {
+            return Err(VeniceError::KeyNotFound);
+        }
+        let body = if self.empty.contains(&replica) {
+            Vec::new()
+        } else {
+            b"dictionary".to_vec()
+        };
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            body,
+        ))
+    }
+}
+
+fn replicas(hosts: &[&str]) -> Vec<String> {
+    hosts.iter().map(|h| h.to_string()).collect()
+}
+
+/// A replica that does not host the version answers 404 and one may send an empty body; the
+/// fetch moves on to the next replica until one sends the dictionary.
+#[tokio::test]
+async fn a_dictionary_fetch_moves_to_the_next_replica() {
+    let client = ReplicaDictionaryClient::new(vec!["http://a:1"], vec!["http://b:1"]);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test(),
+        Arc::new(MockHttpClient),
+    );
+    metadata.set_replica_transport(Arc::clone(&client) as Arc<dyn TransportClient>);
+
+    metadata
+        .fetch_compression_dictionary(4, replicas(&["http://a:1", "http://b:1", "http://c:1"]))
+        .await
+        .expect("the third replica has it");
+    assert_eq!(
+        client.requested(),
+        [
+            "http://a:1/dictionary/test_store/4",
+            "http://b:1/dictionary/test_store/4",
+            "http://c:1/dictionary/test_store/4",
+        ]
+    );
+    assert_eq!(
+        *metadata.version_zstd_dictionary_map.get(&4).unwrap(),
+        b"dictionary"
+    );
+}
+
+/// One fetch asks at most `MAX_DICTIONARY_FETCH_ATTEMPTS` replicas.
+#[tokio::test]
+async fn a_dictionary_fetch_asks_at_most_three_replicas() {
+    let hosts = ["http://a:1", "http://b:1", "http://c:1", "http://d:1"];
+    let client = ReplicaDictionaryClient::new(hosts.to_vec(), Vec::new());
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test(),
+        Arc::new(MockHttpClient),
+    );
+    metadata.set_replica_transport(Arc::clone(&client) as Arc<dyn TransportClient>);
+
+    let err = metadata
+        .fetch_compression_dictionary(4, replicas(&hosts))
+        .await
+        .expect_err("no replica hosts it");
+    assert!(matches!(err, VeniceError::KeyNotFound), "{err:?}");
+    assert_eq!(client.requested().len(), MAX_DICTIONARY_FETCH_ATTEMPTS);
+    assert!(!metadata.version_zstd_dictionary_map.contains_key(&4));
 }
 
 struct MockHangingDictionaryHttpClient;
@@ -2406,9 +2510,11 @@ async fn test_fetch_compression_dictionary_with_timeout_success() {
     });
     let metadata =
         RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
-    metadata.set_metadata_transport_client(client);
+    metadata.set_replica_transport(client);
 
-    let result = metadata.fetch_compression_dictionary_with_timeout(7).await;
+    let result = metadata
+        .fetch_compression_dictionary_with_timeout(7, vec!["http://host1:8080".to_string()])
+        .await;
     assert!(result.is_ok());
 
     let stored = metadata.version_zstd_dictionary_map.get(&7);
@@ -2428,13 +2534,13 @@ async fn test_fetch_compression_dictionary_with_timeout_fires() {
         config,
         Arc::new(MockHttpClient),
     ));
-    metadata.set_metadata_transport_client(client);
+    metadata.set_replica_transport(client);
 
     // Spawn so we can advance mock time while the future is pending
     let metadata_clone = Arc::clone(&metadata);
     let task = tokio::spawn(async move {
         metadata_clone
-            .fetch_compression_dictionary_with_timeout(3)
+            .fetch_compression_dictionary_with_timeout(3, vec!["http://host1:8080".to_string()])
             .await
     });
 
@@ -2549,7 +2655,8 @@ async fn test_update_cache_fetches_dictionary_for_zstd_with_dict() {
 
     let client: Arc<dyn TransportClient> = Arc::new(MockZstdDictMetadataHttpClient);
     let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
-    metadata.set_metadata_transport_client(client);
+    metadata.set_metadata_transport_client(Arc::clone(&client));
+    metadata.set_replica_transport(client);
 
     // Discover D2 service first
     metadata.discover_d2_service().await.unwrap();
@@ -2572,7 +2679,8 @@ async fn test_update_cache_skips_dictionary_if_already_cached() {
 
     let client: Arc<dyn TransportClient> = Arc::new(MockZstdDictMetadataHttpClient);
     let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client.clone());
-    metadata.set_metadata_transport_client(client);
+    metadata.set_metadata_transport_client(Arc::clone(&client));
+    metadata.set_replica_transport(client);
 
     metadata.discover_d2_service().await.unwrap();
 
@@ -3031,7 +3139,8 @@ async fn test_start_does_not_deadlock_when_initial_refresh_fails() {
         config,
         client.clone(),
     ));
-    metadata.set_metadata_transport_client(client);
+    metadata.set_metadata_transport_client(Arc::clone(&client));
+    metadata.set_replica_transport(client);
 
     // With `start_paused = true`, Tokio auto-advances simulated time when
     // all tasks are blocked on timers. The flow is:
@@ -3409,6 +3518,57 @@ async fn metadata_follows_a_store_to_its_new_cluster() {
         "served by the new cluster"
     );
     assert_eq!(metadata.get_cluster_name(), "cluster-b");
+}
+
+/// A refresh fetches a ZstdWithDict dictionary from a replica of the version that the
+/// response names, not from the metadata service, which may not host the version.
+#[tokio::test]
+async fn a_refresh_fetches_the_dictionary_from_a_replica_of_the_version() {
+    let client = ScriptedMetadataClient::new();
+    client.edit(|m| {
+        m.version_properties.as_mut().unwrap().compression_strategy =
+            CompressionStrategy::ZstdWithDict as i32;
+    });
+    let metadata = discovered_over(&client).await;
+    let replica_client = ReplicaDictionaryClient::new(Vec::new(), Vec::new());
+    metadata.set_replica_transport(Arc::clone(&replica_client) as Arc<dyn TransportClient>);
+
+    metadata.update_cache(false).await.expect("refresh");
+    let requested = replica_client.requested();
+    assert!(
+        matches!(
+            requested.as_slice(),
+            [url] if url == "http://host0:8080/dictionary/test_store/1"
+                || url == "http://host1:8080/dictionary/test_store/1"
+        ),
+        "{requested:?}"
+    );
+    assert_eq!(
+        *metadata.version_zstd_dictionary_map.get(&1).unwrap(),
+        b"dictionary"
+    );
+}
+
+/// The replicas of a dictionary fetch are each replica once, in a random order so that a
+/// fleet of clients spreads its fetches.
+#[test]
+fn dictionary_replicas_are_distinct_and_shuffled() {
+    let routing = HashMap::from([
+        ("0".to_string(), replicas(&["http://a:1", "http://b:1"])),
+        ("1".to_string(), replicas(&["http://b:1", "http://c:1"])),
+    ]);
+    let mut orders = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let collected = RequestBasedMetadata::collect_replicas(Some(&routing));
+        let mut sorted = collected.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            replicas(&["http://a:1", "http://b:1", "http://c:1"])
+        );
+        orders.insert(collected);
+    }
+    assert!(orders.len() > 1, "always the same order");
 }
 
 /// A partition left with no ready-to-serve replica loses its route on the next refresh,
