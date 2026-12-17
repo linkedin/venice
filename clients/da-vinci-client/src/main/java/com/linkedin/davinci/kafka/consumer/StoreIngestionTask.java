@@ -5549,7 +5549,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
           delete = ((Delete) leaderProducedRecordContext.getValueUnion());
         }
 
-        if (recordTransformer != null) {
+        writerSchemaId = delete.schemaId;
+        if (recordTransformer != null && !kafkaKey.isGlobalRtDiv() && !isChunkFragment(writerSchemaId)) {
           Lazy<Object> lazyKey = Lazy.of(() -> this.recordTransformerKeyDeserializer.deserialize(keyBytes));
 
           long startTime = System.nanoTime();
@@ -5573,16 +5574,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
               versionNumber,
               LatencyUtils.getElapsedTimeFromNSToMS(startTime),
               System.currentTimeMillis());
-
-          // This is called here after processDelete because if the user stores their data somewhere other than
-          // Da Vinci, this function needs to execute to allow them to delete the data from the appropriate store
-          if (!recordTransformer.getStoreRecordsInDaVinci()) {
-            // If we're not storing in Da Vinci, then no need to try to delete from the storageEngine
-            break;
-          }
         }
 
-        keyLen = keyBytes.length;
         if (kafkaKey.isGlobalRtDiv()) {
           try {
             storageEngine.deleteGlobalRtDivMetadata(keyBytes);
@@ -5594,8 +5587,15 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
             throw e;
           }
         } else {
+          // For user deletes, this check must come after processDelete so that users who store their data somewhere
+          // other than Da Vinci can delete it from the appropriate store.
+          if (recordTransformer != null && !recordTransformer.getStoreRecordsInDaVinci()) {
+            // If we're not storing in Da Vinci, then no need to try to delete from the storage engine.
+            break;
+          }
           deleteFromStorageEngine(producedPartition, keyBytes, delete);
         }
+        keyLen = keyBytes.length;
         if (recordMetrics) {
           double deleteLatency = LatencyUtils.getElapsedTimeFromNSToMS(startTimeNs);
           versionedIngestionStats.recordStorageEngineDeleteTime(storeName, versionNumber, deleteLatency);
@@ -5625,7 +5625,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
 
     // Track key in HLL for unique key count estimation.
     // Only count user data operations (PUT/DELETE), skip chunk fragments, internal metadata, etc.
-    if (uniqueIngestedKeyCountHllEnabled && keyLen > 0 && !isChunkFragment(writerSchemaId)
+    if (uniqueIngestedKeyCountHllEnabled && keyLen > 0 && !kafkaKey.isGlobalRtDiv() && !isChunkFragment(writerSchemaId)
         && (messageType == MessageType.PUT || messageType == MessageType.DELETE)) {
       partitionConsumptionState.trackKeyIngested(keyBytes);
     }

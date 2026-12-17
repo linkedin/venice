@@ -53,6 +53,7 @@ import com.linkedin.venice.exceptions.StoreDisabledException;
 import com.linkedin.venice.exceptions.StoreVersionNotFoundException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.kafka.protocol.ControlMessage;
+import com.linkedin.venice.kafka.protocol.Delete;
 import com.linkedin.venice.kafka.protocol.EndOfPush;
 import com.linkedin.venice.kafka.protocol.KafkaMessageEnvelope;
 import com.linkedin.venice.kafka.protocol.ProducerMetadata;
@@ -594,8 +595,8 @@ public class VeniceChangelogConsumerImplTest {
     doReturn(
         Collections
             .singletonMap(newPartition, Collections.singletonList(constructEndOfPushMessage(newVersionTopic, 0, 11L))))
-                .when(mockInternalSeekConsumer)
-                .poll(anyLong());
+        .when(mockInternalSeekConsumer)
+        .poll(anyLong());
     VeniceAfterImageConsumerImpl<String, Utf8> consumer = new VeniceAfterImageConsumerImpl<>(
         changelogClientConfig,
         mockPubSubConsumer,
@@ -709,8 +710,8 @@ public class VeniceChangelogConsumerImplTest {
     doReturn(
         Collections
             .singletonMap(newPartition, Collections.singletonList(constructEndOfPushMessage(newViewTopic, 0, 11L))))
-                .when(mockInternalSeekConsumer)
-                .poll(anyLong());
+        .when(mockInternalSeekConsumer)
+        .poll(anyLong());
     VeniceAfterImageConsumerImpl<String, Utf8> consumer = new VeniceAfterImageConsumerImpl<>(
         changelogClientConfig,
         mockPubSubConsumer,
@@ -2803,19 +2804,9 @@ public class VeniceChangelogConsumerImplTest {
     }
   }
 
-  /**
-   * Reproduces the CDC client failure observed after Global RT DIV was enabled. A Global RT DIV message is
-   * produced into the version topic with a {@link MessageType#GLOBAL_RT_DIV} {@link KafkaKey} while its
-   * {@link KafkaMessageEnvelope} messageType stays {@link MessageType#PUT}, and its {@link Put} payload carries a
-   * serialized {@link GlobalRtDivState} tagged with the GLOBAL_RT_DIV_STATE protocol version as its schema id.
-   * Without special handling, {@link VeniceChangelogConsumerImpl#internalPoll} routes it through the PUT path and
-   * deserializes the DIV payload with the store value schema (whose id collides with the DIV protocol version),
-   * which is what surfaced as "Could not deserialize bytes back into Avro object". This test verifies the message
-   * is skipped and the surrounding data records are still returned intact.
-   */
   @Test
-  public void testGlobalRtDivMessageIsSkippedDuringPoll() throws ExecutionException, InterruptedException {
-    prepareVersionTopicRecordsWithGlobalRtDivToBePolled(mockPubSubConsumer, oldVersionTopic, 0);
+  public void testInternalRecordsAreSkippedDuringPoll() throws ExecutionException, InterruptedException {
+    prepareVersionTopicRecordsWithInternalMessages(mockPubSubConsumer, oldVersionTopic, 0);
 
     VeniceChangelogConsumerImpl<String, Utf8> veniceChangelogConsumer = new VeniceAfterImageConsumerImpl<>(
         changelogClientConfig,
@@ -2829,16 +2820,16 @@ public class VeniceChangelogConsumerImplTest {
     List<PubSubMessage<String, ChangeEvent<Utf8>, VeniceChangeCoordinate>> pubSubMessages =
         new ArrayList<>(veniceChangelogConsumer.poll(pollTimeoutMs));
 
-    // The Global RT DIV message must be skipped: only the two normal PUT records are returned, and polling must
-    // not choke while attempting to deserialize the DIV payload with the store value deserializer.
-    assertEquals(pubSubMessages.size(), 2);
+    assertEquals(pubSubMessages.size(), 3);
     assertEquals(pubSubMessages.get(0).getValue().getCurrentValue().toString(), "newValue0");
     assertEquals(pubSubMessages.get(1).getValue().getCurrentValue().toString(), "newValue1");
+    Assert.assertNull(pubSubMessages.get(2).getValue().getCurrentValue());
+    assertEquals(pubSubMessages.get(2).getPosition().getPosition(), ApacheKafkaOffsetPosition.of(4L));
 
     veniceChangelogConsumer.close();
   }
 
-  private void prepareVersionTopicRecordsWithGlobalRtDivToBePolled(
+  private void prepareVersionTopicRecordsWithInternalMessages(
       PubSubConsumerAdapter pubSubConsumerAdapter,
       PubSubTopic versionTopic,
       int partition) {
@@ -2851,8 +2842,6 @@ public class VeniceChangelogConsumerImplTest {
             "key0",
             Arrays.asList(0L, 0L),
             ApacheKafkaOffsetPosition.of(0L)));
-    // Interleave a Global RT DIV message between two data records to prove it is skipped without disrupting the
-    // records around it.
     consumerRecordList
         .add(constructGlobalRtDivRecord(versionTopic, partition, "globalRtDivKey", ApacheKafkaOffsetPosition.of(1L)));
     consumerRecordList.add(
@@ -2863,9 +2852,36 @@ public class VeniceChangelogConsumerImplTest {
             "key1",
             Arrays.asList(1L, 1L),
             ApacheKafkaOffsetPosition.of(2L)));
-    Map<PubSubTopicPartition, List<DefaultPubSubMessage>> consumerRecordsMap = new HashMap<>();
-    consumerRecordsMap.put(new PubSubTopicPartitionImpl(versionTopic, partition), consumerRecordList);
-    doReturn(consumerRecordsMap).when(pubSubConsumerAdapter).poll(pollTimeoutMs);
+    PubSubTopicPartition topicPartition = new PubSubTopicPartitionImpl(versionTopic, partition);
+    byte[] key = keySerializer.serialize("key1");
+    consumerRecordList.add(
+        constructDeleteRecord(
+            topicPartition,
+            Arrays.copyOf(key, key.length + 1),
+            AvroProtocolDefinition.CHUNK.getCurrentProtocolVersion(),
+            3L));
+    consumerRecordList.add(constructDeleteRecord(topicPartition, key, 1, 4L));
+    doReturn(Collections.singletonMap(topicPartition, consumerRecordList)).when(pubSubConsumerAdapter)
+        .poll(pollTimeoutMs);
+  }
+
+  private DefaultPubSubMessage constructDeleteRecord(
+      PubSubTopicPartition topicPartition,
+      byte[] key,
+      int schemaId,
+      long offset) {
+    KafkaMessageEnvelope envelope = new KafkaMessageEnvelope(
+        MessageType.DELETE.getValue(),
+        new ProducerMetadata(),
+        new Delete(schemaId, -1, ByteBuffer.allocate(0)),
+        null);
+    return new ImmutablePubSubMessage(
+        new KafkaKey(MessageType.DELETE, key),
+        envelope,
+        topicPartition,
+        ApacheKafkaOffsetPosition.of(offset),
+        0,
+        0);
   }
 
   private DefaultPubSubMessage constructGlobalRtDivRecord(
