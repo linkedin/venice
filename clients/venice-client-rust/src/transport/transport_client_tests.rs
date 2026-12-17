@@ -294,7 +294,7 @@ fn test_parse_venice_headers_both_present() {
     headers.insert("X-VENICE-SCHEMA-ID", "5".parse().unwrap());
     headers.insert("X-VENICE-COMPRESSION-STRATEGY", "2".parse().unwrap());
 
-    let (schema_id, compression) = parse_venice_headers(&headers);
+    let (schema_id, compression) = parse_venice_headers(&headers).unwrap();
     assert_eq!(schema_id, 5);
     assert_eq!(compression, CompressionStrategy::Zstd);
 }
@@ -303,7 +303,7 @@ fn test_parse_venice_headers_both_present() {
 fn test_parse_venice_headers_missing_defaults() {
     let headers = HeaderMap::new();
 
-    let (schema_id, compression) = parse_venice_headers(&headers);
+    let (schema_id, compression) = parse_venice_headers(&headers).unwrap();
     assert_eq!(schema_id, INVALID_VALUE_SCHEMA_ID);
     assert_eq!(compression, CompressionStrategy::NoOp);
 }
@@ -313,27 +313,23 @@ fn test_parse_venice_headers_unparseable_schema_id_defaults() {
     let mut headers = HeaderMap::new();
     headers.insert("X-VENICE-SCHEMA-ID", "not-a-number".parse().unwrap());
 
-    let (schema_id, _) = parse_venice_headers(&headers);
+    let (schema_id, _) = parse_venice_headers(&headers).unwrap();
     assert_eq!(schema_id, INVALID_VALUE_SCHEMA_ID);
 }
 
+/// A compression strategy header that is present but not a strategy this client knows fails
+/// the response instead of being read as uncompressed.
 #[test]
-fn test_parse_venice_headers_unparseable_compression_defaults() {
-    let mut headers = HeaderMap::new();
-    headers.insert("X-VENICE-COMPRESSION-STRATEGY", "bad".parse().unwrap());
-
-    let (_, compression) = parse_venice_headers(&headers);
-    assert_eq!(compression, CompressionStrategy::NoOp);
-}
-
-#[test]
-fn test_parse_venice_headers_unknown_compression_value_defaults() {
-    let mut headers = HeaderMap::new();
-    // 99 is not a valid CompressionStrategy variant
-    headers.insert("X-VENICE-COMPRESSION-STRATEGY", "99".parse().unwrap());
-
-    let (_, compression) = parse_venice_headers(&headers);
-    assert_eq!(compression, CompressionStrategy::NoOp);
+fn test_parse_venice_headers_unknown_compression_fails() {
+    for value in ["bad", "99"] {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-VENICE-COMPRESSION-STRATEGY", value.parse().unwrap());
+        let err = parse_venice_headers(&headers).expect_err(value);
+        assert!(
+            matches!(err, VeniceError::TransportError(ref e) if e.to_string().contains("X-VENICE-COMPRESSION-STRATEGY")),
+            "{value}: {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -349,7 +345,7 @@ fn test_parse_venice_headers_all_compression_variants() {
             "X-VENICE-COMPRESSION-STRATEGY",
             value.to_string().parse().unwrap(),
         );
-        let (_, compression) = parse_venice_headers(&headers);
+        let (_, compression) = parse_venice_headers(&headers).unwrap();
         assert_eq!(
             compression, expected,
             "compression value {value} should map to {expected:?}"

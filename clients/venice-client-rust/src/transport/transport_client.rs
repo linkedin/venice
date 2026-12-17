@@ -70,12 +70,18 @@ pub fn check_http_status(status: hyper::StatusCode, request_path: &str) -> Venic
 
 /// Extract Venice-specific response headers from an HTTP response.
 ///
-/// Parses `X-VENICE-SCHEMA-ID` and `X-VENICE-COMPRESSION-STRATEGY` headers,
-/// falling back to defaults when missing or unparseable.
+/// Parses `X-VENICE-SCHEMA-ID` and `X-VENICE-COMPRESSION-STRATEGY` headers. A missing schema id,
+/// or one that does not parse, gives `INVALID_VALUE_SCHEMA_ID`, and a missing compression
+/// strategy means the body is not compressed. A compression strategy that is present but not one
+/// this client knows fails the response: reading the body as uncompressed would return still
+/// compressed bytes as a successful read.
 ///
-/// Mirrors `D2TransportClientCallback.onSuccess()` (lines 387-406 in the Java source).
+/// Mirrors `D2TransportClientCallback.onSuccess()` (lines 387-406 in the Java source), where
+/// `CompressionStrategy.valueOf(Integer.parseInt(compressionHeader))` throws on such a value.
 #[doc(hidden)]
-pub fn parse_venice_headers(headers: &hyper::HeaderMap) -> (i32, CompressionStrategy) {
+pub fn parse_venice_headers(
+    headers: &hyper::HeaderMap,
+) -> VeniceResult<(i32, CompressionStrategy)> {
     // Java: if (HttpStatus.SC_OK == statusCode) { schemaId = parseInt(schemaIdHeader) }
     let schema_id = match headers.get("X-VENICE-SCHEMA-ID") {
         None => INVALID_VALUE_SCHEMA_ID,
@@ -94,24 +100,20 @@ pub fn parse_venice_headers(headers: &hyper::HeaderMap) -> (i32, CompressionStra
     // Java: compressionStrategy = CompressionStrategy.valueOf(parseInt(compressionHeader))
     let compression_strategy = match headers.get("X-VENICE-COMPRESSION-STRATEGY") {
         None => CompressionStrategy::NoOp,
-        Some(v) => match v
+        Some(v) => v
             .to_str()
             .ok()
             .and_then(|s| s.parse::<i32>().ok())
             .and_then(CompressionStrategy::from_i32)
-        {
-            Some(cs) => cs,
-            None => {
-                warn!(
-                    "X-VENICE-COMPRESSION-STRATEGY header present but could not be parsed: {:?}",
-                    v
-                );
-                CompressionStrategy::NoOp
-            }
-        },
+            .ok_or_else(|| {
+                VeniceError::TransportError(anyhow::anyhow!(
+                    "the X-VENICE-COMPRESSION-STRATEGY response header {v:?} is not a \
+                     compression strategy this client knows"
+                ))
+            })?,
     };
 
-    (schema_id, compression_strategy)
+    Ok((schema_id, compression_strategy))
 }
 
 /// GET service type stored in the pool: the hyper client, boxed, optionally
@@ -764,7 +766,7 @@ async fn collect_response_body_with_limit(
     max_response_body_size: usize,
 ) -> VeniceResult<CollectedBody> {
     check_http_status(response.status(), request_path)?;
-    let (schema_id, compression_strategy) = parse_venice_headers(response.headers());
+    let (schema_id, compression_strategy) = parse_venice_headers(response.headers())?;
 
     let body_bytes = Limited::new(response.into_body(), max_response_body_size)
         .collect()
