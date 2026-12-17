@@ -400,8 +400,18 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Enable or disable the store-level load controller. The client does not have one yet, so
-    /// `build()` rejects `true`; the per-instance controller is `load_controller_enabled`.
+    /// Enable or disable the store-level load controller. Off by default, as in Java.
+    ///
+    /// When enabled, every `429` the servers return because the store is over its read quota
+    /// raises the share of later reads the client fails locally with
+    /// [`VeniceError::RateExceeded`](crate::error::VeniceError::RateExceeded), before they reach a
+    /// server. Other outcomes, success or failure, lower it. The controller sits in front of
+    /// long-tail retry, so a read is admitted or shed once, however many attempts the retry then
+    /// makes. This is separate from the per-instance
+    /// controller, [`load_controller_enabled`](Self::load_controller_enabled), which reacts to a
+    /// replica answering `529`.
+    ///
+    /// **Java**: `setStoreLoadControllerEnabled` (`LoadControlledAvroGenericStoreClient`)
     pub fn store_load_controller_enabled(mut self, enabled: bool) -> Self {
         self.store_load_controller_enabled = Some(enabled);
         self
@@ -743,10 +753,10 @@ impl ClientConfigBuilder {
             }
         }
 
-        // VSON stores, a store-level load controller, least-loaded routing within Helix groups and
-        // the switch to Helix-assisted routing for HAR clusters do not exist in this client, so
-        // enabling any of them would report a feature that is not there. The value checks above
-        // run first, so a bad value is still reported as such.
+        // VSON stores, least-loaded routing within Helix groups and the switch to Helix-assisted
+        // routing for HAR clusters do not exist in this client, so enabling any of them would
+        // report a feature that is not there. The value checks above run first, so a bad value is
+        // still reported as such.
         if self.vson_store.unwrap_or(false) {
             return Err(ConfigError::InvalidConfig(
                 "vson_store(true) is not supported".to_string(),
@@ -757,13 +767,6 @@ impl ClientConfigBuilder {
                 "har_clusters is not supported: this client does not switch to HelixAssisted \
                  routing for the clusters in it. Set \
                  client_routing_strategy_type(ClientRoutingStrategyType::HelixAssisted) instead"
-                    .to_string(),
-            ));
-        }
-        if self.store_load_controller_enabled.unwrap_or(false) {
-            return Err(ConfigError::InvalidConfig(
-                "store_load_controller_enabled(true) is not supported: the client has no \
-                 store-level load controller"
                     .to_string(),
             ));
         }
@@ -1058,8 +1061,7 @@ mod tests {
         assert_eq!(config.store_load_controller_max_rejection_ratio, 0.8);
     }
 
-    /// An out-of-range ratio is reported as such even with the unsupported store-level
-    /// controller enabled, because the value checks run before the unsupported-setting check.
+    /// An out-of-range ceiling is rejected when the store-level controller is enabled.
     #[test]
     fn test_builder_invalid_rejection_ratio() {
         let result = ClientConfig::test_builder()
@@ -1201,9 +1203,9 @@ mod tests {
         );
     }
 
-    /// VSON stores, a store-level load controller and least-loaded routing within Helix groups
-    /// are not implemented, so enabling any of them fails the build instead of reporting a
-    /// feature that is not there, or panicking when the client is created.
+    /// VSON stores and least-loaded routing within Helix groups are not implemented, so enabling
+    /// either fails the build instead of reporting a feature that is not there, or panicking when
+    /// the client is created.
     #[test]
     fn test_unsupported_settings_are_rejected() {
         let err = ClientConfig::test_builder()
@@ -1214,19 +1216,6 @@ mod tests {
             matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("vson_store")),
             "{err:?}"
         );
-
-        // Valid ceilings, so the only thing left to reject is the controller itself.
-        for ratio in [0.0, 1.0] {
-            let err = ClientConfig::test_builder()
-                .store_load_controller_enabled(true)
-                .store_load_controller_max_rejection_ratio(ratio)
-                .build()
-                .expect_err("the store-level load controller is not implemented");
-            assert!(
-                matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("store_load_controller_enabled")),
-                "ratio {ratio}: {err:?}"
-            );
-        }
 
         // HelixAssisted is the default routing, so leaving it unset must be rejected too.
         for routing in [None, Some(ClientRoutingStrategyType::HelixAssisted)] {
@@ -1733,6 +1722,11 @@ mod load_controller_validation_tests {
                 .load_controller_max_rejection_ratio(ratio)
                 .build()
                 .unwrap_or_else(|e| panic!("ratio {ratio} must be accepted, got {e:?}"));
+            ClientConfig::test_builder()
+                .store_load_controller_enabled(true)
+                .store_load_controller_max_rejection_ratio(ratio)
+                .build()
+                .unwrap_or_else(|e| panic!("store ratio {ratio} must be accepted, got {e:?}"));
         }
     }
 

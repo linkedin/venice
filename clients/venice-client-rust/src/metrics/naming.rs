@@ -146,6 +146,7 @@ metric_names! {
     route_pending_count: METRIC_ROUTE_PENDING_COUNT,
     route_rejection_ratio: METRIC_ROUTE_REJECTION_RATIO,
     request_rejection_count: METRIC_REQUEST_REJECTION_COUNT,
+    request_rejection_ratio: METRIC_REQUEST_REJECTION_RATIO,
     version_update_failure_count: METRIC_VERSION_UPDATE_FAILURE_COUNT,
     version_current: METRIC_VERSION_CURRENT,
     metadata_staleness: METRIC_METADATA_STALENESS,
@@ -301,7 +302,7 @@ mod tests {
     /// so a Java and a Rust client configured with the default format agree.
     #[test]
     fn test_canonical_names_satisfy_java_snake_case_validation() {
-        assert_eq!(ALL_CANONICAL_NAMES.len(), 43);
+        assert_eq!(ALL_CANONICAL_NAMES.len(), 44);
         for name in ALL_CANONICAL_NAMES {
             assert!(!name.is_empty());
             assert!(

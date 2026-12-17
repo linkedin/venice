@@ -19,6 +19,7 @@
 //! | `venice.fast_client.route.request.pending_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name` |
 //! | `venice.fast_client.route.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.request.rejection_reason` |
 //! | `venice.fast_client.request.rejection_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
 //! | `venice.fast_client.request.fanout_count` | Histogram | `venice.store.name`, `venice.request.method`, `venice.request.fanout_type` |
 //! | `venice.fast_client.request.serialization_time` | Histogram | `venice.store.name`, `venice.request.method` |
 //! | `venice.fast_client.retry.call_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
@@ -87,6 +88,7 @@ struct ClientMetricsInner {
     route_pending_count: Histogram<u64>,
     route_rejection_ratio: Histogram<f64>,
     request_rejection_count: Counter<u64>,
+    request_rejection_ratio: Histogram<f64>,
     request_fanout_count: Histogram<u64>,
     request_serialization_time: Histogram<f64>,
     call_submission_to_handling_time: Histogram<f64>,
@@ -193,6 +195,10 @@ impl ClientMetrics {
                     .u64_counter(names.request_rejection_count)
                     .with_description("Count of requests rejected by the client")
                     .init(),
+                request_rejection_ratio: meter
+                    .f64_histogram(names.request_rejection_ratio)
+                    .with_description("Ratio of requests rejected by the client to total requests")
+                    .init(),
                 request_fanout_count: meter
                     .u64_histogram(names.request_fanout_count)
                     .with_description("Fanout size for requests")
@@ -296,6 +302,28 @@ impl ClientMetrics {
             KeyValue::new(self.names.dim_rejection_reason, reason.dimension_value()),
         ];
         self.inner.request_rejection_count.add(1, &attrs);
+    }
+
+    /// Record the store-level load controller's rejection ratio for one request.
+    ///
+    /// **Java equivalent**: `FastClientStats.recordRejectionRatio(double)`, recorded with
+    /// `RejectionReason.THROTTLED_BY_LOAD_CONTROLLER` from
+    /// `StatsAvroGenericStoreClient.recordRequestMetrics` for every request, shed or sent, while
+    /// the store-level controller is enabled. It is a no-op otherwise, and the caller only records
+    /// it when the controller exists.
+    pub(crate) fn record_request_rejection_ratio(&self, request_type: RequestType, ratio: f64) {
+        let attrs = [
+            KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(
+                self.names.dim_request_method,
+                request_type.dimension_value(),
+            ),
+            KeyValue::new(
+                self.names.dim_rejection_reason,
+                super::RejectionReason::ThrottledByLoadController.dimension_value(),
+            ),
+        ];
+        self.inner.request_rejection_ratio.record(ratio, &attrs);
     }
 
     /// Record the fanout size for a multi-key request.

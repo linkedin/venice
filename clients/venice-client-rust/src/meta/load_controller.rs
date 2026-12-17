@@ -1,7 +1,8 @@
-//! Client-side load shedding, per storage instance.
+//! Client-side load shedding, per storage instance and per store.
 //!
-//! Java: `com.linkedin.venice.reliability.LoadController` and
-//! `com.linkedin.venice.fastclient.meta.InstanceLoadController`.
+//! Java: `com.linkedin.venice.reliability.LoadController`,
+//! `com.linkedin.venice.fastclient.meta.InstanceLoadController` and
+//! `com.linkedin.venice.fastclient.meta.StoreLoadController`.
 //!
 //! Borrows the adaptive-throttling idea from
 //! <https://sre.google/sre-book/handling-overload/>: track request and accept rates over a
@@ -12,7 +13,11 @@
 //! rejection_ratio = max(0, (requests - accept_multiplier * accepts) / (requests + 1))
 //! ```
 //!
-//! Disabled by default, matching Java.
+//! [`InstanceLoadController`] keeps one of these per replica and reacts to a replica answering
+//! `529`. [`StoreLoadController`] keeps one for the store and reacts to `429`, the status servers
+//! return when the store is over its read quota.
+//!
+//! Both are disabled by default, matching Java.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +26,7 @@ use dashmap::DashMap;
 use log::warn;
 use tokio::time::Instant;
 
+use crate::config::ClientConfig;
 use crate::meta::instance_health_monitor_config::{
     DEFAULT_LOAD_CONTROLLER_ACCEPT_MULTIPLIER, DEFAULT_LOAD_CONTROLLER_MAX_REJECTION_RATIO,
     InstanceHealthMonitorConfig,
@@ -496,6 +502,96 @@ impl InstanceLoadController {
             "Instance: {} is overloaded, start rejecting request on client side, rejection ratio: {}",
             instance, ratio
         );
+    }
+}
+
+/// Whether the store-level controller lets a request through, and the ratio that decided it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Admission {
+    /// The rejection ratio in force when the request arrived. Java records it for every request.
+    pub(crate) rejection_ratio: f64,
+    /// Whether the request is shed instead of sent.
+    pub(crate) rejected: bool,
+}
+
+/// Client-side load shedding for the whole store.
+///
+/// Servers answer `429` when the store is over its read quota. Every such answer raises the ratio
+/// of later requests this controller fails locally, before they reach a server, and every other
+/// outcome lowers it. It is separate from [`InstanceLoadController`], which sheds load on one
+/// replica that answers `529`.
+///
+/// Java: `StoreLoadController` (StoreLoadController.java), applied by
+/// `LoadControlledAvroGenericStoreClient` around the retry client, so a request is admitted or
+/// shed once however many attempts the retry client then makes.
+pub(crate) struct StoreLoadController {
+    core: LoadControllerCore,
+    origin: Instant,
+    rng_state: AtomicU64,
+}
+
+impl StoreLoadController {
+    /// The controller `config` asks for, or `None` when the store-level controller is disabled,
+    /// as it is by default.
+    pub(crate) fn from_config(config: &ClientConfig) -> Option<Self> {
+        if !config.store_load_controller_enabled {
+            return None;
+        }
+        Some(Self {
+            core: LoadControllerCore::new(
+                config.store_load_controller_window_size.as_secs(),
+                config
+                    .store_load_controller_rejection_ratio_update_interval
+                    .as_secs(),
+                config.store_load_controller_max_rejection_ratio,
+                config.store_load_controller_accept_multiplier,
+                0,
+            ),
+            origin: Instant::now(),
+            // Seeded per controller, as `InstanceLoadController` is.
+            rng_state: AtomicU64::new(next_rng_seed()),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    /// Decide whether to send a request. A shed request still counts toward the window, so the
+    /// ratio reflects offered load rather than only what was sent.
+    ///
+    /// Java: `LoadControlledAvroGenericStoreClient` reads `getRejectionRatio()` into the request
+    /// context, then calls `shouldRejectRequest()` and, on rejection, `recordRejectedRequest()`.
+    pub(crate) fn admit(&self) -> Admission {
+        let now_ms = self.now_ms();
+        let rejection_ratio = self.core.rejection_ratio(now_ms);
+        let rejected = self
+            .core
+            .should_reject(rejection_ratio, || next_random(&self.rng_state));
+        if rejected {
+            self.core.record_request(now_ms);
+        }
+        Admission {
+            rejection_ratio,
+            rejected,
+        }
+    }
+
+    /// Record the outcome of a request that was sent. Only a store-quota rejection counts against
+    /// the store: other failures, such as a replica timing out, say nothing about the quota.
+    ///
+    /// Java: `StoreLoadController.recordResponse`
+    pub(crate) fn record_response(&self, rate_exceeded: bool) {
+        let now_ms = self.now_ms();
+        if !rate_exceeded {
+            self.core.record_accept(now_ms);
+        }
+        self.core.record_request(now_ms);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rejection_ratio(&self) -> f64 {
+        self.core.rejection_ratio(self.now_ms())
     }
 }
 
@@ -1022,5 +1118,113 @@ mod tests {
             (1, 1),
             "a departed host must leave neither a controller nor a log throttle behind"
         );
+    }
+
+    fn store_config(enabled: bool) -> ClientConfig {
+        ClientConfig::test_builder()
+            .store_load_controller_enabled(enabled)
+            .build()
+            .expect("valid config")
+    }
+
+    #[test]
+    fn test_store_load_controller_is_off_by_default() {
+        assert!(StoreLoadController::from_config(&ClientConfig::for_test()).is_none());
+        assert!(StoreLoadController::from_config(&store_config(false)).is_none());
+        assert!(StoreLoadController::from_config(&store_config(true)).is_some());
+    }
+
+    /// Only a store-quota rejection counts against the store. Every other outcome is an accept,
+    /// so failures that say nothing about the quota never shed anything.
+    #[tokio::test(start_paused = true)]
+    async fn test_only_store_quota_rejections_raise_the_store_ratio() {
+        let quota_rejected = StoreLoadController::from_config(&store_config(true)).unwrap();
+        let other_outcomes = StoreLoadController::from_config(&store_config(true)).unwrap();
+        for _ in 0..500 {
+            quota_rejected.record_response(true);
+            other_outcomes.record_response(false);
+        }
+        advance_past_update_interval().await;
+
+        assert_eq!(
+            quota_rejected.rejection_ratio(),
+            DEFAULT_LOAD_CONTROLLER_MAX_REJECTION_RATIO
+        );
+        assert_eq!(other_outcomes.rejection_ratio(), 0.0);
+        assert!((0..1000).all(|_| !other_outcomes.admit().rejected));
+    }
+
+    /// The shed share follows the ratio, and every admission reports the ratio that decided it,
+    /// which is what the client publishes as `request.rejection_ratio`.
+    #[tokio::test(start_paused = true)]
+    async fn test_store_shedding_is_proportional_and_reports_its_ratio() {
+        let controller = StoreLoadController::from_config(&store_config(true)).unwrap();
+        for _ in 0..500 {
+            controller.record_response(true);
+        }
+        advance_past_update_interval().await;
+
+        let admissions: Vec<Admission> = (0..1000).map(|_| controller.admit()).collect();
+        let shed = admissions.iter().filter(|a| a.rejected).count();
+        // Binomial(1000, 0.9), as in `test_rejection_is_proportional_and_never_total`.
+        assert!((820..=970).contains(&shed), "shed {shed}");
+        assert!(
+            admissions
+                .iter()
+                .all(|a| a.rejection_ratio == DEFAULT_LOAD_CONTROLLER_MAX_REJECTION_RATIO)
+        );
+    }
+
+    /// Java's reject path calls `recordRejectedRequest`, so a shed request counts as offered
+    /// load. Without that, shedding would empty the window and lift itself.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_request_the_store_controller_sheds_still_counts_as_offered_load() {
+        let controller = StoreLoadController::from_config(&store_config(true)).unwrap();
+        for _ in 0..500 {
+            controller.record_response(true);
+        }
+        for _ in 0..200 {
+            controller.record_response(false);
+        }
+        advance_past_update_interval().await;
+        let engaged = controller.rejection_ratio();
+        assert!(engaged > 0.0 && engaged < 0.5, "got {engaged}");
+
+        for _ in 0..500 {
+            controller.admit();
+        }
+        advance_past_update_interval().await;
+        let after = controller.rejection_ratio();
+        assert!(after > engaged, "got {after} after {engaged}");
+    }
+
+    /// The store-level settings reach the controller: a 1 s update interval recomputes where the
+    /// 3 s default would still serve the cached zero, the accept multiplier sets the ratio, and a
+    /// 2 s window forgets the rejections after its 4 s horizon.
+    #[tokio::test(start_paused = true)]
+    async fn test_store_settings_reach_the_controller() {
+        let config = ClientConfig::test_builder()
+            .store_load_controller_enabled(true)
+            .store_load_controller_window_size_secs(2)
+            .store_load_controller_rejection_ratio_update_interval_secs(1)
+            .store_load_controller_max_rejection_ratio(1.0)
+            .store_load_controller_accept_multiplier(4.0)
+            .build()
+            .expect("valid config");
+        let controller = StoreLoadController::from_config(&config).unwrap();
+        assert_eq!(controller.rejection_ratio(), 0.0);
+        for _ in 0..500 {
+            controller.record_response(true);
+        }
+        for _ in 0..100 {
+            controller.record_response(false);
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        // (600 - 4 * 100) / (600 + 1)
+        assert_eq!(controller.rejection_ratio(), 200.0 / 601.0);
+
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert_eq!(controller.rejection_ratio(), 0.0);
     }
 }

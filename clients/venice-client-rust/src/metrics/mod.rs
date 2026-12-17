@@ -31,6 +31,7 @@
 //! | `venice.fast_client.route.request.pending_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name` |
 //! | `venice.fast_client.route.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.request.rejection_reason` |
 //! | `venice.fast_client.request.rejection_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
 //! | `venice.fast_client.store.version.update_failure_count` | Counter | `venice.store.name` |
 //! | `venice.fast_client.store.version.current` | Gauge | `venice.store.name` |
 //! | `venice.fast_client.metadata.staleness_duration` | Gauge (ms) | `venice.store.name` |
@@ -111,6 +112,10 @@ pub const METRIC_ROUTE_PENDING_COUNT: &str = "venice.fast_client.route.request.p
 pub const METRIC_ROUTE_REJECTION_RATIO: &str = "venice.fast_client.route.request.rejection_ratio";
 #[doc(hidden)]
 pub const METRIC_REQUEST_REJECTION_COUNT: &str = "venice.fast_client.request.rejection_count";
+/// Java: `FastClientStats.recordRejectionRatio`, the store-level load controller's ratio, recorded
+/// once per request while that controller is enabled.
+#[doc(hidden)]
+pub const METRIC_REQUEST_REJECTION_RATIO: &str = "venice.fast_client.request.rejection_ratio";
 #[doc(hidden)]
 pub const METRIC_VERSION_UPDATE_FAILURE_COUNT: &str =
     "venice.fast_client.store.version.update_failure_count";

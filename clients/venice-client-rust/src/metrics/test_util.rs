@@ -43,6 +43,7 @@ pub fn record_every_instrument(
             response_key_count: 1,
         });
     client.record_request_rejection(RequestType::SingleGet, RejectionReason::NoReplicasAvailable);
+    client.record_request_rejection_ratio(RequestType::SingleGet, 0.5);
     client.record_fanout_size(RequestType::MultiGetStreaming, 2);
     client.record_request_serialization_time(RequestType::SingleGet, 0.1);
     client.record_call_submission_to_handling_time(RequestType::SingleGet, 0.1);

@@ -2,7 +2,7 @@ use super::*;
 use crate::client::types::VeniceKey;
 use crate::compression::CompressionStrategy;
 use crate::partitioner::DefaultVenicePartitioner;
-use crate::transport::{NoContext, TransportClient, TransportClientResponse};
+use crate::transport::{CallContext, NoContext, TransportClient, TransportClientResponse};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -138,6 +138,15 @@ impl TransportClient for CountingTransport {
 /// replicas (so a retry can avoid the original's replica), a string key
 /// schema, and [`ENTITY_SCHEMA`] as value schema 1.
 fn make_client(config: ClientConfig, transport: Arc<dyn TransportClient>) -> AvroFastClient {
+    make_client_with_meter(config, transport, None)
+}
+
+/// [`make_client`], recording the client's metrics into `meter` when given.
+fn make_client_with_meter(
+    config: ClientConfig,
+    transport: Arc<dyn TransportClient>,
+    meter: Option<opentelemetry::metrics::Meter>,
+) -> AvroFastClient {
     let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
         config.clone(),
         CountingTransport::new(Duration::ZERO, Some(Vec::new())),
@@ -152,12 +161,17 @@ fn make_client(config: ClientConfig, transport: Arc<dyn TransportClient>) -> Avr
     metadata.update_helix_group_info_for_test(replicas.into_iter().map(|r| (r, 0)).collect());
     metadata.set_key_schema_for_test("\"string\"");
     metadata.insert_value_schema_str_for_test(1, ENTITY_SCHEMA.to_string());
+    metadata.init_multi_get_schemas_for_test();
 
-    let inner = Arc::new(AvroGenericStoreClient::new_with_transport(
-        metadata,
-        config.clone(),
-        transport,
-    ));
+    let inner = Arc::new(match meter {
+        Some(meter) => AvroGenericStoreClient::new_with_transport_and_meter(
+            metadata,
+            config.clone(),
+            transport,
+            meter,
+        ),
+        None => AvroGenericStoreClient::new_with_transport(metadata, config.clone(), transport),
+    });
     AvroFastClient::from_store_client(inner, &config)
 }
 
@@ -253,4 +267,227 @@ async fn single_get_uses_the_retry_client_only_when_its_flag_is_set() {
     assert!(client.retry_client.is_some());
     assert!(client.get_entity(&key, &NoContext).await.unwrap().is_some());
     assert_eq!(direct.calls(), 1, "single-get went straight to the store");
+}
+
+// ---------------------------------------------------------------------------
+// Store-level load controller
+//
+// **Java**: `LoadControlledAvroGenericStoreClient` wraps the retry client when
+// `isStoreLoadControllerEnabled`; `StoreLoadController` counts a request as rejected only when it
+// failed with `VeniceClientRateExceededException`, the store's read quota.
+// ---------------------------------------------------------------------------
+
+/// Answers every GET and POST with the error `fail` builds, counting the calls that reached it.
+struct FailingTransport {
+    calls: AtomicUsize,
+    fail: fn() -> VeniceError,
+}
+
+impl FailingTransport {
+    fn new(fail: fn() -> VeniceError) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            fail,
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TransportClient for FailingTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err((self.fail)())
+    }
+
+    async fn post(
+        &self,
+        _request_path: &str,
+        _headers: HashMap<String, String>,
+        _body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err((self.fail)())
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        _ctx: &CallContext,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(request_path, headers, body).await
+    }
+}
+
+fn store_controller_config(enabled: bool, single_get_retry: bool) -> ClientConfig {
+    ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_single_get(single_get_retry)
+        .long_tail_retry_enabled_for_batch_get(false)
+        .store_load_controller_enabled(enabled)
+        .build()
+        .expect("valid config")
+}
+
+/// Issue `count` single gets, each of which must fail with `RateExceeded`.
+async fn gets_all_rate_exceeded(client: &AvroFastClient, count: usize) {
+    let key = VeniceKey::from_string("k".to_string());
+    for _ in 0..count {
+        let result = client.get_entity(&key, &NoContext).await;
+        assert!(
+            matches!(result, Err(VeniceError::RateExceeded)),
+            "{result:?}"
+        );
+    }
+}
+
+/// Off by default, as in Java: a store answering every read with `429` still gets every read.
+#[tokio::test(start_paused = true)]
+async fn the_store_load_controller_is_off_by_default() {
+    let transport = FailingTransport::new(|| VeniceError::RateExceeded);
+    let client = make_client(store_controller_config(false, false), transport.clone());
+    assert!(client.store_load_controller.is_none());
+
+    gets_all_rate_exceeded(&client, 50).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    gets_all_rate_exceeded(&client, 200).await;
+    assert_eq!(transport.calls(), 250);
+}
+
+/// The store's `429`s raise the ratio, so once it is recomputed most later reads fail locally
+/// with `RateExceeded` without reaching a server. Retry sits inside the controller, so shedding
+/// works the same with single-get retry on.
+#[tokio::test(start_paused = true)]
+async fn store_quota_rejections_make_the_client_shed_later_reads() {
+    for single_get_retry in [false, true] {
+        let transport = FailingTransport::new(|| VeniceError::RateExceeded);
+        let client = make_client(
+            store_controller_config(true, single_get_retry),
+            transport.clone(),
+        );
+
+        gets_all_rate_exceeded(&client, 50).await;
+        assert_eq!(
+            transport.calls(),
+            50,
+            "nothing is shed before the ratio is first recomputed"
+        );
+        // Past the 3 s update interval, so the next read recomputes the ratio.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        gets_all_rate_exceeded(&client, 200).await;
+
+        // The ratio is capped at the default 0.9, so this is Binomial(200, 0.9): mean 180.
+        let shed = 250 - transport.calls();
+        assert!(
+            (140..=200).contains(&shed),
+            "retry {single_get_retry}: shed {shed}"
+        );
+    }
+}
+
+/// Only the store's read quota counts against it: a store failing reads for another reason is
+/// never shed.
+#[tokio::test(start_paused = true)]
+async fn failures_other_than_store_quota_rejections_are_never_shed() {
+    let transport = FailingTransport::new(|| VeniceError::HttpStatus {
+        status: 500,
+        request_path: "/storage".to_string(),
+    });
+    let client = make_client(store_controller_config(true, false), transport.clone());
+    let key = VeniceKey::from_string("k".to_string());
+
+    for round in [50, 200] {
+        for _ in 0..round {
+            let result = client.get_entity(&key, &NoContext).await;
+            assert!(
+                matches!(result, Err(VeniceError::HttpStatus { status: 500, .. })),
+                "{result:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    assert_eq!(transport.calls(), 250);
+}
+
+/// A streaming read the controller sheds arrives the way a server's `429` does, as one
+/// `RateExceeded` item, and the stream then ends. The admitted reads' `429`s also arrive as
+/// stream items, and they are what raised the ratio, so the forwarding task must report them.
+#[tokio::test(start_paused = true)]
+async fn a_shed_streaming_read_arrives_as_one_rate_exceeded_item() {
+    let transport = FailingTransport::new(|| VeniceError::RateExceeded);
+    let client = make_client(store_controller_config(true, false), transport.clone());
+    let keys: HashSet<VeniceKey<String>> = HashSet::from([VeniceKey::from_string("k".to_string())]);
+
+    for round in [50, 200] {
+        for _ in 0..round {
+            let mut handle = client
+                .stream_batch_get_entities_with_receiver(keys.clone(), &NoContext)
+                .await
+                .expect("a streaming read reports failures on the stream");
+            let mut items = Vec::new();
+            while let Some(item) = handle.rx.recv().await {
+                items.push(item);
+            }
+            handle.task.await.expect("the stream ends cleanly");
+            assert!(
+                matches!(items.as_slice(), [Err(VeniceError::RateExceeded)]),
+                "{items:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    let shed = 250 - transport.calls();
+    assert!((140..=200).contains(&shed), "shed {shed}");
+}
+
+/// A shed read is recorded as Java records it: a rejection with reason
+/// `THROTTLED_BY_LOAD_CONTROLLER`, a failed call with status `429`, and the ratio, which every
+/// read records.
+#[tokio::test(start_paused = true)]
+async fn a_shed_read_is_recorded_as_a_rejection_and_a_429_call() {
+    use crate::metrics::test_metrics::{
+        get_counter_value_with_dimension, get_histogram_count_with_dimension, setup_test_metrics,
+    };
+    use opentelemetry::metrics::MeterProvider;
+
+    let (reader, provider) = setup_test_metrics();
+    let transport = FailingTransport::new(|| VeniceError::RateExceeded);
+    let client = make_client_with_meter(
+        store_controller_config(true, false),
+        transport.clone(),
+        Some(provider.meter(crate::metrics::DEFAULT_METER_NAME)),
+    );
+
+    gets_all_rate_exceeded(&client, 50).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    gets_all_rate_exceeded(&client, 200).await;
+    let shed = 250 - transport.calls();
+    assert!(shed > 0);
+
+    let rejections = get_counter_value_with_dimension(
+        &reader,
+        "venice.fast_client.request.rejection_count",
+        "venice.request.rejection_reason",
+        "THROTTLED_BY_LOAD_CONTROLLER",
+    );
+    assert_eq!(rejections as usize, shed);
+    // Sent reads fail with the server's 429 and shed ones with the client's.
+    let calls_429 = get_counter_value_with_dimension(
+        &reader,
+        "venice.fast_client.call_count",
+        "http.response.status_code",
+        "429",
+    );
+    assert_eq!(calls_429, 250);
+    let ratios = get_histogram_count_with_dimension(
+        &reader,
+        "venice.fast_client.request.rejection_ratio",
+        "venice.request.method",
+        "single_get",
+    );
+    assert_eq!(ratios, 250);
 }
