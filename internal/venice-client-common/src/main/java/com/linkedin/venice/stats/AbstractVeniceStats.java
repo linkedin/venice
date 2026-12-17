@@ -321,9 +321,10 @@ public class AbstractVeniceStats {
     boolean suppressStore = fullSensorName.startsWith(getName() + DELIMITER)
         ? storeMetricsSuppressed
         : VeniceMetricsRepository.isStoreMetricsSuppressed(metricsRepository, fullSensorName);
-    // Disk size gauges populate the cache used by the host totals.
+    // Disk metrics are outside the switch; size gauges also populate the cache used by host totals.
     return suppressStore && !fullSensorName.endsWith(DELIMITER + "disk_usage_in_bytes")
-        && !fullSensorName.endsWith(DELIMITER + "rmd_disk_usage_in_bytes");
+        && !fullSensorName.endsWith(DELIMITER + "rmd_disk_usage_in_bytes")
+        && !fullSensorName.endsWith(DELIMITER + "storage_quota_used");
   }
 
   protected String getSensorFullName(String sensorName) {

@@ -590,7 +590,8 @@ public class VeniceOpenTelemetryMetricsRepository {
 
   public boolean isStoreMetricsSuppressed(String storeName, MetricEntity metricEntity) {
     return metricsConfig.isStoreMetricsSuppressed(storeName)
-        && !"ingestion.disk.used".equals(metricEntity.getMetricName());
+        && !"ingestion.disk.used".equals(metricEntity.getMetricName())
+        && !"ingestion.disk_quota.used".equals(metricEntity.getMetricName());
   }
 
   /**
