@@ -162,7 +162,7 @@ impl ClientConfigBuilder {
 
     // Long-tail retry configuration methods
 
-    /// Set the long-tail retry threshold for single get operations
+    /// Set the long-tail retry threshold for single get operations. Defaults to 1 ms, as in Java.
     pub fn long_tail_retry_threshold_for_single_get(mut self, threshold: Duration) -> Self {
         self.long_tail_retry_threshold_for_single_get = Some(threshold);
         self
@@ -174,7 +174,10 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the long-tail retry threshold for batch get operations
+    /// Set a flat long-tail retry threshold for batch get operations. Defaults to zero, as in Java,
+    /// which takes the threshold from
+    /// [`long_tail_range_based_retry_threshold_for_batch_get`](Self::long_tail_range_based_retry_threshold_for_batch_get)
+    /// by key count instead; a positive value replaces that range.
     pub fn long_tail_retry_threshold_for_batch_get(mut self, threshold: Duration) -> Self {
         self.long_tail_retry_threshold_for_batch_get = Some(threshold);
         self
@@ -186,13 +189,13 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Enable or disable long-tail retry for single get operations
+    /// Enable or disable long-tail retry for single get operations. Enabled by default, as in Java.
     pub fn long_tail_retry_enabled_for_single_get(mut self, enabled: bool) -> Self {
         self.long_tail_retry_enabled_for_single_get = Some(enabled);
         self
     }
 
-    /// Enable or disable long-tail retry for batch get operations
+    /// Enable or disable long-tail retry for batch get operations. Enabled by default, as in Java.
     pub fn long_tail_retry_enabled_for_batch_get(mut self, enabled: bool) -> Self {
         self.long_tail_retry_enabled_for_batch_get = Some(enabled);
         self
@@ -336,8 +339,8 @@ impl ClientConfigBuilder {
     /// (ClientConfig.ClientConfigBuilder.java line 512-515)
     ///
     /// Determines the high-level routing strategy:
-    /// - `HelixAssisted`: Use Helix group-aware routing (default)
-    /// - `LeastLoaded`: Use least-loaded routing based on pending requests
+    /// - `LeastLoaded` (default, as in Java): Use least-loaded routing based on pending requests
+    /// - `HelixAssisted`: Use Helix group-aware routing
     ///
     /// # Arguments
     ///
@@ -365,7 +368,8 @@ impl ClientConfigBuilder {
 
     /// Choose how `HelixAssisted` routing picks a Helix group for a request: `true` for a group
     /// with low recent multi-key latency, avoiding the original request's group on a retry, or
-    /// `false` for round-robin across groups. With `LeastLoaded` routing the setting is not read.
+    /// `false` for round-robin across groups. Defaults to `true`, as in Java. With `LeastLoaded`
+    /// routing the setting is not read.
     ///
     /// **Java**: `setEnableLeastLoadedRoutingStrategyForHelixGroupRouting`
     /// (`HelixLeastLoadedGroupRoutingStrategy`)
@@ -694,13 +698,13 @@ impl ClientConfigBuilder {
         for (label, enabled, spec) in [
             (
                 "batch-get",
-                // A positive flat threshold wins, and the range spec is then never parsed.
-                // Leaving the flat threshold unset resolves to a positive default, so only an
-                // explicit zero hands batch-get over to the range spec.
-                self.long_tail_retry_enabled_for_batch_get.unwrap_or(false)
+                // A positive flat threshold wins, and the range spec is then never parsed. The
+                // flat threshold defaults to zero, as in Java, which hands batch-get over to the
+                // range spec.
+                self.long_tail_retry_enabled_for_batch_get.unwrap_or(true)
                     && self
                         .long_tail_retry_threshold_for_batch_get
-                        .is_some_and(|d| d.is_zero()),
+                        .is_none_or(|d| d.is_zero()),
                 self.long_tail_range_based_retry_threshold_for_batch_get
                     .as_deref(),
             ),
@@ -893,15 +897,16 @@ impl ClientConfigBuilder {
             long_tail_retry_threshold_for_single_get: self
                 .long_tail_retry_threshold_for_single_get
                 .unwrap_or_else(|| Duration::from_micros(1000)),
+            // Zero, as in Java: batch-get then takes its threshold from the range spec below.
             long_tail_retry_threshold_for_batch_get: self
                 .long_tail_retry_threshold_for_batch_get
-                .unwrap_or_else(|| Duration::from_micros(5000)),
+                .unwrap_or(Duration::ZERO),
             long_tail_retry_enabled_for_single_get: self
                 .long_tail_retry_enabled_for_single_get
-                .unwrap_or(false),
+                .unwrap_or(true),
             long_tail_retry_enabled_for_batch_get: self
                 .long_tail_retry_enabled_for_batch_get
-                .unwrap_or(false),
+                .unwrap_or(true),
             long_tail_retry_budget_enforcement_window_ms: self
                 .long_tail_retry_budget_enforcement_window_ms
                 .unwrap_or(DEFAULT_LONG_TAIL_RETRY_BUDGET_ENFORCEMENT_WINDOW_MS),
@@ -941,11 +946,11 @@ impl ClientConfigBuilder {
 
             har_clusters: self.har_clusters.unwrap_or_default(),
 
-            client_routing_strategy_type: self.client_routing_strategy_type.unwrap_or_default(), // Default to ClientRoutingStrategyType::HelixAssisted
+            client_routing_strategy_type: self.client_routing_strategy_type.unwrap_or_default(), // LeastLoaded, as in Java
 
             least_loaded_routing_strategy_for_helix_group_routing: self
                 .least_loaded_routing_strategy_for_helix_group_routing
-                .unwrap_or(false), // Default to false (use HelixGroupRoutingStrategy)
+                .unwrap_or(true), // As in Java: HelixAssisted picks the group by latency
 
             store_load_controller_enabled: self.store_load_controller_enabled.unwrap_or(false),
             // Resolved from the same constants the interval-versus-window validation above reads,
@@ -1452,16 +1457,20 @@ mod tests {
         );
         assert_eq!(
             config.long_tail_retry_threshold_for_batch_get,
-            Duration::from_micros(5000)
+            Duration::ZERO
         );
-        assert!(!config.long_tail_retry_enabled_for_single_get);
-        assert!(!config.long_tail_retry_enabled_for_batch_get);
+        assert!(config.long_tail_retry_enabled_for_single_get);
+        assert!(config.long_tail_retry_enabled_for_batch_get);
         assert_eq!(
             config.cluster_discovery_d2_service,
             DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME
         );
         assert!(config.is_metadata_conn_warmup_enabled);
-        assert!(!config.least_loaded_routing_strategy_for_helix_group_routing); // Default is false (HelixGroupRoutingStrategy)
+        assert_eq!(
+            config.client_routing_strategy_type,
+            ClientRoutingStrategyType::LeastLoaded
+        );
+        assert!(config.least_loaded_routing_strategy_for_helix_group_routing);
         assert!(!config.store_load_controller_enabled);
         assert_eq!(
             config.store_load_controller_window_size,
@@ -1540,34 +1549,33 @@ mod retry_threshold_validation_tests {
     use super::*;
 
     /// A malformed threshold fails the build, so long-tail retry cannot be silently absent on a
-    /// client that asked for it.
+    /// client that asked for it. Batch-get retry is on and the flat threshold is zero by default,
+    /// so leaving both unset reads the range spec just as setting them does.
     #[test]
     fn test_malformed_range_based_threshold_is_rejected() {
-        let err = ClientConfig::test_builder()
-            .long_tail_retry_enabled_for_batch_get(true)
-            .long_tail_retry_threshold_for_batch_get(Duration::ZERO)
-            .long_tail_range_based_retry_threshold_for_batch_get("not-a-range")
-            .build()
-            .expect_err("a malformed threshold must fail the build");
-        assert!(matches!(err, ConfigError::InvalidConfig(_)));
-    }
-
-    /// A flat threshold takes precedence over the range spec, which is then never parsed, so a
-    /// malformed spec alongside one must not fail the build. The flat threshold resolves to a
-    /// positive default when unset, so leaving it out selects it just as setting it does.
-    #[test]
-    fn test_malformed_range_based_threshold_is_ignored_when_flat_threshold_wins() {
         for builder in [
-            ClientConfig::test_builder().long_tail_retry_enabled_for_batch_get(true),
+            ClientConfig::test_builder(),
             ClientConfig::test_builder()
                 .long_tail_retry_enabled_for_batch_get(true)
-                .long_tail_retry_threshold_for_batch_get(Duration::from_millis(5)),
+                .long_tail_retry_threshold_for_batch_get(Duration::ZERO),
         ] {
-            builder
+            let err = builder
                 .long_tail_range_based_retry_threshold_for_batch_get("not-a-range")
                 .build()
-                .expect("a range spec the client never reads must not fail the build");
+                .expect_err("a malformed threshold must fail the build");
+            assert!(matches!(err, ConfigError::InvalidConfig(_)));
         }
+    }
+
+    /// A positive flat threshold takes precedence over the range spec, which is then never parsed,
+    /// so a malformed spec alongside one must not fail the build.
+    #[test]
+    fn test_malformed_range_based_threshold_is_ignored_when_flat_threshold_wins() {
+        ClientConfig::test_builder()
+            .long_tail_retry_threshold_for_batch_get(Duration::from_millis(5))
+            .long_tail_range_based_retry_threshold_for_batch_get("not-a-range")
+            .build()
+            .expect("a range spec the client never reads must not fail the build");
     }
 
     /// An empty spec parses to an empty map, which the client turns into "no range-based retry"

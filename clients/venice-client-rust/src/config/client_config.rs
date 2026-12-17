@@ -139,9 +139,9 @@ pub struct ClientConfig {
     /// **Java field**: `ClientConfig.retryBudgetPercentage` (default 0.1)
     pub retry_budget_percentage: f64,
 
-    /// Range-based long-tail retry thresholds for batch-get operations.
+    /// Range-based long-tail retry thresholds for batch-get operations, used while
+    /// `long_tail_retry_threshold_for_batch_get` is zero, its default.
     /// Format: `"1-10:20,11-50:50,51-200:80,201-:1000"` (key-count range → threshold ms).
-    /// Empty string means disabled (use flat `long_tail_retry_threshold_for_batch_get` instead).
     ///
     /// **Java field**: `ClientConfig.longTailRangeBasedRetryThresholdForBatchGetInMilliSeconds`
     /// (`ClientConfig.java` line 457)
@@ -203,8 +203,8 @@ pub struct ClientConfig {
     /// **Java field**: `private final ClientRoutingStrategyType clientRoutingStrategyType` (ClientConfig.java line 47)
     ///
     /// Determines the high-level routing strategy:
-    /// - `HelixAssisted`: Use Helix group-aware routing (default)
-    /// - `LeastLoaded`: Use least-loaded routing based on pending requests
+    /// - `LeastLoaded`: Use least-loaded routing based on pending requests (default, as in Java)
+    /// - `HelixAssisted`: Use Helix group-aware routing
     ///
     /// When `HelixAssisted` is selected, the `least_loaded_routing_strategy_for_helix_group_routing`
     /// flag further determines whether to use `HelixGroupRoutingStrategy` (round-robin across
@@ -560,8 +560,31 @@ mod tests {
         // Check default values
         assert_eq!(config.metadata_refresh_interval, Duration::from_secs(60));
         assert!(!config.vson_store);
-        assert!(!config.long_tail_retry_enabled_for_single_get);
-        assert!(!config.long_tail_retry_enabled_for_batch_get);
+        // Java's defaults: long-tail retry on for single and batch get, batch-get thresholds
+        // from the range spec, LeastLoaded routing, and least-loaded Helix group selection
+        // whenever HelixAssisted routing is chosen.
+        assert!(config.long_tail_retry_enabled_for_single_get);
+        assert!(config.long_tail_retry_enabled_for_batch_get);
+        assert!(!config.long_tail_retry_enabled_for_compute);
+        assert_eq!(
+            config.long_tail_retry_threshold_for_single_get,
+            Duration::from_micros(1000)
+        );
+        assert_eq!(
+            config.long_tail_retry_threshold_for_batch_get,
+            Duration::ZERO
+        );
+        assert_eq!(
+            config.long_tail_range_based_retry_threshold_for_batch_get,
+            DEFAULT_LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_BATCH_GET
+        );
+        assert_eq!(
+            config.client_routing_strategy_type,
+            crate::meta::ClientRoutingStrategyType::LeastLoaded
+        );
+        assert!(config.least_loaded_routing_strategy_for_helix_group_routing);
+        assert!(!config.store_load_controller_enabled);
+        assert!(config.har_clusters.is_empty());
         assert_eq!(
             config.cluster_discovery_d2_service,
             DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME

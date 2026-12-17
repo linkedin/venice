@@ -1862,6 +1862,7 @@ fn test_get_replica_request_id_distribution() {
 #[test]
 fn test_get_routing_strategy() {
     let config = ClientConfig::test_builder()
+        .client_routing_strategy_type(crate::meta::ClientRoutingStrategyType::HelixAssisted)
         .least_loaded_routing_strategy_for_helix_group_routing(false)
         .build()
         .expect("Failed to build config");
@@ -2368,7 +2369,13 @@ async fn test_route_batch_request_groups_keys_by_route() {
 
 #[tokio::test]
 async fn test_route_batch_request_sets_version_and_ids() {
-    let metadata = make_batch_routable_metadata(1).await;
+    // Helix-assisted routing assigns a group; LeastLoaded, the default, leaves it at -1, as Java's
+    // does.
+    let config = ClientConfig::test_builder()
+        .client_routing_strategy_type(crate::meta::ClientRoutingStrategyType::HelixAssisted)
+        .build()
+        .expect("Failed to build config");
+    let metadata = make_batch_routable_metadata_with_config(1, config).await;
 
     let mut ctx = MultiKeyRequestContext::<VeniceKey<String>>::new(1, false);
     ctx.set_keys([VeniceKey::from_string("key".into())].into_iter().collect());

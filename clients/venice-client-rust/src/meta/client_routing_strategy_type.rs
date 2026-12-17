@@ -21,7 +21,7 @@
 //! assert_eq!(strategy.to_string(), "HELIX_ASSISTED");
 //!
 //! let default_strategy = ClientRoutingStrategyType::default();
-//! assert_eq!(default_strategy, ClientRoutingStrategyType::HelixAssisted);
+//! assert_eq!(default_strategy, ClientRoutingStrategyType::LeastLoaded);
 //! ```
 
 /// Different routing strategy types for client-side routing.
@@ -39,7 +39,7 @@
 ///
 /// # Default
 ///
-/// The default strategy is `HelixAssisted`, matching the Java implementation behavior.
+/// The default strategy is `LeastLoaded`, matching Java's `ClientConfig`.
 ///
 /// # Example
 ///
@@ -98,13 +98,12 @@ impl ClientRoutingStrategyType {
 }
 
 impl Default for ClientRoutingStrategyType {
-    /// Default strategy is `HelixAssisted`.
+    /// Default strategy is `LeastLoaded`.
     ///
-    /// Java's `ClientConfig` defaults to `LEAST_LOADED` instead; this client defaults to
-    /// helix-assisted routing, which returns the first allowed replica rather than filtering all of
-    /// them.
+    /// **Java**: `ClientConfig` falls back to `ClientRoutingStrategyType.LEAST_LOADED` when no
+    /// strategy is set.
     fn default() -> Self {
-        ClientRoutingStrategyType::HelixAssisted
+        ClientRoutingStrategyType::LeastLoaded
     }
 }
 
@@ -154,7 +153,7 @@ mod tests {
     #[test]
     fn test_strategy_type_default() {
         let default_strategy = ClientRoutingStrategyType::default();
-        assert_eq!(default_strategy, ClientRoutingStrategyType::HelixAssisted);
+        assert_eq!(default_strategy, ClientRoutingStrategyType::LeastLoaded);
     }
 
     #[test]

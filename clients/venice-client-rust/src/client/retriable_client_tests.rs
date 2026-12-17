@@ -1,8 +1,8 @@
 use super::*;
 use crate::client::types::VeniceKey;
 use crate::compression::CompressionStrategy;
-use crate::meta::RequestBasedMetadata;
 use crate::meta::instance_health_monitor_config::DEFAULT_ROUTING_TIMED_OUT_REQUEST_COUNTER_RESET_DELAY_MS;
+use crate::meta::{ClientRoutingStrategyType, RequestBasedMetadata};
 use crate::partitioner::DefaultVenicePartitioner;
 use crate::transport::NoContext;
 use crate::transport::{TransportClient, TransportClientResponse};
@@ -192,6 +192,13 @@ async fn make_delegate(transport: Arc<dyn TransportClient>) -> Arc<AvroGenericSt
     make_delegate_with_routing_timeout(transport, Duration::from_secs(60)).await
 }
 
+/// Tests here assert on the health of the replica the original request went to, so it has to be
+/// known in advance. HelixAssisted routing takes the first usable replica of the group, which is
+/// `host1`. LeastLoaded, the default, rotates its starting replica by a process-wide request id
+/// (Java shuffles), so with it the replica would depend on the tests that ran before.
+const HELIX_ASSISTED_FOR_KNOWN_REPLICA: ClientRoutingStrategyType =
+    ClientRoutingStrategyType::HelixAssisted;
+
 /// Like [`make_delegate`], but with a caller-supplied `routing_request_default_timeout`.
 async fn make_delegate_with_routing_timeout(
     transport: Arc<dyn TransportClient>,
@@ -219,6 +226,7 @@ async fn make_delegate_with_replicas(
     let config = ClientConfig::builder()
         .store_name("test_store")
         .routing_request_default_timeout(routing_request_default_timeout)
+        .client_routing_strategy_type(HELIX_ASSISTED_FOR_KNOWN_REPLICA)
         .build()
         .expect("Failed to build test config");
     let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
@@ -893,6 +901,7 @@ async fn make_batch_get_retriable_client_inner(
     let config = ClientConfig::builder()
         .store_name(store_name)
         .routing_request_default_timeout(routing_request_default_timeout)
+        .client_routing_strategy_type(HELIX_ASSISTED_FOR_KNOWN_REPLICA)
         .build()
         .expect("Failed to build test config");
     let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
