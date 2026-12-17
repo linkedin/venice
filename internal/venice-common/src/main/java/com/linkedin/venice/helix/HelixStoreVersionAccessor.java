@@ -27,7 +27,7 @@ public class HelixStoreVersionAccessor {
 
   static final String VERSIONS_SUB_PATH = "versions";
 
-  private static final int DEFAULT_ZK_REFRESH_ATTEMPTS = 9;
+  static final int DEFAULT_ZK_REFRESH_ATTEMPTS = 9;
 
   private final String clusterStoresPath;
   private final ZkBaseDataAccessor<Version> versionAccessor;

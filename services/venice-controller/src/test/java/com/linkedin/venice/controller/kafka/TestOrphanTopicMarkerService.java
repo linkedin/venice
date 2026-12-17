@@ -4,6 +4,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -21,6 +22,7 @@ import com.linkedin.venice.pubsub.PubSubTopicRepository;
 import com.linkedin.venice.pubsub.api.PubSubTopic;
 import com.linkedin.venice.pubsub.manager.TopicManager;
 import com.linkedin.venice.utils.InMemoryLogAppender;
+import com.linkedin.venice.utils.Time;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -28,6 +30,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.Logger;
 import org.testng.annotations.BeforeMethod;
@@ -36,6 +40,7 @@ import org.testng.annotations.Test;
 
 public class TestOrphanTopicMarkerService {
   private static final long DEPRECATED_RETENTION_MS = 1000L;
+  private static final long POLL_INTERVAL_MS = 1000L;
 
   private final PubSubTopicRepository pubSubTopicRepository = new PubSubTopicRepository();
   private Admin admin;
@@ -43,6 +48,7 @@ public class TestOrphanTopicMarkerService {
   private VeniceControllerMultiClusterConfig config;
   private TopicManager topicManager;
   private OrphanTopicMarkerService service;
+  private AtomicLong nowNanos;
 
   @BeforeMethod
   public void setUp() {
@@ -56,7 +62,11 @@ public class TestOrphanTopicMarkerService {
     config = mock(VeniceControllerMultiClusterConfig.class);
     doReturn(10).when(config).getTopicCleanupMaxOrphanRTTopicsPerCycle();
     doReturn(DEPRECATED_RETENTION_MS).when(config).getDeprecatedRealTimeTopicRetentionMs();
-    service = new OrphanTopicMarkerService(admin, config);
+    doReturn(POLL_INTERVAL_MS).when(config).getOrphanTopicMarkerIntervalMs();
+    nowNanos = new AtomicLong();
+    Time time = mock(Time.class);
+    doAnswer(ignored -> nowNanos.get()).when(time).getNanoseconds();
+    service = new OrphanTopicMarkerService(admin, config, time);
     service.markOrphanRealTimeTopics(); // Observe leadership for the first time, without scanning.
   }
 
@@ -199,6 +209,48 @@ public class TestOrphanTopicMarkerService {
 
     verify(remote).updateTopicRetention(orphan, DEPRECATED_RETENTION_MS);
     verify(topicManager, never()).getAllTopicRetentions();
+  }
+
+  @Test
+  public void testDeadlineDefersUncheckedTopicsToNextPoll() {
+    PubSubTopic first = topic("first_orphan_rt");
+    PubSubTopic second = topic("second_orphan_rt");
+    doReturn(Map.of(first, Long.MAX_VALUE, second, Long.MAX_VALUE)).when(topicManager).getAllTopicRetentions();
+    doAnswer(ignored -> {
+      nowNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(POLL_INTERVAL_MS));
+      return false;
+    }).when(admin).isOrphanRealTimeTopic(anyString());
+
+    service.markOrphanRealTimeTopics();
+    verify(admin).isOrphanRealTimeTopic(anyString());
+
+    service.markOrphanRealTimeTopics();
+    verify(admin).isOrphanRealTimeTopic(first.getName());
+    verify(admin).isOrphanRealTimeTopic(second.getName());
+  }
+
+  @Test
+  public void testDeadlineContinuesWithNextBrokerOnNextPoll() {
+    TopicManager slow = mock(TopicManager.class);
+    TopicManager remote = mock(TopicManager.class);
+    doReturn(true).when(admin).isParent();
+    doReturn(new LinkedHashSet<>(Arrays.asList("slow", "remote"))).when(config).getParentFabrics();
+    doReturn(Map.of("slow", "slow-kafka", "remote", "remote-kafka")).when(config).getChildDataCenterKafkaUrlMap();
+    doReturn(slow).when(admin).getTopicManager("slow-kafka");
+    doReturn(remote).when(admin).getTopicManager("remote-kafka");
+    doReturn("slow-kafka").when(slow).getPubSubClusterAddress();
+    doReturn("remote-kafka").when(remote).getPubSubClusterAddress();
+    doAnswer(ignored -> {
+      nowNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(POLL_INTERVAL_MS));
+      return Collections.emptyMap();
+    }).when(slow).getAllTopicRetentions();
+
+    service.markOrphanRealTimeTopics();
+    verify(slow).getAllTopicRetentions();
+    verify(remote, never()).getAllTopicRetentions();
+
+    service.markOrphanRealTimeTopics();
+    verify(remote).getAllTopicRetentions();
   }
 
   @Test

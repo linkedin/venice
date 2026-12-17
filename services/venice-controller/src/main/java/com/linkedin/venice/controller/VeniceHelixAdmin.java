@@ -4798,8 +4798,13 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
 
   private List<Store> readFreshClusterStores(String cluster) {
     ZkClient zkClient = getZkClient();
-    CachedReadOnlyStoreRepository repository =
-        new CachedReadOnlyStoreRepository(zkClient, cluster, getAdapterSerializer(), new ClusterLockManager(cluster));
+    // Let the marker retry a partial snapshot on a later poll rather than block this poll on version read retries.
+    CachedReadOnlyStoreRepository repository = new CachedReadOnlyStoreRepository(
+        zkClient,
+        cluster,
+        getAdapterSerializer(),
+        new ClusterLockManager(cluster),
+        1);
     repository.refresh();
     List<Store> stores = repository.getAllStores();
     Set<String> loadedStoreNames = stores.stream().map(Store::getName).collect(Collectors.toSet());
@@ -4860,7 +4865,7 @@ public class VeniceHelixAdmin implements Admin, StoreCleaner {
     }
     String storeName = Version.parseStoreFromRealTimeTopic(rtTopicName);
     if (!isOwnedByDeletedStore(storeName, rtTopicName)) {
-      LOGGER.warn("Skipping orphan RT topic {} because no deleted store in the local graveyard owns it", rtTopicName);
+      LOGGER.debug("Skipping orphan RT topic {} because no deleted store in the local graveyard owns it", rtTopicName);
       return false;
     }
     return isRealTimeTopicUnusedInLocalRegion(storeName, rtTopicName);

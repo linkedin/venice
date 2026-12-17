@@ -56,6 +56,20 @@ public class CachedReadOnlyStoreRepository implements ReadOnlyStoreRepository {
       String clusterName,
       HelixAdapterSerializer compositeSerializer,
       ClusterLockManager clusterLockManager) {
+    this(
+        zkClient,
+        clusterName,
+        compositeSerializer,
+        clusterLockManager,
+        HelixStoreVersionAccessor.DEFAULT_ZK_REFRESH_ATTEMPTS);
+  }
+
+  public CachedReadOnlyStoreRepository(
+      ZkClient zkClient,
+      String clusterName,
+      HelixAdapterSerializer compositeSerializer,
+      ClusterLockManager clusterLockManager,
+      int versionReadAttempts) {
     this.zkClient = zkClient;
     this.zkDataAccessor = new ZkBaseDataAccessor<>(zkClient);
     this.clusterName = clusterName;
@@ -65,7 +79,8 @@ public class CachedReadOnlyStoreRepository implements ReadOnlyStoreRepository {
     compositeSerializer
         .registerSerializer(getStoreZkPath(PathResourceRegistry.WILDCARD_MATCH_ANY), new StoreJSONSerializer());
     // HelixStoreVersionAccessor registers its own VersionJSONSerializer at /Stores/*/versions/* on the shared adapter.
-    this.versionAccessor = new HelixStoreVersionAccessor(zkClient, compositeSerializer, clusterName);
+    this.versionAccessor =
+        new HelixStoreVersionAccessor(zkClient, compositeSerializer, clusterName, versionReadAttempts);
     zkClient.setZkSerializer(compositeSerializer);
     this.clusterLockManager = clusterLockManager;
   }

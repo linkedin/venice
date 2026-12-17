@@ -10,6 +10,8 @@ import com.linkedin.venice.utils.DaemonThreadFactory;
 import com.linkedin.venice.utils.ExceptionUtils;
 import com.linkedin.venice.utils.LogContext;
 import com.linkedin.venice.utils.RedundantExceptionFilter;
+import com.linkedin.venice.utils.SystemTime;
+import com.linkedin.venice.utils.Time;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -33,8 +35,9 @@ import org.apache.logging.log4j.Logger;
  * This service only lowers retention; it never deletes topics. It starts a scan after observing controller-cluster
  * leadership on two consecutive polls. A child controller or a parent without configured fabrics scans its default
  * cluster. A parent with configured fabrics scans only those with available topic managers and skips the pass if
- * none are available. Child and parent controllers are enabled separately. Disabling it stops new marks, while
- * topics that are already marked remain eligible for deletion.
+ * none are available. A pass has one poll interval to start work; an in-flight call can still finish after that
+ * deadline. Child and parent controllers are enabled separately. Disabling it stops new marks, while topics that
+ * are already marked remain eligible for deletion.
  */
 public class OrphanTopicMarkerService extends AbstractVeniceService {
   private static final Logger LOGGER = LogManager.getLogger(OrphanTopicMarkerService.class);
@@ -44,12 +47,19 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
   private final Admin admin;
   private final VeniceControllerMultiClusterConfig multiClusterConfigs;
   private final ScheduledExecutorService executor;
+  private final Time time;
   private final Map<String, LinkedHashSet<PubSubTopic>> orphanTopicsToCheck = new HashMap<>();
   private boolean wasLeaderOnPreviousPoll;
+  private int nextTopicManagerIndex;
 
   public OrphanTopicMarkerService(Admin admin, VeniceControllerMultiClusterConfig multiClusterConfigs) {
+    this(admin, multiClusterConfigs, SystemTime.INSTANCE);
+  }
+
+  OrphanTopicMarkerService(Admin admin, VeniceControllerMultiClusterConfig multiClusterConfigs, Time time) {
     this.admin = admin;
     this.multiClusterConfigs = multiClusterConfigs;
+    this.time = time;
     this.executor = Executors.newSingleThreadScheduledExecutor(
         new DaemonThreadFactory("OrphanTopicMarkerService", multiClusterConfigs.getLogContext()));
   }
@@ -92,11 +102,19 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
       wasLeaderOnPreviousPoll = true;
       return;
     }
+    long deadlineNanos =
+        time.getNanoseconds() + TimeUnit.MILLISECONDS.toNanos(multiClusterConfigs.getOrphanTopicMarkerIntervalMs());
     List<TopicManager> topicManagers =
         TopicCleanupService.getTopicManagersToScan(admin, multiClusterConfigs, this::getParentTopicManager);
-    for (TopicManager topicManager: topicManagers) {
+    if (topicManagers.isEmpty()) {
+      return;
+    }
+    nextTopicManagerIndex %= topicManagers.size();
+    for (int scanned = 0; scanned < topicManagers.size() && !isDeadlineReached(deadlineNanos); scanned++) {
+      TopicManager topicManager = topicManagers.get(nextTopicManagerIndex);
+      nextTopicManagerIndex = (nextTopicManagerIndex + 1) % topicManagers.size();
       try {
-        markOrphanRealTimeTopics(topicManager);
+        markOrphanRealTimeTopics(topicManager, deadlineNanos);
       } catch (RuntimeException e) {
         if (ExceptionUtils.recursiveClassEquals(e, InterruptedException.class)) {
           throw e;
@@ -121,10 +139,13 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
     }
   }
 
-  private void markOrphanRealTimeTopics(TopicManager topicManager) {
+  private void markOrphanRealTimeTopics(TopicManager topicManager, long deadlineNanos) {
     String pubSubClusterAddress = topicManager.getPubSubClusterAddress();
     Set<PubSubTopic> candidates = new HashSet<>();
     for (Map.Entry<PubSubTopic, Long> entry: topicManager.getAllTopicRetentions().entrySet()) {
+      if (isDeadlineReached(deadlineNanos)) {
+        return;
+      }
       PubSubTopic topic = entry.getKey();
       try {
         if (Version.isRealTimeTopic(topic.getName())
@@ -137,24 +158,39 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
       }
     }
     long deprecatedRetentionMs = multiClusterConfigs.getDeprecatedRealTimeTopicRetentionMs();
-    Set<PubSubTopic> selected = selectOrphanTopicsToCheck(
-        orphanTopicsToCheck.computeIfAbsent(pubSubClusterAddress, k -> new LinkedHashSet<>()),
-        candidates,
-        multiClusterConfigs.getTopicCleanupMaxOrphanRTTopicsPerCycle());
-    for (PubSubTopic topic: selected) {
-      try {
-        if (admin.isOrphanRealTimeTopic(topic.getName())) {
-          topicManager.updateTopicRetention(topic, deprecatedRetentionMs);
-          LOGGER.info(
-              "Marked orphan real-time topic: {} in pubsub cluster: {} with retention: {} ms",
-              topic.getName(),
-              pubSubClusterAddress,
-              deprecatedRetentionMs);
+    int limit = multiClusterConfigs.getTopicCleanupMaxOrphanRTTopicsPerCycle();
+    LinkedHashSet<PubSubTopic> pending =
+        orphanTopicsToCheck.computeIfAbsent(pubSubClusterAddress, k -> new LinkedHashSet<>());
+    pending.retainAll(candidates);
+    pending.addAll(candidates);
+    Set<PubSubTopic> attempted = new LinkedHashSet<>();
+    Iterator<PubSubTopic> iterator = pending.iterator();
+    try {
+      while (attempted.size() < limit && iterator.hasNext() && !isDeadlineReached(deadlineNanos)) {
+        PubSubTopic topic = iterator.next();
+        iterator.remove();
+        attempted.add(topic);
+        try {
+          if (admin.isOrphanRealTimeTopic(topic.getName())) {
+            topicManager.updateTopicRetention(topic, deprecatedRetentionMs);
+            LOGGER.info(
+                "Marked orphan real-time topic: {} in pubsub cluster: {} with retention: {} ms",
+                topic.getName(),
+                pubSubClusterAddress,
+                deprecatedRetentionMs);
+          }
+        } catch (RuntimeException e) {
+          logTopicFailure("check or mark", topic, pubSubClusterAddress, e);
         }
-      } catch (RuntimeException e) {
-        logTopicFailure("check or mark", topic, pubSubClusterAddress, e);
       }
+    } finally {
+      // Candidates that did not start before the deadline keep their place ahead of attempted ones.
+      pending.addAll(attempted);
     }
+  }
+
+  private boolean isDeadlineReached(long deadlineNanos) {
+    return time.getNanoseconds() - deadlineNanos >= 0;
   }
 
   private static void logTopicFailure(
@@ -174,25 +210,5 @@ public class OrphanTopicMarkerService extends AbstractVeniceService {
           pubSubClusterAddress,
           e);
     }
-  }
-
-  /**
-   * Selects up to {@code limit} candidates and moves them behind the unselected ones in {@code pending}, so every
-   * candidate is eventually checked even when more than {@code limit} exist.
-   */
-  static Set<PubSubTopic> selectOrphanTopicsToCheck(
-      LinkedHashSet<PubSubTopic> pending,
-      Set<PubSubTopic> candidates,
-      int limit) {
-    pending.retainAll(candidates);
-    pending.addAll(candidates);
-    Set<PubSubTopic> selected = new LinkedHashSet<>();
-    Iterator<PubSubTopic> iterator = pending.iterator();
-    while (selected.size() < limit && iterator.hasNext()) {
-      selected.add(iterator.next());
-      iterator.remove();
-    }
-    pending.addAll(selected);
-    return selected;
   }
 }

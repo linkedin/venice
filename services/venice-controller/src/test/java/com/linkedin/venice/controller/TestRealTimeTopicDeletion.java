@@ -25,6 +25,7 @@ import com.linkedin.venice.exceptions.ResourceStillExistsException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.exceptions.VeniceRetriableException;
 import com.linkedin.venice.helix.CachedReadOnlyStoreRepository;
+import com.linkedin.venice.helix.HelixAdapterSerializer;
 import com.linkedin.venice.helix.HelixReadOnlyStoreConfigRepository;
 import com.linkedin.venice.helix.HelixStoreVersionAccessor;
 import com.linkedin.venice.meta.BufferReplayPolicy;
@@ -44,6 +45,7 @@ import com.linkedin.venice.pubsub.manager.TopicManager;
 import com.linkedin.venice.utils.DataProviderUtils;
 import com.linkedin.venice.utils.TestUtils;
 import com.linkedin.venice.utils.Utils;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -52,6 +54,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongPredicate;
+import org.apache.helix.AccessOption;
+import org.apache.helix.manager.zk.ZkBaseDataAccessor;
 import org.apache.helix.zookeeper.impl.client.ZkClient;
 import org.mockito.MockedConstruction;
 import org.testng.annotations.BeforeMethod;
@@ -368,6 +372,29 @@ public class TestRealTimeTopicDeletion {
             })) {
       expectThrows(VeniceException.class, () -> admin.isOrphanRealTimeTopic(RT.getName()));
       verify(repositories.constructed().get(0)).refresh();
+    }
+  }
+
+  @Test
+  public void testOrphanSkipsCandidateAfterOnePartialSplitVersionRead() {
+    recordDeletedStore();
+    String storeRoot = "/" + CLUSTER + "/Stores";
+    Store liveStore = TestUtils.createTestStore("other-store", "owner", 1);
+    Version liveVersion = new VersionImpl(liveStore.getName(), 1, "push-1");
+    String versionsPath = storeRoot + "/" + liveStore.getName() + "/versions";
+    doReturn(true).when(zkClient).exists(storeRoot);
+    doReturn(new HelixAdapterSerializer()).when(admin).getAdapterSerializer();
+    try (MockedConstruction<ZkBaseDataAccessor> accessors =
+        mockConstruction(ZkBaseDataAccessor.class, (accessor, context) -> {
+          doReturn(new ArrayList<>(Collections.singletonList(liveStore))).when(accessor)
+              .getChildren(storeRoot, null, AccessOption.PERSISTENT);
+          doReturn(true).when(accessor).exists(versionsPath, AccessOption.PERSISTENT);
+          doReturn(Collections.singletonList("1")).when(accessor).getChildNames(versionsPath, AccessOption.PERSISTENT);
+          doReturn(Collections.emptyList(), new ArrayList<>(Collections.singletonList(liveVersion))).when(accessor)
+              .getChildren(versionsPath, null, AccessOption.PERSISTENT);
+        })) {
+      expectThrows(VeniceException.class, () -> admin.isOrphanRealTimeTopic(RT.getName()));
+      verify(accessors.constructed().get(1)).getChildren(versionsPath, null, AccessOption.PERSISTENT);
     }
   }
 
