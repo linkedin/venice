@@ -38,6 +38,23 @@ pub(crate) mod test_schemas {
         ]
     }"#;
 
+    /// A multi-get response body: one `MultiGetResponseRecordV1` per
+    /// `(keyIndex, value, schemaId)`, the wire format a Venice server returns
+    /// from a multi-get POST.
+    pub(crate) fn encode_multi_get_response(records: &[(i32, Vec<u8>, i32)]) -> Vec<u8> {
+        let schema = super::load_multi_get_response_schema().unwrap();
+        let mut buf = Vec::new();
+        for (key_index, value, schema_id) in records {
+            let record = Value::Record(vec![
+                ("keyIndex".to_string(), Value::Int(*key_index)),
+                ("value".to_string(), Value::Bytes(value.clone())),
+                ("schemaId".to_string(), Value::Int(*schema_id)),
+            ]);
+            buf.extend(apache_avro::to_avro_datum(&schema, record).unwrap());
+        }
+        buf
+    }
+
     /// A store whose metadata response is built from synthetic values, so
     /// tests can exercise the metadata decoding path without captured data.
     pub(crate) struct SyntheticStore {

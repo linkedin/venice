@@ -4,6 +4,7 @@ use crate::compression::CompressionStrategy;
 use crate::meta::instance_health_monitor_config::DEFAULT_ROUTING_TIMED_OUT_REQUEST_COUNTER_RESET_DELAY_MS;
 use crate::meta::{ClientRoutingStrategyType, RequestBasedMetadata};
 use crate::partitioner::DefaultVenicePartitioner;
+use crate::schema::test_schemas::encode_multi_get_response;
 use crate::transport::NoContext;
 use crate::transport::{TransportClient, TransportClientResponse};
 use async_trait::async_trait;
@@ -712,23 +713,6 @@ fn test_parse_range_based_threshold_invalid_separator() {
 // -------------------------------------------------------------------------
 // Multi-key retry tests
 // -------------------------------------------------------------------------
-
-/// Avro-encode a multi-get response body from (keyIndex, value_bytes, schemaId) tuples.
-/// Same format as `encode_multi_get_response` in avro_generic_store_client_tests.rs.
-fn encode_multi_get_response(records: &[(i32, Vec<u8>, i32)]) -> Vec<u8> {
-    use apache_avro::types::Value as AvroValue;
-    let schema = crate::schema::load_multi_get_response_schema().unwrap();
-    let mut buf = Vec::new();
-    for (key_index, value, schema_id) in records {
-        let record = AvroValue::Record(vec![
-            ("keyIndex".to_string(), AvroValue::Int(*key_index)),
-            ("value".to_string(), AvroValue::Bytes(value.clone())),
-            ("schemaId".to_string(), AvroValue::Int(*schema_id)),
-        ]);
-        buf.extend(apache_avro::to_avro_datum(&schema, record).unwrap());
-    }
-    buf
-}
 
 /// Mock transport for multi-key POST requests with configurable delay and error per call.
 /// First call (original) uses `original_*` settings, second call (retry) uses `retry_*`.

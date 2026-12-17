@@ -133,6 +133,11 @@ pub mod partitioner;
 pub mod schema;
 pub mod transport;
 
+/// The `apache-avro` crate this client is built on: the [`Schema`](apache_avro::Schema) that
+/// [`AvroFastClient::get_typed`] reads into and the values [`AvroFastClient::get`] returns come
+/// from it, so this re-export saves callers a separate dependency of the same version.
+pub use apache_avro;
+
 // Re-export commonly used types for convenience
 pub use client::{
     AvroFastClient, AvroGenericStoreClient, EntityResponse, GetRequestContext, RequestContext,

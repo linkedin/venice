@@ -92,6 +92,156 @@ fn trailing_bytes_are_rejected_rather_than_ignored() {
 }
 
 // ---------------------------------------------------------------------------
+// Typed reads
+//
+// **Java**: `DispatchingAvroSpecificStoreClient` reads each value with the specific class's schema
+// as reader schema (`AvroSpecificStoreDeserializerCache`). `read_as` is the part of the typed read
+// path that does not need a client.
+// ---------------------------------------------------------------------------
+
+/// [`ENTITY_SCHEMA`] as a later reader would declare it: `version` widened to `long`, and two
+/// fields the writer never had, each with a default.
+const EVOLVED_ENTITY_SCHEMA: &str = r#"{"type":"record","name":"entity","namespace":"com.linkedin.venice.schemas",
+     "fields":[{"name":"content","type":"bytes"},
+               {"name":"version","type":"long"},
+               {"name":"label","type":"string","default":"none"},
+               {"name":"note","type":["null","string"],"default":null}]}"#;
+
+fn evolved_entity_schema() -> Schema {
+    Schema::parse_str(EVOLVED_ENTITY_SCHEMA).expect("schema parses")
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct EvolvedEntity {
+    #[serde(with = "serde_bytes")]
+    content: Vec<u8>,
+    version: i64,
+    label: String,
+    note: Option<String>,
+}
+
+fn evolved_entity(content: Vec<u8>, version: i64) -> EvolvedEntity {
+    EvolvedEntity {
+        content,
+        version,
+        label: "none".to_string(),
+        note: None,
+    }
+}
+
+#[test]
+fn a_value_is_resolved_to_the_reader_schema_before_it_is_deserialized() {
+    let value = decode_with_writer_schema(
+        Some(entity_schema()),
+        1,
+        &encoded_entity(vec![0xbe, 0xef], 42),
+    )
+    .expect("a well-formed value decodes");
+    let entity: EvolvedEntity = read_as(value.clone(), &evolved_entity_schema(), 1)
+        .expect("the evolved reader schema reads it");
+    assert_eq!(entity, evolved_entity(vec![0xbe, 0xef], 42));
+
+    // A reader schema may also leave a writer field out.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct VersionOnly {
+        version: i32,
+    }
+    let version_only = Schema::parse_str(
+        r#"{"type":"record","name":"entity","fields":[{"name":"version","type":"int"}]}"#,
+    )
+    .expect("schema parses");
+    let entity: VersionOnly = read_as(value, &version_only, 1).expect("a narrower reader reads it");
+    assert_eq!(entity, VersionOnly { version: 42 });
+}
+
+#[test]
+fn enums_and_nullable_fields_deserialize_into_rust_enums_and_options() {
+    let schema = Schema::parse_str(
+        r#"{"type":"record","name":"Profile","fields":[
+            {"name":"status","type":{"type":"enum","name":"Status","symbols":["ACTIVE","RETIRED"]}},
+            {"name":"nickname","type":["null","string"]}]}"#,
+    )
+    .expect("schema parses");
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    enum Status {
+        Active,
+        Retired,
+    }
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Profile {
+        status: Status,
+        nickname: Option<String>,
+    }
+    let bytes = apache_avro::to_avro_datum(
+        &schema,
+        AvroValue::Record(vec![
+            (
+                "status".to_string(),
+                AvroValue::Enum(1, "RETIRED".to_string()),
+            ),
+            (
+                "nickname".to_string(),
+                AvroValue::Union(1, Box::new(AvroValue::String("ace".to_string()))),
+            ),
+        ]),
+    )
+    .expect("encodes");
+    let value = decode_with_writer_schema(Some(Arc::new(schema.clone())), 2, &bytes)
+        .expect("a well-formed value decodes");
+
+    let profile: Profile = read_as(value, &schema, 2).expect("the value reads into Profile");
+    assert_eq!(
+        profile,
+        Profile {
+            status: Status::Retired,
+            nickname: Some("ace".to_string()),
+        }
+    );
+}
+
+#[test]
+fn a_reader_schema_the_writer_schema_cannot_resolve_to_is_a_schema_error() {
+    // An int cannot be read as a string, and `owner` has no default to stand in for it.
+    for reader_schema in [
+        r#"{"type":"record","name":"entity","fields":[
+            {"name":"content","type":"bytes"},{"name":"version","type":"string"}]}"#,
+        r#"{"type":"record","name":"entity","fields":[
+            {"name":"content","type":"bytes"},{"name":"owner","type":"string"}]}"#,
+    ] {
+        let value =
+            decode_with_writer_schema(Some(entity_schema()), 4, &encoded_entity(vec![0x01], 1))
+                .expect("a well-formed value decodes");
+        let reader_schema = Schema::parse_str(reader_schema).expect("schema parses");
+        let err = read_as::<EvolvedEntity>(value, &reader_schema, 4)
+            .expect_err("an incompatible reader schema must not read the value");
+        assert!(
+            matches!(err, VeniceError::SchemaError(ref m) if m.contains("value schema id 4")),
+            "expected a SchemaError naming the id, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_type_that_does_not_fit_the_reader_schema_is_a_deserialization_error() {
+    // serde reads a plain `Vec<u8>` as a sequence, so an Avro `bytes` field needs `serde_bytes`.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct PlainBytes {
+        content: Vec<u8>,
+        version: i32,
+    }
+    let value = decode_with_writer_schema(Some(entity_schema()), 5, &encoded_entity(vec![0x01], 1))
+        .expect("a well-formed value decodes");
+    let err = read_as::<PlainBytes>(value, &entity_schema(), 5)
+        .expect_err("a plain Vec<u8> cannot hold Avro bytes");
+    assert!(
+        matches!(err, VeniceError::DeserializationError(ref m) if m.contains("value schema id 5")),
+        "expected a DeserializationError naming the id, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Reads through a fake transport
 // ---------------------------------------------------------------------------
 
@@ -215,6 +365,152 @@ async fn get_reports_a_miss_as_none() {
         .await
         .expect("a miss is not an error");
     assert!(value.is_none());
+}
+
+#[tokio::test]
+async fn get_typed_reads_the_value_into_the_requested_type() {
+    let key = VeniceKey::from_string("k".to_string());
+    let client = make_client(
+        ClientConfig::for_test(),
+        CountingTransport::new(Duration::ZERO, Some(encoded_entity(vec![0xbe], 42))),
+    );
+    let entity: Option<EvolvedEntity> = client
+        .get_typed(&key, &evolved_entity_schema(), &NoContext)
+        .await
+        .expect("read succeeds");
+    assert_eq!(entity, Some(evolved_entity(vec![0xbe], 42)));
+
+    let client = make_client(
+        ClientConfig::for_test(),
+        CountingTransport::new(Duration::ZERO, None),
+    );
+    let missing: Option<EvolvedEntity> = client
+        .get_typed(&key, &evolved_entity_schema(), &NoContext)
+        .await
+        .expect("a miss is not an error");
+    assert!(missing.is_none());
+}
+
+/// Answers a batch get from `values`, keyed by string key: each requested key the map holds comes
+/// back at its key index under value schema 1, and the rest are left out, as a server leaves out a
+/// key it does not have.
+struct MultiGetTransport {
+    values: HashMap<String, Vec<u8>>,
+}
+
+#[async_trait]
+impl TransportClient for MultiGetTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Err(VeniceError::KeyNotFound)
+    }
+
+    async fn post(
+        &self,
+        _request_path: &str,
+        _headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        let request_schema = crate::schema::load_multi_get_request_schema()?;
+        let mut request = body.as_slice();
+        let mut records = Vec::new();
+        while !request.is_empty() {
+            let request_key = apache_avro::from_avro_datum(&request_schema, &mut request, None)
+                .expect("a multi-get request key decodes");
+            let AvroValue::Record(fields) = request_key else {
+                panic!("expected a record, got {request_key:?}");
+            };
+            let (AvroValue::Int(key_index), AvroValue::Bytes(key_bytes)) =
+                (&fields[0].1, &fields[1].1)
+            else {
+                panic!("unexpected request key fields {fields:?}");
+            };
+            let key =
+                apache_avro::from_avro_datum(&Schema::String, &mut key_bytes.as_slice(), None)
+                    .expect("a string key decodes");
+            let AvroValue::String(key) = key else {
+                panic!("expected a string key, got {key:?}");
+            };
+            if let Some(value) = self.values.get(&key) {
+                records.push((*key_index, value.clone(), 1));
+            }
+        }
+        Ok(TransportClientResponse::new(
+            1,
+            CompressionStrategy::NoOp,
+            crate::schema::test_schemas::encode_multi_get_response(&records),
+        ))
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        _ctx: &CallContext,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(request_path, headers, body).await
+    }
+}
+
+#[tokio::test]
+async fn batch_get_typed_reads_each_found_value_into_the_requested_type() {
+    let values = (1..=3)
+        .map(|i| {
+            (
+                format!("k{i}"),
+                encoded_entity(format!("k{i}").into_bytes(), i),
+            )
+        })
+        .collect();
+    let client = make_client(
+        ClientConfig::for_test(),
+        Arc::new(MultiGetTransport { values }),
+    );
+    let keys: HashSet<_> = ["k1", "k2", "k3", "absent"]
+        .into_iter()
+        .map(|k| VeniceKey::from_string(k.to_string()))
+        .collect();
+
+    let entities: HashMap<_, EvolvedEntity> = client
+        .batch_get_typed(keys, &evolved_entity_schema(), &NoContext)
+        .await
+        .expect("read succeeds");
+
+    assert_eq!(entities.len(), 3, "the absent key is left out");
+    for i in 1..=3 {
+        let key = VeniceKey::from_string(format!("k{i}"));
+        assert_eq!(
+            entities.get(&key),
+            Some(&evolved_entity(format!("k{i}").into_bytes(), i64::from(i))),
+            "value for k{i}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn batch_get_typed_fails_when_one_value_cannot_be_read() {
+    let values = [
+        ("good".to_string(), encoded_entity(vec![0x01], 1)),
+        ("bad".to_string(), vec![0x02]),
+    ]
+    .into_iter()
+    .collect();
+    let client = make_client(
+        ClientConfig::for_test(),
+        Arc::new(MultiGetTransport { values }),
+    );
+    let keys: HashSet<_> = ["good", "bad"]
+        .into_iter()
+        .map(|k| VeniceKey::from_string(k.to_string()))
+        .collect();
+
+    let result = client
+        .batch_get_typed::<_, EvolvedEntity>(keys, &evolved_entity_schema(), &NoContext)
+        .await;
+    assert!(
+        matches!(result, Err(VeniceError::DeserializationError(_))),
+        "expected the truncated value to fail the call, got {result:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

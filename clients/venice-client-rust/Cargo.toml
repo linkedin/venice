@@ -62,6 +62,8 @@ hyper = { version = "1.10", features = ["server", "http1", "http2"] }
 opentelemetry_sdk = { version = "0.24", default-features = false, features = ["metrics"] }
 # Certificates for the TLS servers in the HTTP protocol tests, generated at test time
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+# Avro bytes fields in the value types of the typed-read tests
+serde_bytes = "0.11"
 # Paused clock, local listeners, raw socket I/O and the multi-threaded runtime in tests and examples
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "test-util"] }
 # TLS servers in the HTTP protocol tests

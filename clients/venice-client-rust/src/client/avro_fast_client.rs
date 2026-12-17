@@ -49,6 +49,7 @@ use crate::schema;
 use crate::transport::RequestExtension;
 use apache_avro::Schema;
 use apache_avro::types::Value as AvroValue;
+use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -228,6 +229,92 @@ impl AvroFastClient {
             out.insert(
                 key,
                 decode_entity_response(self.inner.metadata(), &response)?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Read one key into `V`, any type implementing serde's `Deserialize`. Returns `Ok(None)`
+    /// when the key does not exist.
+    ///
+    /// The value is decoded against the writer schema the server reported, as in
+    /// [`get`](Self::get), then resolved to `reader_schema` by the Avro schema resolution rules,
+    /// so the reader schema may leave out writer fields, add fields that have defaults, and
+    /// promote types such as `int` to `long`. Unlike Java's resolver, it applies no aliases, so
+    /// a renamed field reads as missing, and it does not compare enum or fixed names.
+    ///
+    /// This is the counterpart of Java's specific-record client
+    /// (`ClientConfig.setSpecificValueClass`), whose generated class supplies the reader schema.
+    /// Here the caller passes the schema with each read.
+    ///
+    /// `V` follows the reader schema: a record becomes a struct with the same field names, a
+    /// union with `null` an `Option`, and an enum a Rust enum with unit variants named after
+    /// its symbols. A `bytes` or `fixed` field needs `#[serde(with = "serde_bytes")]`, or
+    /// `serde_bytes::ByteBuf`, since serde reads a plain `Vec<u8>` as an Avro array.
+    ///
+    /// # Errors
+    /// * [`VeniceError::SchemaError`] — metadata holds no writer schema for the id the server
+    ///   reported, or the writer schema cannot be resolved to `reader_schema`
+    /// * [`VeniceError::DeserializationError`] — the value does not decode cleanly against its
+    ///   writer schema, or the resolved value does not fit `V`
+    /// * anything [`get`](Self::get) returns for routing, transport or quota failures
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use venice_client::apache_avro::Schema;
+    /// use venice_client::client::{AvroFastClient, VeniceKey};
+    /// use venice_client::transport::NoContext;
+    ///
+    /// #[derive(serde::Deserialize)]
+    /// struct Entity {
+    ///     #[serde(with = "serde_bytes")]
+    ///     content: Vec<u8>,
+    ///     version: i32,
+    /// }
+    ///
+    /// # async fn example(client: &AvroFastClient) -> venice_client::VeniceResult<()> {
+    /// let reader_schema = Schema::parse_str(
+    ///     r#"{"type":"record","name":"entity","fields":[
+    ///         {"name":"content","type":"bytes"},{"name":"version","type":"int"}]}"#,
+    /// )
+    /// .expect("valid schema");
+    /// let key = VeniceKey::from_string("my_key".to_string());
+    /// let entity: Option<Entity> = client.get_typed(&key, &reader_schema, &NoContext).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[tracing::instrument(skip(self, key, reader_schema, ctx), fields(store_name = %self.inner.get_store_name(), operation = "get_typed"))]
+    pub async fn get_typed<K: VeniceKeyBound, V: DeserializeOwned>(
+        &self,
+        key: &K,
+        reader_schema: &Schema,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<Option<V>> {
+        let Some(response) = self.get_entity(key, ctx).await? else {
+            return Ok(None);
+        };
+        decode_entity_response_as(self.inner.metadata(), &response, reader_schema).map(Some)
+    }
+
+    /// Batch counterpart of [`get_typed`](Self::get_typed).
+    ///
+    /// Keys not found in the store are absent from the returned map. Partial
+    /// success is NOT allowed: if any route fails, the call fails, and a single
+    /// value that cannot be read into `V` fails the whole call.
+    #[tracing::instrument(skip(self, keys, reader_schema, ctx), fields(store_name = %self.inner.get_store_name(), num_keys = keys.len(), operation = "batch_get_typed"))]
+    pub async fn batch_get_typed<K: VeniceKeyBound, V: DeserializeOwned>(
+        &self,
+        keys: HashSet<K>,
+        reader_schema: &Schema,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<HashMap<K, V>> {
+        let raw = self.batch_get_entities(keys, ctx).await?;
+        let mut out = HashMap::with_capacity(raw.len());
+        for (key, response) in raw {
+            out.insert(
+                key,
+                decode_entity_response_as(self.inner.metadata(), &response, reader_schema)?,
             );
         }
         Ok(out)
@@ -526,6 +613,35 @@ fn decode_with_writer_schema(
     })?;
     schema::decode_avro_checked(&writer_schema, bytes).map_err(|e| {
         VeniceError::DeserializationError(format!("{e} (value schema id {schema_id})"))
+    })
+}
+
+/// [`decode_entity_response`], then resolution to `reader_schema` and deserialization into `V`.
+fn decode_entity_response_as<V: DeserializeOwned>(
+    metadata: &RequestBasedMetadata,
+    response: &EntityResponse,
+    reader_schema: &Schema,
+) -> VeniceResult<V> {
+    let value = decode_entity_response(metadata, response)?;
+    read_as(value, reader_schema, response.venice_avro_schema_id)
+}
+
+/// The half of [`decode_entity_response_as`] that does not need a client: resolve a value
+/// decoded against writer schema `schema_id` to `reader_schema`, then deserialize it into `V`.
+fn read_as<V: DeserializeOwned>(
+    value: AvroValue,
+    reader_schema: &Schema,
+    schema_id: i32,
+) -> VeniceResult<V> {
+    let resolved = value.resolve(reader_schema).map_err(|e| {
+        VeniceError::SchemaError(format!(
+            "value schema id {schema_id} cannot be resolved to the reader schema: {e}"
+        ))
+    })?;
+    apache_avro::from_value(&resolved).map_err(|e| {
+        VeniceError::DeserializationError(format!(
+            "the value does not fit the requested type: {e} (value schema id {schema_id})"
+        ))
     })
 }
 

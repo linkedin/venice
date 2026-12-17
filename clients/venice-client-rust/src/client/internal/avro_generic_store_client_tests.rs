@@ -2,6 +2,7 @@ use super::*;
 use crate::client::types::VeniceKey;
 use crate::config::ClientConfig;
 use crate::partitioner::DefaultVenicePartitioner;
+use crate::schema::test_schemas::encode_multi_get_response;
 use crate::transport::NoContext;
 use crate::transport::TransportClientResponse;
 use async_trait::async_trait;
@@ -570,24 +571,6 @@ async fn test_decompress_record_zstd_with_dict() {
 // ---------------------------------------------------------------------------
 // Batch-get / stream_batch_get mock transport + helpers
 // ---------------------------------------------------------------------------
-
-/// Builds Avro-encoded `MultiGetResponseRecordV1` body from a list of
-/// (keyIndex, value_bytes, schemaId) tuples — exactly the wire format
-/// Venice servers return from a multi-get POST.
-fn encode_multi_get_response(records: &[(i32, Vec<u8>, i32)]) -> Vec<u8> {
-    use apache_avro::types::Value as AvroValue;
-    let schema = crate::schema::load_multi_get_response_schema().unwrap();
-    let mut buf = Vec::new();
-    for (key_index, value, schema_id) in records {
-        let record = AvroValue::Record(vec![
-            ("keyIndex".to_string(), AvroValue::Int(*key_index)),
-            ("value".to_string(), AvroValue::Bytes(value.clone())),
-            ("schemaId".to_string(), AvroValue::Int(*schema_id)),
-        ]);
-        buf.extend(apache_avro::to_avro_datum(&schema, record).unwrap());
-    }
-    buf
-}
 
 /// Transport client that responds to POST with a fixed multi-get response
 /// body. GET returns an empty 200.
