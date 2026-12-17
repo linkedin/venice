@@ -37,7 +37,7 @@
 //! ```
 
 use crate::client::compute_request::{ComputeRequestBuilder, ResultSchemaCache};
-use crate::client::internal::types::{ValueRead, raw_entity};
+use crate::client::internal::types::{ValueRead, raw_bytes, raw_entity};
 use crate::client::internal::{AvroGenericStoreClient, EntityResponse, VeniceResponseMap};
 use crate::client::request_context::RequestType;
 use crate::client::retriable_client::RetriableAvroGenericStoreClient;
@@ -630,6 +630,27 @@ impl AvroFastClient {
         body_transcode_time_ns: i64,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, Vec<u8>>> {
+        self.compute_read(
+            keys,
+            compute_request_bytes,
+            value_schema_id,
+            body_transcode_time_ns,
+            ctx,
+            raw_bytes(),
+        )
+        .await
+    }
+
+    /// [`compute_raw`](Self::compute_raw), with each result read by `read` inside its route.
+    pub(crate) async fn compute_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<HashMap<K, T>> {
         // Per-request hang protection lives at the transport layer
         // (`HyperHttpClient` enforces `request_timeout` on each POST).
         let key_count = keys.len();
@@ -637,23 +658,25 @@ impl AvroFastClient {
             match self.retry_for_compute() {
                 Some(retry) => {
                     retry
-                        .compute(
+                        .compute_read(
                             keys,
                             compute_request_bytes,
                             value_schema_id,
                             body_transcode_time_ns,
                             ctx,
+                            read,
                         )
                         .await
                 }
                 None => {
                     self.inner
-                        .compute(
+                        .compute_read(
                             keys,
                             compute_request_bytes,
                             value_schema_id,
                             body_transcode_time_ns,
-                            ctx,
+                            &CallContext::new(ctx),
+                            read,
                         )
                         .await
                 }
@@ -677,28 +700,52 @@ impl AvroFastClient {
         body_transcode_time_ns: i64,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, Vec<u8>>> {
+        self.stream_compute_read(
+            keys,
+            compute_request_bytes,
+            value_schema_id,
+            body_transcode_time_ns,
+            ctx,
+            raw_bytes(),
+        )
+        .await
+    }
+
+    /// [`stream_compute_raw_with_receiver`](Self::stream_compute_raw_with_receiver), with each
+    /// result read by `read` inside its route.
+    pub(crate) async fn stream_compute_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<StreamingHandle<K, T>> {
         let key_count = keys.len();
         self.load_controlled_stream(RequestType::ComputeStreaming, key_count, async move {
             match self.retry_for_compute() {
                 Some(retry) => {
                     retry
-                        .stream_compute_with_receiver(
+                        .stream_compute_with_receiver_read(
                             keys,
                             compute_request_bytes,
                             value_schema_id,
                             body_transcode_time_ns,
                             ctx,
+                            read,
                         )
                         .await
                 }
                 None => {
                     self.inner
-                        .stream_compute_with_receiver(
+                        .stream_compute_with_receiver_read(
                             keys,
                             compute_request_bytes,
                             value_schema_id,
                             body_transcode_time_ns,
-                            ctx,
+                            &CallContext::new(ctx),
+                            read,
                         )
                         .await
                 }
@@ -881,52 +928,6 @@ fn decode_with_writer_schema(
     schema::decode_avro_checked(&writer_schema, bytes).map_err(|e| {
         VeniceError::DeserializationError(format!("{e} (value schema id {schema_id})"))
     })
-}
-
-/// Map each value of a stream with `read` as it arrives, sending the result on a new stream. A
-/// value `read` fails on becomes an error item in its key's place, and the rest of the stream
-/// continues. A key without a value passes through.
-pub(crate) fn map_stream<K, A, B>(
-    source: StreamingHandle<K, A>,
-    capacity: usize,
-    read: impl Fn(A) -> VeniceResult<B> + Send + 'static,
-) -> StreamingHandle<K, B>
-where
-    K: Send + 'static,
-    A: Send + 'static,
-    B: Send + 'static,
-{
-    let StreamingHandle {
-        rx: mut source,
-        task: producer,
-    } = source;
-    let (tx, rx) = mpsc::channel(capacity);
-    let task = tokio::spawn(async move {
-        let mut caller_listening = true;
-        while let Some(item) = source.recv().await {
-            // Keep draining after the caller drops its receiver, so the producer finishes as it
-            // would for the raw stream.
-            if !caller_listening {
-                continue;
-            }
-            let item = item.and_then(|(key, value)| match value {
-                Some(value) => read(value).map(|value| (key, Some(value))),
-                None => Ok((key, None)),
-            });
-            if tx.send(item).await.is_err() {
-                caller_listening = false;
-            }
-        }
-        drop(tx);
-        // This task holds the producer's handle, so a producer panic has to resurface through
-        // this task's handle.
-        if let Err(e) = producer.await
-            && e.is_panic()
-        {
-            std::panic::resume_unwind(e.into_panic());
-        }
-    });
-    StreamingHandle::new(rx, task)
 }
 
 /// Collect a stream into a [`ResponseMap`]: the values found, the keys the store does not have,

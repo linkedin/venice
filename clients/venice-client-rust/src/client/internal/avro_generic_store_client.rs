@@ -7,7 +7,7 @@
 
 use super::serialize_compute_request;
 use super::serialize_multi_get_request;
-use super::types::{EntityResponse, ValueRead, VeniceResponseMap, raw_entity};
+use super::types::{EntityResponse, ValueRead, VeniceResponseMap, raw_bytes, raw_entity};
 use crate::client::StreamingHandle;
 use crate::client::VeniceKeyBound;
 use crate::client::request_context::{
@@ -1024,10 +1024,31 @@ impl AvroGenericStoreClient {
         body_transcode_time_ns: i64,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, Vec<u8>>> {
+        self.compute_read(
+            keys,
+            compute_request_bytes,
+            value_schema_id,
+            body_transcode_time_ns,
+            &CallContext::new(ctx),
+            raw_bytes(),
+        )
+        .await
+    }
+
+    /// [`compute`](Self::compute), with each result read by `read` inside its route (see
+    /// [`ValueRead`]). A result that does not read fails its route.
+    pub(crate) async fn compute_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        call_context: &CallContext,
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<HashMap<K, T>> {
         if keys.is_empty() {
             return Ok(HashMap::new());
         }
-        let call_context = CallContext::new(ctx);
         let mut ctx = ComputeRequestContext::<K>::new(keys.len(), false);
         if body_transcode_time_ns > 0 {
             ctx.inner_mut()
@@ -1040,8 +1061,9 @@ impl AvroGenericStoreClient {
                 ctx,
                 compute_request_bytes,
                 value_schema_id,
-                &call_context,
+                call_context,
                 None,
+                read,
             )
             .await?;
         let drain_result = Self::drain_compute_receiver(rx).await;
@@ -1065,11 +1087,33 @@ impl AvroGenericStoreClient {
         body_transcode_time_ns: i64,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, Vec<u8>>> {
+        self.stream_compute_with_receiver_read(
+            keys,
+            compute_request_bytes,
+            value_schema_id,
+            body_transcode_time_ns,
+            &CallContext::new(ctx),
+            raw_bytes(),
+        )
+        .await
+    }
+
+    /// [`stream_compute_with_receiver`](Self::stream_compute_with_receiver), with each result
+    /// read by `read` inside its route (see [`ValueRead`]). A result that does not read fails its
+    /// route.
+    pub(crate) async fn stream_compute_with_receiver_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        call_context: &CallContext,
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<StreamingHandle<K, T>> {
         if keys.is_empty() {
             let (_tx, rx) = mpsc::channel(1);
             return Ok(StreamingHandle::new(rx, tokio::spawn(async {})));
         }
-        let call_context = CallContext::new(ctx);
         let mut ctx = ComputeRequestContext::<K>::new(keys.len(), true);
         if body_transcode_time_ns > 0 {
             ctx.inner_mut()
@@ -1082,8 +1126,9 @@ impl AvroGenericStoreClient {
                 ctx,
                 compute_request_bytes,
                 value_schema_id,
-                &call_context,
+                call_context,
                 None,
+                read,
             )
             .await?;
         Ok(StreamingHandle::new(rx, task))
@@ -1093,7 +1138,8 @@ impl AvroGenericStoreClient {
     ///
     /// Used by the retry layer to get a retry context with `routes_for_partition`
     /// for replica exclusion.
-    pub(crate) async fn compute_internal<K: VeniceKeyBound>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn compute_internal<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         keys: HashSet<K>,
         request_context: ComputeRequestContext<K>,
@@ -1101,8 +1147,9 @@ impl AvroGenericStoreClient {
         value_schema_id: i32,
         call_context: &CallContext,
         abandon_signal: Option<&AbandonSignal>,
+        read: ValueRead<Vec<u8>, T>,
     ) -> VeniceResult<(
-        mpsc::Receiver<VeniceResult<(K, Option<Vec<u8>>)>>,
+        mpsc::Receiver<VeniceResult<(K, Option<T>)>>,
         tokio::task::JoinHandle<()>,
         Option<ComputeRequestContext<K>>,
     )> {
@@ -1146,7 +1193,7 @@ impl AvroGenericStoreClient {
                                            response: &TransportClientResponse,
                                            store_name: &str,
                                            _current_version: i32|
-              -> RouteResponseResult<K, Option<Vec<u8>>> {
+              -> RouteResponseResult<K, Option<T>> {
             // Java enforces CompressionStrategy::NO_OP for compute responses.
             if response.compression_strategy != CompressionStrategy::NoOp {
                 return RouteResponseResult::RouteError(VeniceError::ClientException(format!(
@@ -1248,8 +1295,22 @@ impl AvroGenericStoreClient {
                     continue;
                 }
 
-                success_key_count += 1;
-                items.push((key, Some(record.value)));
+                // Read the result here, inside the route, as Java's compute decoder deserializes
+                // each record: a result that does not read fails the route, leaving its keys
+                // for the retry layer.
+                match read(record.value) {
+                    Ok(value) => {
+                        success_key_count += 1;
+                        items.push((key, Some(value)));
+                    }
+                    Err(error) => {
+                        return RouteResponseResult::RouteErrorAfterRecords {
+                            items,
+                            success_key_count,
+                            error,
+                        };
+                    }
+                }
             }
 
             if let Some((status, detail)) = footer_error {
@@ -1310,9 +1371,9 @@ impl AvroGenericStoreClient {
     }
 
     /// Drain a compute receiver into a HashMap of the keys found, propagating the first error.
-    pub(crate) async fn drain_compute_receiver<K: VeniceKeyBound>(
-        rx: mpsc::Receiver<VeniceResult<(K, Option<Vec<u8>>)>>,
-    ) -> VeniceResult<HashMap<K, Vec<u8>>> {
+    pub(crate) async fn drain_compute_receiver<K: VeniceKeyBound, V>(
+        rx: mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
+    ) -> VeniceResult<HashMap<K, V>> {
         match Self::drain_compute_receiver_partial(rx).await {
             (_, _, Some(e)) => Err(e),
             (results, _, None) => Ok(results),
@@ -1326,9 +1387,9 @@ impl AvroGenericStoreClient {
     /// `getComputeDecoderForRoute.onRecordReceived` hands it straight to the caller's callback,
     /// so a route failing later in the fan-out cannot take it back. Callers that can only return
     /// a complete map use [`drain_compute_receiver`](Self::drain_compute_receiver) instead.
-    pub(crate) async fn drain_compute_receiver_partial<K: VeniceKeyBound>(
-        mut rx: mpsc::Receiver<VeniceResult<(K, Option<Vec<u8>>)>>,
-    ) -> (HashMap<K, Vec<u8>>, HashSet<K>, Option<VeniceError>) {
+    pub(crate) async fn drain_compute_receiver_partial<K: VeniceKeyBound, V>(
+        mut rx: mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
+    ) -> (HashMap<K, V>, HashSet<K>, Option<VeniceError>) {
         let mut results = HashMap::new();
         let mut non_existing = HashSet::new();
         let mut first_error: Option<VeniceError> = None;

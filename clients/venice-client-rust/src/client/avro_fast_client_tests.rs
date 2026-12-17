@@ -1137,11 +1137,13 @@ fn members() -> HashMap<String, Vec<(String, AvroValue)>> {
 /// Answers compute requests the way a Venice server does, from [`members`]: it decodes the
 /// operations and the result schema the request carries and, for each requested key it has,
 /// returns the projected fields and the computed results under that schema. A key it does not
-/// have is left out, and `k4` comes back as bytes that do not decode. It records the value schema
-/// id each request names.
+/// have is left out, and `k4` comes back as bytes that do not decode, on every request or, with
+/// `k4_unreadable_once`, on the first only. It records the value schema id each request names.
 #[derive(Default)]
 struct ComputeTransport {
     value_schema_ids: std::sync::Mutex<Vec<String>>,
+    k4_unreadable_once: bool,
+    posts: AtomicUsize,
 }
 
 impl ComputeTransport {
@@ -1309,6 +1311,8 @@ impl TransportClient for ComputeTransport {
                 .cloned()
                 .unwrap_or_default(),
         );
+        let first_post = self.posts.fetch_add(1, Ordering::SeqCst) == 0;
+        let k4_unreadable = first_post || !self.k4_unreadable_once;
         let schemas = crate::schema::compute_protocol_schemas()?;
         let mut body = body.as_slice();
         let request = apache_avro::from_avro_datum(&schemas.request, &mut body, None)
@@ -1343,7 +1347,7 @@ impl TransportClient for ComputeTransport {
             let Some(value) = members.get(&key) else {
                 continue;
             };
-            let bytes = if key == "k4" {
+            let bytes = if key == "k4" && k4_unreadable {
                 vec![0x03]
             } else {
                 apache_avro::to_avro_datum(
@@ -1439,8 +1443,9 @@ async fn compute_projects_fields_and_runs_operations_on_the_servers() {
     }
 }
 
-/// The streaming forms deliver each key as it arrives, a key the store does not have with `None`,
-/// and a result that does not decode as an error item in its key's place.
+/// The streaming forms deliver each key as it arrives and a key the store does not have with
+/// `None`. A result that does not decode fails its route, so without retry its key gets no item,
+/// as a failed route's keys get none in Java's partial streaming.
 #[tokio::test]
 async fn compute_streams_results_and_reports_missing_keys() {
     let (client, _) = compute_client(ClientConfig::for_test());
@@ -1467,31 +1472,62 @@ async fn compute_streams_results_and_reports_missing_keys() {
         .await
         .expect("the request is sent");
     let mut found = Vec::new();
-    let mut errors = Vec::new();
     while let Some(item) = handle.rx.recv().await {
-        match item {
-            Ok((key, Some(result))) => found.push((key, result)),
-            Ok((key, None)) => panic!("{key:?} is stored"),
-            Err(e) => errors.push(e),
+        match item.expect("a failed route sends no error item") {
+            (key, Some(result)) => found.push((key, result)),
+            (key, None) => panic!("{key:?} is stored"),
         }
     }
     handle.task.await.expect("the stream ends cleanly");
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].1.get_string("name").unwrap(), "ann");
-    assert_eq!(found[0].1.fields().len(), 2, "name and tag_count");
-    assert!(
-        matches!(errors.as_slice(), [VeniceError::DeserializationError(_)]),
-        "{errors:?}"
-    );
+    // `k1` arrives only when the route lists it before `k4`.
+    for (key, result) in &found {
+        assert_eq!(key, &VeniceKey::from_string("k1".to_string()));
+        assert_eq!(result.get_string("name").unwrap(), "ann");
+        assert_eq!(result.fields().len(), 2, "name and tag_count");
+    }
 
-    let err = request
+    let response = request
         .streaming_execute(string_keys(&["k1", "k4"]), &NoContext)
         .await
-        .expect_err("an undecodable result fails the collected call");
+        .expect("a partial stream does not fail on a failed route");
+    assert!(!response.is_full_response);
     assert!(
-        matches!(err, VeniceError::DeserializationError(_)),
-        "{err:?}"
+        !response
+            .value_map
+            .contains_key(&VeniceKey::from_string("k4".to_string()))
     );
+}
+
+/// Results are decoded inside their route, so a result that does not decode fails the route and
+/// the compute retry asks for its keys again, as in Java.
+#[tokio::test(start_paused = true)]
+async fn a_compute_result_that_does_not_decode_is_asked_for_again_by_the_retry() {
+    let transport = Arc::new(ComputeTransport {
+        k4_unreadable_once: true,
+        ..ComputeTransport::default()
+    });
+    let client = make_client(
+        config_with_retry_flags(false, false, true),
+        transport.clone(),
+    );
+    client
+        .metadata()
+        .insert_value_schema_str_for_test(2, MEMBER_SCHEMA.to_string());
+
+    let results = client
+        .compute()
+        .project(["name"])
+        .execute(string_keys(&["k1", "k4"]), &NoContext)
+        .await
+        .expect("the retry decodes every result");
+    assert_eq!(
+        results[&VeniceKey::from_string("k4".to_string())]
+            .get_string("name")
+            .unwrap(),
+        "dee"
+    );
+    assert_eq!(results.len(), 2);
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 2);
 }
 
 /// A request that does not fit the value schema fails before anything is sent.

@@ -37,6 +37,12 @@ pub(crate) fn raw_entity() -> ValueRead<EntityResponse, EntityResponse> {
     Arc::clone(&RAW_ENTITY)
 }
 
+/// The read of the raw compute methods: the result bytes as fetched.
+pub(crate) fn raw_bytes() -> ValueRead<Vec<u8>, Vec<u8>> {
+    static RAW_BYTES: LazyLock<ValueRead<Vec<u8>, Vec<u8>>> = LazyLock::new(|| Arc::new(Ok));
+    Arc::clone(&RAW_BYTES)
+}
+
 /// Response from a batch-get or streaming batch-get operation.
 ///
 /// Contains found values, non-existing keys, and whether all keys received

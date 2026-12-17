@@ -16,8 +16,9 @@ use apache_avro::types::Value as AvroValue;
 use dashmap::DashMap;
 use serde_json::{Map, Value as Json, json};
 
-use crate::client::avro_fast_client::{AvroFastClient, collect_response_map, map_stream};
+use crate::client::avro_fast_client::{AvroFastClient, collect_response_map};
 use crate::client::compute_result::{COMPUTATION_ERROR_MAP_FIELD, ComputeResult};
+use crate::client::internal::types::ValueRead;
 use crate::client::types::{ResponseMap, StreamingHandle, VeniceKeyBound};
 use crate::error::{VeniceError, VeniceResult};
 use crate::schema;
@@ -188,9 +189,11 @@ impl<'a> ComputeRequestBuilder<'a> {
 
     /// Run the request for `keys` and return the result of each key the store has.
     ///
-    /// Partial success is NOT allowed: if any route fails, the call fails, and a result that does
-    /// not decode fails the whole call. Uses the retry client when compute long-tail retry is
-    /// enabled.
+    /// Partial success is NOT allowed: if any route fails, the call fails. Uses the retry client
+    /// when compute long-tail retry is enabled.
+    ///
+    /// Each result is decoded inside the route that fetched it, as in Java: a result that does not
+    /// decode fails its route, and its keys are retried when compute long-tail retry is enabled.
     ///
     /// # Errors
     /// * [`VeniceError::SchemaError`] — the request does not fit the store's latest value schema
@@ -206,24 +209,28 @@ impl<'a> ComputeRequestBuilder<'a> {
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, ComputeResult>> {
         let prepared = self.prepare()?;
-        let results = self
-            .client
-            .compute_raw(keys, prepared.request, prepared.value_schema_id, 0, ctx)
-            .await?;
-        results
-            .into_iter()
-            .map(|(key, bytes)| Ok((key, prepared.result_schema.decode(&bytes)?)))
-            .collect()
+        self.client
+            .compute_read(
+                keys,
+                prepared.request,
+                prepared.value_schema_id,
+                0,
+                ctx,
+                prepared.result_schema.read(),
+            )
+            .await
     }
 
     /// Run the request for `keys`, delivering each key's result on the receiver as its route
     /// completes. A key the store does not have arrives with `None`.
     ///
     /// Partial success IS allowed, as for
-    /// [`AvroFastClient::stream_batch_get_entities_with_receiver`]: a route that fails sends an
-    /// error item and the other routes keep delivering. A result that does not decode arrives as an
-    /// error item in its key's place, and the rest of the stream continues. A request the
-    /// store-level load controller sheds arrives as a single [`VeniceError::RateExceeded`] item.
+    /// [`AvroFastClient::stream_batch_get_entities_with_receiver`]. A request the store-level load
+    /// controller sheds arrives as a single [`VeniceError::RateExceeded`] item.
+    ///
+    /// Results are decoded inside their route, as in Java: a result that does not decode fails its
+    /// route like any other route failure. The results decoded before it still arrive, and with
+    /// compute long-tail retry enabled the route's other keys are asked for again.
     ///
     /// **Java equivalent**: `ComputeRequestBuilder.streamingExecute(Set<K>, StreamingCallback)`
     pub async fn streaming_execute_with_receiver<K: VeniceKeyBound>(
@@ -232,27 +239,21 @@ impl<'a> ComputeRequestBuilder<'a> {
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, ComputeResult>> {
         let prepared = self.prepare()?;
-        let capacity = keys.len().max(1) + 1;
-        let source = self
-            .client
-            .stream_compute_raw_with_receiver(
+        self.client
+            .stream_compute_read(
                 keys,
                 prepared.request,
                 prepared.value_schema_id,
                 0,
                 ctx,
+                prepared.result_schema.read(),
             )
-            .await?;
-        let result_schema = prepared.result_schema;
-        Ok(map_stream(source, capacity, move |bytes: Vec<u8>| {
-            result_schema.decode(&bytes)
-        }))
+            .await
     }
 
     /// [`streaming_execute_with_receiver`](Self::streaming_execute_with_receiver), collected into a
     /// [`ResponseMap`]: the results found, the keys the store does not have, and whether every key
-    /// got an answer. Any error item, from a route or from a result that does not decode, fails the
-    /// call.
+    /// got an answer. Any error item fails the call.
     ///
     /// **Java equivalent**: `ComputeRequestBuilder.streamingExecute(Set<K>)`
     pub async fn streaming_execute<K: VeniceKeyBound>(
@@ -399,6 +400,12 @@ pub(crate) struct ResultSchema {
 }
 
 impl ResultSchema {
+    /// A read that decodes each result inside its route.
+    fn read(self: &Arc<Self>) -> ValueRead<Vec<u8>, ComputeResult> {
+        let result_schema = Arc::clone(self);
+        Arc::new(move |bytes: Vec<u8>| result_schema.decode(&bytes))
+    }
+
     /// Decode one key's result.
     fn decode(&self, bytes: &[u8]) -> VeniceResult<ComputeResult> {
         match schema::decode_avro_checked(&self.schema, bytes)? {

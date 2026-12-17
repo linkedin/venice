@@ -12,7 +12,7 @@
 
 use crate::client::internal::AvroGenericStoreClient;
 use crate::client::internal::avro_generic_store_client::{SelectedRoute, SpeculativeAttempt};
-use crate::client::internal::types::{ValueRead, raw_entity};
+use crate::client::internal::types::{ValueRead, raw_bytes, raw_entity};
 use crate::client::request_context::{BatchGetRequestContext, GetRequestContext, RequestType};
 use crate::client::types::VeniceKeyBound;
 use crate::client::{EntityResponse, StreamingHandle, VeniceResponseMap};
@@ -1554,6 +1554,29 @@ impl RetriableAvroGenericStoreClient {
         body_transcode_time_ns: i64,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, Vec<u8>>> {
+        self.compute_read(
+            keys,
+            compute_request_bytes,
+            value_schema_id,
+            body_transcode_time_ns,
+            ctx,
+            raw_bytes(),
+        )
+        .await
+    }
+
+    /// [`compute`](Self::compute), with each result read by `read` inside its route (see
+    /// [`ValueRead`]). A result that does not read fails its route, so its keys are retried when
+    /// the threshold fires.
+    pub(crate) async fn compute_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<HashMap<K, T>> {
         let call_context = &CallContext::new(ctx);
         // **Java**: `getLongTailRetryThresholdForComputeInMicroSeconds(keys.size())`
         // (RetriableAvroGenericStoreClient.java line 281)
@@ -1562,12 +1585,13 @@ impl RetriableAvroGenericStoreClient {
             None => {
                 return self
                     .delegate
-                    .compute(
+                    .compute_read(
                         keys,
                         compute_request_bytes,
                         value_schema_id,
                         body_transcode_time_ns,
                         call_context,
+                        read,
                     )
                     .await;
             }
@@ -1581,6 +1605,7 @@ impl RetriableAvroGenericStoreClient {
                 body_transcode_time_ns,
                 call_context,
                 false,
+                read,
             )
             .await?;
         Ok(result.answered)
@@ -1602,18 +1627,41 @@ impl RetriableAvroGenericStoreClient {
         body_transcode_time_ns: i64,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, Vec<u8>>> {
+        self.stream_compute_with_receiver_read(
+            keys,
+            compute_request_bytes,
+            value_schema_id,
+            body_transcode_time_ns,
+            ctx,
+            raw_bytes(),
+        )
+        .await
+    }
+
+    /// [`stream_compute_with_receiver`](Self::stream_compute_with_receiver), with each result
+    /// read by `read` inside its route (see [`ValueRead`]).
+    pub(crate) async fn stream_compute_with_receiver_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<StreamingHandle<K, T>> {
         let call_context = &CallContext::new(ctx);
         let threshold = match self.get_compute_retry_threshold(keys.len()) {
             Some(t) => t,
             None => {
                 return self
                     .delegate
-                    .stream_compute_with_receiver(
+                    .stream_compute_with_receiver_read(
                         keys,
                         compute_request_bytes,
                         value_schema_id,
                         body_transcode_time_ns,
                         call_context,
+                        read,
                     )
                     .await;
             }
@@ -1631,6 +1679,7 @@ impl RetriableAvroGenericStoreClient {
                     body_transcode_time_ns,
                     &call_context,
                     true,
+                    read,
                 )
                 .await;
             match result {
@@ -1657,7 +1706,7 @@ impl RetriableAvroGenericStoreClient {
     /// as soon as it has routed, so the retry can exclude the replicas the original is waiting
     /// on while the original is still collecting results.
     #[allow(clippy::too_many_arguments)]
-    async fn compute_with_retry<K: VeniceKeyBound>(
+    async fn compute_with_retry<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         keys: HashSet<K>,
         threshold: Duration,
@@ -1666,7 +1715,8 @@ impl RetriableAvroGenericStoreClient {
         body_transcode_time_ns: i64,
         call_context: &CallContext,
         is_partial_success_allowed: bool,
-    ) -> VeniceResult<MultiKeyRetryResult<K, Vec<u8>>> {
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<MultiKeyRetryResult<K, T>> {
         // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
         // (RetriableAvroGenericStoreClient.java line 391)
         if let Some(ref mgr) = self.multi_key_long_tail_retry_manager {
@@ -1699,6 +1749,7 @@ impl RetriableAvroGenericStoreClient {
             tokio::sync::oneshot::channel::<Option<tokio::task::JoinHandle<()>>>();
         let original_abandon_signal = AbandonSignal::new();
         let original_abandon_signal_inner = original_abandon_signal.clone();
+        let orig_read = Arc::clone(&read);
 
         tokio::spawn(async move {
             match orig_delegate
@@ -1709,6 +1760,7 @@ impl RetriableAvroGenericStoreClient {
                     value_schema_id,
                     &orig_li,
                     Some(&original_abandon_signal_inner),
+                    orig_read,
                 )
                 .await
             {
@@ -1772,6 +1824,7 @@ impl RetriableAvroGenericStoreClient {
                                 value_schema_id,
                                 &li,
                                 Some(&retry_abandon_signal_inner),
+                                read,
                             )
                             .await?;
                         let (results, non_existing, drain_error) =
