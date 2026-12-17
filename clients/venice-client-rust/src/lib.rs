@@ -109,6 +109,8 @@
 //! - Compression strategy support (NO_OP, GZIP, ZSTD_WITH_DICT)
 //! - Routing table with partition-to-replica mapping
 //! - Helix group aware routing
+//! - Typed reads: values resolved to a reader schema and deserialized into serde types
+//!   ([`AvroFastClient::get_typed`])
 //! - Version switching with partition readiness checks
 //! - Connection warmup
 //! - Compression dictionary fetching (ZSTD_WITH_DICT)

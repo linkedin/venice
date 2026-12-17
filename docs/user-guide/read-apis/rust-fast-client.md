@@ -72,10 +72,47 @@ Without ZooKeeper, `discovery::StaticServiceTransportFactory` takes a fixed list
 routers and servers behind load balancers. Other registries can be plugged in by implementing
 `transport::ServiceTransportFactory`.
 
+### Reading Values into Rust Types
+
+`get_typed` and `batch_get_typed` read values into a type that implements serde's `Deserialize`, as Java's
+specific-record client reads them into a generated class. The caller passes a reader schema, and each value is resolved
+from the schema it was written with to that one by the Avro rules, so the reader schema can leave out fields, add fields
+that have defaults and widen types such as `int` to `long`. Unlike in Java, aliases are not applied, and enum and fixed
+names are not compared. A `bytes` field needs `#[serde(with = "serde_bytes")]`, since serde reads a plain `Vec<u8>` as
+an array. The crate re-exports `apache_avro`, so the schema needs no separate dependency:
+
+```rust
+#[derive(serde::Deserialize)]
+struct Entity {
+    #[serde(with = "serde_bytes")]
+    content: Vec<u8>,
+    version: i32,
+}
+
+// ENTITY_SCHEMA: the store's value schema, or the version of it this reader was written for.
+let reader_schema = venice_client::apache_avro::Schema::parse_str(ENTITY_SCHEMA)?;
+let entity: Option<Entity> = client.get_typed(&VeniceKey::new("1".to_string()), &reader_schema, &NoContext).await?;
+```
+
 ## Configuration
 
 `ClientConfig::builder()` mirrors the Java client's settings: routing strategy, long-tail retry, instance health
-tracking, metadata refresh interval and request timeouts, with the same defaults.
+tracking, metadata refresh interval and request timeouts, with the same defaults. Requests go to the least-loaded
+replica, and long-tail retry is on for single get, after 1 ms, and for batch get, after a threshold that grows with the
+number of keys.
+
+`client_routing_strategy_type(ClientRoutingStrategyType::HelixAssisted)` routes each request to a Helix group instead,
+choosing a group with low recent latency for batch gets and compute and avoiding the original request's group on a
+retry, or rotating through the groups with `least_loaded_routing_strategy_for_helix_group_routing(false)`. The Java
+client's latency-adaptive group selection is not supported.
+
+Two load controllers, both off by default, react to overload in the client. `load_controller_enabled` sends fewer
+requests to a replica that answers with 529. `store_load_controller_enabled` sheds a share of reads while the store's
+reads come back with 429 for exceeding its read quota; a shed read fails with `VeniceError::RateExceeded` without
+reaching a server.
+
+The builder rejects settings the client does not support: VSON stores, and a non-empty `har_clusters`, with which the
+Java client switches to Helix-assisted routing for those clusters.
 
 By default the client uses HTTP/2 when a TLS server negotiates it and HTTP/1.1 otherwise. Servers accept HTTP/2 only
 with SSL enabled, so a plaintext deployment such as the quickstart is read over HTTP/1.1. `http_protocol` can require

@@ -9,8 +9,10 @@ The API is not stable yet.
 ## Features
 
 - Single-key get, batch get and streaming batch get, with Avro key and value schemas and schema evolution
-- Background metadata refresh, partition-aware routing (Helix-group or least-loaded) and instance health tracking
-- Long-tail retry with a retry budget
+- Values as Avro values or, through a reader schema, as any serde type
+- Background metadata refresh, partition-aware routing (least-loaded, or by Helix group with least-loaded or round-robin
+  group selection) and instance health tracking
+- Long-tail retry with a retry budget, and client-side load control per replica (529) and per store (429)
 - NO_OP, GZIP and ZSTD_WITH_DICT compression
 - HTTP/2 or HTTP/1.1 over plaintext or TLS (`rustls`)
 - OpenTelemetry metrics, named as in the Java client (`venice.fast_client.call_count`, ...)
@@ -56,7 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = AvroFastClient::new(config).await?;
     client.start().await?;
 
-    // Values are Avro values (`apache_avro::types::Value`) decoded with the store's schemas.
+    // Values are Avro values (`apache_avro::types::Value`) decoded with the store's schemas;
+    // `get_typed` reads them into a serde type through a reader schema instead.
     let value = client.get(&VeniceKey::new("1".to_string()), &NoContext).await?;
     println!("{value:?}");
 

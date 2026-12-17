@@ -39,8 +39,9 @@ A non-JVM Fast Client is acceptable only if:
 1. **What is in scope?**
 
    - The Fast Client read path, at parity with the Java Fast Client: single get, batch get (streaming), read compute,
-     routing strategies (including Helix group aware routing), long-tail retry, instance health tracking, metadata
-     fetching and refresh, schema evolution, and response decompression including ZSTD dictionaries.
+     routing strategies (including Helix group aware routing), long-tail retry, instance health tracking, load control
+     per replica and per store, metadata fetching and refresh, schema evolution, values read into application types, and
+     response decompression including ZSTD dictionaries.
    - Service discovery through the D2 registry in ZooKeeper, and through static host lists.
    - OpenTelemetry metrics.
    - A Rust CI workflow in this repository and publishing to LinkedIn's JFrog Artifactory.
@@ -50,8 +51,9 @@ A non-JVM Fast Client is acceptable only if:
    - Writes, Da Vinci and the thin client.
    - Python and Go bindings. They are built on this crate at LinkedIn and could follow in a later VIP.
    - Tehuti metrics. The client records only the Java Fast Client's OpenTelemetry metrics.
-   - VSON stores, the store-level load controller and least-loaded routing within Helix groups, which the client's
-     config builder rejects, and the Java client's switch to Helix-assisted routing for the clusters in `harClusters`.
+   - VSON stores and the Java client's switch to Helix-assisted routing for the clusters in `harClusters`. The client's
+     config builder rejects both.
+   - The Java client's latency-adaptive Helix group selection.
    - Any change to servers, routers or controllers.
 
 ## Project Justification
@@ -92,12 +94,15 @@ client.start().await?;
 
 let value = client.get(&VeniceKey::new(key), &NoContext).await?; // Option<apache_avro::types::Value>
 let values = client.batch_get(keys, &NoContext).await?;          // the keys that were found, with their values
+let typed: Option<MyValue> = client.get_typed(&VeniceKey::new(key), &reader_schema, &NoContext).await?;
 client.close().await?;
 ```
 
 Values are decoded with the schema they were written with, which the server reports with each value, as the Java Fast
-Client does. Every call also takes a context value that the client attaches to each HTTP request it sends for that call,
-so that HTTP middleware (tracing, request headers) can read it; `NoContext` when there is none.
+Client does. `get_typed` and `batch_get_typed` then resolve each value to a reader schema the caller passes and
+deserialize it into any serde type, as Java's specific-record client reads values into a generated class. Every call
+also takes a context value that the client attaches to each HTTP request it sends for that call, so that HTTP middleware
+(tracing, request headers) can read it; `NoContext` when there is none.
 
 ### Configuration
 
