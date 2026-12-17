@@ -3244,6 +3244,50 @@ async fn clients_built_from_one_config_do_not_share_health_state() {
     );
 }
 
+/// `from_config` rejects intervals the builder would have rejected but that were set on the
+/// config after `build()`.
+#[tokio::test]
+async fn from_config_rejects_intervals_below_one_second() {
+    let mut config = ClientConfig::for_test_no_warmup();
+    config.metadata_refresh_interval = Duration::from_millis(500);
+    let err = RequestBasedMetadata::from_config(config).await.err();
+    assert!(
+        matches!(err, Some(VeniceError::ConfigError(ref m)) if m.contains("metadata_refresh_interval")),
+        "{err:?}"
+    );
+
+    let mut config = ClientConfig::for_test_no_warmup();
+    config
+        .instance_health_monitor_config
+        .heartbeat_interval_secs = 0;
+    let err = RequestBasedMetadata::from_config(config).await.err();
+    assert!(
+        matches!(err, Some(VeniceError::ConfigError(ref m)) if m.contains("heartbeat_interval_secs")),
+        "{err:?}"
+    );
+}
+
+/// `set_cluster_discovery_client` takes the config unvalidated, so the refresh loop waits at
+/// least a second between refreshes instead of refreshing continuously on a sub-second interval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sub_second_refresh_interval_refreshes_at_most_once_per_second() {
+    let client = CountingMetadataClient::new(None);
+    let mut config = ClientConfig::for_test_no_warmup();
+    config.metadata_refresh_interval = Duration::from_millis(500);
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        config,
+        Arc::clone(&client) as Arc<dyn TransportClient>,
+    );
+    metadata.set_metadata_transport_client(Arc::clone(&client) as Arc<dyn TransportClient>);
+
+    metadata.start().await.expect("start");
+    let after_start = client.metadata_requests();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refreshes = client.metadata_requests() - after_start;
+    metadata.close().await;
+    assert!(refreshes <= 1, "{refreshes} refreshes in 300 ms");
+}
+
 #[tokio::test]
 async fn test_warmup_succeeds_with_default_http_client() {
     let config = ClientConfig::for_test();

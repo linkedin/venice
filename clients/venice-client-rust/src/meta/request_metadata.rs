@@ -312,6 +312,26 @@ impl RequestBasedMetadata {
             ));
         }
 
+        // The builder rejects these too, but the fields are public and can change after
+        // build(). A sub-second refresh interval truncates to zero seconds and refreshes
+        // continuously, and a zero heartbeat interval panics `tokio::time::interval`.
+        if config.metadata_refresh_interval < Duration::from_secs(1) {
+            return Err(VeniceError::ConfigError(format!(
+                "metadata_refresh_interval must be at least one second, got {:?}",
+                config.metadata_refresh_interval
+            )));
+        }
+        if config
+            .instance_health_monitor_config
+            .heartbeat_interval_secs
+            == 0
+        {
+            return Err(VeniceError::ConfigError(
+                "instance_health_monitor_config.heartbeat_interval_secs must be at least one"
+                    .to_string(),
+            ));
+        }
+
         let service_transport_factory =
             config.service_transport_factory.as_ref().ok_or_else(|| {
                 VeniceError::ConfigError(
@@ -1975,12 +1995,19 @@ impl RequestBasedMetadata {
             "Metadata refresh for store {} failed: {}. Will retry in {} seconds",
             self.store_name,
             e,
-            if self.is_ready() {
-                self.refresh_interval_secs.load(Ordering::Acquire)
-            } else {
-                INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
-            }
+            self.next_refresh_delay_secs()
         );
+    }
+
+    /// Seconds until the next refresh: the configured interval once ready, at least one second
+    /// because `set_cluster_discovery_client` takes the config unvalidated, and the initial
+    /// fetch interval before that.
+    fn next_refresh_delay_secs(&self) -> u64 {
+        if self.is_ready() {
+            self.refresh_interval_secs.load(Ordering::Acquire).max(1)
+        } else {
+            INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
+        }
     }
 
     /// Get the transport client for metadata/dictionary fetches.
@@ -2259,14 +2286,10 @@ impl RequestBasedMetadata {
 
         let task = tokio::spawn(async move {
             loop {
-                // Determine interval based on ready status
-                let interval_secs = if metadata_clone.is_ready() {
-                    metadata_clone.refresh_interval_secs.load(Ordering::Acquire)
-                } else {
-                    INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
-                };
-
-                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+                tokio::time::sleep(Duration::from_secs(
+                    metadata_clone.next_refresh_delay_secs(),
+                ))
+                .await;
                 if let Err(e) = metadata_clone.refresh_internal().await {
                     metadata_clone.log_refresh_failure(&e);
                 }

@@ -388,7 +388,9 @@ impl InstanceHealthMonitor {
     /// Java: heartBeat() scheduled via heartBeatScheduler.scheduleAtFixedRate
     /// (InstanceHealthMonitor.java:67-68)
     async fn heartbeat_loop(state: Arc<InstanceHealthMonitorState>) {
-        let interval_secs = state.config.heartbeat_interval_secs;
+        // The config fields are public, so a zero interval can reach a monitor built without
+        // the builder's check, and `tokio::time::interval` panics on a zero period.
+        let interval_secs = state.config.heartbeat_interval_secs.max(1);
         let timeout_ms = state.config.heartbeat_request_timeout_ms;
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
         loop {
@@ -709,6 +711,20 @@ mod tests {
     fn make_monitor_with_config(config: InstanceHealthMonitorConfig) -> InstanceHealthMonitor {
         let http_client = Arc::new(HyperHttpClient::new_insecure());
         InstanceHealthMonitor::new(config, http_client)
+    }
+
+    /// A zero heartbeat interval set directly on the config, without the builder's check,
+    /// runs the heartbeat once a second instead of panicking it.
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_heartbeat_interval_runs_once_a_second() {
+        let monitor = make_monitor_with_config(InstanceHealthMonitorConfig {
+            heartbeat_interval_secs: 0,
+            ..InstanceHealthMonitorConfig::default()
+        });
+        monitor.start_heartbeat();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(monitor.is_heartbeat_running());
+        monitor.stop_heartbeat();
     }
 
     #[test]
