@@ -10,6 +10,7 @@ import static org.testng.Assert.assertNotNull;
 
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.StorageEngineStats;
+import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.meta.Store;
 import com.linkedin.venice.meta.Version;
@@ -58,6 +59,60 @@ public class AggVersionedStorageEngineStatsTest {
       assertNotNull(metricsRepository.getMetric(".testStore_total--rocksdb_open_failure_count.Gauge"));
     } finally {
       metricsRepository.close();
+    }
+  }
+
+  @Test
+  public void testMetaStoreOptOutKeepsDiskUsageGauges() {
+    String storeName = VeniceSystemStoreUtils.getMetaStoreName("testStore");
+    String clusterName = "test-cluster";
+    long dataBytes = 100;
+    long rmdBytes = 20;
+    InMemoryMetricReader reader = InMemoryMetricReader.create();
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setMetricPrefix(OTEL_PREFIX)
+        .setMetricEntities(SERVER_METRIC_ENTITIES)
+        .setEmitOtelMetrics(true)
+        .setEmitMetaStoreMetrics(false)
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .setOtelAdditionalMetricsReader(reader)
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      ReadOnlyStoreRepository stores = mock(ReadOnlyStoreRepository.class);
+      Store store = createMockStore(storeName, stores);
+      Version version = new VersionImpl(storeName, 1, "test-push");
+      version.setStatus(VersionStatus.ONLINE);
+      doReturn(1).when(store).getCurrentVersion();
+      doReturn(Collections.singletonList(version)).when(store).getVersions();
+
+      StorageEngine engine = mock(StorageEngine.class);
+      StorageEngineStats engineStats = mock(StorageEngineStats.class);
+      doReturn(engineStats).when(engine).getStats();
+      doReturn(dataBytes).when(engineStats).getStoreSizeInBytes();
+      doReturn(rmdBytes).when(engineStats).getRMDSizeInBytes();
+      new AggVersionedStorageEngineStats(repository, stores, false, clusterName)
+          .setStorageEngine(version.kafkaTopicName(), engine);
+
+      String current = "." + storeName + "_current--";
+      assertEquals(repository.getMetric(current + "disk_usage_in_bytes.Gauge").value(), (double) dataBytes);
+      assertEquals(repository.getMetric(current + "rmd_disk_usage_in_bytes.Gauge").value(), (double) rmdBytes);
+      Assert.assertNull(repository.getMetric(current + "rocksdb_key_count_estimate.Gauge"));
+
+      String diskMetric = StorageEngineOtelMetricEntity.DISK_USAGE.getMetricEntity().getMetricName();
+      Attributes versionAttrs = buildVersionRoleAttributes(clusterName, storeName, VersionRole.CURRENT);
+      Attributes dataAttrs = buildDiskUsageDataAttrs(clusterName, storeName, VersionRole.CURRENT);
+      Attributes rmdAttrs = versionAttrs.toBuilder()
+          .put(
+              VeniceMetricsDimensions.VENICE_RECORD_TYPE.getDimensionNameInDefaultFormat(),
+              VeniceRecordType.REPLICATION_METADATA.getDimensionValue())
+          .build();
+      OpenTelemetryDataTestUtils.validateLongPointDataFromGauge(reader, dataBytes, dataAttrs, diskMetric, OTEL_PREFIX);
+      OpenTelemetryDataTestUtils.validateLongPointDataFromGauge(reader, rmdBytes, rmdAttrs, diskMetric, OTEL_PREFIX);
+      Assert.assertNull(
+          OpenTelemetryDataTestUtils.getLongPointDataFromGaugeIfPresent(
+              reader.collectAllMetrics(),
+              StorageEngineOtelMetricEntity.KEY_COUNT_ESTIMATE.getMetricEntity().getMetricName(),
+              OTEL_PREFIX,
+              versionAttrs));
     }
   }
 

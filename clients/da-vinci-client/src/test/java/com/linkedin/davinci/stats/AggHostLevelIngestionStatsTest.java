@@ -12,8 +12,12 @@ import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.kafka.consumer.StoreIngestionTask;
 import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.StorageEngineStats;
+import com.linkedin.venice.common.VeniceSystemStoreUtils;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
+import com.linkedin.venice.meta.Version;
 import com.linkedin.venice.stats.LongAdderRateGauge;
+import com.linkedin.venice.stats.VeniceMetricsConfig;
+import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.tehuti.MockTehutiReporter;
 import com.linkedin.venice.utils.TestMockTime;
 import com.linkedin.venice.utils.Time;
@@ -112,6 +116,40 @@ public class AggHostLevelIngestionStatsTest {
   public void cleanUp() {
     if (metricsRepository != null) {
       metricsRepository.close();
+    }
+  }
+
+  @Test
+  public void testMetaStoreOptOutKeepsDiskQuotaAndHostTotals() {
+    String storeName = VeniceSystemStoreUtils.getMetaStoreName("testStore");
+    long cachedDataBytes = 100;
+    long cachedRmdBytes = 20;
+    double quotaUsed = 0.75;
+    StoreIngestionTask task = mock(StoreIngestionTask.class);
+    StorageEngine engine = mock(StorageEngine.class);
+    StorageEngineStats engineStats = mock(StorageEngineStats.class);
+    doReturn(engine).when(task).getStorageEngine();
+    doReturn(engineStats).when(engine).getStats();
+    doReturn(cachedDataBytes).when(engineStats).getCachedStoreSizeInBytes();
+    doReturn(cachedRmdBytes).when(engineStats).getCachedRMDSizeInBytes();
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    doReturn(Int2ObjectMaps.emptyMap()).when(serverConfig).getKafkaClusterIdToAliasMap();
+
+    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setEmitMetaStoreMetrics(false)
+        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
+        .build();
+    try (VeniceMetricsRepository repository = new VeniceMetricsRepository(config)) {
+      AggHostLevelIngestionStats stats = new AggHostLevelIngestionStats(
+          repository,
+          serverConfig,
+          Map.of(Version.composeKafkaTopic(storeName, 1), task),
+          mock(ReadOnlyStoreRepository.class),
+          true,
+          new TestMockTime());
+      stats.getStoreStats(storeName).recordStorageQuotaUsed(quotaUsed);
+      assertEquals(repository.getMetric("." + storeName + "--storage_quota_used.Gauge").value(), quotaUsed);
+      assertEquals(repository.getMetric(".total--disk_usage_in_bytes.Gauge").value(), (double) cachedDataBytes);
+      assertEquals(repository.getMetric(".total--rmd_disk_usage_in_bytes.Gauge").value(), (double) cachedRmdBytes);
     }
   }
 
