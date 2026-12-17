@@ -4,7 +4,7 @@ use crate::compression::CompressionStrategy;
 use crate::meta::instance_health_monitor_config::DEFAULT_ROUTING_TIMED_OUT_REQUEST_COUNTER_RESET_DELAY_MS;
 use crate::meta::{ClientRoutingStrategyType, RequestBasedMetadata};
 use crate::partitioner::DefaultVenicePartitioner;
-use crate::schema::test_schemas::encode_multi_get_response;
+use crate::schema::test_schemas::{encode_compute_response, encode_multi_get_response};
 use crate::transport::NoContext;
 use crate::transport::{TransportClient, TransportClientResponse};
 use async_trait::async_trait;
@@ -1531,6 +1531,73 @@ async fn test_compute_retry_configured_both_fail_at_schema() {
     );
     // No POST calls — both failed while routing.
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 0);
+}
+
+fn compute_keys() -> HashSet<VeniceKey<String>> {
+    ["key_a", "key_b"]
+        .iter()
+        .map(|s| VeniceKey::from_string(s.to_string()))
+        .collect()
+}
+
+/// A key the store does not have settles the original compute as a found key does, so the
+/// request finishes without waiting out the threshold to retry it.
+///
+/// **Java equivalent**: the decoder hands the retry callback a null for a missing key, which
+/// removes it from `pendingKeysFuture` like any answer.
+#[tokio::test(start_paused = true)]
+async fn test_compute_retry_settles_a_missing_key_without_retrying_it() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD / 2,
+        false,
+        encode_compute_response(&[(0, b"found".to_vec()), (-1, vec![])]),
+        Duration::ZERO,
+        false,
+        vec![],
+    ));
+    let client = make_compute_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let start = tokio::time::Instant::now();
+
+    let result = client
+        .compute(compute_keys(), vec![], 1, 0, &test_context())
+        .await
+        .unwrap();
+
+    assert_eq!(result.values().collect::<Vec<_>>(), vec![b"found"]);
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+    assert!(start.elapsed() < LONG_TAIL_RETRY_THRESHOLD);
+}
+
+/// With retry, the compute stream still reports a missing key with `None`, here one only the
+/// retry could answer because the original failed.
+#[tokio::test(start_paused = true)]
+async fn test_stream_compute_with_retry_reports_keys_the_retry_settled() {
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 2,
+        true,
+        vec![],
+        Duration::ZERO,
+        false,
+        encode_compute_response(&[(0, b"from_retry".to_vec()), (-1, vec![])]),
+    ));
+    let client = make_compute_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+
+    let StreamingHandle { mut rx, task } = client
+        .stream_compute_with_receiver(compute_keys(), vec![], 1, 0, &test_context())
+        .await
+        .unwrap();
+    let (mut found, mut missing) = (Vec::new(), 0);
+    while let Some(item) = rx.recv().await {
+        match item.unwrap() {
+            (_, Some(value)) => found.push(value),
+            (_, None) => missing += 1,
+        }
+    }
+    task.await.unwrap();
+
+    assert_eq!(found, vec![b"from_retry".to_vec()]);
+    assert_eq!(missing, 1);
+    assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
 }
 
 // -------------------------------------------------------------------------

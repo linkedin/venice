@@ -1955,24 +1955,7 @@ async fn test_batch_get_route_failure_records_the_app_level_status() {
 // Compute mock transport + helpers
 // ---------------------------------------------------------------------------
 
-/// Builds Avro-encoded `ComputeResponseRecordV1` body from a list of
-/// (keyIndex, value_bytes) tuples — the wire format Venice servers return
-/// from a compute POST.
-fn encode_compute_response(records: &[(i32, Vec<u8>)]) -> Vec<u8> {
-    use apache_avro::types::Value as AvroValue;
-    let schema =
-        apache_avro::Schema::parse_str(crate::schema::test_schemas::COMPUTE_RESPONSE_RECORD_V1)
-            .unwrap();
-    let mut buf = Vec::new();
-    for (key_index, value) in records {
-        let record = AvroValue::Record(vec![
-            ("keyIndex".to_string(), AvroValue::Int(*key_index)),
-            ("value".to_string(), AvroValue::Bytes(value.clone())),
-        ]);
-        buf.extend(apache_avro::to_avro_datum(&schema, record).unwrap());
-    }
-    buf
-}
+use crate::schema::test_schemas::encode_compute_response;
 
 /// Serialize a `StreamingFooterRecordV1` for embedding in a compute response.
 fn encode_streaming_footer(status: i32, detail: &str) -> Vec<u8> {
@@ -2401,6 +2384,91 @@ async fn test_compute_footer_after_valid_data() {
     assert!(
         matches!(result, Err(VeniceError::ClientException(ref msg)) if msg.contains("late error") && msg.contains("500")),
         "expected ClientException with footer error even though valid data preceded it, got {result:?}"
+    );
+}
+
+/// Collect a compute stream: the values found, the keys reported missing, and the errors.
+async fn collect_compute_stream(
+    handle: StreamingHandle<VeniceKey<String>, Vec<u8>>,
+) -> (
+    HashMap<VeniceKey<String>, Vec<u8>>,
+    HashSet<VeniceKey<String>>,
+    Vec<VeniceError>,
+) {
+    let StreamingHandle { mut rx, task } = handle;
+    let (mut found, mut missing, mut errors) = (HashMap::new(), HashSet::new(), Vec::new());
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok((key, Some(value))) => {
+                assert!(found.insert(key, value).is_none(), "a key arrived twice");
+            }
+            Ok((key, None)) => assert!(missing.insert(key), "a key arrived twice"),
+            Err(e) => errors.push(e),
+        }
+    }
+    task.await.unwrap();
+    (found, missing, errors)
+}
+
+/// A route that completes settles every key it was sent. Three arrive as missing: index 0 with
+/// an empty value, a negative index, and an index the response does not name at all.
+///
+/// **Java equivalent**: `AbstractRecordStreamDecoder`, which the fast client drives as a
+/// non-streaming response, reports all three through `onRecordReceived(key, null)`.
+#[tokio::test]
+async fn test_stream_compute_reports_every_key_of_a_completed_route() {
+    let transport = Arc::new(ComputeTransportClient::new(&[
+        (0, vec![]),
+        (1, b"found".to_vec()),
+        (-2, vec![]),
+    ]));
+    let client = make_compute_client(transport).await;
+    let keys: HashSet<VeniceKey<String>> = ["k1", "k2", "k3", "k4"]
+        .iter()
+        .map(|s| VeniceKey::from_string(s.to_string()))
+        .collect();
+
+    let handle = client
+        .stream_compute_with_receiver(keys, dummy_compute_request(), 1, 0, &test_context())
+        .await
+        .unwrap();
+    let (found, missing, errors) = collect_compute_stream(handle).await;
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(found.values().collect::<Vec<_>>(), vec![b"found"]);
+    assert_eq!(missing.len(), 3);
+}
+
+/// A route that ends in a server error settles only the keys it answered before the error.
+#[tokio::test]
+async fn test_stream_compute_leaves_the_rest_of_a_failed_route_unsettled() {
+    let mut body = encode_compute_response(&[(0, b"good_data".to_vec())]);
+    body.extend(encode_compute_response(&[(
+        crate::schema::KEY_ID_FOR_STREAMING_FOOTER,
+        encode_streaming_footer(500, "late error"),
+    )]));
+    let transport = Arc::new(ComputeTransportClient {
+        response_body: body,
+        schema_id: 1,
+        compression: CompressionStrategy::NoOp,
+    });
+    let client = make_compute_client(transport).await;
+    let keys: HashSet<VeniceKey<String>> = ["k1", "k2"]
+        .iter()
+        .map(|s| VeniceKey::from_string(s.to_string()))
+        .collect();
+
+    let handle = client
+        .stream_compute_with_receiver(keys, dummy_compute_request(), 1, 0, &test_context())
+        .await
+        .unwrap();
+    let (found, missing, errors) = collect_compute_stream(handle).await;
+
+    assert_eq!(found.len(), 1);
+    assert!(missing.is_empty(), "{missing:?}");
+    assert!(
+        matches!(errors.as_slice(), [VeniceError::ClientException(msg)] if msg.contains("late error")),
+        "{errors:?}"
     );
 }
 

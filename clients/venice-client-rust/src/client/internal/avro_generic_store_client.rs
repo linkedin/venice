@@ -938,11 +938,9 @@ impl AvroGenericStoreClient {
     ///
     /// # Returns
     ///
-    /// `HashMap<K, Vec<u8>>` — raw Avro-encoded compute result bytes per key.
+    /// `HashMap<K, Vec<u8>>` — raw Avro-encoded compute result bytes per key found in the store.
     /// The caller must deserialize these bytes using the `resultSchemaStr` from
     /// the `ComputeRequestV3` they passed in as `compute_request_bytes`.
-    /// Phase 2 will introduce a typed wrapper (like Java's `ComputeGenericRecord`)
-    /// that bundles the result schema with the bytes.
     ///
     /// `body_transcode_time_ns` is the time the caller spent transcoding the
     /// request body into `compute_request_bytes` (0 if none); it is added to the
@@ -983,6 +981,45 @@ impl AvroGenericStoreClient {
         drain_result
     }
 
+    /// Streaming counterpart of [`compute`](Self::compute): each route's results arrive on the
+    /// receiver as the route completes, a key the store does not have arrives with `None`, and
+    /// partial success is allowed, so a failed route's keys are simply left out.
+    ///
+    /// **Java method**: `InternalAvroStoreClient.compute(...)` with a request that was
+    /// originally streaming (`ComputeRequestContext(keys.size(), true)`).
+    #[doc(hidden)]
+    pub async fn stream_compute_with_receiver<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<StreamingHandle<K, Vec<u8>>> {
+        if keys.is_empty() {
+            let (_tx, rx) = mpsc::channel(1);
+            return Ok(StreamingHandle::new(rx, tokio::spawn(async {})));
+        }
+        let call_context = CallContext::new(ctx);
+        let mut ctx = ComputeRequestContext::<K>::new(keys.len(), true);
+        if body_transcode_time_ns > 0 {
+            ctx.inner_mut()
+                .base_mut()
+                .add_transcode_time_ns(body_transcode_time_ns);
+        }
+        let (rx, task, _) = self
+            .compute_internal(
+                keys,
+                ctx,
+                compute_request_bytes,
+                value_schema_id,
+                &call_context,
+                None,
+            )
+            .await?;
+        Ok(StreamingHandle::new(rx, task))
+    }
+
     /// Internal compute that returns the retry context alongside results.
     ///
     /// Used by the retry layer to get a retry context with `routes_for_partition`
@@ -996,7 +1033,7 @@ impl AvroGenericStoreClient {
         call_context: &CallContext,
         abandon_signal: Option<&AbandonSignal>,
     ) -> VeniceResult<(
-        mpsc::Receiver<VeniceResult<(K, Vec<u8>)>>,
+        mpsc::Receiver<VeniceResult<(K, Option<Vec<u8>>)>>,
         tokio::task::JoinHandle<()>,
         Option<ComputeRequestContext<K>>,
     )> {
@@ -1040,7 +1077,7 @@ impl AvroGenericStoreClient {
                                            response: &TransportClientResponse,
                                            store_name: &str,
                                            _current_version: i32|
-              -> RouteResponseResult<K, Vec<u8>> {
+              -> RouteResponseResult<K, Option<Vec<u8>>> {
             // Java enforces CompressionStrategy::NO_OP for compute responses.
             if response.compression_strategy != CompressionStrategy::NoOp {
                 return RouteResponseResult::RouteError(VeniceError::ClientException(format!(
@@ -1120,11 +1157,12 @@ impl AvroGenericStoreClient {
                 // server can't negate it); any other keyIndex arriving
                 // with an empty value is a protocol violation that Java
                 // raises as `VeniceClientException("Expected to receive
-                // non-null value for key: ...")`. We drop the not-found
-                // rows instead of inserting null (compute callers check
-                // map presence, so the semantics are equivalent) and
-                // surface the protocol violation as a route error.
+                // non-null value for key: ...")`. A key that does not exist
+                // is answered with `None`, as Java's decoder hands the
+                // callback a null, so the retry layer counts it as settled.
+                let key = route_keys[abs_idx].get_key().clone();
                 if key_index < 0 {
+                    items.push((key, None));
                     continue;
                 }
 
@@ -1137,12 +1175,12 @@ impl AvroGenericStoreClient {
                             ),
                         ));
                     }
+                    items.push((key, None));
                     continue;
                 }
 
-                let ki = &route_keys[abs_idx];
                 success_key_count += 1;
-                items.push((ki.get_key().clone(), record.value));
+                items.push((key, Some(record.value)));
             }
 
             if let Some((status, detail)) = footer_error {
@@ -1151,6 +1189,15 @@ impl AvroGenericStoreClient {
                     detail,
                     items,
                 };
+            }
+            // A route that completes without naming a key does not have it. The fast client
+            // decodes compute responses as non-streaming ones, for which Java's
+            // `AbstractRecordStreamDecoder.onCompletion` reports every key the response left out
+            // as not found.
+            for (index, key_info) in route_keys.iter().enumerate() {
+                if !received_keys.contains(&index) {
+                    items.push((key_info.get_key().clone(), None));
+                }
             }
             RouteResponseResult::Ok {
                 items,
@@ -1193,38 +1240,43 @@ impl AvroGenericStoreClient {
         Ok(())
     }
 
-    /// Drain a compute receiver into a HashMap, propagating the first error.
+    /// Drain a compute receiver into a HashMap of the keys found, propagating the first error.
     pub(crate) async fn drain_compute_receiver<K: VeniceKeyBound>(
-        rx: mpsc::Receiver<VeniceResult<(K, Vec<u8>)>>,
+        rx: mpsc::Receiver<VeniceResult<(K, Option<Vec<u8>>)>>,
     ) -> VeniceResult<HashMap<K, Vec<u8>>> {
         match Self::drain_compute_receiver_partial(rx).await {
-            (_, Some(e)) => Err(e),
-            (results, None) => Ok(results),
+            (_, _, Some(e)) => Err(e),
+            (results, _, None) => Ok(results),
         }
     }
 
-    /// Drain a compute stream, keeping whatever it answered alongside the first error.
+    /// Drain a compute stream, keeping whatever it answered alongside the first error: the
+    /// values found and the keys the store does not have.
     ///
     /// The retry layer needs both: a key the retry answered is settled, and Java's
     /// `getComputeDecoderForRoute.onRecordReceived` hands it straight to the caller's callback,
     /// so a route failing later in the fan-out cannot take it back. Callers that can only return
     /// a complete map use [`drain_compute_receiver`](Self::drain_compute_receiver) instead.
     pub(crate) async fn drain_compute_receiver_partial<K: VeniceKeyBound>(
-        mut rx: mpsc::Receiver<VeniceResult<(K, Vec<u8>)>>,
-    ) -> (HashMap<K, Vec<u8>>, Option<VeniceError>) {
+        mut rx: mpsc::Receiver<VeniceResult<(K, Option<Vec<u8>>)>>,
+    ) -> (HashMap<K, Vec<u8>>, HashSet<K>, Option<VeniceError>) {
         let mut results = HashMap::new();
+        let mut non_existing = HashSet::new();
         let mut first_error: Option<VeniceError> = None;
         while let Some(item) = rx.recv().await {
             match item {
-                Ok((key, value)) => {
+                Ok((key, Some(value))) => {
                     results.insert(key, value);
+                }
+                Ok((key, None)) => {
+                    non_existing.insert(key);
                 }
                 Err(e) => {
                     first_error.get_or_insert(e);
                 }
             }
         }
-        (results, first_error)
+        (results, non_existing, first_error)
     }
 
     /// Internal implementation shared by `batch_get` and `stream_batch_get`.

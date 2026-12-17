@@ -1485,25 +1485,12 @@ impl RetriableAvroGenericStoreClient {
         Ok(StreamingHandle::new(rx, task))
     }
 
-    /// Compute operation with long-tail retry.
+    /// Compute operation with long-tail retry: the keys found, as raw Avro result bytes.
     ///
-    /// Uses `retry_streaming_multi_key_request` by adapting the delegate's `compute()`
-    /// (which returns `HashMap`) into a channel of per-key results. This matches Java
-    /// where `compute()` also goes through the same `retryStreamingMultiKeyRequest` —
-    /// Java's compute IS streaming internally via `StreamingCallback<K, ComputeGenericRecord>`.
-    ///
-    /// Since the Rust delegate's `compute()` returns all-or-nothing (no per-key streaming
-    /// receiver), we spawn it as a task, convert the result `HashMap` into channel items,
-    /// and feed that channel into `retry_streaming_multi_key_request`. This means the
-    /// timer cannot observe per-key completions — when it fires, all keys are still
-    /// "pending", so the retry retries all keys (not just unanswered ones).
-    ///
-    /// **Behavioral difference from Java**: Java's compute goes through a real streaming
-    /// callback (`StreamingCallback<K, ComputeGenericRecord>`) that reports per-key
-    /// completions, so the retry only retries truly unanswered keys. In Rust, the
-    /// delegate's `compute()` is all-or-nothing, so the retry always retries the full
-    /// key set. This is acceptable because partial compute results are not exposed by
-    /// the current delegate API — it either succeeds with all keys or fails entirely.
+    /// The original request streams each route's results as the route completes, so when the
+    /// threshold fires only the keys neither found nor reported missing are retried, as in Java,
+    /// where `compute()` goes through the same `retryStreamingMultiKeyRequest` as batch get.
+    /// Partial success is not allowed: a key that neither attempt settles fails the call.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.compute(...)`
     /// (`RetriableAvroGenericStoreClient.java` lines 273-298)
@@ -1535,7 +1522,101 @@ impl RetriableAvroGenericStoreClient {
                     .await;
             }
         };
+        let result = self
+            .compute_with_retry(
+                keys,
+                threshold,
+                compute_request_bytes,
+                value_schema_id,
+                body_transcode_time_ns,
+                call_context,
+                false,
+            )
+            .await?;
+        Ok(result.answered)
+    }
 
+    /// Streaming compute with long-tail retry: each key arrives on the receiver with its raw
+    /// result bytes, or with `None` when the store does not have it. Partial success is allowed,
+    /// so a key neither attempt settles is left out.
+    ///
+    /// As for [`stream_batch_get_with_receiver`](Self::stream_batch_get_with_receiver), the
+    /// receiver is returned at once and the retry flow runs in its producer task. Without a
+    /// retry threshold the request goes straight to the underlying streaming compute.
+    #[doc(hidden)]
+    pub async fn stream_compute_with_receiver<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<StreamingHandle<K, Vec<u8>>> {
+        let call_context = &CallContext::new(ctx);
+        let threshold = match self.get_compute_retry_threshold(keys.len()) {
+            Some(t) => t,
+            None => {
+                return self
+                    .delegate
+                    .stream_compute_with_receiver(
+                        keys,
+                        compute_request_bytes,
+                        value_schema_id,
+                        body_transcode_time_ns,
+                        call_context,
+                    )
+                    .await;
+            }
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(keys.len().max(1) + 1);
+        let retry_client = self.clone();
+        let call_context = call_context.clone();
+        let task = tokio::spawn(async move {
+            let result = retry_client
+                .compute_with_retry(
+                    keys,
+                    threshold,
+                    compute_request_bytes,
+                    value_schema_id,
+                    body_transcode_time_ns,
+                    &call_context,
+                    true,
+                )
+                .await;
+            match result {
+                Ok(result) => {
+                    for (k, v) in result.answered {
+                        let _ = tx.send(Ok((k, Some(v)))).await;
+                    }
+                    for k in result.non_existing {
+                        let _ = tx.send(Ok((k, None))).await;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                }
+            }
+        });
+        Ok(StreamingHandle::new(rx, task))
+    }
+
+    /// Run a compute request with long-tail retry and return what it settled: the keys found,
+    /// with their raw result bytes, and the keys the store does not have.
+    ///
+    /// The original request goes through `compute_internal`, which hands back its retry context
+    /// as soon as it has routed, so the retry can exclude the replicas the original is waiting
+    /// on while the original is still collecting results.
+    #[allow(clippy::too_many_arguments)]
+    async fn compute_with_retry<K: VeniceKeyBound>(
+        &self,
+        keys: HashSet<K>,
+        threshold: Duration,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        call_context: &CallContext,
+        is_partial_success_allowed: bool,
+    ) -> VeniceResult<MultiKeyRetryResult<K, Vec<u8>>> {
         // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
         // (RetriableAvroGenericStoreClient.java line 391)
         if let Some(ref mgr) = self.multi_key_long_tail_retry_manager {
@@ -1546,14 +1627,12 @@ impl RetriableAvroGenericStoreClient {
         // into the retry closure (1 clone total, not 2).
         let orig_compute = compute_request_bytes.clone();
 
-        // Create original context and spawn compute_internal.
-        // compute_internal returns (Receiver, Option<ComputeRequestContext>) —
-        // retry_ctx is sent via oneshot immediately after routing (before
-        // draining), allowing the retry to race the original.
         // **Java**: `streamingRequestExecutor.trigger(requestContext, keys, originalCallback)`
         // (RetriableAvroGenericStoreClient.java line 381)
-        let mut original_ctx =
-            crate::client::request_context::ComputeRequestContext::<K>::new(keys.len(), false);
+        let mut original_ctx = crate::client::request_context::ComputeRequestContext::<K>::new(
+            keys.len(),
+            is_partial_success_allowed,
+        );
         if body_transcode_time_ns > 0 {
             original_ctx
                 .inner_mut()
@@ -1561,9 +1640,6 @@ impl RetriableAvroGenericStoreClient {
                 .add_transcode_time_ns(body_transcode_time_ns);
         }
         let compute_retry_metadata = original_ctx.inner_mut().init_retry_context();
-        // Call compute_internal which returns (Receiver, retry_ctx) immediately
-        // after routing — retry_ctx is available before draining, allowing the
-        // retry to race the original (matching Java's concurrent execution).
         let orig_delegate = Arc::clone(&self.delegate);
         let orig_keys = keys.clone();
         let orig_li = call_context.clone();
@@ -1594,14 +1670,7 @@ impl RetriableAvroGenericStoreClient {
                     let _ = initial_task_tx.send(Some(task));
 
                     while let Some(item) = compute_rx.recv().await {
-                        match item {
-                            Ok((k, v)) => {
-                                let _ = tx.send(Ok((k, Some(v)))).await;
-                            }
-                            Err(e) => {
-                                let _ = tx.send(Err(e)).await;
-                            }
-                        }
+                        let _ = tx.send(item).await;
                     }
                 }
                 Err(e) => {
@@ -1642,7 +1711,7 @@ impl RetriableAvroGenericStoreClient {
                         let retry_ctx = retry_ctx_rx.await.ok().flatten().unwrap_or_else(|| {
                             crate::client::request_context::ComputeRequestContext::<K>::new(
                                 pending_keys.len(),
-                                false,
+                                is_partial_success_allowed,
                             )
                         });
                         let (rx, task, _) = delegate
@@ -1655,7 +1724,7 @@ impl RetriableAvroGenericStoreClient {
                                 Some(&retry_abandon_signal_inner),
                             )
                             .await?;
-                        let (results, drain_error) =
+                        let (results, non_existing, drain_error) =
                             AvroGenericStoreClient::drain_compute_receiver_partial(rx).await;
                         AvroGenericStoreClient::surface_orchestrator_panic(
                             task.await,
@@ -1666,15 +1735,13 @@ impl RetriableAvroGenericStoreClient {
                         // Discarding the error is safe because a key neither attempt settled is
                         // still caught by the completion check.
                         match drain_error {
-                            Some(e) if results.is_empty() => Err(e),
-                            // Compute always yields a value per key, so it has no non-existing set.
-                            _ => Ok((results, HashSet::new())),
+                            Some(e) if results.is_empty() && non_existing.is_empty() => Err(e),
+                            _ => Ok((results, non_existing)),
                         }
                     }
                 },
                 &retry_abandon_signal,
-                // Compute exposes only a full-result API, so a short map is never acceptable.
-                false,
+                is_partial_success_allowed,
             )
             .await;
 
@@ -1709,7 +1776,7 @@ impl RetriableAvroGenericStoreClient {
         );
 
         initial_panic?;
-        Ok(result?.answered)
+        result
     }
 
     /// Drain remaining items from a streaming receiver, collecting found values,

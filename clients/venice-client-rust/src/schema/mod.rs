@@ -38,6 +38,21 @@ pub(crate) mod test_schemas {
         ]
     }"#;
 
+    /// A compute response body: one `ComputeResponseRecordV1` per `(keyIndex, value)`, the wire
+    /// format a Venice server returns from a compute POST.
+    pub(crate) fn encode_compute_response(records: &[(i32, Vec<u8>)]) -> Vec<u8> {
+        let schema = Schema::parse_str(COMPUTE_RESPONSE_RECORD_V1).unwrap();
+        let mut buf = Vec::new();
+        for (key_index, value) in records {
+            let record = Value::Record(vec![
+                ("keyIndex".to_string(), Value::Int(*key_index)),
+                ("value".to_string(), Value::Bytes(value.clone())),
+            ]);
+            buf.extend(apache_avro::to_avro_datum(&schema, record).unwrap());
+        }
+        buf
+    }
+
     /// A multi-get response body: one `MultiGetResponseRecordV1` per
     /// `(keyIndex, value, schemaId)`, the wire format a Venice server returns
     /// from a multi-get POST.
