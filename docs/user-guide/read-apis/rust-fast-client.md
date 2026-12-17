@@ -94,9 +94,16 @@ let reader_schema = venice_client::apache_avro::Schema::parse_str(ENTITY_SCHEMA)
 let entity: Option<Entity> = client.get_typed(&VeniceKey::new("1".to_string()), &reader_schema, &NoContext).await?;
 ```
 
-`stream_batch_get_typed_with_receiver` delivers the values as each route completes. A route that fails, or a value that
-cannot be read into the type, sends an error item, and the other keys keep arriving. `stream_batch_get_typed` collects
-the stream and fails on any error.
+`stream_batch_get_typed_with_receiver` delivers the values as each route completes. `stream_batch_get_typed` collects
+the stream into the values found, the keys the store does not have, and `is_full_response`, and fails on any error item.
+
+Values are decoded inside the route that fetched them, as in Java, so a value that cannot be decoded or read into the
+type fails its route. With long-tail retry enabled, the route's keys are asked for again. When they still cannot be
+read, or without retry, the call fails, and a stream leaves those keys unanswered. A failed route does not always send
+an error item on a stream. A read-quota rejection arrives as a single `RateExceeded` item, along with the keys the other
+routes answered, but a route that fails otherwise can leave its keys without an item while the stream still ends
+normally, as Java's streaming API completes without an exception when partial success is allowed. Compare the keys that
+arrived with the keys you asked for, or check `is_full_response`.
 
 ### Decoding Values Yourself
 

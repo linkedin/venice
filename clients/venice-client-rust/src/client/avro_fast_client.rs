@@ -349,8 +349,9 @@ impl AvroFastClient {
     /// [`stream_batch_get_entities_with_receiver`](Self::stream_batch_get_entities_with_receiver)
     /// delivers raw values.
     ///
-    /// Partial success IS allowed, as for the raw stream. A key not found in the store arrives
-    /// with `None`.
+    /// Partial success IS allowed, as for the raw stream, so a failed route can leave its keys
+    /// without an item; compare the keys that arrived with the keys you asked for. A key not found
+    /// in the store arrives with `None`.
     ///
     /// Values are read inside their route, as in Java: a value that cannot be read into `V` fails
     /// its route like any other route failure. The values read before it still arrive, and with
@@ -376,7 +377,8 @@ impl AvroFastClient {
 
     /// [`stream_batch_get_typed_with_receiver`](Self::stream_batch_get_typed_with_receiver),
     /// collected into a [`ResponseMap`]: the values found, the keys the store does not have, and
-    /// whether every key got an answer. Any error item fails the call, as it does for
+    /// whether every key got an answer, which is false when a failed route left keys without one.
+    /// Any error item fails the call, as it does for
     /// [`stream_batch_get_entities`](Self::stream_batch_get_entities).
     pub async fn stream_batch_get_typed<K, V>(
         &self,
@@ -539,8 +541,9 @@ impl AvroFastClient {
     }
 
     /// Streaming batch get collecting raw [`EntityResponse`]s into a
-    /// [`VeniceResponseMap`]. Partial success IS allowed. Uses the retry client
-    /// when batch-get long-tail retry is enabled.
+    /// [`VeniceResponseMap`]. Partial success IS allowed: keys a failed route did not answer are
+    /// missing, and `is_full_response` is false. Uses the retry client when batch-get long-tail
+    /// retry is enabled.
     pub async fn stream_batch_get_entities<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,
@@ -560,8 +563,12 @@ impl AvroFastClient {
     /// routes complete. Partial success IS allowed. Uses the retry client when
     /// batch-get long-tail retry is enabled.
     ///
-    /// A read the store-level load controller sheds arrives the way a server's `429`
-    /// does: as a single [`VeniceError::RateExceeded`] item on the stream.
+    /// A failed route does not always send an error item. A route the servers reject for read
+    /// quota, or a read the store-level load controller sheds, arrives as a single
+    /// [`VeniceError::RateExceeded`] item, but a route that fails otherwise can leave its keys
+    /// without an item while the stream still ends normally, as Java's streaming API completes
+    /// without an exception when partial success is allowed. Compare the keys that arrived with
+    /// the keys you asked for.
     pub async fn stream_batch_get_entities_with_receiver<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,

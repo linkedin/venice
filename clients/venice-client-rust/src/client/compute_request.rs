@@ -225,8 +225,10 @@ impl<'a> ComputeRequestBuilder<'a> {
     /// completes. A key the store does not have arrives with `None`.
     ///
     /// Partial success IS allowed, as for
-    /// [`AvroFastClient::stream_batch_get_entities_with_receiver`]. A request the store-level load
-    /// controller sheds arrives as a single [`VeniceError::RateExceeded`] item.
+    /// [`AvroFastClient::stream_batch_get_entities_with_receiver`], so a failed route can leave its
+    /// keys without an item; compare the keys that arrived with the keys you asked for. A request
+    /// the store-level load controller sheds arrives as a single [`VeniceError::RateExceeded`]
+    /// item.
     ///
     /// Results are decoded inside their route, as in Java: a result that does not decode fails its
     /// route like any other route failure. The results decoded before it still arrive, and with
@@ -253,7 +255,8 @@ impl<'a> ComputeRequestBuilder<'a> {
 
     /// [`streaming_execute_with_receiver`](Self::streaming_execute_with_receiver), collected into a
     /// [`ResponseMap`]: the results found, the keys the store does not have, and whether every key
-    /// got an answer. Any error item fails the call.
+    /// got an answer, which is false when a failed route left keys without one. Any error item
+    /// fails the call.
     ///
     /// **Java equivalent**: `ComputeRequestBuilder.streamingExecute(Set<K>)`
     pub async fn streaming_execute<K: VeniceKeyBound>(
