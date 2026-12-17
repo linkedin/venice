@@ -52,6 +52,17 @@ enum RouteResponseResult<K, V> {
     /// The route is marked as failed.
     RouteError(VeniceError),
 
+    /// A record failed after earlier records of the route were decoded. Those
+    /// records are sent, then the route fails as with `RouteError`: its other
+    /// keys stay unanswered, so the retry layer can ask for them again.
+    /// **Java**: `decodeBatchGetResponse` hands each record to the callback as
+    /// it decodes it, and a decompression failure fails the route.
+    RouteErrorAfterRecords {
+        items: Vec<(K, V)>,
+        success_key_count: u32,
+        error: VeniceError,
+    },
+
     /// Streaming footer error from server. Any items produced before the footer
     /// are included so they can still be sent, but the route is marked failed.
     FooterError {
@@ -1356,7 +1367,7 @@ impl AvroGenericStoreClient {
         let route_response_handler =
             move |route_keys: &[KeyInfo<K>],
                   response: &TransportClientResponse,
-                  _store_name: &str,
+                  store_name: &str,
                   current_version: i32|
                   -> RouteResponseResult<K, Option<EntityResponse>> {
                 let deserialization_start = Instant::now();
@@ -1401,10 +1412,22 @@ impl AvroGenericStoreClient {
                                 .and_then(|c| c.decompress(&record.value))
                             {
                                 Ok(d) => d,
+                                // A value that cannot be decompressed is not a miss. The
+                                // route fails, as in Java's `decompressRecord`, so the key
+                                // is not reported as missing and stays retriable.
                                 Err(e) => {
-                                    error!("Failed to decompress record at index {}: {}", idx, e);
-                                    items.push((ki.get_key().clone(), None));
-                                    continue;
+                                    return RouteResponseResult::RouteErrorAfterRecords {
+                                        items,
+                                        success_key_count,
+                                        error: VeniceError::ClientException(format!(
+                                            "Unable to decompress the record, \
+                                             compressionStrategy:{} store:{} version:{}: {}",
+                                            response.compression_strategy,
+                                            store_name,
+                                            current_version,
+                                            e
+                                        )),
+                                    };
                                 }
                             }
                         };
@@ -1766,6 +1789,23 @@ impl AvroGenericStoreClient {
                         )),
                     };
 
+                    // Records decoded before a record failed are delivered like a
+                    // successful route's; the route itself then fails below.
+                    let mut result = result;
+                    if let RouteResponseResult::RouteErrorAfterRecords {
+                        items,
+                        success_key_count,
+                        ..
+                    } = &mut result
+                    {
+                        for (key, value) in std::mem::take(items) {
+                            let _ = tx.send(Ok((key, value))).await;
+                            streaming_tracker.record_received();
+                        }
+                        success_key_counter
+                            .fetch_add(*success_key_count, std::sync::atomic::Ordering::Relaxed);
+                    }
+
                     match result {
                         RouteResponseResult::Ok {
                             items,
@@ -1792,7 +1832,8 @@ impl AvroGenericStoreClient {
                                     .get_rejection_ratio(&route_for_metrics),
                             });
                         }
-                        RouteResponseResult::RouteError(e) => {
+                        RouteResponseResult::RouteError(e)
+                        | RouteResponseResult::RouteErrorAfterRecords { error: e, .. } => {
                             let is_rate_exceeded = matches!(e, VeniceError::RateExceeded);
                             let err_msg = format!("{}", e);
                             error!("Route {} error: {}", url, err_msg);

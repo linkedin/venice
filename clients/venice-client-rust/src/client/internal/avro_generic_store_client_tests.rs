@@ -576,13 +576,20 @@ async fn test_decompress_record_zstd_with_dict() {
 /// body. GET returns an empty 200.
 struct BatchGetTransportClient {
     response_body: Vec<u8>,
+    compression_strategy: CompressionStrategy,
 }
 
 impl BatchGetTransportClient {
     fn new(records: &[(i32, Vec<u8>, i32)]) -> Self {
         Self {
             response_body: encode_multi_get_response(records),
+            compression_strategy: CompressionStrategy::NoOp,
         }
+    }
+
+    fn with_compression(mut self, compression_strategy: CompressionStrategy) -> Self {
+        self.compression_strategy = compression_strategy;
+        self
     }
 }
 
@@ -604,7 +611,7 @@ impl TransportClient for BatchGetTransportClient {
     ) -> VeniceResult<TransportClientResponse> {
         Ok(TransportClientResponse {
             schema_id: 1,
-            compression_strategy: CompressionStrategy::NoOp,
+            compression_strategy: self.compression_strategy,
             body: self.response_body.clone().into(),
         })
     }
@@ -1025,6 +1032,43 @@ async fn test_stream_batch_get_with_receiver_returns_found_keys() {
     for resp in found.values() {
         assert_eq!(resp.venice_avro_schema_id, 1);
     }
+}
+
+/// A record that cannot be decompressed fails its route, as in Java's
+/// `decodeBatchGetResponse`, instead of reading as a missing key. The record
+/// decoded before it is still delivered, and the failed key gets no entry, so
+/// the retry layer still counts it as pending.
+#[tokio::test]
+async fn a_record_that_fails_to_decompress_fails_its_route() {
+    use crate::compression::{GzipCompressor, VeniceCompressor};
+    let compressed = GzipCompressor.compress(b"val_a").unwrap();
+    let transport = Arc::new(
+        BatchGetTransportClient::new(&[(0, compressed, 1), (1, b"not gzip".to_vec(), 1)])
+            .with_compression(CompressionStrategy::Gzip),
+    );
+    let client = make_batch_get_client(transport).await;
+    let keys: HashSet<VeniceKey<String>> = ["key_a", "key_b"]
+        .iter()
+        .map(|s| VeniceKey::from_string(s.to_string()))
+        .collect();
+
+    let mut handle = client
+        .stream_batch_get_with_receiver(keys.clone(), &test_context())
+        .await
+        .unwrap();
+    let mut entries = Vec::new();
+    while let Some(item) = handle.rx.recv().await {
+        let (_, value) = item.unwrap();
+        entries.push(value.map(|v| v.avro_value.to_vec()));
+    }
+    assert_eq!(entries, vec![Some(b"val_a".to_vec())]);
+
+    let result = client.batch_get(keys, &test_context()).await;
+    assert!(
+        matches!(result, Err(VeniceError::ClientException(ref msg))
+            if msg.contains("Unable to decompress the record") && msg.contains("GZIP")),
+        "expected the route failure, got {result:?}"
+    );
 }
 
 #[tokio::test]
