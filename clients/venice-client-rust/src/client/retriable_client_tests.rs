@@ -3576,6 +3576,255 @@ async fn test_original_failing_before_the_threshold_still_retries() {
     assert_eq!(result.answered.get(&key), Some(&7u32));
 }
 
+/// A compute route can report an error in its footer after it has delivered every key. Java
+/// completes the request as soon as no key is pending, and ignores the route's later failure, so
+/// the answered keys must reach the caller instead of being replaced by that error.
+#[tokio::test(start_paused = true)]
+async fn test_an_error_after_every_key_is_answered_does_not_fail_the_request() {
+    for partial in [true, false] {
+        let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+        let key = VeniceKey::from_string("k".to_string());
+        let all_keys: HashSet<VeniceKey<String>> = [key.clone()].into_iter().collect();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok((key.clone(), Some(1u32)))).await.unwrap();
+        tx.send(Err(VeniceError::ClientException(
+            "Venice backend error (HTTP 500): footer".to_string(),
+        )))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let abandon = AbandonSignal::new();
+        let result = client
+            .retry_streaming_multi_key_request(
+                all_keys,
+                LONG_TAIL_RETRY_THRESHOLD,
+                rx,
+                |_pending: HashSet<VeniceKey<String>>| async move {
+                    panic!("no key is pending, so nothing is retried")
+                },
+                &abandon,
+                partial,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("partial={partial}: every key was answered, got {e:?}"));
+
+        assert_eq!(result.answered.get(&key), Some(&1u32), "partial={partial}");
+        assert!(!result.retry_dispatched, "partial={partial}");
+    }
+}
+
+/// A 429 that leaves keys unanswered ends a request that allows partial success with the keys
+/// answered so far, whether it arrives before the threshold or after it. A request that does not
+/// allow partial success fails with `RateExceeded`.
+#[tokio::test(start_paused = true)]
+async fn test_a_partial_request_keeps_the_keys_answered_before_a_429() {
+    for keep_sender_open in [false, true] {
+        for partial in [true, false] {
+            let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+            let a = VeniceKey::from_string("a".to_string());
+            let b = VeniceKey::from_string("b".to_string());
+            let all_keys: HashSet<VeniceKey<String>> = [a.clone(), b].into_iter().collect();
+
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(Ok((a.clone(), Some(1u32)))).await.unwrap();
+            tx.send(Err(VeniceError::RateExceeded)).await.unwrap();
+            // Closed, the original finished before the threshold; open, the threshold decides.
+            let sender = keep_sender_open.then_some(tx);
+
+            let abandon = AbandonSignal::new();
+            let result =
+                client
+                    .retry_streaming_multi_key_request(
+                        all_keys,
+                        LONG_TAIL_RETRY_THRESHOLD,
+                        rx,
+                        |_pending: HashSet<VeniceKey<String>>| async move {
+                            panic!("a 429 is not retried")
+                        },
+                        &abandon,
+                        partial,
+                    )
+                    .await;
+            drop(sender);
+
+            let case = format!("partial={partial}, open={keep_sender_open}");
+            if partial {
+                let result = result.unwrap_or_else(|e| panic!("{case}: got {e:?}"));
+                assert_eq!(result.answered.get(&a), Some(&1u32), "{case}");
+                assert!(result.rate_exceeded, "{case}");
+            } else {
+                assert!(
+                    matches!(result, Err(VeniceError::RateExceeded)),
+                    "{case}: got {:?}",
+                    result.map(|r| r.answered.len())
+                );
+            }
+        }
+    }
+}
+
+/// A 429 that reaches the original after the retry was sent, when the retry does not answer the
+/// key either, ends a partial request with the keys answered so far, and fails any other.
+#[tokio::test(start_paused = true)]
+async fn test_a_429_after_the_retry_keeps_the_keys_answered_so_far() {
+    for partial in [true, false] {
+        let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+
+        let a = VeniceKey::from_string("a".to_string());
+        let b = VeniceKey::from_string("b".to_string());
+        let all_keys: HashSet<VeniceKey<String>> = [a.clone(), b].into_iter().collect();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok((a.clone(), Some(1u32)))).await.unwrap();
+
+        let abandon = AbandonSignal::new();
+        let result = client
+            .retry_streaming_multi_key_request(
+                all_keys,
+                LONG_TAIL_RETRY_THRESHOLD,
+                rx,
+                move |_pending: HashSet<VeniceKey<String>>| async move {
+                    // The original's other route is rejected while the retry is in flight, and
+                    // the retry finds nothing for the key.
+                    tx.send(Err(VeniceError::RateExceeded)).await.unwrap();
+                    drop(tx);
+                    Ok((HashMap::new(), HashSet::new()))
+                },
+                &abandon,
+                partial,
+            )
+            .await;
+
+        if partial {
+            let result = result.unwrap_or_else(|e| panic!("partial: got {e:?}"));
+            assert_eq!(result.answered.get(&a), Some(&1u32));
+            assert!(result.retry_dispatched);
+            assert!(result.rate_exceeded);
+        } else {
+            assert!(
+                matches!(result, Err(VeniceError::RateExceeded)),
+                "got {:?}",
+                result.map(|r| r.answered.len())
+            );
+        }
+    }
+}
+
+/// With the retry budget spent, the original alone settles the request, the same way the two
+/// attempts do when a retry runs: a request that allows partial success keeps the keys answered
+/// before a later failure, and one that does not fails with it.
+#[tokio::test(start_paused = true)]
+async fn test_without_retry_budget_a_partial_request_keeps_its_answered_keys() {
+    let mgr = RetryManager::new(
+        "test_store",
+        RequestType::MultiGet,
+        RequestRetryType::LongTailRetry,
+        10_000,
+        0.00001,
+        &crate::metrics::MetricsSettings::default(),
+    );
+    mgr.record_request();
+    tokio::time::sleep(Duration::from_millis(10_100)).await;
+    assert!(mgr.retry_token_bucket().is_some());
+    while mgr.is_retry_allowed() {}
+    let mut client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+    client.multi_key_long_tail_retry_manager = Some(mgr);
+
+    let failures: [fn() -> VeniceError; 2] = [
+        || VeniceError::RateExceeded,
+        || VeniceError::ClientException("At least one route did not complete".to_string()),
+    ];
+    for failure in failures {
+        for partial in [true, false] {
+            let a = VeniceKey::from_string("a".to_string());
+            let b = VeniceKey::from_string("b".to_string());
+            let all_keys: HashSet<VeniceKey<String>> = [a.clone(), b].into_iter().collect();
+
+            // `a` arrives before the threshold; the failure for `b` only after it.
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(Ok((a.clone(), Some(1u32)))).await.unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(LONG_TAIL_RETRY_THRESHOLD * 2).await;
+                tx.send(Err(failure())).await.unwrap();
+            });
+
+            let abandon = AbandonSignal::new();
+            let result = client
+                .retry_streaming_multi_key_request(
+                    all_keys,
+                    LONG_TAIL_RETRY_THRESHOLD,
+                    rx,
+                    |_pending: HashSet<VeniceKey<String>>| async move {
+                        panic!("the budget allows no retry")
+                    },
+                    &abandon,
+                    partial,
+                )
+                .await;
+
+            let case = format!("partial={partial}, failure={:?}", failure());
+            if partial {
+                let result = result.unwrap_or_else(|e| panic!("{case}: got {e:?}"));
+                assert_eq!(result.answered.get(&a), Some(&1u32), "{case}");
+                assert_eq!(
+                    result.rate_exceeded,
+                    matches!(failure(), VeniceError::RateExceeded),
+                    "{case}"
+                );
+            } else {
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{case}: expected an error"));
+                assert_eq!(
+                    std::mem::discriminant(&error),
+                    std::mem::discriminant(&failure()),
+                    "{case}: got {error:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A retried stream that a 429 ended sends the keys answered so far, then the `RateExceeded`
+/// item, as the stream without retry sends that item alongside the keys the other routes answered.
+#[tokio::test]
+async fn test_a_retried_stream_sends_the_answered_keys_before_the_429() {
+    let a = VeniceKey::from_string("a".to_string());
+    let b = VeniceKey::from_string("b".to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    send_multi_key_retry_result(
+        &tx,
+        Ok(MultiKeyRetryResult {
+            answered: HashMap::from([(a.clone(), 1u32)]),
+            non_existing: HashSet::from([b.clone()]),
+            original_drained: true,
+            retry_dispatched: false,
+            retry_abandoned: false,
+            retry_resolved_keys: 0,
+            rate_exceeded: true,
+        }),
+    )
+    .await;
+    drop(tx);
+
+    let mut items = Vec::new();
+    while let Some(item) = rx.recv().await {
+        items.push(item);
+    }
+    assert!(
+        matches!(
+            items.as_slice(),
+            [Ok((ka, Some(1))), Ok((kb, None)), Err(VeniceError::RateExceeded)]
+                if *ka == a && *kb == b
+        ),
+        "got {items:?}"
+    );
+}
+
 /// A key the original already answered is not a retry success. Java only increments
 /// `numKeysCompleted` when the retry removes a still-pending key, so counting the retry's whole
 /// result map inflates the retry-success metric with work the retry did not win.
