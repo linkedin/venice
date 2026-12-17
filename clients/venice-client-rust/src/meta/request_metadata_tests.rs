@@ -3351,6 +3351,57 @@ async fn a_partition_with_no_ready_replica_loses_its_route() {
     );
 }
 
+/// Each refresh builds the schema snapshot from the response alone, so a value schema the
+/// servers stop advertising is gone afterwards.
+#[tokio::test]
+async fn a_value_schema_the_servers_stop_advertising_leaves_the_snapshot() {
+    let client = ScriptedMetadataClient::new();
+    client.edit(|m| {
+        m.value_schemas
+            .as_mut()
+            .unwrap()
+            .insert("2".to_string(), "\"long\"".to_string());
+    });
+    let metadata = discovered_over(&client).await;
+    metadata.update_cache(false).await.expect("first refresh");
+    assert!(metadata.get_value_schema(2).is_some());
+
+    client.edit(|m| {
+        m.value_schemas.as_mut().unwrap().remove("2");
+    });
+    metadata.update_cache(false).await.expect("second refresh");
+    assert!(metadata.get_value_schema(2).is_none());
+    assert!(metadata.get_value_schema(1).is_some());
+}
+
+/// An advertised schema that does not parse fails the refresh and keeps the previous snapshot,
+/// rather than publishing one without the new schema.
+#[tokio::test]
+async fn an_advertised_schema_that_does_not_parse_fails_the_refresh() {
+    let client = ScriptedMetadataClient::new();
+    let metadata = discovered_over(&client).await;
+    metadata.update_cache(false).await.expect("first refresh");
+    let before = metadata.schemas.load_full();
+
+    client.edit(|m| {
+        let schemas = m.value_schemas.as_mut().unwrap();
+        schemas.insert("2".to_string(), "\"long\"".to_string());
+        schemas.insert("3".to_string(), "{\"type\": \"no-such-type\"}".to_string());
+    });
+    let err = metadata
+        .update_cache(false)
+        .await
+        .expect_err("refresh fails");
+    assert!(
+        matches!(err, VeniceError::SchemaError(ref m) if m.contains("value schema 3")),
+        "{err:?}"
+    );
+    assert!(
+        Arc::ptr_eq(&before, &metadata.schemas.load_full()),
+        "the previous snapshot stays published"
+    );
+}
+
 /// `from_config` rejects intervals the builder would have rejected but that were set on the
 /// config after `build()`.
 #[tokio::test]

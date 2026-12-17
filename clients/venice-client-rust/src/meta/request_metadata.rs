@@ -1660,47 +1660,44 @@ impl RequestBasedMetadata {
         }
 
         // 7. Update schemas
-        // Java: lines 435-447
+        // Java: lines 570-582. The snapshot is built from this response alone, so a schema the
+        // servers stop advertising leaves it, and it is published only once every advertised
+        // schema has parsed; a schema that does not parse fails the refresh and keeps the
+        // previous snapshot, as Java's SchemaEntry constructor throws.
         //
-        // Build a new immutable `SchemaData` snapshot by cloning the current
-        // one, applying updates, and atomically publishing it. This means
-        // hot-path readers (`get_key_schema` / `get_value_schema`) never
-        // block against this refresh. Writes to `schemas` are already
-        // serialized by `update_cache_mutex`, so a plain clone+store is
-        // sufficient (no RCU loop needed).
-        let mut schemas: SchemaData = (**self.schemas.load()).clone();
+        // An entry whose definition did not change is reused, so its `Arc<Schema>`, and the
+        // address of the `Schema` it hands out, survive the refresh. Transcoders downstream key
+        // their decode-plan caches on that address, so reallocating an identical schema frees
+        // the old one and lets a later schema inherit its address along with its cached plan.
+        // Writes to `schemas` are serialized by `update_cache_mutex`, and readers never block
+        // on this refresh.
+        let previous = self.schemas.load();
+        let mut schemas = SchemaData::new(self.store_name.clone());
 
-        // Parse key schema
-        // Venice stores only have ONE key schema, so this map will always have exactly one entry
-        if let Some(key_schema_map) = response.key_schema
+        // Venice stores have exactly one key schema, so this map has exactly one entry.
+        if let Some(key_schema_map) = response.key_schema.as_ref()
             && let Some((id_str, schema_str)) = key_schema_map.iter().last()
-            && let Ok(id) = id_str.parse::<i32>()
-            && schemas.get_key_schema_str() != Some(schema_str.as_str())
-            && let Ok(schema) = Schema::parse_str(schema_str)
         {
-            schemas.set_key_schema(SchemaEntry::new(id, schema_str.clone(), schema));
+            let id = Self::parse_schema_id("key", id_str)?;
+            let entry = match previous.key_schema.as_ref() {
+                Some(entry) if entry.get_id() == id && entry.get_schema_str() == schema_str => {
+                    entry.clone()
+                }
+                _ => Self::parse_schema_entry("key", id, schema_str)?,
+            };
+            schemas.set_key_schema(entry);
         }
-
-        // Parse value schemas
-        //
-        // Reuse the existing `SchemaEntry` when a definition is unchanged, so its
-        // `Arc<Schema>` — and therefore the address of the `Schema` it hands out —
-        // survives the refresh. Transcoders downstream key their decode-plan caches
-        // on that address, so reallocating an identical schema frees the old one and
-        // lets a later schema inherit its address along with its cached plan.
-        if let Some(value_schemas_map) = response.value_schemas {
+        if let Some(value_schemas_map) = response.value_schemas.as_ref() {
             for (id_str, schema_str) in value_schemas_map {
-                let Ok(id) = id_str.parse::<i32>() else {
-                    continue;
+                let id = Self::parse_schema_id("value", id_str)?;
+                let entry = match previous.value_schemas.get(&id) {
+                    Some(entry) if entry.get_schema_str() == schema_str => entry.clone(),
+                    _ => Self::parse_schema_entry("value", id, schema_str)?,
                 };
-                if schemas.get_value_schema_str(id) == Some(schema_str.as_str()) {
-                    continue;
-                }
-                if let Ok(schema) = Schema::parse_str(&schema_str) {
-                    schemas.add_value_schema(SchemaEntry::new(id, schema_str, schema));
-                }
+                schemas.add_value_schema(entry);
             }
         }
+        drop(previous);
         let max_value_schema_id = schemas.max_value_schema_id;
         // Atomic publish: readers on other tasks now see the new snapshot.
         self.schemas.store(Arc::new(schemas));
@@ -2013,6 +2010,25 @@ impl RequestBasedMetadata {
         } else {
             INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS
         }
+    }
+
+    /// The id of a schema the metadata response advertises.
+    fn parse_schema_id(kind: &str, id: &str) -> VeniceResult<i32> {
+        id.parse().map_err(|_| {
+            VeniceError::SchemaError(format!(
+                "the metadata response advertises a {kind} schema with id '{id}', which is not a number"
+            ))
+        })
+    }
+
+    /// A schema the metadata response advertises, parsed.
+    fn parse_schema_entry(kind: &str, id: i32, definition: &str) -> VeniceResult<SchemaEntry> {
+        let schema = Schema::parse_str(definition).map_err(|e| {
+            VeniceError::SchemaError(format!(
+                "the metadata response advertises {kind} schema {id}, which does not parse: {e}"
+            ))
+        })?;
+        Ok(SchemaEntry::new(id, definition.to_string(), schema))
     }
 
     /// Get the transport client for metadata/dictionary fetches.
