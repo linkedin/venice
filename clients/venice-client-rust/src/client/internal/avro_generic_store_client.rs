@@ -16,7 +16,7 @@ use crate::client::request_context::{
 };
 use crate::config::ClientConfig;
 use crate::error::{VeniceError, VeniceResult};
-use crate::meta::{RequestBasedMetadata, StoreMetadata};
+use crate::meta::RequestBasedMetadata;
 use crate::metrics::{
     AbandonSignal, ClientMetrics, RejectionReason, RequestOutcome, RouteRequestOutcome, SC_GONE,
     SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS,

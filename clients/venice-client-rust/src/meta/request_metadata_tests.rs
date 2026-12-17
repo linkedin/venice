@@ -4,7 +4,6 @@ use crate::config::ClientConfig;
 use crate::config::client_config::{
     DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME, DEFAULT_REFRESH_INTERVAL_SECS,
 };
-use crate::meta::store_metadata::StoreMetadata;
 use crate::meta::{D2ServiceDiscoveryResponse, INVALID_VALUE_SCHEMA_ID, VersionProperties};
 use async_trait::async_trait;
 
@@ -489,46 +488,6 @@ fn test_is_ready() {
     let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
 
     assert!(!metadata.is_ready());
-}
-
-#[test]
-fn test_is_stale() {
-    let config = ClientConfig::for_test();
-    let client = Arc::new(MockHttpClient);
-    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
-
-    // Should be stale when not ready
-    assert!(metadata.is_stale());
-}
-
-#[test]
-fn test_metadata_age() {
-    let config = ClientConfig::for_test();
-    let client = Arc::new(MockHttpClient);
-    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
-
-    let age = metadata.metadata_age();
-    assert_eq!(age, Duration::from_secs(0));
-}
-
-#[test]
-fn test_get_partition_count() {
-    let config = ClientConfig::for_test();
-    let client = Arc::new(MockHttpClient);
-    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
-
-    // Initially 0 since no metadata is loaded
-    assert_eq!(metadata.get_partition_count(), 0);
-}
-
-#[test]
-fn test_get_replication_factor() {
-    let config = ClientConfig::for_test();
-    let client = Arc::new(MockHttpClient);
-    let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
-
-    // Initially 0 since no metadata is loaded
-    assert_eq!(metadata.get_replication_factor(), 0);
 }
 
 #[test]

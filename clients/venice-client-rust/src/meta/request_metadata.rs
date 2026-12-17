@@ -526,6 +526,13 @@ impl RequestBasedMetadata {
         &self.cluster_metrics
     }
 
+    /// The name of the store this metadata is for.
+    ///
+    /// **Java method**: `StoreMetadata.getStoreName()`
+    pub fn get_store_name(&self) -> &str {
+        &self.store_name
+    }
+
     /// Get the cluster name
     ///
     /// **Java method**: `public String getClusterName()`

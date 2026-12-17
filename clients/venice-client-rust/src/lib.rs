@@ -153,7 +153,7 @@ pub use client::{
 };
 pub use compression::CompressionStrategy;
 pub use error::{VeniceError, VeniceResult};
-pub use meta::{RequestBasedMetadata, StoreMetadata, StoreMetadataFetchMode};
+pub use meta::{RequestBasedMetadata, StoreMetadataFetchMode};
 pub use partitioner::{
     DefaultVenicePartitioner, VenicePartitioner, VenicePartitionerFactory, VenicePartitionerType,
 };
