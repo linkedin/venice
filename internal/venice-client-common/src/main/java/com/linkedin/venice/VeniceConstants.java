@@ -11,7 +11,6 @@ public class VeniceConstants {
   public static final String SYSTEM_STORE_OWNER = "venice-internal";
 
   public static final String META_STORE_NAME_PREFIX = "venice_system_store_meta_store";
-  public static final String STORAGE_ENGINE_DISK_USAGE_METRIC_NAME = "ingestion.disk.used";
 
   /**
    * Default per router max read quota; notice that this value is used in controller;

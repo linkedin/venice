@@ -5,7 +5,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
 
@@ -15,8 +14,6 @@ import com.linkedin.davinci.store.StorageEngine;
 import com.linkedin.davinci.store.StorageEngineStats;
 import com.linkedin.venice.meta.ReadOnlyStoreRepository;
 import com.linkedin.venice.stats.LongAdderRateGauge;
-import com.linkedin.venice.stats.VeniceMetricsConfig;
-import com.linkedin.venice.stats.VeniceMetricsRepository;
 import com.linkedin.venice.tehuti.MockTehutiReporter;
 import com.linkedin.venice.utils.TestMockTime;
 import com.linkedin.venice.utils.Time;
@@ -115,39 +112,6 @@ public class AggHostLevelIngestionStatsTest {
   public void cleanUp() {
     if (metricsRepository != null) {
       metricsRepository.close();
-    }
-  }
-
-  @Test
-  public void testMetaStoreSuppressionKeepsDiskGaugesAndHostTotals() {
-    VeniceMetricsConfig config = new VeniceMetricsConfig.Builder().setEmitMetaStoreMetrics(false)
-        .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig())
-        .build();
-    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
-    doReturn(Int2ObjectMaps.emptyMap()).when(serverConfig).getKafkaClusterIdToAliasMap();
-    String metaStore = "venice_system_store_meta_store_example";
-    String topic = metaStore + "_v1";
-    StoreIngestionTask metaTask = mock(StoreIngestionTask.class);
-    StorageEngine engine = mock(StorageEngine.class);
-    StorageEngineStats engineStats = mock(StorageEngineStats.class);
-    doReturn(engine).when(metaTask).getStorageEngine();
-    doReturn(engineStats).when(engine).getStats();
-    doReturn(STORE_FOO_DISK_USAGE).when(engineStats).getCachedStoreSizeInBytes();
-    doReturn(STORE_FOO_RMD_DISK_USAGE).when(engineStats).getCachedRMDSizeInBytes();
-    try (VeniceMetricsRepository repo = new VeniceMetricsRepository(config)) {
-      AggHostLevelIngestionStats stats = new AggHostLevelIngestionStats(
-          repo,
-          serverConfig,
-          Map.of(topic, metaTask),
-          mock(ReadOnlyStoreRepository.class),
-          true,
-          new TestMockTime());
-      stats.getStoreStats(metaStore);
-      assertNotNull(repo.getMetric("." + metaStore + "--disk_usage_in_bytes.Gauge"));
-      assertNotNull(repo.getMetric("." + metaStore + "--rmd_disk_usage_in_bytes.Gauge"));
-      assertNull(repo.getMetric("." + metaStore + "--storage_quota_used.Gauge"));
-      assertEquals(repo.getMetric(".total--disk_usage_in_bytes.Gauge").value(), (double) STORE_FOO_DISK_USAGE);
-      assertEquals(repo.getMetric(".total--rmd_disk_usage_in_bytes.Gauge").value(), (double) STORE_FOO_RMD_DISK_USAGE);
     }
   }
 

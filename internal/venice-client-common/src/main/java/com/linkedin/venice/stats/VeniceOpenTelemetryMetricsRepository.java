@@ -1,6 +1,5 @@
 package com.linkedin.venice.stats;
 
-import static com.linkedin.venice.VeniceConstants.STORAGE_ENGINE_DISK_USAGE_METRIC_NAME;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.transformMetricName;
 import static com.linkedin.venice.stats.VeniceOpenTelemetryMetricNamingFormat.validateMetricName;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_METRIC_NAME;
@@ -591,7 +590,7 @@ public class VeniceOpenTelemetryMetricsRepository {
 
   public boolean isStoreMetricsSuppressed(String storeName, MetricEntity metricEntity) {
     return metricsConfig.isStoreMetricsSuppressed(storeName)
-        && !STORAGE_ENGINE_DISK_USAGE_METRIC_NAME.equals(metricEntity.getMetricName());
+        && !"ingestion.disk.used".equals(metricEntity.getMetricName());
   }
 
   /**

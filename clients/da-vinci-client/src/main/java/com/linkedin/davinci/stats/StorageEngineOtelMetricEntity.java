@@ -1,6 +1,5 @@
 package com.linkedin.davinci.stats;
 
-import static com.linkedin.venice.VeniceConstants.STORAGE_ENGINE_DISK_USAGE_METRIC_NAME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_CLUSTER_NAME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_RECORD_TYPE;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_STORE_NAME;
@@ -28,7 +27,7 @@ import java.util.Set;
  */
 public enum StorageEngineOtelMetricEntity implements ModuleMetricEntityInterface {
   DISK_USAGE(
-      STORAGE_ENGINE_DISK_USAGE_METRIC_NAME, MetricType.ASYNC_GAUGE, MetricUnit.BYTES,
+      "ingestion.disk.used", MetricType.ASYNC_GAUGE, MetricUnit.BYTES,
       "Disk usage in bytes by record type (data or replication metadata)",
       setOf(VENICE_CLUSTER_NAME, VENICE_STORE_NAME, VENICE_VERSION_ROLE, VENICE_RECORD_TYPE)
   ),

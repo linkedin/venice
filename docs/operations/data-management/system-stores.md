@@ -60,10 +60,9 @@ These are stores created once per user store, and which do contain data. These i
 - Meta Store
 
 Venice servers and routers suppress dedicated non-disk Tehuti and OpenTelemetry metrics for per-user meta stores by
-default (`venice.meta.store.metrics.enabled=false`). Disk usage and replication metadata size gauges still report and
-keep host disk totals current. Set the property to `true` in the startup configuration and restart the process to
-restore the other metrics. Regular-store metrics, Da Vinci push-status metrics, service totals, and meta-store
-operations are unchanged. Controllers and standalone clients do not read this setting.
+default (`venice.meta.store.metrics.enabled=false`). Set the property to `true` in the startup configuration and restart
+the process to restore those metrics. Disk metrics, regular-store metrics, Da Vinci push-status metrics, service totals,
+and meta-store operations are unchanged. Controllers and standalone clients do not read this setting.
 
 When supplying a custom server or router metrics repository, pass the setting to
 `VeniceMetricsConfig.Builder.setEmitMetaStoreMetrics`. The service name does not affect suppression.
