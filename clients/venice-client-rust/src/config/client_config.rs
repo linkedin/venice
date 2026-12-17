@@ -207,11 +207,13 @@ pub struct ClientConfig {
     /// - `LeastLoaded`: Use least-loaded routing based on pending requests
     ///
     /// When `HelixAssisted` is selected, the `least_loaded_routing_strategy_for_helix_group_routing`
-    /// flag further determines whether to use `HelixGroupRoutingStrategy` (round-robin within groups)
-    /// or `HelixLeastLoadedGroupRoutingStrategy` (least-loaded within groups).
+    /// flag further determines whether to use `HelixGroupRoutingStrategy` (round-robin across
+    /// groups) or `HelixLeastLoadedGroupRoutingStrategy` (a group with low recent multi-key
+    /// latency).
     pub client_routing_strategy_type: ClientRoutingStrategyType,
 
-    /// Use least-loaded routing strategy for Helix group routing
+    /// Whether `HelixAssisted` routing picks the Helix group by recent multi-key latency rather than
+    /// round-robin (see `ClientConfigBuilder::least_loaded_routing_strategy_for_helix_group_routing`).
     pub least_loaded_routing_strategy_for_helix_group_routing: bool,
 
     // Load controller configuration

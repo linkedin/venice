@@ -1,21 +1,25 @@
 //! Helix group routing strategy for Venice Fast Client.
 //!
-//! This module provides the Helix group round-robin routing strategy for selecting
-//! replica instances when routing requests to Venice storage nodes. The routing strategy
-//! distributes requests evenly across Helix groups for better load balancing and fault
-//! tolerance.
+//! This module provides the Helix group routing strategies for selecting replica instances
+//! when routing requests to Venice storage nodes: round-robin, which distributes requests evenly
+//! across Helix groups, and least-loaded, which sends each request to a group that has been
+//! answering multi-key requests quickly.
 //!
 //! # Java Implementation Reference
 //!
 //! Based on:
 //! - `com.linkedin.venice.fastclient.meta.AbstractClientRoutingStrategy` → [`ClientRoutingStrategy`] trait
 //! - `com.linkedin.venice.fastclient.meta.HelixGroupRoutingStrategy` → [`HelixGroupRoutingStrategy`] struct
+//! - `com.linkedin.venice.fastclient.meta.HelixLeastLoadedGroupRoutingStrategy` →
+//!   [`HelixLeastLoadedGroupRoutingStrategy`] struct
 //!
 //! # Architecture
 //!
 //! The routing system follows a trait-based architecture:
 //! - [`ClientRoutingStrategy`]: Base trait defining the routing interface
 //! - [`HelixGroupRoutingStrategy`]: Round-robin routing across Helix groups
+//! - [`HelixLeastLoadedGroupRoutingStrategy`]: Routing to the Helix group with the lowest recent
+//!   multi-key latency
 //!
 //! # Example
 //!
@@ -52,9 +56,11 @@
 use crate::client::request_context::RequestContext;
 use crate::meta::helix_group_info::HelixGroupInfo;
 use crate::meta::instance_health_monitor::{HealthMonitor, InstanceHealthMonitor};
+use crate::meta::load_controller::{next_random, next_rng_seed};
 use crate::metrics::MetricsSettings;
 use crate::metrics::helix_group_stats::HelixGroupStats;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 /// Base trait for client routing strategies.
@@ -363,6 +369,131 @@ impl ClientRoutingStrategy for HelixGroupRoutingStrategy {
         }));
 
         true
+    }
+}
+
+/// A group is a candidate when its average latency is at most this multiple of the fastest
+/// group's.
+///
+/// **Java**: `HelixLeastLoadedGroupRoutingStrategy.AVG_LATENCY_SPECTRUM_FOR_GROUP_SELECTION`
+const AVG_LATENCY_SPECTRUM_FOR_GROUP_SELECTION: f64 = 1.5;
+
+/// Helix group routing that sends each request to a group answering multi-key requests quickly.
+///
+/// The round-robin strategy records each group's multi-key response time (see
+/// [`ClientRoutingStrategy::track_request`]); this one reads back each group's average over the
+/// last 30-60 s to choose the group:
+///
+/// 1. Visit the groups starting at `request_id % group_count`, skipping the group of the
+///    original request when choosing for a retry.
+/// 2. Return the first group with no recent sample, so a new or idle group gets traffic.
+/// 3. Otherwise pick at random among the groups whose average is at most 1.5 times the fastest
+///    group's, so a small difference in latency does not pile all traffic onto one group.
+///
+/// Replicas are then chosen within the group as the round-robin strategy chooses them, and single
+/// gets, which are not timed, still get a group from these averages.
+///
+/// When the original request's group is the only group, a retry goes back to it, as with the
+/// round-robin strategy. Java's least-loaded strategy throws there instead, failing the retry.
+///
+/// Maps to `com.linkedin.venice.fastclient.meta.HelixLeastLoadedGroupRoutingStrategy` in Java.
+pub struct HelixLeastLoadedGroupRoutingStrategy {
+    base: HelixGroupRoutingStrategy,
+    rng_state: AtomicU64,
+}
+
+impl HelixLeastLoadedGroupRoutingStrategy {
+    /// Create a least-loaded Helix group routing strategy.
+    ///
+    /// The strategy's metrics use the default metric naming; see [`HelixGroupStats::new`].
+    pub fn new(instance_health_monitor: Arc<InstanceHealthMonitor>, store_name: String) -> Self {
+        Self::with_metrics_settings(
+            instance_health_monitor,
+            store_name,
+            &MetricsSettings::default(),
+        )
+    }
+
+    /// Like [`new`](Self::new), with the metric naming of the client config.
+    pub(crate) fn with_metrics_settings(
+        instance_health_monitor: Arc<InstanceHealthMonitor>,
+        store_name: String,
+        metrics_settings: &MetricsSettings,
+    ) -> Self {
+        Self::from_base(HelixGroupRoutingStrategy::with_metrics_settings(
+            instance_health_monitor,
+            store_name,
+            metrics_settings,
+        ))
+    }
+
+    fn from_base(base: HelixGroupRoutingStrategy) -> Self {
+        Self {
+            base,
+            // Java shuffles with a JVM-wide generator; a per-strategy stream draws from the same
+            // uniform distribution.
+            rng_state: AtomicU64::new(next_rng_seed()),
+        }
+    }
+
+    /// Get the number of Helix groups.
+    pub fn get_group_count(&self) -> usize {
+        self.base.get_group_count()
+    }
+}
+
+impl ClientRoutingStrategy for HelixLeastLoadedGroupRoutingStrategy {
+    fn get_replicas(&self, request_id: i64, group_id: i32, replicas: &[String]) -> Option<String> {
+        self.base.get_replicas(request_id, group_id, replicas)
+    }
+
+    fn update_helix_group_info(&self, instance_to_helix_group_id_map: HashMap<String, i32>) {
+        self.base
+            .update_helix_group_info(instance_to_helix_group_id_map);
+    }
+
+    fn get_helix_group_id(&self, request_id: i64, group_id_for_original_request: i32) -> i32 {
+        let group_count = self.base.get_group_count();
+        if group_count == 0 {
+            // The round-robin strategy's answer for an empty group map. Java throws; here routing
+            // then finds no replica and fails the request.
+            return -1;
+        }
+        let start = request_id.rem_euclid(group_count as i64) as usize;
+        let mut min_latency = f64::MAX;
+        let mut latencies = Vec::with_capacity(group_count);
+        for i in 0..group_count {
+            let group_id = ((start + i) % group_count) as i32;
+            if group_id == group_id_for_original_request {
+                continue;
+            }
+            match self
+                .base
+                .helix_group_stats
+                .group_response_waiting_time_avg(group_id)
+            {
+                // Java treats an average of zero or below as no data, as it does -1.
+                Some(avg) if avg > 0.0 => {
+                    min_latency = min_latency.min(avg);
+                    latencies.push((group_id, avg));
+                }
+                _ => return group_id,
+            }
+        }
+        let candidates: Vec<i32> = latencies
+            .into_iter()
+            .filter(|&(_, avg)| avg <= min_latency * AVG_LATENCY_SPECTRUM_FOR_GROUP_SELECTION)
+            .map(|(group_id, _)| group_id)
+            .collect();
+        if candidates.is_empty() {
+            return group_id_for_original_request;
+        }
+        let pick = (next_random(&self.rng_state) * candidates.len() as f64) as usize;
+        candidates[pick.min(candidates.len() - 1)]
+    }
+
+    fn track_request(&self, request_context: &RequestContext) -> bool {
+        self.base.track_request(request_context)
     }
 }
 

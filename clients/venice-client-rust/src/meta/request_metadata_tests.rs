@@ -1896,6 +1896,49 @@ fn test_get_routing_strategy() {
     assert!(selected == "http://host1:8080" || selected == "http://host2:8080");
 }
 
+/// With Helix-assisted routing, `least_loaded_routing_strategy_for_helix_group_routing(true)` builds
+/// the least-loaded group strategy, which sends every request to the group that answered multi-key
+/// requests fastest; `false` builds round-robin, which alternates over the same history.
+#[tokio::test(start_paused = true)]
+async fn test_helix_routing_follows_the_least_loaded_setting() {
+    use crate::client::request_context::{RequestContext, RequestType};
+    use std::collections::HashSet;
+
+    for least_loaded in [true, false] {
+        let config = ClientConfig::test_builder()
+            .client_routing_strategy_type(crate::meta::ClientRoutingStrategyType::HelixAssisted)
+            .least_loaded_routing_strategy_for_helix_group_routing(least_loaded)
+            .build()
+            .expect("Failed to build config");
+        let metadata =
+            RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+        let strategy = &metadata.routing_strategy;
+        strategy.update_helix_group_info(HashMap::from([
+            ("http://host1:8080".to_string(), 0),
+            ("http://host2:8080".to_string(), 1),
+        ]));
+
+        let fast = RequestContext::new(1, RequestType::MultiGet).with_helix_group_id(0);
+        let slow = RequestContext::new(2, RequestType::MultiGet).with_helix_group_id(1);
+        assert!(strategy.track_request(&fast));
+        assert!(strategy.track_request(&slow));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        fast.complete_request();
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        slow.complete_request();
+
+        let groups: HashSet<i32> = (0..20)
+            .map(|request_id| strategy.get_helix_group_id(request_id, -1))
+            .collect();
+        let expected = if least_loaded {
+            HashSet::from([0])
+        } else {
+            HashSet::from([0, 1])
+        };
+        assert_eq!(groups, expected, "least_loaded {least_loaded}");
+    }
+}
+
 // ========== fetch_compression_dictionary tests ==========
 
 struct MockDictionaryHttpClient {

@@ -262,11 +262,21 @@ fn test_track_request() {
     // Complete the request to trigger latency callback
     valid_ctx.complete_request();
 
-    // Note: In stub implementation, we cannot verify the mock calls:
-    // - verify(mockStats).recordGroupNum(3)
-    // - verify(mockStats).recordGroupRequest(1)
-    // - verify(mockStats).recordGroupResponseWaitingTime(eq(1), anyDouble())
-    // These would be verified when HelixGroupStats is fully implemented.
+    // Java: verify(mockStats).recordGroupResponseWaitingTime(eq(1), anyDouble())
+    assert!(
+        strategy
+            .helix_group_stats
+            .group_response_waiting_time_avg(1)
+            .is_some()
+    );
+    for untracked_group in [0, 2] {
+        assert_eq!(
+            strategy
+                .helix_group_stats
+                .group_response_waiting_time_avg(untracked_group),
+            None
+        );
+    }
 }
 
 /// Test: Get replicas with missing helix group info.
@@ -414,9 +424,11 @@ fn test_latency_tracking_callback() {
     // Complete the request - this should invoke the latency callback
     ctx.complete_request();
 
-    // Note: In the stub implementation, record_group_response_waiting_time is a no-op,
-    // but this test verifies that the callback registration and invocation mechanism works.
-    // When HelixGroupStats is fully implemented, the latency would be recorded.
+    let recorded = strategy
+        .helix_group_stats
+        .group_response_waiting_time_avg(0)
+        .expect("the completed request's latency is recorded");
+    assert!(recorded >= 10.0, "recorded {recorded} ms");
 }
 
 /// Test: Track request registers callback correctly (Rust-specific).
@@ -455,4 +467,131 @@ fn test_track_request_registers_callback() {
 
     // Callback should now be invoked
     assert!(callback_invoked.load(Ordering::Acquire));
+}
+
+// ---------------------------------------------------------------------------
+// Least-loaded group selection
+//
+// Java: HelixLeastLoadedGroupRoutingStrategyTest. Java mocks
+// `HelixGroupStats.getGroupResponseWaitingTimeAvg`; these record one sample per group into the
+// real stats instead, so each group's average is that sample.
+// ---------------------------------------------------------------------------
+
+/// A least-loaded strategy over the three test groups, where group `i` has average latency
+/// `averages[i]`, or no sample when `None`.
+fn least_loaded_with_averages(averages: [Option<f64>; 3]) -> HelixLeastLoadedGroupRoutingStrategy {
+    let strategy = HelixLeastLoadedGroupRoutingStrategy::from_base(
+        HelixGroupRoutingStrategy::new_with_monitor(
+            Arc::new(MockHealthMonitor::new()),
+            "test_store".to_string(),
+        ),
+    );
+    strategy.update_helix_group_info(get_helix_group_info());
+    for (group_id, average) in averages.into_iter().enumerate() {
+        if let Some(average) = average {
+            strategy
+                .base
+                .helix_group_stats
+                .record_group_response_waiting_time(group_id as i32, average);
+        }
+    }
+    strategy
+}
+
+/// Every group `get_helix_group_id` returns over many calls, for a choice that is random among
+/// candidates.
+fn chosen_groups(
+    strategy: &HelixLeastLoadedGroupRoutingStrategy,
+    request_id: i64,
+    original_group: i32,
+) -> HashSet<i32> {
+    (0..200)
+        .map(|_| strategy.get_helix_group_id(request_id, original_group))
+        .collect()
+}
+
+/// Java: testGetHelixGroupId, case by case.
+#[test]
+fn test_least_loaded_get_helix_group_id() {
+    // A group with no traffic in the window is chosen at once.
+    let strategy = least_loaded_with_averages([None, Some(5.0), Some(10.0)]);
+    assert_eq!(strategy.get_helix_group_id(0, -1), 0);
+    // A retry avoids the original request's group, and 10 is more than 1.5x the fastest 5.
+    assert_eq!(strategy.get_helix_group_id(0, 0), 1);
+
+    // Groups within 1.5x of the fastest are picked at random.
+    let strategy = least_loaded_with_averages([Some(5.0), Some(5.0), Some(10.0)]);
+    assert_eq!(chosen_groups(&strategy, 0, -1), HashSet::from([0, 1]));
+    assert_eq!(strategy.get_helix_group_id(0, 1), 0);
+
+    // 7.5 is exactly 1.5x the fastest, so still a candidate.
+    let strategy = least_loaded_with_averages([Some(5.0), Some(5.0), Some(7.5)]);
+    assert_eq!(chosen_groups(&strategy, 0, 0), HashSet::from([1, 2]));
+
+    // No data anywhere: the scan starts at request_id % group_count.
+    let strategy = least_loaded_with_averages([None, None, None]);
+    assert_eq!(strategy.get_helix_group_id(0, -1), 0);
+    assert_eq!(strategy.get_helix_group_id(1, -1), 1);
+    assert_eq!(strategy.get_helix_group_id(2, -1), 2);
+    assert_eq!(strategy.get_helix_group_id(3, -1), 0);
+    assert_eq!(strategy.get_helix_group_id(3, 0), 1);
+
+    // A retry takes the least loaded group other than the original's.
+    let strategy = least_loaded_with_averages([Some(5.0), Some(12.0), Some(12.0)]);
+    assert_eq!(strategy.get_helix_group_id(1, 1), 0);
+}
+
+/// With one group, a retry has nowhere else to go and goes back to it, as with round-robin.
+/// Java's least-loaded strategy throws here; an empty group map gives -1, as round-robin does.
+#[test]
+fn test_least_loaded_with_one_group_or_none() {
+    let strategy = HelixLeastLoadedGroupRoutingStrategy::from_base(
+        HelixGroupRoutingStrategy::new_with_monitor(
+            Arc::new(MockHealthMonitor::new()),
+            "test_store".to_string(),
+        ),
+    );
+    assert_eq!(strategy.get_helix_group_id(0, -1), -1);
+
+    strategy.update_helix_group_info(HashMap::from([(INSTANCE1.to_string(), 0)]));
+    strategy
+        .base
+        .helix_group_stats
+        .record_group_response_waiting_time(0, 5.0);
+    assert_eq!(strategy.get_helix_group_id(7, -1), 0);
+    assert_eq!(strategy.get_helix_group_id(7, 0), 0);
+}
+
+/// End to end through `track_request`: the multi-key latency the strategy records for each group
+/// is what steers later requests. Group 1 answered ten times slower, so every request goes to
+/// group 0, while round-robin over the same groups alternates.
+#[tokio::test(start_paused = true)]
+async fn test_least_loaded_follows_recorded_multi_key_latency() {
+    let strategy = HelixLeastLoadedGroupRoutingStrategy::from_base(
+        HelixGroupRoutingStrategy::new_with_monitor(
+            Arc::new(MockHealthMonitor::new()),
+            "test_store".to_string(),
+        ),
+    );
+    strategy.update_helix_group_info(HashMap::from([
+        (INSTANCE1.to_string(), 0),
+        (INSTANCE2.to_string(), 1),
+    ]));
+
+    let fast = RequestContext::new(1, RequestType::MultiGet).with_helix_group_id(0);
+    let slow = RequestContext::new(2, RequestType::MultiGet).with_helix_group_id(1);
+    assert!(strategy.track_request(&fast));
+    assert!(strategy.track_request(&slow));
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    fast.complete_request();
+    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    slow.complete_request();
+
+    for request_id in 0..20 {
+        assert_eq!(strategy.get_helix_group_id(request_id, -1), 0);
+    }
+    let round_robin: HashSet<i32> = (0..20)
+        .map(|request_id| strategy.base.get_helix_group_id(request_id, -1))
+        .collect();
+    assert_eq!(round_robin, HashSet::from([0, 1]));
 }

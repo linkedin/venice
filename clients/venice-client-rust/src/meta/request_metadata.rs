@@ -30,7 +30,9 @@ use crate::client::request_context::{GetRequestContext, MultiKeyRequestContext};
 use crate::compression::{CompressorFactory, VeniceCompressor};
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::d2_service_discovery::D2ServiceDiscovery;
-use crate::meta::helix_group_routing_strategy::{ClientRoutingStrategy, HelixGroupRoutingStrategy};
+use crate::meta::helix_group_routing_strategy::{
+    ClientRoutingStrategy, HelixGroupRoutingStrategy, HelixLeastLoadedGroupRoutingStrategy,
+};
 use crate::meta::instance_health_monitor::InstanceHealthMonitor;
 use crate::meta::least_loaded_routing_strategy::LeastLoadedRoutingStrategy;
 use crate::meta::metadata_extension::MetadataExtension;
@@ -405,11 +407,11 @@ impl RequestBasedMetadata {
                 // Java case HELIX_ASSISTED: (line 51)
                 if config.is_least_loaded_routing_strategy_for_helix_group_routing() {
                     // Java: new HelixLeastLoadedGroupRoutingStrategy(instanceHealthMonitor, metricsRepository, getStoreName())
-                    // TODO: Implement HelixLeastLoadedGroupRoutingStrategy
-                    panic!(
-                        "HelixLeastLoadedGroupRoutingStrategy is not implemented; \
-                         ClientConfigBuilder::build() rejects this configuration"
-                    )
+                    Arc::new(HelixLeastLoadedGroupRoutingStrategy::with_metrics_settings(
+                        instance_health_monitor,
+                        store_name.to_string(),
+                        &config.metrics_settings(),
+                    )) as Arc<dyn ClientRoutingStrategy>
                 } else {
                     // Java: new HelixGroupRoutingStrategy(instanceHealthMonitor, metricsRepository, getStoreName())
                     Arc::new(HelixGroupRoutingStrategy::with_metrics_settings(

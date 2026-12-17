@@ -363,9 +363,12 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Enable or disable least-loaded routing within Helix groups. That strategy is not
-    /// implemented, so `build()` rejects `true` with `HelixAssisted` routing, the default. With
-    /// `LeastLoaded` routing the setting is not read.
+    /// Choose how `HelixAssisted` routing picks a Helix group for a request: `true` for a group
+    /// with low recent multi-key latency, avoiding the original request's group on a retry, or
+    /// `false` for round-robin across groups. With `LeastLoaded` routing the setting is not read.
+    ///
+    /// **Java**: `setEnableLeastLoadedRoutingStrategyForHelixGroupRouting`
+    /// (`HelixLeastLoadedGroupRoutingStrategy`)
     pub fn least_loaded_routing_strategy_for_helix_group_routing(mut self, enabled: bool) -> Self {
         self.least_loaded_routing_strategy_for_helix_group_routing = Some(enabled);
         self
@@ -753,10 +756,9 @@ impl ClientConfigBuilder {
             }
         }
 
-        // VSON stores, least-loaded routing within Helix groups and the switch to Helix-assisted
-        // routing for HAR clusters do not exist in this client, so enabling any of them would
-        // report a feature that is not there. The value checks above run first, so a bad value is
-        // still reported as such.
+        // VSON stores and the switch to Helix-assisted routing for HAR clusters do not exist in
+        // this client, so enabling either would report a feature that is not there. The value
+        // checks above run first, so a bad value is still reported as such.
         if self.vson_store.unwrap_or(false) {
             return Err(ConfigError::InvalidConfig(
                 "vson_store(true) is not supported".to_string(),
@@ -767,18 +769,6 @@ impl ClientConfigBuilder {
                 "har_clusters is not supported: this client does not switch to HelixAssisted \
                  routing for the clusters in it. Set \
                  client_routing_strategy_type(ClientRoutingStrategyType::HelixAssisted) instead"
-                    .to_string(),
-            ));
-        }
-        if self
-            .least_loaded_routing_strategy_for_helix_group_routing
-            .unwrap_or(false)
-            && self.client_routing_strategy_type.unwrap_or_default()
-                == ClientRoutingStrategyType::HelixAssisted
-        {
-            return Err(ConfigError::InvalidConfig(
-                "least_loaded_routing_strategy_for_helix_group_routing(true) is not supported with \
-                 HelixAssisted routing: the client has no least-loaded Helix group strategy"
                     .to_string(),
             ));
         }
@@ -1203,9 +1193,8 @@ mod tests {
         );
     }
 
-    /// VSON stores and least-loaded routing within Helix groups are not implemented, so enabling
-    /// either fails the build instead of reporting a feature that is not there, or panicking when
-    /// the client is created.
+    /// VSON stores are not implemented, so enabling them fails the build instead of reporting a
+    /// feature that is not there.
     #[test]
     fn test_unsupported_settings_are_rejected() {
         let err = ClientConfig::test_builder()
@@ -1216,29 +1205,23 @@ mod tests {
             matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("vson_store")),
             "{err:?}"
         );
+    }
 
-        // HelixAssisted is the default routing, so leaving it unset must be rejected too.
-        for routing in [None, Some(ClientRoutingStrategyType::HelixAssisted)] {
-            let mut builder = ClientConfig::test_builder()
-                .least_loaded_routing_strategy_for_helix_group_routing(true);
-            if let Some(routing) = routing {
-                builder = builder.client_routing_strategy_type(routing);
-            }
-            let err = builder
+    /// Least-loaded group selection builds with either routing strategy; `LeastLoaded` routing
+    /// never reads it.
+    #[test]
+    fn test_least_loaded_helix_group_routing_builds() {
+        for routing in [
+            ClientRoutingStrategyType::HelixAssisted,
+            ClientRoutingStrategyType::LeastLoaded,
+        ] {
+            let config = ClientConfig::test_builder()
+                .client_routing_strategy_type(routing)
+                .least_loaded_routing_strategy_for_helix_group_routing(true)
                 .build()
-                .expect_err("least-loaded routing within Helix groups is not implemented");
-            assert!(
-                matches!(err, ConfigError::InvalidConfig(ref m)
-                    if m.contains("least_loaded_routing_strategy_for_helix_group_routing")),
-                "{routing:?}: {err:?}"
-            );
+                .unwrap_or_else(|e| panic!("{routing:?}: {e:?}"));
+            assert!(config.least_loaded_routing_strategy_for_helix_group_routing);
         }
-        // LeastLoaded routing never reads the setting.
-        ClientConfig::test_builder()
-            .client_routing_strategy_type(ClientRoutingStrategyType::LeastLoaded)
-            .least_loaded_routing_strategy_for_helix_group_routing(true)
-            .build()
-            .expect("LeastLoaded routing does not use the Helix group strategy");
     }
 
     #[test]
