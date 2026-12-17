@@ -79,6 +79,7 @@ jobs:
           source "${VENICE_E2E_DIR}/env"
           # The test skips itself without these variables; make sure it runs.
           test -n "${VENICE_TEST_E2E_ZOOKEEPER}" && test -n "${VENICE_TEST_E2E_STORES}"
+          test -n "${VENICE_TEST_E2E_COMPUTE_STORE}"
           cargo test --locked --all-features --test e2e
 
       - name: Stop the cluster

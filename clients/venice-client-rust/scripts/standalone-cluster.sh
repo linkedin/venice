@@ -8,7 +8,8 @@
 #   scripts/standalone-cluster.sh stop    stop everything started by `start`
 #
 # `start` pushes two stores with the quickstart sample data (keys "1".."100", values "val1".."val100"):
-# test-store (uncompressed) and zstd-store (ZSTD_WITH_DICT), and writes the settings the tests read to
+# test-store (uncompressed) and zstd-store (ZSTD_WITH_DICT). It also pushes compute-store, with read compute
+# enabled, holding the members scripts/ComputeStoreData.java writes. It writes the settings the tests read to
 # $VENICE_E2E_DIR/env. Requires Java 17 (JAVA_HOME or java on PATH), python3 and curl.
 #
 # Environment:
@@ -29,6 +30,7 @@ CLUSTER=venice-cluster0
 CONTROLLER_URL=http://127.0.0.1:5555
 ZK_ADDRESS=127.0.0.1:2181
 STORES=(test-store zstd-store)
+COMPUTE_STORE=compute-store
 
 java_bin="${JAVA_HOME:+${JAVA_HOME}/bin/}java"
 admin_tool_jar="${repo_root}/clients/venice-admin-tool/build/libs/venice-admin-tool-all.jar"
@@ -72,6 +74,33 @@ wait_for_port() {
 
 admin() {
   "${java_bin}" -jar "${admin_tool_jar}" "$@" --url "${CONTROLLER_URL}" --cluster "${CLUSTER}" 2>/dev/null
+}
+
+# create_and_push <store> <schema dir> <input path> <update-store option>...: create a store from the
+# keySchema.avsc and valueSchema.avsc in <schema dir>, set the options, push <input path>, and check that the
+# push produced version 1. Uses hadoop_classpath from start.
+create_and_push() {
+  local store="$1" schemas="$2" input="$3"
+  shift 3
+  admin --new-store --store "${store}" --key-schema-file "${schemas}/keySchema.avsc" \
+    --value-schema-file "${schemas}/valueSchema.avsc" >/dev/null
+  admin --update-store --store "${store}" --storage-quota -1 --storage-node-read-quota-enabled true "$@" >/dev/null
+  local properties="${work_dir}/runtime/${store}-push.properties"
+  cat >"${properties}" <<EOF
+venice.discover.urls=${CONTROLLER_URL}
+venice.store.name=${store}
+input.path=${input}
+controller.request.retry.attempts=5
+venice.writer.close.timeout.ms=500
+poll.job.status.interval.ms=1000
+EOF
+  # VenicePushJob exits non-zero even after a successful push, so check the store's version instead.
+  "${java_bin}" -cp "${hadoop_classpath}${push_job_jar}" com.linkedin.venice.hadoop.VenicePushJob \
+    "${properties}" >"${work_dir}/logs/push-${store}.log" 2>&1 || true
+  if ! admin --describe-store --store "${store}" | grep -qE '"currentVersion" ?: ?1,'; then
+    log "push to ${store} did not produce version 1; see ${work_dir}/logs/push-${store}.log"
+    exit 1
+  fi
 }
 
 start_background() {
@@ -181,30 +210,22 @@ EOF
     compression=NO_OP
     [[ "${store}" == zstd-store ]] && compression=ZSTD_WITH_DICT
     log "creating ${store} (${compression}) and pushing the sample data"
-    admin --new-store --store "${store}" --key-schema-file "${sample_data}/schema/keySchema.avsc" \
-      --value-schema-file "${sample_data}/schema/valueSchema.avsc" >/dev/null
-    admin --update-store --store "${store}" --storage-quota -1 --storage-node-read-quota-enabled true \
-      --compression-strategy "${compression}" >/dev/null
-    cat >"${runtime}/${store}-push.properties" <<EOF
-venice.discover.urls=${CONTROLLER_URL}
-venice.store.name=${store}
-input.path=${sample_data}/batch-push-data
-controller.request.retry.attempts=5
-venice.writer.close.timeout.ms=500
-poll.job.status.interval.ms=1000
-EOF
-    # VenicePushJob exits non-zero even after a successful push, so check the store's version instead.
-    "${java_bin}" -cp "${hadoop_classpath}${push_job_jar}" com.linkedin.venice.hadoop.VenicePushJob \
-      "${runtime}/${store}-push.properties" >"${work_dir}/logs/push-${store}.log" 2>&1 || true
-    if ! admin --describe-store --store "${store}" | grep -qE '"currentVersion" ?: ?1,'; then
-      log "push to ${store} did not produce version 1; see ${work_dir}/logs/push-${store}.log"
-      exit 1
-    fi
+    create_and_push "${store}" "${sample_data}/schema" "${sample_data}/batch-push-data" \
+      --compression-strategy "${compression}"
   done
+
+  # The members read compute runs on. ComputeStoreData.java writes their schemas and push data with the
+  # push job's Avro.
+  local compute_data="${runtime}/${COMPUTE_STORE}"
+  log "creating ${COMPUTE_STORE} (read compute enabled) and pushing its members"
+  "${java_bin}" -cp "${push_job_jar}" "${crate_dir}/scripts/ComputeStoreData.java" "${compute_data}" \
+    >"${work_dir}/logs/${COMPUTE_STORE}-data.log" 2>&1
+  create_and_push "${COMPUTE_STORE}" "${compute_data}" "${compute_data}/data" --read-computation-enabled true
 
   cat >"${work_dir}/env" <<EOF
 export VENICE_TEST_E2E_ZOOKEEPER=${ZK_ADDRESS}
 export VENICE_TEST_E2E_STORES=$(IFS=,; echo "${STORES[*]}")
+export VENICE_TEST_E2E_COMPUTE_STORE=${COMPUTE_STORE}
 EOF
   log "cluster is up; settings for the tests are in ${work_dir}/env"
 }

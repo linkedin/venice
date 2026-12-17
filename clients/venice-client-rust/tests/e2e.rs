@@ -7,6 +7,8 @@
 //! - `VENICE_TEST_E2E_ZOOKEEPER`: the ZooKeeper that the routers and servers announce D2 into.
 //! - `VENICE_TEST_E2E_STORES`: comma-separated stores holding the quickstart sample data, string
 //!   keys `"1"`..`"100"` with string values `"val1"`..`"val100"`.
+//! - `VENICE_TEST_E2E_COMPUTE_STORE`: a store with read compute enabled holding the members
+//!   `scripts/ComputeStoreData.java` writes, keys `"member1"`..`"member20"`.
 //!
 //! ```text
 //! source "$VENICE_E2E_DIR/env" && cargo test --features zookeeper --test e2e
@@ -17,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use apache_avro::Schema;
 use apache_avro::types::Value;
-use venice_client::client::{AvroFastClient, VeniceKey};
+use venice_client::client::{AvroFastClient, ComputeValue, VeniceKey};
 use venice_client::config::ClientConfig;
 use venice_client::discovery::{ZkD2Config, ZkD2ServiceTransportFactory};
 use venice_client::transport::NoContext;
@@ -127,4 +129,109 @@ async fn reads_each_store_through_zookeeper_d2() {
 
         client.close().await.expect("close client");
     }
+}
+
+/// Number of members in the compute store, as `scripts/ComputeStoreData.java` writes them.
+const MEMBERS: usize = 20;
+
+/// Read compute against the members `scripts/ComputeStoreData.java` pushes, each built from its
+/// number `i`. The server parses the result schema the client builds and checks each projected
+/// field against the value schema, so this is where the result schema has to be exact: `name`
+/// carries `avro.java.string`, `joined` a logical type, and `work` only refers to the record that
+/// `home` defines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn computes_on_the_servers_through_zookeeper_d2() {
+    let (Ok(zookeeper), Ok(store)) = (
+        std::env::var("VENICE_TEST_E2E_ZOOKEEPER"),
+        std::env::var("VENICE_TEST_E2E_COMPUTE_STORE"),
+    ) else {
+        eprintln!("VENICE_TEST_E2E_COMPUTE_STORE is not set; skipping the compute end-to-end test");
+        return;
+    };
+    let _ = env_logger::builder().is_test(true).try_init();
+    let client = connect(&zookeeper, &store).await;
+    let member = |i: usize| VeniceKey::new(format!("member{i}"));
+    let keys: HashSet<_> = (1..=MEMBERS + 2).map(member).collect();
+    let request = client
+        .compute()
+        .project(["name", "joined", "work"])
+        .dot_product("embedding", vec![1.0, 0.0, 2.0], "dot")
+        .cosine_similarity("embedding", vec![1.0, 1.0, 1.0], "cosine")
+        .hadamard_product("embedding", vec![2.0, 2.0, 2.0], "product")
+        .dot_product("nullable_embedding", vec![2.0, 3.0], "nullable_dot")
+        .dot_product("embedding", vec![1.0], "short_dot")
+        .count("tags", "tag_count");
+
+    let results = request
+        .execute(keys.clone(), &NoContext)
+        .await
+        .expect("compute");
+    assert_eq!(results.len(), MEMBERS, "the two missing keys are left out");
+    for i in 1..=MEMBERS {
+        let result = &results[&member(i)];
+        let f = i as f32;
+        assert_eq!(
+            result.get_string("name").expect("name"),
+            format!("member {i}")
+        );
+        assert_eq!(result.get_int("joined").expect("joined"), 19_000 + i as i32);
+        let work = if i % 2 == 1 {
+            ComputeValue::Record(vec![
+                (
+                    "city".to_string(),
+                    ComputeValue::String(format!("office {i}")),
+                ),
+                ("kind".to_string(), ComputeValue::Enum("WORK".to_string())),
+            ])
+        } else {
+            ComputeValue::Null
+        };
+        assert_eq!(result.get("work").expect("work"), &work, "member{i}");
+        assert_eq!(result.get_float("dot").expect("dot"), 3.0 * f + 4.0);
+        let norm = (f * f + (f + 1.0).powi(2) + (f + 2.0).powi(2)).sqrt() * 3f32.sqrt();
+        let cosine = result.get_float("cosine").expect("cosine");
+        assert!(
+            (cosine - (3.0 * f + 3.0) / norm).abs() < 1e-5,
+            "member{i}: {cosine}"
+        );
+        assert_eq!(
+            result.get_float_array("product").expect("product"),
+            vec![2.0 * f, 2.0 * f + 2.0, 2.0 * f + 4.0]
+        );
+        if i % 3 == 0 {
+            assert_eq!(
+                result.get("nullable_dot").expect("nullable_dot"),
+                &ComputeValue::Null
+            );
+        } else {
+            assert_eq!(
+                result.get_float("nullable_dot").expect("nullable_dot"),
+                2.0 + 3.0 * f
+            );
+        }
+        let err = result
+            .get_float("short_dot")
+            .expect_err("the vectors differ in length");
+        assert!(
+            err.to_string()
+                .contains("size of dot product parameter is: 1"),
+            "member{i}: {err}"
+        );
+        assert_eq!(
+            result.get_int("tag_count").expect("tag_count"),
+            (i % 4) as i32
+        );
+    }
+
+    let streamed = request
+        .streaming_execute(keys, &NoContext)
+        .await
+        .expect("streaming compute");
+    assert!(streamed.is_full_response);
+    assert_eq!(streamed.value_map.len(), MEMBERS);
+    let mut missing = streamed.non_existing_keys;
+    missing.sort_by(|a, b| a.inner().cmp(b.inner()));
+    assert_eq!(missing, vec![member(MEMBERS + 1), member(MEMBERS + 2)]);
+
+    client.close().await.expect("close client");
 }
