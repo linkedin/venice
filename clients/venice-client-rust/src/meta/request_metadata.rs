@@ -133,6 +133,11 @@ pub struct RequestBasedMetadata {
     /// **Java**: `private volatile boolean isReady` (line 113)
     is_ready: Arc<AtomicBool>,
 
+    /// Set by `close()`. A closed instance starts no refresh loop, and a `start()` that is
+    /// waiting for readiness returns.
+    /// **Java**: `private volatile boolean closed`
+    closed: Arc<AtomicBool>,
+
     /// **Java**: `private AtomicReference<String> serverClusterName` (line 115)
     ///
     /// Published via atomic Arc swap so readers on the hot path never block
@@ -373,6 +378,7 @@ impl RequestBasedMetadata {
             latest_super_set_value_schema_id: Arc::new(AtomicI32::new(-1)),
             batch_get_limit: Arc::new(AtomicI32::new(0)),
             is_ready: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
             server_cluster_name: Arc::new(ArcSwap::from_pointee(String::new())),
             retry_policy: Arc::new(ArcSwap::from_pointee(RetryPolicySnapshot::default())),
             invalid_retry_policy_warned: Arc::new(std::sync::Mutex::new(None)),
@@ -1014,6 +1020,8 @@ impl RequestBasedMetadata {
     /// 2. Initial metadata fetch (refresh)
     /// 3. Waiting for ready state (isReadyLatch.await)
     pub async fn start(&self) -> VeniceResult<()> {
+        self.check_not_closed()?;
+
         // 1. Discover D2 service (simplified - assuming cluster_url is already correct)
         // Java: discoverD2Service() (line 198)
         self.discover_d2_service().await?;
@@ -1032,14 +1040,28 @@ impl RequestBasedMetadata {
         // 3. Start periodic refresh in background BEFORE waiting for ready.
         // If the initial refresh_internal() failed (e.g. dictionary fetch 404),
         // the background loop will keep retrying until is_ready becomes true.
+        // A second start() reuses the loop the first one started.
         self.start_refresh_loop().await;
 
         // 4. Wait for ready
         // Java: isReadyLatch.await() (line 211)
-        while !self.is_ready() {
-            self.ready_notify.notified().await;
+        self.wait_until_ready().await;
+        if !self.is_ready() {
+            // `close()` ended the wait: no refresh loop will make the metadata ready.
+            return self.check_not_closed();
         }
 
+        Ok(())
+    }
+
+    /// Fails once `close()` has been called.
+    fn check_not_closed(&self) -> VeniceResult<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(VeniceError::ClientException(format!(
+                "The client for store {} has been closed",
+                self.store_name
+            )));
+        }
         Ok(())
     }
 
@@ -1048,6 +1070,13 @@ impl RequestBasedMetadata {
     /// **Java method**: `public void close() throws IOException`
     /// (RequestBasedMetadata.java lines 660-681)
     pub async fn close(&self) {
+        // Set before stopping the loop: `start_refresh_loop` checks it under the same lock that
+        // `stop_refresh_loop` takes, so a concurrent `start()` either sees it and starts no loop
+        // or starts one that is then stopped here.
+        self.closed.store(true, Ordering::Release);
+        // Release a `start()` that is waiting for readiness.
+        self.ready_notify.notify_waiters();
+
         // Stop scheduler
         self.stop_refresh_loop().await;
 
@@ -1297,9 +1326,18 @@ impl RequestBasedMetadata {
     /// metadata fetch completes. Equivalent to Java's `isReadyLatch.await()`.
     ///
     /// **Java equivalent**: `isReadyLatch.await()` (RequestBasedMetadata.java line 211)
+    ///
+    /// Also returns, without the metadata being ready, once the metadata is closed.
     pub async fn wait_until_ready(&self) {
-        if !self.is_ready() {
-            self.ready_notify.notified().await;
+        loop {
+            // Register before checking: `notify_waiters` stores no permit, so a waiter that
+            // registered only after a refresh set readiness and notified would wait forever. A
+            // `Notified` receives `notify_waiters` wakeups from the moment it is created.
+            let notified = self.ready_notify.notified();
+            if self.is_ready() || self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -2192,7 +2230,20 @@ impl RequestBasedMetadata {
     /// Start background refresh loop
     ///
     /// **Java**: Scheduled via `scheduler.schedule(this::refresh, ...)` (line 644)
+    ///
+    /// Starts at most one loop: a call while a loop is running, or after `close()`, does
+    /// nothing.
     pub async fn start_refresh_loop(&self) {
+        // Held until the new task is stored, so `stop_refresh_loop` either sees no loop and
+        // `closed` already set, or sees and stops this one.
+        let mut refresh_task = self.refresh_task.write().await;
+        if self.closed.load(Ordering::Acquire)
+            || refresh_task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
         let metadata_clone = Self::clone_for_task(self);
 
         let task = tokio::spawn(async move {
@@ -2212,7 +2263,6 @@ impl RequestBasedMetadata {
         });
 
         *self.refresh_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
-        let mut refresh_task = self.refresh_task.write().await;
         *refresh_task = Some(task);
     }
 
@@ -2273,6 +2323,7 @@ impl RequestBasedMetadata {
             latest_super_set_value_schema_id: Arc::clone(&self.latest_super_set_value_schema_id),
             batch_get_limit: Arc::clone(&self.batch_get_limit),
             is_ready: Arc::clone(&self.is_ready),
+            closed: Arc::clone(&self.closed),
             server_cluster_name: Arc::clone(&self.server_cluster_name),
             retry_policy: Arc::clone(&self.retry_policy),
             invalid_retry_policy_warned: Arc::clone(&self.invalid_retry_policy_warned),

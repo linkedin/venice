@@ -3052,6 +3052,136 @@ async fn test_start_does_not_deadlock_when_initial_refresh_fails() {
     metadata.close().await;
 }
 
+/// Serves the mock store's metadata and counts the metadata requests.
+struct CountingMetadataClient {
+    inner: MockMetadataHttpClient,
+    status: Option<u16>,
+    metadata_requests: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingMetadataClient {
+    /// Answers every metadata request with `status` when given, and with the mock store's
+    /// metadata otherwise.
+    fn new(status: Option<u16>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: MockMetadataHttpClient {
+                return_discovery: true,
+            },
+            status,
+            metadata_requests: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn metadata_requests(&self) -> usize {
+        self.metadata_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TransportClient for CountingMetadataClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/metadata/") {
+            self.metadata_requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(status) = self.status {
+                return Err(VeniceError::HttpStatus {
+                    status,
+                    request_path: request_path.to_string(),
+                });
+            }
+        }
+        self.inner.get(request_path).await
+    }
+}
+
+fn metadata_over(client: &Arc<CountingMetadataClient>) -> Arc<RequestBasedMetadata> {
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        Arc::clone(client) as Arc<dyn TransportClient>,
+    );
+    metadata.set_metadata_transport_client(Arc::clone(client) as Arc<dyn TransportClient>);
+    Arc::new(metadata)
+}
+
+/// A second `start()` reuses the refresh loop the first one started, so the metadata keeps
+/// being refreshed once per interval.
+#[tokio::test(start_paused = true)]
+async fn a_second_start_reuses_the_refresh_loop() {
+    let client = CountingMetadataClient::new(None);
+    let metadata = metadata_over(&client);
+    metadata.set_refresh_interval_secs(10);
+
+    metadata.start().await.expect("first start");
+    metadata.start().await.expect("second start");
+    let after_start = client.metadata_requests();
+
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert_eq!(
+        client.metadata_requests() - after_start,
+        3,
+        "one refresh per 10 s interval over 35 s"
+    );
+    metadata.close().await;
+}
+
+/// `close()` while `start()` waits for metadata that does not come ends the wait with an
+/// error and leaves no refresh loop behind, and a closed instance cannot be started again.
+#[tokio::test(start_paused = true)]
+async fn close_ends_a_waiting_start_and_stops_the_refresh_loop() {
+    let client = CountingMetadataClient::new(Some(500));
+    let metadata = metadata_over(&client);
+
+    let starting = tokio::spawn({
+        let metadata = Arc::clone(&metadata);
+        async move { metadata.start().await }
+    });
+    // Let start() fail its first fetch and begin waiting on the refresh loop.
+    tokio::time::sleep(Duration::from_secs(
+        INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS + 1,
+    ))
+    .await;
+    assert!(
+        !starting.is_finished(),
+        "start() waits while the metadata fails"
+    );
+
+    metadata.close().await;
+    let started = tokio::time::timeout(Duration::from_secs(1), starting)
+        .await
+        .expect("close() ends the wait")
+        .expect("start task");
+    assert!(
+        matches!(started, Err(VeniceError::ClientException(ref m)) if m.contains("closed")),
+        "{started:?}"
+    );
+
+    let after_close = client.metadata_requests();
+    tokio::time::sleep(Duration::from_secs(
+        INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS * 4,
+    ))
+    .await;
+    assert_eq!(
+        client.metadata_requests(),
+        after_close,
+        "no refresh after close()"
+    );
+
+    assert!(
+        matches!(metadata.start().await, Err(VeniceError::ClientException(ref m)) if m.contains("closed"))
+    );
+    metadata.start_refresh_loop().await;
+    tokio::time::sleep(Duration::from_secs(
+        INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS * 4,
+    ))
+    .await;
+    assert_eq!(
+        client.metadata_requests(),
+        after_close,
+        "a closed instance starts no refresh loop"
+    );
+}
+
 #[tokio::test]
 async fn test_warmup_succeeds_with_default_http_client() {
     let config = ClientConfig::for_test();
