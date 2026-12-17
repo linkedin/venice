@@ -26,7 +26,7 @@ import org.testng.annotations.Test;
 public class VeniceServerContextTest {
   @DataProvider
   public Object[][] metaStoreMetricsSettings() {
-    return new Object[][] { { VeniceProperties.empty(), false },
+    return new Object[][] { { VeniceProperties.empty(), true },
         { new VeniceProperties(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false")), false },
         { new VeniceProperties(Map.of(VENICE_META_STORE_METRICS_ENABLED, "true")), true } };
   }

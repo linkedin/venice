@@ -8,6 +8,7 @@ import static com.linkedin.davinci.store.rocksdb.RocksDBServerConfig.ROCKSDB_RMD
 import static com.linkedin.venice.ConfigKeys.*;
 import static com.linkedin.venice.integration.utils.VeniceTwoLayerMultiRegionMultiClusterWrapper.addKafkaClusterIDMappingToServerConfigs;
 import static com.linkedin.venice.meta.PersistenceType.ROCKS_DB;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.DEFAULT_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.OTEL_VENICE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 
@@ -558,7 +559,8 @@ public class VeniceServerWrapper extends ProcessWrapper implements MetricsAware 
     return new VeniceMetricsConfig.Builder().setServiceName(SERVICE_NAME)
         .setMetricPrefix(SERVICE_METRIC_PREFIX)
         .setMetricEntities(SERVER_METRIC_ENTITIES)
-        .setEmitMetaStoreMetrics(serverProps.getBoolean(VENICE_META_STORE_METRICS_ENABLED, false))
+        .setEmitMetaStoreMetrics(
+            serverProps.getBoolean(VENICE_META_STORE_METRICS_ENABLED, DEFAULT_META_STORE_METRICS_ENABLED))
         .setTehutiMetricConfig(MetricsRepositoryUtils.createDefaultSingleThreadedMetricConfig());
   }
 

@@ -1,6 +1,7 @@
 package com.linkedin.venice.server;
 
 import static com.linkedin.venice.server.VeniceServer.SERVER_SERVICE_NAME;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.DEFAULT_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 
 import com.linkedin.d2.balancer.D2Client;
@@ -150,7 +151,8 @@ public class VeniceServerContext {
             new VeniceMetricsConfig.Builder().setServiceName(SERVER_SERVICE_NAME)
                 .setMetricPrefix("server")
                 .setTehutiMetricConfig(tehutiMetricConfig)
-                .setEmitMetaStoreMetrics(properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, false))
+                .setEmitMetaStoreMetrics(
+                    properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, DEFAULT_META_STORE_METRICS_ENABLED))
                 .build());
       }
       if (serviceDiscoveryAnnouncers == null && !isServiceDiscoveryAnnouncerSet) {

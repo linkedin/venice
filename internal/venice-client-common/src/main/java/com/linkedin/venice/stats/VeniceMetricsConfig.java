@@ -42,8 +42,9 @@ public class VeniceMetricsConfig {
    */
   public static final String TEHUTI_VENICE_METRICS_ENABLED = "tehuti.venice.metrics.enabled";
 
-  /** Server and router switch for dedicated non-disk metrics for per-user meta stores (default: false). */
+  /** Server and router switch for dedicated non-disk metrics for per-user meta stores. */
   public static final String VENICE_META_STORE_METRICS_ENABLED = "venice.meta.store.metrics.enabled";
+  public static final boolean DEFAULT_META_STORE_METRICS_ENABLED = true;
 
   /**
    * Configuration to reuse the {@link io.opentelemetry.api.OpenTelemetry} instance
@@ -284,7 +285,7 @@ public class VeniceMetricsConfig {
     private Collection<MetricEntity> metricEntities = new ArrayList<>();
     private boolean emitOtelMetrics = false;
     private boolean emitTehutiMetrics = true;
-    private boolean emitMetaStoreMetrics = true;
+    private boolean emitMetaStoreMetrics = DEFAULT_META_STORE_METRICS_ENABLED;
     private boolean useOpenTelemetryInitializedByApplication = false;
     private String otelCustomDescriptionForHistogramMetrics = null;
     private boolean exportOtelMetricsToEndpoint = false;

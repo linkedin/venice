@@ -152,7 +152,7 @@ public class SystemStoreMultiColoTest {
       }
     }
 
-    // The default suppresses meta-store heartbeat metrics, while push-status metrics still report.
+    // Verify that heartbeat delay metrics are registered in the server's MetricsRepository for system stores.
     String metaStoreName = VeniceSystemStoreUtils.getMetaStoreName(userStoreName);
     String pushStatusStoreName = VeniceSystemStoreUtils.getDaVinciPushStatusStoreName(userStoreName);
     // The versioned stats reporter creates metrics with the format:
@@ -169,9 +169,10 @@ public class SystemStoreMultiColoTest {
     for (VeniceServerWrapper serverWrapper: cluster.getVeniceServers()) {
       Set<String> metricNames = serverWrapper.getMetricsRepository().metrics().keySet();
 
-      Assert.assertFalse(
+      Assert.assertTrue(
           metricNames.stream().anyMatch(name -> name.contains(metaStoreMetricPrefix)),
-          "Meta store heartbeat delay metrics should be disabled by default: " + metaStoreMetricPrefix);
+          "Expected heartbeat delay metric for meta system store " + metaStoreName
+              + " in server MetricsRepository, but not found. Looked for prefix: " + metaStoreMetricPrefix);
       Assert.assertTrue(
           metricNames.stream().anyMatch(name -> name.contains(pushStatusStoreMetricPrefix)),
           "Expected heartbeat delay metric for push status system store " + pushStatusStoreName

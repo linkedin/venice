@@ -3,6 +3,7 @@ package com.linkedin.venice.router;
 import static com.linkedin.venice.CommonConfigKeys.SSL_FACTORY_CLASS_NAME;
 import static com.linkedin.venice.ConfigConstants.DEFAULT_PUSH_STATUS_STORE_HEARTBEAT_EXPIRATION_TIME_IN_SECONDS;
 import static com.linkedin.venice.VeniceConstants.DEFAULT_SSL_FACTORY_CLASS_NAME;
+import static com.linkedin.venice.stats.VeniceMetricsConfig.DEFAULT_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.stats.VeniceMetricsConfig.VENICE_META_STORE_METRICS_ENABLED;
 import static com.linkedin.venice.utils.concurrent.BlockingQueueType.LINKED_BLOCKING_QUEUE;
 
@@ -345,7 +346,8 @@ public class RouterServer extends AbstractVeniceService {
             .setMetricEntities(ROUTER_SERVICE_METRIC_ENTITIES)
             .extractAndSetOtelConfigs(properties.getAsMap())
             .setTehutiMetricConfig(tehutiMetricConfig)
-            .setEmitMetaStoreMetrics(properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, false))
+            .setEmitMetaStoreMetrics(
+                properties.getBoolean(VENICE_META_STORE_METRICS_ENABLED, DEFAULT_META_STORE_METRICS_ENABLED))
             .build());
   }
 

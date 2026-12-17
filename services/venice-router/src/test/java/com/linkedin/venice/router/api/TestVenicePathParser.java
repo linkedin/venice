@@ -228,8 +228,8 @@ public class TestVenicePathParser {
 
   @DataProvider
   public Object[][] routerMetaStoreMetricsSettings() {
-    return new Object[][] { { VeniceProperties.empty(), false },
-        { new VeniceProperties(Map.of(VENICE_META_STORE_METRICS_ENABLED, "true")), true } };
+    return new Object[][] { { VeniceProperties.empty(), true },
+        { new VeniceProperties(Map.of(VENICE_META_STORE_METRICS_ENABLED, "false")), false } };
   }
 
   @Test(dataProvider = "routerMetaStoreMetricsSettings")
