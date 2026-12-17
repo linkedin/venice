@@ -323,6 +323,69 @@ impl AvroFastClient {
     /// Single-key get returning the raw [`EntityResponse`] (undecoded Avro
     /// bytes plus the writer schema id). Uses the retry client when single-get
     /// long-tail retry is enabled.
+    ///
+    /// The entity methods are where a decoder of your own plugs in, the counterpart of Java's
+    /// `ClientConfig.setValueDeserializerFactory`. They go through the same routing, long-tail
+    /// retry and load control as [`get`](Self::get) and return the value bytes with the id of the
+    /// schema they were written with. Look that schema up in [`metadata`](Self::metadata) and
+    /// decode the bytes your way, building the decoder once per schema id as Java builds one
+    /// deserializer per writer schema. [`batch_get_entities`](Self::batch_get_entities) and the
+    /// streaming entity methods return the same [`EntityResponse`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use std::collections::HashMap;
+    /// use std::sync::Arc;
+    /// use venice_client::apache_avro::Schema;
+    /// use venice_client::client::{AvroFastClient, VeniceKey};
+    /// use venice_client::transport::NoContext;
+    /// use venice_client::{EntityResponse, VeniceError, VeniceResult};
+    ///
+    /// // Your value type and decoder, for example one that reads the Avro bytes into a protobuf
+    /// // message.
+    /// struct MyValue;
+    /// struct MyDecoder;
+    ///
+    /// impl MyDecoder {
+    ///     fn new(_writer_schema: &Schema) -> Self {
+    ///         MyDecoder
+    ///     }
+    ///
+    ///     fn decode(&self, _bytes: &[u8]) -> VeniceResult<MyValue> {
+    ///         Ok(MyValue)
+    ///     }
+    /// }
+    ///
+    /// fn decode(
+    ///     client: &AvroFastClient,
+    ///     decoders: &mut HashMap<i32, Arc<MyDecoder>>,
+    ///     entity: &EntityResponse,
+    /// ) -> VeniceResult<MyValue> {
+    ///     let schema_id = entity.venice_avro_schema_id;
+    ///     let decoder = match decoders.get(&schema_id) {
+    ///         Some(decoder) => Arc::clone(decoder),
+    ///         None => {
+    ///             let writer_schema = client.metadata().get_value_schema(schema_id).ok_or_else(|| {
+    ///                 VeniceError::SchemaError(format!("no writer schema for value schema id {schema_id}"))
+    ///             })?;
+    ///             let decoder = Arc::new(MyDecoder::new(&writer_schema));
+    ///             decoders.insert(schema_id, Arc::clone(&decoder));
+    ///             decoder
+    ///         }
+    ///     };
+    ///     decoder.decode(&entity.avro_value)
+    /// }
+    ///
+    /// # async fn example(client: &AvroFastClient) -> VeniceResult<()> {
+    /// let mut decoders = HashMap::new();
+    /// let key = VeniceKey::from_string("my_key".to_string());
+    /// if let Some(entity) = client.get_entity(&key, &NoContext).await? {
+    ///     let _value = decode(client, &mut decoders, &entity)?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn get_entity<K: VeniceKeyBound>(
         &self,
         key: &K,
