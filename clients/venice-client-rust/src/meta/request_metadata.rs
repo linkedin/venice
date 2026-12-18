@@ -6,18 +6,16 @@
 //! # Architecture
 //!
 //! The metadata system follows these principles:
-//! - **Server-based fetching**: Metadata is fetched directly from Venice routers/servers via HTTP
+//! - **Server-based fetching**: Metadata is fetched from the store's Venice servers over HTTP
 //! - **Background refresh**: Periodic updates in background tasks (default: every 60 seconds)
 //! - **Atomic updates**: Field updates use atomic operations for lock-free reads
 //! - **Cache consistency**: Multiple concurrent caches managed with DashMap
 //!
-//! # Schema Compliance
+//! # Response schema
 //!
-//! This implementation uses the exact Venice Avro schema:
-//! ```text
-//! Schema: /venice/internal/venice-common/src/main/resources/avro/MetadataResponseRecord/v2/MetadataResponseRecord.avsc
-//! Namespace: com.linkedin.venice.metadata.response
-//! ```
+//! A metadata response is decoded with the `com.linkedin.venice.metadata.response`
+//! `MetadataResponseRecord` version the server reports. Versions 2 to 6 are embedded, and a newer
+//! one is fetched from the routers.
 //!
 //! # Java Implementation Reference
 //!
@@ -152,8 +150,7 @@ struct RetryPolicySnapshot {
 /// **Java class**: `com.linkedin.venice.fastclient.meta.RequestBasedMetadata`
 /// Location: `/venice/clients/venice-client/src/main/java/com/linkedin/venice/fastclient/meta/RequestBasedMetadata.java`
 ///
-/// This Rust implementation maintains complete parity with all Java fields and methods.
-/// See individual method documentation for line number mappings.
+/// Methods name the Java methods they port, with their line numbers.
 pub struct RequestBasedMetadata {
     // Configuration
     /// **Java**: `ClientConfig clientConfig` parameter (constructor line 120)
@@ -625,16 +622,10 @@ impl RequestBasedMetadata {
         Ok(self.current_version.load(Ordering::Acquire))
     }
 
-    /// Get partition ID for a given key
-    ///
-    /// **Java method**: `public int getPartitionId(int version, ByteBuffer key)`
-    /// (RequestBasedMetadata.java lines 167-173)
-    ///
-    /// Note: Partitioning logic requires VenicePartitioner implementation (not yet ported)
     /// Get partition ID for a key in a specific version
     ///
     /// **Java method**: `public int getPartitionId(int version, ByteBuffer key)`
-    /// (RequestBasedMetadata.java lines 167-173)
+    /// (RequestBasedMetadata.java lines 237-243)
     ///
     /// # Arguments
     /// * `version` - The store version number
@@ -709,10 +700,8 @@ impl RequestBasedMetadata {
 
     /// Select a replica for a given partition with routing strategy
     ///
-    /// **Java method**: `protected InstanceHealthMonitor.ReplicaHealthInfo getReplica(
-    ///     long requestId, Optional<String> groupId, int version, int partitionId,
-    ///     int requiredReplicaCount, Set<String> excludedInstances)`
-    /// (AbstractStoreMetadata.java lines 92-108)
+    /// **Java method**: `public String getReplica(long requestId, int groupId, int version,
+    ///     int partitionId, Set<String> excludedInstances)` (AbstractStoreMetadata.java line 161)
     ///
     /// This method:
     /// 1. Gets all replicas for the partition
@@ -1144,8 +1133,8 @@ impl RequestBasedMetadata {
         // close(), so a client created outside a Tokio runtime still gets one.
         self.instance_health_monitor.start_heartbeat();
 
-        // 1. Discover D2 service (simplified - assuming cluster_url is already correct)
-        // Java: discoverD2Service() (line 198)
+        // 1. Discover the server D2 service
+        // Java: discoverD2Service() (line 268)
         self.discover_d2_service().await?;
 
         // 2. Start the periodic refresh, held until the initial refresh below has finished. Java's
@@ -1174,7 +1163,7 @@ impl RequestBasedMetadata {
         drop(initial_refresh_done);
 
         // 4. Wait for ready
-        // Java: isReadyLatch.await() (line 211)
+        // Java: isReadyLatch.await() (line 281)
         self.wait_until_ready().await;
         if !self.is_ready() {
             // `close()` ended the wait: no refresh loop will make the metadata ready.
@@ -1211,7 +1200,7 @@ impl RequestBasedMetadata {
     /// Close and cleanup resources
     ///
     /// **Java method**: `public void close() throws IOException`
-    /// (RequestBasedMetadata.java lines 660-681)
+    /// (RequestBasedMetadata.java lines 899-927)
     pub async fn close(&self) {
         // Set before stopping the loop: `start_refresh_loop` checks it under the same lock that
         // `stop_refresh_loop` takes, so a concurrent `start()` either sees it and starts no loop
@@ -1530,7 +1519,7 @@ impl RequestBasedMetadata {
     /// Discover D2 service
     ///
     /// **Java method**: `void discoverD2Service()`
-    /// (RequestBasedMetadata.java lines 221-242)
+    /// (RequestBasedMetadata.java lines 304-327)
     ///
     /// Asks the Venice discovery service where the store lives:
     /// `GET /discover_cluster/{store_name}` on the cluster discovery service's transport.
@@ -1547,13 +1536,13 @@ impl RequestBasedMetadata {
     ///
     /// # Error Handling
     ///
-    /// - Returns `MetadataError` if HTTP request fails
-    /// - Returns `MetadataError` if response parsing fails
+    /// - Returns `NoStoreException` if the routers answer that the store does not exist
+    /// - Returns `ServiceDiscovery` if every discovery attempt fails or the response can't be parsed
     /// - Returns `ServiceDiscovery` if the server service is missing or empty
     ///
     /// # Java Differences
     ///
-    /// - Java throws `MetadataServiceException` on error
+    /// - Java throws `ServiceDiscoveryException` on error
     /// - Java uses SLF4J logger for INFO/ERROR level logging
     /// - Rust uses the `log` facade for logging (via the `log` crate)
     async fn discover_d2_service(&self) -> VeniceResult<()> {
@@ -1662,7 +1651,7 @@ impl RequestBasedMetadata {
     /// Warmup connections to instances
     ///
     /// **Java method**: `private void warmupConnectionToInstances(int currentFetchedVersion, int partitionCount)`
-    /// (RequestBasedMetadata.java lines 256-376)
+    /// (RequestBasedMetadata.java lines 341-461)
     async fn warmup_connection_to_instances(
         &self,
         version: i32,
@@ -1689,7 +1678,7 @@ impl RequestBasedMetadata {
     /// Update local cache with fetched metadata
     ///
     /// **Java method**: `synchronized void updateCache(boolean onDemandRefresh)`
-    /// (RequestBasedMetadata.java lines 384-545)
+    /// (RequestBasedMetadata.java lines 498-730)
     ///
     /// This is the core metadata update logic. It:
     /// 1. Fetches metadata from server
@@ -2027,7 +2016,7 @@ impl RequestBasedMetadata {
             extension.on_metadata_refreshed(max_value_schema_id).await;
         }
 
-        // **Java**: clientStats.updateCacheTimestamp(currentTimeMs); (line 524)
+        // **Java**: clientStats.updateCacheTimestamp(currentTimeMs); (line 691)
         // Update after all metadata updates succeed.
         self.cluster_metrics.update_cache_timestamp();
 
@@ -2132,7 +2121,7 @@ impl RequestBasedMetadata {
     /// Determine whether to switch to the fetched current version
     ///
     /// **Java method**: `public static boolean whetherToSwitchToFetchedCurrentVersion(...)`
-    /// (RequestBasedMetadata.java lines 547-586)
+    /// (RequestBasedMetadata.java lines 753-792)
     pub fn whether_to_switch_to_fetched_current_version(
         _store_name: &str,
         active_versions: &std::collections::HashSet<i32>,
@@ -2193,7 +2182,7 @@ impl RequestBasedMetadata {
     /// Internal refresh implementation
     ///
     /// **Java method**: `private void refresh()`
-    /// (RequestBasedMetadata.java lines 624-649)
+    /// (RequestBasedMetadata.java lines 830-888)
     async fn refresh_internal(&self) -> VeniceResult<()> {
         let changes = self.update_cache(false).await?;
         if !self.is_ready() {
@@ -2357,7 +2346,7 @@ impl RequestBasedMetadata {
     /// Fetch metadata from server
     ///
     /// **Java method**: `private CompletableFuture<TransportClientResponse> fetchMetadata()`
-    /// (RequestBasedMetadata.java lines 683-698)
+    /// (RequestBasedMetadata.java lines 929-944)
     async fn fetch_metadata(&self) -> VeniceResult<TransportClientResponse> {
         // Get the metadata transport client created during discover_d2_service()
         // **Java**: d2TransportClient.get("metadata/" + storeName)
@@ -2380,12 +2369,13 @@ impl RequestBasedMetadata {
                     "Metadata not found for store '{}' at path '{}'",
                     self.store_name, path
                 )),
-                // Servers refuse metadata for a store without storage-node read quota. Java's
-                // `start()` reports that as a `ConfigurationException`, so it is a configuration
-                // error here too, which `start()` returns instead of retrying.
+                // Servers refuse metadata with a 403, usually for a store without storage-node
+                // read quota, and also for a plaintext request on an SSL port or a static ACL
+                // rejection. Java's `start()` reports it as a `ConfigurationException`, so it is
+                // a configuration error here too, which `start()` returns instead of retrying.
                 VeniceError::HttpStatus { status: 403, .. } => VeniceError::ConfigError(format!(
-                    "servers refused metadata for store '{}' (HTTP 403 for '{}'); they do this \
-                     when the store does not have storage-node read quota enabled",
+                    "servers refused metadata for store '{}' (HTTP 403 for '{}'), usually because \
+                     the store does not have storage-node read quota enabled",
                     self.store_name, path
                 )),
                 // A transport's configuration error, such as https hosts for a client without
@@ -2696,8 +2686,8 @@ impl RequestBasedMetadata {
 
     /// Stop the background refresh loop without awaiting.
     ///
-    /// For callers that cannot await, such as a `Drop`. `stop_refresh_loop` is
-    /// the ordered equivalent and additionally clears the stored handle.
+    /// For callers that cannot await. `stop_refresh_loop` is the ordered equivalent and
+    /// additionally clears the stored handle.
     pub fn abort_refresh_loop(&self) {
         if let Some(handle) = self
             .refresh_abort

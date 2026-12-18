@@ -2,11 +2,11 @@
 //!
 //! Warms up connections to storage instances discovered from metadata updates,
 //! over whichever HTTP version the client's HTTP client speaks.
-//! Uses a `DashMap<String, JoinHandle<()>>` to track in-progress and completed warmup
+//! Uses a `DashMap<String, WarmupEntry>` to track in-progress and completed warmup
 //! futures, avoiding duplicate requests across periodic metadata refreshes.
 //!
 //! **Java method**: `RequestBasedMetadata.warmupConnectionToInstances()`
-//! (RequestBasedMetadata.java lines 256-376)
+//! (RequestBasedMetadata.java lines 341-461)
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub struct WarmupEntry {
 /// Warm up connections to storage instances for a given store version.
 ///
 /// **Java method**: `private void warmupConnectionToInstances(int currentFetchedVersion, int partitionCount)`
-/// (RequestBasedMetadata.java lines 256-376)
+/// (RequestBasedMetadata.java lines 341-461)
 ///
 /// For each partition in `[0, partition_count)`, collects all replicas via `get_replicas_fn`,
 /// then sends a health-check GET (`{replica}/health`) through `transport_client` for each
@@ -53,7 +53,7 @@ pub async fn warmup_connection_to_instances(
     warmup_timeout: Duration,
     get_replicas_fn: &(dyn Fn(i32, i32) -> Vec<String> + Send + Sync),
 ) -> VeniceResult<()> {
-    // Java lines 257-261: Collect all replicas across all partitions
+    // Java lines 342-346: Collect all replicas across all partitions
     let mut new_replicas: HashSet<String> = HashSet::new();
     for partition_id in 0..partition_count {
         for replica in get_replicas_fn(version, partition_id) {
@@ -61,7 +61,7 @@ pub async fn warmup_connection_to_instances(
         }
     }
 
-    // Java lines 262-264: Log prefix and instance count
+    // Java lines 347-349: Log prefix and instance count
     let log_prefix = format!(
         "Metadata connection warmup for store {} version {}:",
         store_name, version
@@ -72,7 +72,7 @@ pub async fn warmup_connection_to_instances(
         new_replicas.len()
     );
 
-    // Java lines 266-295: Reconcile existing warmup futures with newly fetched replicas
+    // Java lines 351-380: Reconcile existing warmup futures with newly fetched replicas
     let mut in_progress_from_past: HashSet<String> = HashSet::new();
     let mut warmup_successful_in_past = 0u32;
     let mut to_remove: Vec<String> = Vec::new();
@@ -82,21 +82,21 @@ pub async fn warmup_connection_to_instances(
         let warmup = entry.value();
 
         if !new_replicas.contains(&replica) {
-            // Java lines 274-279: Replica no longer in metadata — cancel if still running
+            // Java lines 359-364: Replica no longer in metadata — cancel if still running
             if !warmup.handle.is_finished() {
                 warmup.handle.abort();
             }
             to_remove.push(replica);
         } else if !warmup.handle.is_finished() {
-            // Java lines 282-285: Still in progress from a past refresh; don't restart
+            // Java lines 367-370: Still in progress from a past refresh; don't restart
             in_progress_from_past.insert(replica.clone());
             new_replicas.remove(&replica);
         } else if warmup.succeeded.load(Ordering::Relaxed) {
-            // Java lines 286-289: Completed successfully — skip
+            // Java lines 371-374: Completed successfully — skip
             new_replicas.remove(&replica);
             warmup_successful_in_past += 1;
         } else {
-            // Java lines 290-293: isCompletedExceptionally() — remove so it gets retried
+            // Java lines 375-378: isCompletedExceptionally() — remove so it gets retried
             to_remove.push(replica);
         }
     }
@@ -105,7 +105,7 @@ pub async fn warmup_connection_to_instances(
         warmup_futures.remove(&key);
     }
 
-    // Java lines 297-303
+    // Java lines 382-388
     if !in_progress_from_past.is_empty() {
         let instances_str: Vec<&str> = in_progress_from_past.iter().map(|s| s.as_str()).collect();
         warn!(
@@ -116,7 +116,7 @@ pub async fn warmup_connection_to_instances(
         );
     }
 
-    // Java lines 305-312: Early return if no new replicas need warmup
+    // Java lines 390-397: Early return if no new replicas need warmup
     let instance_count = new_replicas.len();
     if instance_count == 0 {
         if in_progress_from_past.is_empty() {
@@ -128,7 +128,7 @@ pub async fn warmup_connection_to_instances(
         return Ok(());
     }
 
-    // Java lines 314-322: Log warmup start
+    // Java lines 399-407: Log warmup start
     if warmup_successful_in_past > 0 {
         info!(
             "{} {} instances already warmed up in the previous attempts, Starting connection warm up from fast client to the remaining {} instances",
@@ -141,7 +141,7 @@ pub async fn warmup_connection_to_instances(
         );
     }
 
-    // Java lines 324-344: Spawn parallel health-check GETs via r2TransportClient
+    // Java lines 409-429: Spawn parallel health-check GETs via r2TransportClient
     let success_count = Arc::new(AtomicU32::new(0));
     let failure_count = Arc::new(AtomicU32::new(0));
     // Every task holds a sender until it ends, finished or aborted by a later refresh, so the
@@ -149,7 +149,7 @@ pub async fn warmup_connection_to_instances(
     let (task_running, mut all_tasks_ended) = tokio::sync::mpsc::channel::<()>(1);
 
     for replica in &new_replicas {
-        // Java line 327: url = replica + "/" + QueryAction.HEALTH.toString().toLowerCase()
+        // Java line 412: url = replica + "/" + QueryAction.HEALTH.toString().toLowerCase()
         let url = format!("{}/health", replica);
         let client = Arc::clone(transport_client);
         let log_prefix_clone = log_prefix.clone();
@@ -188,7 +188,7 @@ pub async fn warmup_connection_to_instances(
     }
     drop(task_running);
 
-    // Java lines 346-349: CompletableFuture.allOf(...).get(timeout, SECONDS)
+    // Java lines 431-434: CompletableFuture.allOf(...).get(timeout, SECONDS)
     // Entries stay in the map so concurrent refreshes see them as in-progress.
     let timed_out = tokio::time::timeout(warmup_timeout, all_tasks_ended.recv())
         .await
@@ -198,7 +198,7 @@ pub async fn warmup_connection_to_instances(
     let failure = failure_count.load(Ordering::Relaxed);
 
     if !timed_out {
-        // Java line 350: LOGGER.info("{} {} instances succeeded", ...)
+        // Java line 435: LOGGER.info("{} {} instances succeeded", ...)
         if failure == 0 {
             info!("{} {} instances warm-up succeeded", log_prefix, success);
         } else {
@@ -220,7 +220,7 @@ pub async fn warmup_connection_to_instances(
             );
         }
     } else {
-        // Java lines 354-374: Timeout and failure handling
+        // Java lines 439-459: Timeout and failure handling
         let not_completed = instance_count as u32 - (success + failure);
         let failed_list: Vec<String> = new_replicas
             .iter()

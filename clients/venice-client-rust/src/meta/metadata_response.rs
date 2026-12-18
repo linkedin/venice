@@ -1,10 +1,7 @@
 //! Metadata response types from Venice server.
 //!
-//! These structs represent the Avro-deserialized metadata response from Venice routers,
-//! matching the schema at:
-//! ```text
-//! /venice/internal/venice-common/src/main/resources/avro/MetadataResponseRecord/v2/MetadataResponseRecord.avsc
-//! ```
+//! These structs hold the metadata response from the store's Venice servers, decoded with the
+//! `MetadataResponseRecord` schema version the server reports.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
