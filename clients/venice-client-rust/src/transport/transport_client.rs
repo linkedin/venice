@@ -829,12 +829,14 @@ struct CollectedBody {
 ///
 /// # Errors
 ///
-/// Returns `VeniceError::TransportError` if:
-/// - The URL cannot be parsed as a valid `hyper::Uri`
-/// - The request cannot be constructed
-/// - The network request fails
-/// - The server returns a non-2xx status code
-/// - The response body cannot be fully read
+/// - [`VeniceError::KeyNotFound`] for a 404, [`VeniceError::RateExceeded`] for a 429, and
+///   [`VeniceError::HttpStatus`] for any other non-2xx status (see [`check_http_status`]).
+/// - [`VeniceError::Timeout`] if the request does not complete within the client's
+///   `request_timeout`.
+/// - [`VeniceError::ConfigError`] for an `https://` URL when the client has no TLS configuration.
+/// - [`VeniceError::TransportError`] if the URL cannot be parsed, the request cannot be built,
+///   the network request fails, the response body cannot be read or exceeds the size limit, or a
+///   Venice response header does not parse (see [`parse_venice_headers`]).
 #[async_trait]
 impl TransportClient for HyperHttpClient {
     async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {

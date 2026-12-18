@@ -724,9 +724,10 @@ impl AvroGenericStoreClient {
                 );
                 // **Java**: if (throwable != null) { valueFuture.completeExceptionally(throwable); } (line 234-236)
                 // Java hands the caller its `VeniceClientHttpException` with the status intact, so
-                // a server status is propagated rather than flattened into a transport error.
+                // a server status is propagated rather than flattened into a transport error. A
+                // transport timeout stays a `Timeout`, as it does on a multi-key route.
                 let err = match e {
-                    e @ VeniceError::HttpStatus { .. } => e,
+                    e @ (VeniceError::HttpStatus { .. } | VeniceError::Timeout) => e,
                     e => VeniceError::TransportError(anyhow::anyhow!(
                         "Transport error for route {}: {}",
                         route,

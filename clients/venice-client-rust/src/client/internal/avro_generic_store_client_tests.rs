@@ -2563,6 +2563,28 @@ async fn a_single_get_retry_reads_the_original_version_and_partition() {
     );
 }
 
+/// Always times out at the transport, as a request that exceeds the HTTP client's own
+/// `request_timeout` does.
+struct TimeoutGetTransportClient;
+
+#[async_trait]
+impl TransportClient for TimeoutGetTransportClient {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Err(VeniceError::Timeout)
+    }
+}
+
+/// A single get that times out at the transport fails with `Timeout`, as a batch-get route does,
+/// rather than with a `TransportError` wrapping it.
+#[tokio::test]
+async fn a_single_get_transport_timeout_stays_a_timeout() {
+    let client = make_routable_client(1, Arc::new(TimeoutGetTransportClient)).await;
+    let result = client
+        .get(&VeniceKey::from_string("key".to_string()), &test_context())
+        .await;
+    assert!(matches!(result, Err(VeniceError::Timeout)), "{result:?}");
+}
+
 /// A single get whose value does not read fails, as a value that fails to deserialize does in
 /// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
 /// and the route, which answered, stays healthy.
