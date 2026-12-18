@@ -1817,7 +1817,7 @@ impl RequestBasedMetadata {
                 .flat_map(|replicas| replicas.iter().map(String::as_str))
                 .take(5)
                 .collect();
-            info!(
+            debug!(
                 "[Metadata] Store '{}' version {} has {} partitions, {} route entries; sample routes: {:?}",
                 self.store_name,
                 fetched_current_version,
@@ -2366,7 +2366,8 @@ impl RequestBasedMetadata {
 
         let path = format!("/metadata/{}", self.store_name);
 
-        info!(
+        // Java logs this at DEBUG (RequestBasedMetadata.java line 933): it runs on every refresh.
+        debug!(
             "Fetching metadata for store {} path {}",
             self.store_name, path
         );
@@ -2396,7 +2397,7 @@ impl RequestBasedMetadata {
                 )),
             })
             .inspect(|_| {
-                info!(
+                debug!(
                     "Successfully fetched metadata for store {}",
                     self.store_name
                 );
@@ -2416,7 +2417,7 @@ impl RequestBasedMetadata {
         version: i32,
         replicas: Vec<String>,
     ) -> VeniceResult<()> {
-        info!(
+        debug!(
             "Fetching compression dictionary for store {}, version {}",
             self.store_name, version
         );
