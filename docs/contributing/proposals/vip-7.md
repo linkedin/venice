@@ -39,8 +39,10 @@ A non-JVM Fast Client is acceptable only if:
 1. **What is in scope?**
 
    - The Fast Client read path, at parity with the Java Fast Client: single get, batch get (streaming), read compute,
-     routing strategies (including Helix group aware routing), long-tail retry, instance health tracking, metadata
-     fetching and refresh, schema evolution, and response decompression including ZSTD dictionaries.
+     routing strategies (including Helix group aware routing), custom partitioners, long-tail retry (including the
+     thresholds servers advertise), instance health tracking, load control per replica and per store, metadata fetching
+     and refresh, schema evolution, values read into application types or decoded by the application, and response
+     decompression including ZSTD dictionaries.
    - Service discovery through the D2 registry in ZooKeeper, and through static host lists.
    - OpenTelemetry metrics.
    - A Rust CI workflow in this repository and publishing to LinkedIn's JFrog Artifactory.
@@ -50,8 +52,17 @@ A non-JVM Fast Client is acceptable only if:
    - Writes, Da Vinci and the thin client.
    - Python and Go bindings. They are built on this crate at LinkedIn and could follow in a later VIP.
    - Tehuti metrics. The client records only the Java Fast Client's OpenTelemetry metrics.
-   - VSON stores, the store-level load controller and least-loaded routing within Helix groups, which the client's
-     config builder rejects, and the Java client's switch to Helix-assisted routing for the clusters in `harClusters`.
+   - VSON stores and the Java client's switch to Helix-assisted routing for the clusters in `harClusters`. The client's
+     config builder rejects both.
+   - The Java client's latency-adaptive Helix group selection.
+   - The Java client's record cache, enabled with `setMaxCacheSizeInBytes`.
+   - The Java client's `computeAggregation()` (`countGroupByValue` and `countGroupByBucket`, which it computes on the
+     client from compute results) and `decompressAndDeserialize`.
+   - A streaming batch get of decoded Avro values. Streaming batch gets yield undecoded entities or application types.
+   - A metadata refresh executor shared across clients, which the Java client takes with `setMetadataRefreshExecutor`.
+     Each Rust client refreshes its metadata in one Tokio task on the caller's runtime.
+   - Reads over gRPC, which the Java client offers with `setUseGrpc`, and read transports other than HTTP, such as the
+     caller-supplied R2 client Java takes.
    - Any change to servers, routers or controllers.
 
 ## Project Justification
@@ -92,12 +103,20 @@ client.start().await?;
 
 let value = client.get(&VeniceKey::new(key), &NoContext).await?; // Option<apache_avro::types::Value>
 let values = client.batch_get(keys, &NoContext).await?;          // the keys that were found, with their values
+let typed: Option<MyValue> = client.get_typed(&VeniceKey::new(key), &reader_schema, &NoContext).await?;
 client.close().await?;
 ```
 
 Values are decoded with the schema they were written with, which the server reports with each value, as the Java Fast
-Client does. Every call also takes a context value that the client attaches to each HTTP request it sends for that call,
-so that HTTP middleware (tracing, request headers) can read it; `NoContext` when there is none.
+Client does. `get_typed` and `batch_get_typed` then resolve each value to a reader schema the caller passes and
+deserialize it into any serde type, as Java's specific-record client reads values into a generated class. The entity
+reads return each value's bytes with the id of its writer schema instead, for applications that decode values
+themselves, as Java's `setValueDeserializerFactory` lets them. `compute()` builds a read compute request, as Java's
+`compute()` does: projections and vector operations that run on the servers, checked against the store's latest value
+schema before anything is sent. Every call also takes a context value that the client attaches to each HTTP request it
+sends for that call, so that HTTP middleware (tracing, request headers) can read it; `NoContext` when there is none. An
+execution context provider, as in Java, lets an application decode a read's values under its own context, captured when
+the read starts.
 
 ### Configuration
 
@@ -106,7 +125,9 @@ thresholds, metadata refresh interval, request timeouts, and so on, with the sam
 
 By default the client uses HTTP/2 when it negotiates it over TLS and HTTP/1.1 otherwise. Storage nodes accept HTTP/2
 only with SSL enabled, routers only when `router.http2.inbound.enabled` is set, and the quickstart cluster uses neither.
-Applications can also require HTTP/2 or HTTP/1.1.
+Applications can also require HTTP/2 or HTTP/1.1. Reads always use the servers' HTTP API, through the HTTP client the
+builder makes, whose requests HTTP middleware can wrap, or one the application passes in; a `ServiceTransportFactory`
+replaces only the transports for discovery and metadata.
 
 ### Service discovery
 
@@ -117,9 +138,11 @@ service name into hosts. Two implementations ship with the crate:
 - `ZkD2ServiceTransportFactory` (cargo feature `zookeeper`) reads `/d2/services/<service>`, the record of the service's
   cluster under `/d2/clusters/<cluster>`, and the hosts announced under `/d2/uris/<cluster>`, as written by
   `D2ConfigUtils` in routers and servers when `router.d2.announce.enabled` and `server.d2.announce.enabled` are set. It
-  honors the service's path and prioritized schemes, hosts banned in the service or the cluster record, and host
-  weights, and follows changes to all three through ZooKeeper watches. As in rest.li, a service whose cluster has no
-  record has no hosts.
+  honors the service's path and prioritized schemes, host weights, and hosts banned in the cluster record, as rest.li
+  does. Hosts banned in the service record are skipped too, which rest.li in effect never does: it keeps those bans as
+  strings in a `Set<URI>`, so they never match. It watches the service record, the cluster record and the host list, and
+  reads a host's record when the host joins, as rest.li does; a host record changed in place is seen within five
+  minutes. As in rest.li, a service whose cluster has no record has no hosts.
 - `StaticServiceTransportFactory` takes fixed host lists, for tests or for deployments behind load balancers.
 
 Applications with their own service discovery implement the trait.
@@ -127,7 +150,8 @@ Applications with their own service discovery implement the trait.
 Routers name the server service in their discovery response from `cluster.to.server.d2`, which must map the store's
 cluster to the servers' `server.d2.service.name`. The single-datacenter Docker quickstart sets this and both
 announcement settings; the multi-datacenter quickstart sets none of them. The store also needs storage-node read quota
-enabled: servers refuse metadata requests for a store without it, and the client never becomes ready.
+enabled: servers refuse metadata requests for a store without it, and the client's `start()` then fails with a
+configuration error, as the Java client's does.
 
 The built-in announcers publish `http://` URIs, and the service records they write list only `http` in
 `prioritizedSchemes`, so the client reaches routers and servers found through them over plain HTTP. For TLS, hosts have
@@ -142,11 +166,12 @@ timeouts, rate limiting by the server, and transport errors.
 
 ### Metrics
 
-The client records the metrics of the Java Fast Client's OpenTelemetry integration, with the same names and dimensions,
-on the global OpenTelemetry meter provider; the application chooses the exporter. Names are snake case by default, as in
-Java, and can be switched to camel or Pascal case like `VeniceOpenTelemetryMetricNamingFormat`. The crate starts on
-`opentelemetry` 0.24, the version LinkedIn's services use; an application must install its meter provider through that
-version for the metrics to reach it. Following newer `opentelemetry` releases is a follow-up.
+The client records the metrics of the Java Fast Client's OpenTelemetry integration, with Java's names, units, dimensions
+and dimension values, on the global OpenTelemetry meter provider; the application chooses the exporter. The per-replica
+route metrics are off by default, as in Java, and the user guide lists where the output differs. Names are snake case by
+default, as in Java, and can be switched to camel or Pascal case like `VeniceOpenTelemetryMetricNamingFormat`. The crate
+starts on `opentelemetry` 0.24, the version LinkedIn's services use; an application must install its meter provider
+through that version for the metrics to reach it. Following newer `opentelemetry` releases is a follow-up.
 
 ## Proposed Design
 
@@ -196,10 +221,11 @@ LinkedIn's internal wrapper adds, on top of the published crate:
 - service discovery through LinkedIn's internal control plane, implemented as a `ServiceTransportFactory`;
 - workload identity and certificates, passed as a `rustls::ClientConfig`;
 - request context propagation, attached to requests through the crate's request extensions and HTTP middleware hooks;
-- integration with LinkedIn's schema registry, which converts values to protobuf for LinkedIn's applications.
+- integration with LinkedIn's schema registry, which converts values to protobuf for LinkedIn's applications, built on
+  the entity reads.
 
-The crate exposes these extension points as public, documented traits, so other users can plug in the equivalents from
-their own environment.
+The crate exposes these extension points as public, documented traits and methods, so other users can plug in the
+equivalents from their own environment.
 
 ### Versioning and publishing
 
@@ -236,8 +262,9 @@ documentation. The Rust page in the read APIs documentation covers usage.
 TLS is provided by `rustls` and configured by the application; mutual TLS is supported by passing a client certificate.
 The configuration applies to `https://` hosts. Which scheme a host has comes from discovery and, for storage reads, from
 the replica URLs in the store's metadata; the client does not refuse `http://` hosts when it has a TLS configuration.
-The client does not implement access control; servers enforce it as they do for the Java client. Dependencies are
-checked by `cargo deny` (licenses and advisories) in CI.
+Without one, ZooKeeper discovery passes over the `https` scheme, as D2 does when SSL is not enabled, so a service that
+lists only `https` has no hosts for such a client. The client does not implement access control; servers enforce it as
+they do for the Java client. Dependencies are checked by `cargo deny` (licenses and advisories) in CI.
 
 ## Development Milestones
 
@@ -257,9 +284,10 @@ checked by `cargo deny` (licenses and advisories) in CI.
    and reading metadata written with a version the client does not embed.
 4. **End-to-end tests** against `venice-standalone` built from the same commit, with ZooKeeper and Kafka: push an
    uncompressed store and a `ZSTD_WITH_DICT` store with VPJ, then read them with single gets, batch gets and streaming
-   batch gets and compare every value with what was pushed. Building the servers from the same commit, not a released
-   image, is what lets the test catch a protocol change: on its own pull request when it changes the server's or the
-   router's main code, and otherwise in the daily run on `main`.
+   batch gets and compare every value with what was pushed; push a store with read compute enabled and compare the
+   results of projections, vector operations and counts with values computed from the pushed records. Building the
+   servers from the same commit, not a released image, is what lets the test catch a protocol change: on its own pull
+   request when it changes the server's or the router's main code, and otherwise in the daily run on `main`.
 5. **Validation at LinkedIn**, where the internal wrapper runs on the published crate.
 
 ## References

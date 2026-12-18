@@ -1,0 +1,1 @@
+{"canaryDistributionStrategy":null,"canaryConfigs":null,"properties":{},"sslSessionValidationStrings":[],"bannedUris":["http://127.0.0.1:17002"],"clusterName":"venice-server-cluster0-d2_d2_cluster","prioritizedSchemes":[],"partitionProperties":{"partitionType":"NONE"},"darkClusters":{},"delegated":false}
