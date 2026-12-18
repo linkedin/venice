@@ -177,6 +177,10 @@ struct InstanceHealthMonitorState {
     /// never mutated in place, so the metadata task can swap it while readers are running.
     live_instance_set: ArcSwap<HashSet<String>>,
 
+    /// Instances with a heartbeat in flight. A round skips them, so a host that does not answer
+    /// has one heartbeat outstanding at a time rather than one more per round.
+    heartbeat_in_flight: DashMap<String, ()>,
+
     /// Per-instance client-side load shedding.
     /// Java: `loadController` (InstanceHealthMonitor.java)
     load_controller: InstanceLoadController,
@@ -228,6 +232,18 @@ impl InstanceHealthMonitorState {
             .entry(instance.to_string())
             .and_modify(|v| *v += 1)
             .or_insert(1);
+    }
+}
+
+/// Marks a heartbeat to `instance` as in flight until dropped.
+struct HeartbeatInFlight {
+    state: Arc<InstanceHealthMonitorState>,
+    instance: String,
+}
+
+impl Drop for HeartbeatInFlight {
+    fn drop(&mut self) {
+        self.state.heartbeat_in_flight.remove(&self.instance);
     }
 }
 
@@ -323,6 +339,7 @@ impl InstanceHealthMonitor {
             unhealthy_instance_set: DashMap::new(),
             suspicious_instance_set: DashMap::new(),
             live_instance_set: ArcSwap::from_pointee(HashSet::new()),
+            heartbeat_in_flight: DashMap::new(),
             load_controller,
             shutdown: AtomicBool::new(false),
         });
@@ -386,7 +403,7 @@ impl InstanceHealthMonitor {
 
     /// Background heartbeat loop checking suspicious/unhealthy instances.
     /// Java: heartBeat() scheduled via heartBeatScheduler.scheduleAtFixedRate
-    /// (InstanceHealthMonitor.java:67-68)
+    /// (InstanceHealthMonitor.java:107-108)
     async fn heartbeat_loop(state: Arc<InstanceHealthMonitorState>) {
         // The config fields are public, so a zero interval can reach a monitor built without
         // the builder's check, and `tokio::time::interval` panics on a zero period.
@@ -402,8 +419,9 @@ impl InstanceHealthMonitor {
         }
     }
 
-    /// Single heartbeat iteration.
-    /// Java: `heartBeat()` (InstanceHealthMonitor.java:89-135)
+    /// Single heartbeat round: sends a heartbeat to each suspicious or unhealthy instance and
+    /// returns without waiting for the answers.
+    /// Java: `heartBeat()` (InstanceHealthMonitor.java:117-178)
     async fn heartbeat_once(state: &Arc<InstanceHealthMonitorState>, timeout_ms: u64) {
         // Java: Set<String> heartBeatInstances = new HashSet<>(suspiciousInstanceSet);
         //                    heartBeatInstances.addAll(unhealthyInstanceSet);
@@ -420,18 +438,31 @@ impl InstanceHealthMonitor {
             return;
         }
 
-        // Java: for each instance, send heartbeat.
-        // Spawn all heartbeats concurrently and await them so we don't accumulate
-        // unbounded fire-and-forget tasks across intervals.
-        let mut handles = Vec::with_capacity(heartbeat_instances.len());
+        // Java: for each instance, send heartbeat. Java does not wait for the answers, so a host
+        // that does not answer cannot hold up the next round for the others. Unlike Java, a host
+        // whose last heartbeat is still in flight is skipped: Java sends it another one every
+        // round until the first times out.
         for instance in heartbeat_instances {
+            if state
+                .heartbeat_in_flight
+                .insert(instance.clone(), ())
+                .is_some()
+            {
+                continue;
+            }
             // Java: heartBeatUrl = instance + "/" + QueryAction.HEALTH.toString().toLowerCase()
             let heartbeat_url = format!("{}/health", instance);
             let client_clone = Arc::clone(&state.heartbeat_client);
             let state_clone = Arc::clone(state);
             let timeout = Duration::from_millis(timeout_ms);
 
-            handles.push(tokio::spawn(async move {
+            tokio::spawn(async move {
+                // Clears the in-flight mark however this task ends, after the outcome below is
+                // recorded, so the next round heartbeats the host again.
+                let _in_flight = HeartbeatInFlight {
+                    state: Arc::clone(&state_clone),
+                    instance: instance.clone(),
+                };
                 // Java: send heartbeat with timeout via timeoutProcessor.schedule
                 let result = tokio::time::timeout(timeout, client_clone.get(&heartbeat_url)).await;
 
@@ -481,11 +512,7 @@ impl InstanceHealthMonitor {
                         state_clone.suspicious_instance_set.remove(&instance);
                     }
                 }
-            }));
-        }
-        // Await all heartbeat tasks so they complete before the next interval.
-        for handle in handles {
-            let _ = handle.await;
+            });
         }
     }
 
@@ -725,6 +752,100 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(monitor.is_heartbeat_running());
         monitor.stop_heartbeat();
+    }
+
+    /// A local h2c server that counts the heartbeats it receives and holds each one until
+    /// `answer` is set, then answers 200.
+    async fn spawn_health_server(
+        answer: tokio::sync::watch::Receiver<bool>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter);
+                let answer = answer.clone();
+                let service = hyper::service::service_fn(move |_request| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let mut answer = answer.clone();
+                    async move {
+                        let _ = answer.wait_for(|answered| *answered).await;
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Empty::<bytes::Bytes>::new(),
+                        ))
+                    }
+                });
+                tokio::spawn(
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
+                );
+            }
+        });
+        (url, requests)
+    }
+
+    /// A heartbeat round sends its heartbeats and returns, as Java's does, so a host that does
+    /// not answer cannot hold up the next round for the others. A host whose heartbeat is still
+    /// in flight gets no second one, and once that one is answered it is heartbeated again.
+    #[tokio::test]
+    async fn a_heartbeat_round_does_not_wait_for_a_host_that_does_not_answer() {
+        let (answer, answer_rx) = tokio::sync::watch::channel(false);
+        let (host, requests) = spawn_health_server(answer_rx).await;
+        let monitor = make_monitor();
+        monitor
+            .state
+            .unhealthy_instance_set
+            .insert(host.clone(), ());
+        let heartbeat_timeout_ms = 60_000;
+        let requests_reach = |count: usize| {
+            let requests = Arc::clone(&requests);
+            async move {
+                for _ in 0..200 {
+                    if requests.load(Ordering::SeqCst) >= count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                requests.load(Ordering::SeqCst)
+            }
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            InstanceHealthMonitor::heartbeat_once(&monitor.state, heartbeat_timeout_ms),
+        )
+        .await
+        .expect("a round must not wait for its heartbeats");
+        assert_eq!(requests_reach(1).await, 1);
+
+        InstanceHealthMonitor::heartbeat_once(&monitor.state, heartbeat_timeout_ms).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "a host with a heartbeat in flight must not get a second one"
+        );
+
+        answer.send(true).unwrap();
+        for _ in 0..200 {
+            if monitor.is_instance_healthy(&host) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(monitor.is_instance_healthy(&host));
+        monitor
+            .state
+            .unhealthy_instance_set
+            .insert(host.clone(), ());
+        InstanceHealthMonitor::heartbeat_once(&monitor.state, heartbeat_timeout_ms).await;
+        assert_eq!(
+            requests_reach(2).await,
+            2,
+            "an answered heartbeat must not keep the host from the next one"
+        );
     }
 
     #[test]
