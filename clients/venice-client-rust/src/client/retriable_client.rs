@@ -575,6 +575,27 @@ async fn send_multi_key_retry_result<K, V>(
     }
 }
 
+/// Marks an attempt discarded when dropped while armed, so that it records no app-level metrics.
+struct DiscardOnDrop(Option<AbandonSignal>);
+
+impl DiscardOnDrop {
+    fn new(signal: AbandonSignal) -> Self {
+        Self(Some(signal))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DiscardOnDrop {
+    fn drop(&mut self) {
+        if let Some(signal) = &self.0 {
+            signal.mark();
+        }
+    }
+}
+
 struct AbortOnDrop(Option<tokio::task::AbortHandle>);
 
 impl AbortOnDrop {
@@ -992,6 +1013,12 @@ impl RetriableAvroGenericStoreClient {
         });
         tokio::pin!(retry_handle);
 
+        // A caller that drops this read while both attempts are in flight leaves nothing here to
+        // decide which one answered, and each would record the request when it finishes. The
+        // retry is then the discarded side, as when the original answers first, so the request is
+        // recorded once, as Java records it.
+        let mut discard_retry_on_drop = DiscardOnDrop::new(retry_abandon_signal.clone());
+
         // Race the original (still running) and the retry.
         // First successful result wins. If both fail, return the original error.
         // Both attempts run to completion: the loser's RequestTracker feeds the routing
@@ -1002,6 +1029,7 @@ impl RetriableAvroGenericStoreClient {
             tokio::select! {
                 biased;
                 orig_result = &mut original_handle => {
+                    discard_retry_on_drop.disarm();
                     match orig_result {
                         Ok(Ok(value)) => {
                             // **Java**: requestContext.retryContext.retryWin = false;
@@ -1031,6 +1059,7 @@ impl RetriableAvroGenericStoreClient {
                     }
                 }
                 retry_result = &mut retry_handle => {
+                    discard_retry_on_drop.disarm();
                     match retry_result {
                         Ok(Ok(value)) => {
                             // **Java**: requestContext.retryContext.retryWin = true;
