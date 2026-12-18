@@ -266,6 +266,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -7253,6 +7254,103 @@ public abstract class StoreIngestionTaskTest {
 
     verify(task).executeShutdownRunnable(eq(pcs), anyList(), any(ExecutorService.class));
     verify(serverConfig).getParallelShutdownThreadPoolSize();
+  }
+
+  @Test(dataProvider = "True-and-False", dataProviderClass = DataProviderUtils.class)
+  public void testShutdownStartsStalestRtDivCheckpointsFirst(boolean timeOut) throws Exception {
+    ActiveActiveStoreIngestionTask task = mock(ActiveActiveStoreIngestionTask.class);
+    VeniceServerConfig serverConfig = mock(VeniceServerConfig.class);
+    when(task.getServerConfig()).thenReturn(serverConfig);
+    when(task.isGlobalRtDivEnabled()).thenReturn(true);
+    when(task.isActiveActiveReplicationEnabled()).thenReturn(true);
+    when(serverConfig.isServerIngestionCheckpointDuringGracefulShutdownEnabled()).thenReturn(true);
+    when(serverConfig.isParallelResourceShutdownEnabled()).thenReturn(true);
+    when(serverConfig.getParallelShutdownThreadPoolSize()).thenReturn(1);
+    when(serverConfig.getShutdownSyncOffsetTimeoutMs()).thenReturn(30_000L);
+    int failedPartition = 4;
+    int errorReportedPartition = 5;
+    int idlePromotedLeader = 6;
+    int frozenCompletedLeader = 7;
+    when(task.isLiveUpdateSuppressionEnabled()).thenReturn(true);
+    when(task.getFailedPartitions()).thenReturn(Set.of(failedPartition));
+    doCallRealMethod().when(task).shutdownPartitionConsumptionStates();
+    doCallRealMethod().when(task).executeShutdownRunnable(any(), anyList(), any());
+    doCallRealMethod().when(task).getOldestRtDivSyncMs(any());
+    doCallRealMethod().when(task).getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(any(), anyString());
+
+    String brokerA = "broker-a";
+    String brokerB = brokerA + Utils.SEPARATE_TOPIC_SUFFIX;
+    PubSubTopic vt = new PubSubTopicImpl("test_topic_v1");
+    PubSubPosition progressed = InMemoryPubSubPosition.of(1);
+    Map<Integer, PartitionConsumptionState> partitions = new LinkedHashMap<>();
+    for (int id = 0; id < 8; id++) {
+      PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+      when(pcs.getPartition()).thenReturn(id);
+      when(pcs.isErrorReported()).thenReturn(id == errorReportedPartition);
+      when(pcs.getReplicaTopicPartition()).thenReturn(new PubSubTopicPartitionImpl(vt, id));
+      when(pcs.getLeaderFollowerState())
+          .thenReturn(id == 0 ? LeaderFollowerStateType.STANDBY : LeaderFollowerStateType.LEADER);
+      when(task.getRealTimeDataSourceKafkaAddress(pcs)).thenReturn(Set.of(brokerA, brokerB));
+      when(pcs.getLatestConsumedRtPosition(brokerA)).thenReturn(progressed);
+      when(pcs.getLatestConsumedRtPosition(brokerB)).thenReturn(id == 1 ? PubSubSymbolicPosition.EARLIEST : progressed);
+      when(pcs.getLastLeaderRtDivSyncMs(brokerA)).thenReturn(30L);
+      when(pcs.getLastLeaderRtDivSyncMs(brokerB)).thenReturn(id == 2 ? 10L : Long.MIN_VALUE);
+      // The idle promoted leader holds only recovered RT positions, with no RT bytes consumed since.
+      long newRtBytes = id == idlePromotedLeader ? 0L : 1L;
+      when(pcs.getConsumedBytesSinceLastGlobalRtDivSync(brokerA)).thenReturn(newRtBytes);
+      when(pcs.getConsumedBytesSinceLastGlobalRtDivSync(brokerB)).thenReturn(newRtBytes);
+      when(pcs.isCompletionReported()).thenReturn(id == frozenCompletedLeader);
+      partitions.put(id, pcs);
+    }
+    when(task.getPartitionConsumptionStateMap()).thenReturn(partitions);
+
+    Queue<Integer> started = new ConcurrentLinkedQueue<>();
+    CountDownLatch firstTwoStarted = new CountDownLatch(2);
+    when(task.flushGlobalRtDivCheckpoint(any())).thenAnswer(invocation -> {
+      PartitionConsumptionState pcs = invocation.getArgument(0);
+      started.add(pcs.getPartition());
+      firstTwoStarted.countDown();
+      return timeOut && firstTwoStarted.getCount() == 0
+          ? new CompletableFuture<>()
+          : CompletableFuture.completedFuture(null);
+    });
+    when(serverConfig.getShutdownPartitionStateTimeoutMs()).thenAnswer(invocation -> {
+      if (timeOut) {
+        assertTrue(firstTwoStarted.await(5, TimeUnit.SECONDS), "Two partition checkpoints should have started");
+        return 0L;
+      }
+      return 5_000L;
+    });
+
+    task.shutdownPartitionConsumptionStates();
+
+    assertEquals(
+        new ArrayList<>(started),
+        timeOut
+            ? List.of(3, 2)
+            : List.of(3, 2, 1, 0, failedPartition, errorReportedPartition, idlePromotedLeader, frozenCompletedLeader));
+  }
+
+  @Test
+  public void testShutdownIgnoresSeparateRtAliasForNonAaLeader() {
+    LeaderFollowerStoreIngestionTask task = mock(LeaderFollowerStoreIngestionTask.class);
+    PartitionConsumptionState pcs = mock(PartitionConsumptionState.class);
+    String broker = "broker";
+    String separateBroker = broker + Utils.SEPARATE_TOPIC_SUFFIX;
+    when(pcs.getLeaderFollowerState()).thenReturn(LeaderFollowerStateType.LEADER);
+    when(task.getRealTimeDataSourceKafkaAddress(pcs)).thenReturn(Set.of(broker, separateBroker));
+    doCallRealMethod().when(task).getOldestRtDivSyncMs(pcs);
+    doCallRealMethod().when(task).getLatestConsumedUpstreamPositionForHybridOffsetLagMeasurement(eq(pcs), anyString());
+    when(pcs.getLatestConsumedRtPosition(OffsetRecord.NON_AA_REPLICATION_UPSTREAM_OFFSET_MAP_KEY))
+        .thenReturn(InMemoryPubSubPosition.of(1));
+    when(pcs.getLastLeaderRtDivSyncMs(broker)).thenReturn(30L);
+    when(pcs.getLastLeaderRtDivSyncMs(separateBroker)).thenReturn(Long.MIN_VALUE);
+
+    // Without new RT bytes, the recovered shared position has nothing new to checkpoint.
+    assertEquals(task.getOldestRtDivSyncMs(pcs), Long.MAX_VALUE);
+    // Bytes consumed through the _sep alias count toward the shared source.
+    when(pcs.getConsumedBytesSinceLastGlobalRtDivSync(separateBroker)).thenReturn(1L);
+    assertEquals(task.getOldestRtDivSyncMs(pcs), 30L);
   }
 
   @Test
