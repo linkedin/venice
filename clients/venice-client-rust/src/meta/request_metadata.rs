@@ -816,13 +816,7 @@ impl RequestBasedMetadata {
     /// # use venice_client::meta::request_metadata::RequestBasedMetadata;
     /// # use venice_client::client::request_context::GetRequestContext;
     /// # use venice_client::client::VeniceKey;
-    /// # use venice_client::config::ClientConfig;
-    /// # use venice_client::transport::TransportClient;
-    /// # use std::sync::Arc;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = ClientConfig::builder().store_name("test").build()?;
-    /// # let client: Arc<dyn TransportClient> = unimplemented!();
-    /// # let metadata = RequestBasedMetadata::set_cluster_discovery_client(config, client);
+    /// # async fn example(metadata: &RequestBasedMetadata) -> Result<(), Box<dyn std::error::Error>> {
     /// let mut request_context: GetRequestContext<VeniceKey<String>> = GetRequestContext::new();
     /// request_context.set_serialized_key(b"my_key".to_vec());
     ///
@@ -2856,7 +2850,10 @@ impl RequestBasedMetadata {
     /// Inject a metadata transport client after construction.
     ///
     /// **Test-only.** Production code should rely on the transport client resolved during
-    /// cluster discovery. Discovery keeps an injected transport instead of creating one.
+    /// cluster discovery. Discovery keeps an injected transport instead of creating one, so a
+    /// store migration is not followed.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
     pub fn set_metadata_transport_client(&self, client: Arc<dyn TransportClient>) {
         self.metadata_transport
             .store(Some(Arc::new(MetadataTransport {
@@ -2868,7 +2865,9 @@ impl RequestBasedMetadata {
     /// Create a `RequestBasedMetadata` with a caller-supplied cluster discovery transport client.
     ///
     /// **Test-only.** Production code should use `from_config()` which builds the
-    /// transport client from configuration automatically.
+    /// transport client from configuration automatically, and checks the config this skips.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
     pub fn set_cluster_discovery_client(
         config: impl Into<crate::config::ClientConfig>,
         cluster_discovery_client: Arc<dyn TransportClient>,
