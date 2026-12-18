@@ -2140,6 +2140,49 @@ async fn only_the_original_multi_key_request_reports_no_replicas() {
     assert_eq!(rejections(), 1, "the original request");
 }
 
+/// A healthy multi-key request publishes 200 when at least one key had a value and 404 when none
+/// did, as Java's `BasicClientStats.getHealthyRequestHttpStatus(successfulKeyCount)` does and as a
+/// single-get miss already does here.
+#[tokio::test]
+async fn a_healthy_multi_key_request_without_values_reports_404() {
+    for (records, expected) in [
+        (vec![], ("404", "200")),
+        (vec![(0, b"value".to_vec(), 1)], ("200", "404")),
+    ] {
+        const STORE: &str = "batch_healthy_status_store";
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let client = make_batch_get_client_with_store_name_and_meter(
+            STORE,
+            Arc::new(BatchGetTransportClient::new(&records)),
+            meter,
+        )
+        .await;
+
+        let keys: HashSet<VeniceKey<String>> = ["key1"]
+            .iter()
+            .map(|s| VeniceKey::from_string(s.to_string()))
+            .collect();
+        client
+            .batch_get(keys, &test_context())
+            .await
+            .expect("the request is healthy");
+
+        assert_eq!(
+            (
+                app_calls(&reader, expected.0),
+                app_calls(&reader, expected.1)
+            ),
+            (1, 0),
+            "values returned: {}",
+            records.len()
+        );
+    }
+}
+
 /// A single get whose value does not read fails, as a value that fails to deserialize does in
 /// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
 /// and the route, which answered, stays healthy.

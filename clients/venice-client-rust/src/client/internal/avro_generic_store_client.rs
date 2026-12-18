@@ -2194,9 +2194,16 @@ impl AvroGenericStoreClient {
                     response_key_count: success_key_count,
                 });
             } else {
+                // **Java**: `BasicClientStats.getHealthyRequestHttpStatus(successfulKeyCount)`,
+                // 200 when at least one key had a value and 404 when none did.
+                let http_status = if success_key_count > 0 {
+                    SC_OK
+                } else {
+                    SC_NOT_FOUND
+                };
                 metrics_guard.complete(RequestOutcome {
                     is_healthy: true,
-                    http_status: SC_OK as u16,
+                    http_status: http_status as u16,
                     request_key_count: key_count as u64,
                     response_key_count: success_key_count,
                 });

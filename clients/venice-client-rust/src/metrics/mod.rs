@@ -272,9 +272,9 @@ pub(crate) struct RequestOutcome {
     pub is_healthy: bool,
     /// The representative HTTP status code for the overall request.
     ///
-    /// - Healthy single-get with value: 200
-    /// - Healthy single-get with no value (key not found): 404
-    /// - Healthy batch-get (all keys answered): 200
+    /// - Healthy request where at least one key had a value: 200
+    /// - Healthy request where no key had a value (single-get miss, multi-key request whose keys
+    ///   all do not exist): 404, as Java's `BasicClientStats.getHealthyRequestHttpStatus`
     /// - Unhealthy (transport/server error): actual error code (500, 503, etc.)
     pub http_status: u16,
     /// Number of keys in the request (1 for single-get, N for batch-get).
