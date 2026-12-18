@@ -246,7 +246,7 @@ pub struct RequestContext {
     ///
     /// Only the **keys** of this map are read — `route_request()` in
     /// `request_metadata.rs` collects them as `excluded_instances` to ensure
-    /// speculative retry queries pick a different replica (see request_metadata.rs:714-719).
+    /// speculative retry queries pick a different replica (see `RequestBasedMetadata::get_replica`).
     ///
     /// Keep consistency with Java design. But since only keys are used,
     /// consider simplifying to `HashSet<String>` to avoid the unnecessary
@@ -640,7 +640,7 @@ pub struct RetryContext {
 
     /// Whether the retry request won over the original request
     ///
-    /// (JAVA GetRequestContext line 74): Explore whether adding a new boolean named
+    /// (Java `GetRequestContext.java` line 79): Explore whether adding a new boolean named
     /// `original_win` to properly differentiate and maybe add more strict tests around
     /// these 2 flags will be helpful.
     retry_win: bool,

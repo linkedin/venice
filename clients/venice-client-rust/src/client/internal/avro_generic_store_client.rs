@@ -854,7 +854,7 @@ impl AvroGenericStoreClient {
             .track_health_based_on_request_to_instance(&route);
         // Mark this route as in-use so speculative retry queries pick a different replica.
         // When a retry calls metadata.route_request(), it collects route_request_map keys
-        // as excluded_instances and passes them to get_replica() (request_metadata.rs:714-719),
+        // as excluded_instances and passes them to `RequestBasedMetadata::get_replica`,
         // ensuring the same server instance is not selected twice for the same key.
         // **Java**: requestContext.routeRequestMap.put(route, routeRequestFuture); (line 283)
         request_context

@@ -519,12 +519,12 @@ impl InstanceHealthMonitor {
     /// Track health based on a request to an instance.
     /// Returns a RequestTracker that must be completed with the HTTP status code.
     ///
-    /// Java: `trackHealthBasedOnRequestToInstance` (InstanceHealthMonitor.java:155-217)
+    /// Java: `trackHealthBasedOnRequestToInstance` (InstanceHealthMonitor.java:198-267)
     ///
     /// This function:
-    /// 1. Increments pending request counter (Java line 159-166)
-    /// 2. Schedules a timeout that marks the instance as suspicious (Java line 168-184)
-    /// 3. Returns a tracker whose completion triggers cleanup (Java line 188-216)
+    /// 1. Increments pending request counter (Java lines 205-212)
+    /// 2. Schedules a timeout that marks the instance as suspicious (Java lines 214-238)
+    /// 3. Returns a tracker whose completion triggers cleanup (Java lines 240-266)
     ///
     /// The Rust version has no `transportFuture` parameter — the caller completes the returned
     /// `RequestTracker` instead, racing [`RequestTracker::timed_out`] against the in-flight

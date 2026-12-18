@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Long-tail retry threshold used in tests.
 ///
-/// **Java**: `LONG_TAIL_RETRY_THRESHOLD_IN_MS = 100L` (line 69)
+/// **Java**: `LONG_TAIL_RETRY_THRESHOLD_IN_MS = 100L` (`RetriableAvroGenericStoreClientTest.java` line 97)
 const LONG_TAIL_RETRY_THRESHOLD: Duration = Duration::from_millis(100);
 
 fn test_context() -> NoContext {
@@ -102,7 +102,7 @@ impl TransportClient for HangingRetryTransport {
 // Mock transport: returns configurable delayed success/error per call ordinal.
 //
 // Java equivalent: the anonymous DispatchingAvroGenericStoreClient subclass
-// returned by `prepareDispatchingClient()` (line 168).
+// returned by `prepareDispatchingClient()` (`RetriableAvroGenericStoreClientTest.java` line 204).
 // -------------------------------------------------------------------------
 
 struct SequentialTransportClient {
@@ -285,7 +285,7 @@ impl TransportClient for FixedTransport {
 // (single-get only)
 // -------------------------------------------------------------------------
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndOriginalWins` (line 658, SINGLE_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndOriginalWins` (line 697, SINGLE_GET)
 ///
 /// Original exceeds threshold (triggers long-tail retry) but finishes before retry.
 #[tokio::test(start_paused = true)]
@@ -305,7 +305,7 @@ async fn test_get_long_tail_retry_original_wins() {
     // Retry context is now internal — verified by result + call count.
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 697, SINGLE_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 737, SINGLE_GET)
 ///
 /// Original exceeds threshold, retry is faster and wins.
 #[tokio::test(start_paused = true)]
@@ -325,7 +325,7 @@ async fn test_get_long_tail_retry_retry_wins() {
     // Retry context is now internal — verified by result + call count.
 }
 
-/// **Java equivalent**: `testGetWithTriggeringErrorRetryAndRetryWins` (line 737, SINGLE_GET)
+/// **Java equivalent**: `testGetWithTriggeringErrorRetryAndRetryWins` (line 778, SINGLE_GET)
 ///
 /// Original fails immediately (error retry), retry succeeds.
 #[tokio::test(start_paused = true)]
@@ -509,7 +509,7 @@ async fn test_get_long_tail_retry_races_health_monitor_routing_timeout() {
     );
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryFails` (line 764, SINGLE_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryFails` (line 805, SINGLE_GET)
 ///
 /// Original exceeds threshold, retry fails, original eventually succeeds.
 #[tokio::test(start_paused = true)]
@@ -529,7 +529,7 @@ async fn test_get_long_tail_retry_retry_fails_original_wins() {
     // Retry context is now internal — verified by result + call count.
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV1` (line 796, SINGLE_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV1` (line 838, SINGLE_GET)
 ///
 /// Original exceeds threshold (slow + error), retry also fails.
 #[tokio::test(start_paused = true)]
@@ -548,7 +548,7 @@ async fn test_get_long_tail_retry_both_fail_v1() {
     // Retry context is now internal — verified by result + call count.
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 833, SINGLE_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 876, SINGLE_GET)
 ///
 /// Original fails immediately (error retry), retry also fails.
 #[tokio::test(start_paused = true)]
@@ -567,7 +567,7 @@ async fn test_get_error_retry_both_fail() {
     // Retry context is now internal — verified by result + call count.
 }
 
-/// **Java equivalent**: `testFinalFutureHangsWhenRetryBudgetExhaustedAndOriginalFails` (line 876)
+/// **Java equivalent**: `testFinalFutureHangsWhenRetryBudgetExhaustedAndOriginalFails` (line 919)
 ///
 /// Long-tail fires but budget exhausted → retry skipped → original fails.
 /// Verifies the future completes with error (not hang).
@@ -646,7 +646,7 @@ async fn make_retriable_client_with_exhausted_budget(
     }
 }
 
-/// **Java equivalent**: `testFinalFutureHangsWhenOriginalFailsWith429BeforeLongTailRetry` (line 943)
+/// **Java equivalent**: `testFinalFutureHangsWhenOriginalFailsWith429BeforeLongTailRetry` (line 987)
 ///
 /// Original fails fast with 429 → no retry → future completes with 429 error.
 #[tokio::test(start_paused = true)]
@@ -1119,7 +1119,7 @@ async fn test_batch_get_completes_before_threshold() {
 
 /// Empty key set short-circuits: returns empty results without touching transport or retry manager.
 ///
-/// Covers the early return at `batch_get_with_retry` lines 837-840.
+/// Covers the early return in `batch_get_with_retry` for an empty key set.
 #[tokio::test(start_paused = true)]
 async fn test_batch_get_empty_keys_short_circuits() {
     let transport = Arc::new(BatchGetSequentialTransport::new(
@@ -1186,7 +1186,7 @@ async fn test_batch_get_routing_timeout_leaves_keys_retriable() {
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndOriginalWins` (line 657, MULTI_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndOriginalWins` (line 697, MULTI_GET)
 ///
 /// Original exceeds threshold (triggers long-tail retry) but completes before retry.
 /// Original response used, retry response discarded.
@@ -1214,7 +1214,7 @@ async fn test_batch_get_long_tail_retry_original_wins() {
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 696, MULTI_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 737, MULTI_GET)
 ///
 /// Original exceeds threshold, retry is faster and wins.
 #[tokio::test(start_paused = true)]
@@ -1246,7 +1246,7 @@ async fn test_batch_get_long_tail_retry_retry_wins() {
     );
 }
 
-/// **Java equivalent**: `testGetWithTriggeringErrorRetryAndRetryWins` (line 736, MULTI_GET)
+/// **Java equivalent**: `testGetWithTriggeringErrorRetryAndRetryWins` (line 778, MULTI_GET)
 ///
 /// Original is slow and returns empty response (no matching keys). Timer fires,
 /// pending keys are detected, retry succeeds with actual data.
@@ -1279,7 +1279,7 @@ async fn test_batch_get_error_retry_wins() {
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryFails` (line 763, MULTI_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryFails` (line 805, MULTI_GET)
 ///
 /// Original exceeds threshold but eventually succeeds. Retry fails immediately.
 /// Original result should be returned.
@@ -1307,7 +1307,7 @@ async fn test_batch_get_long_tail_retry_retry_fails_original_wins() {
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV1` (line 795, MULTI_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV1` (line 838, MULTI_GET)
 ///
 /// Original is slow and returns empty (no keys answered). Timer fires, retry also
 /// returns empty. Result is Ok with empty map.
@@ -1341,7 +1341,7 @@ async fn test_batch_get_long_tail_retry_both_fail_v1() {
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 832, MULTI_GET)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 876, MULTI_GET)
 ///
 /// Both original and retry return empty immediately. Original completes before threshold
 /// but has no data — timer fires and retries pending keys.
@@ -1374,8 +1374,8 @@ async fn test_batch_get_long_tail_retry_both_fail_v2() {
 /// A 429 from an original that finished before the threshold suppresses the retry.
 ///
 /// **Java equivalent**: 429 handling in `retryStreamingMultiKeyRequest` —
-/// `isExceptionCausedByTooManyRequests(throwable)` check in retryTask (line 337-341)
-/// and `getStreamingCallback.onCompletion` (lines 460-466).
+/// `isExceptionCausedByTooManyRequests(throwable)` check in retryTask (lines 400-405)
+/// and `getStreamingCallback.onCompletion` (lines 563-570).
 ///
 /// The transport returns RateExceeded, which `multi_key_streaming_request` now
 /// propagates as `Err(VeniceError::RateExceeded)` through the channel. The retry
@@ -1530,7 +1530,7 @@ fn unroutable_compute_keys() -> HashSet<VeniceKey<i64>> {
     HashSet::from([VeniceKey::from_i64(1)])
 }
 
-/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 626, COMPUTE disabled)
+/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 665, COMPUTE disabled)
 ///
 /// Compute: no retry configured → delegates directly, no retry triggered.
 #[tokio::test(start_paused = true)]
@@ -1570,7 +1570,7 @@ async fn test_compute_no_retry_configured_delegates_directly() {
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 0);
 }
 
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 832, COMPUTE)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndBothFailsV2` (line 876, COMPUTE)
 ///
 /// Compute: retry configured, but delegate fails while routing (before POST).
 /// The channel adapter catches the error, timer fires, retry also fails.
@@ -1672,7 +1672,7 @@ async fn test_stream_compute_with_retry_reports_keys_the_retry_settled() {
 
 /// stream_batch_get: original completes before threshold → no retry, full response.
 ///
-/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 626, MULTI_GET_STREAMING)
+/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 665, MULTI_GET_STREAMING)
 #[tokio::test(start_paused = true)]
 async fn test_stream_batch_get_completes_before_threshold() {
     let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
@@ -1699,7 +1699,7 @@ async fn test_stream_batch_get_completes_before_threshold() {
 
 /// stream_batch_get: original slow, retry wins with data.
 ///
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 696, MULTI_GET_STREAMING)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 737, MULTI_GET_STREAMING)
 #[tokio::test(start_paused = true)]
 async fn test_stream_batch_get_long_tail_retry_retry_wins() {
     let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
@@ -1768,7 +1768,7 @@ async fn test_stream_batch_get_no_retry_delegates_directly() {
 
 /// stream_batch_get_with_receiver: original completes before threshold, results streamed.
 ///
-/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 626, MULTI_GET_STREAMING)
+/// **Java equivalent**: `testGetWithoutTriggeringLongTailRetry` (line 665, MULTI_GET_STREAMING)
 #[tokio::test(start_paused = true)]
 async fn test_stream_batch_get_with_receiver_completes_before_threshold() {
     let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
@@ -1803,7 +1803,7 @@ async fn test_stream_batch_get_with_receiver_completes_before_threshold() {
 
 /// stream_batch_get_with_receiver: original slow, retry provides data via channel.
 ///
-/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 696, MULTI_GET_STREAMING)
+/// **Java equivalent**: `testGetWithTriggeringLongTailRetryAndRetryWins` (line 737, MULTI_GET_STREAMING)
 #[tokio::test(start_paused = true)]
 async fn test_stream_batch_get_with_receiver_retry_wins() {
     let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);

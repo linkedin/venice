@@ -355,7 +355,7 @@ impl ClientRoutingStrategy for HelixGroupRoutingStrategy {
         self.helix_group_stats.record_group_num(group_count);
         self.helix_group_stats.record_group_request(group_id);
 
-        // Track the latency per group (matches Java implementation lines 105-109)
+        // Track the latency per group (matches Java implementation lines 105-112)
         // Java: long startTimeInNS = System.nanoTime();
         //       requestContext.getResultFuture().whenComplete((ignored1, ignored2) -> {
         //           helixGroupStats.recordGroupResponseWaitingTime(groupId, LatencyUtils.getElapsedTimeFromNSToMS(startTimeInNS));

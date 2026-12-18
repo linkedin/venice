@@ -38,11 +38,11 @@ pub struct TransportClientResponse {
     pub schema_id: i32,
 
     /// Compression strategy used for the response
-    /// **Java field**: `private CompressionStrategy compressionStrategy` (line 14)
+    /// **Java field**: `private CompressionStrategy compressionStrategy` (line 13)
     pub compression_strategy: CompressionStrategy,
 
     /// Raw response body bytes (potentially compressed and Avro-encoded)
-    /// **Java field**: `private byte[] body` (line 15)
+    /// **Java field**: `private byte[] body` (line 14)
     pub body: Bytes,
 }
 

@@ -34,7 +34,7 @@ pub const DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME: &str = "venice-discovery";
 pub const DEFAULT_CONN_WARMUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Constants from Java implementation
-/// Java: `DEFAULT_REFRESH_INTERVAL_IN_SECONDS = 60` (line 74)
+/// Java: `DEFAULT_REFRESH_INTERVAL_IN_SECONDS = 60` (`RequestBasedMetadata.java` line 87)
 pub const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 60;
 
 /// Default enforcement window for the long-tail retry budget token bucket (1 minute).

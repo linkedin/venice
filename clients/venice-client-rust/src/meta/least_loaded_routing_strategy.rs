@@ -9,7 +9,7 @@
 //!
 //! - `LeastLoadedClientRoutingStrategy` (Java line 19) → [`LeastLoadedRoutingStrategy`]
 //! - `LeastLoadedClientRoutingStrategy(InstanceHealthMonitor)` (Java lines 22-24) → [`LeastLoadedRoutingStrategy::new`]
-//! - `getReplicas(long, int, List<String>)` (Java lines 27-54) → [`ClientRoutingStrategy::get_replicas`]
+//! - `getReplicas(long, int, List<String>)` (Java lines 26-56) → [`ClientRoutingStrategy::get_replicas`]
 //!
 //! ## Differences from Java
 //!

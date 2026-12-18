@@ -39,7 +39,7 @@ struct ClusterMetricsInner {
 /// version update failures, current version, and metadata staleness.
 ///
 /// **Java equivalent**: `com.linkedin.venice.fastclient.stats.ClusterStats`
-/// (stored as `clusterStats` on `RequestBasedMetadata`, line 108)
+/// (stored as `clusterStats` on `RequestBasedMetadata`, `RequestBasedMetadata.java` line 136)
 #[derive(Clone)]
 pub(crate) struct ClusterMetrics {
     inner: Arc<ClusterMetricsInner>,

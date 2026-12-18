@@ -153,12 +153,12 @@ struct RetryPolicySnapshot {
 /// Methods name the Java methods they port, with their line numbers.
 pub struct RequestBasedMetadata {
     // Configuration
-    /// **Java**: `ClientConfig clientConfig` parameter (constructor line 120)
+    /// **Java**: `ClientConfig clientConfig` parameter (`RequestBasedMetadata.java` constructor, line 165)
     config: crate::config::ClientConfig,
     pub(crate) store_name: String,
 
     // HTTP client for cluster D2 service discovery, dropped by `close()`.
-    // **Java**: `d2TransportClient` (lines 131-132, 142)
+    // **Java**: `d2TransportClient` (`RequestBasedMetadata.java` lines 132, 187)
     cluster_discovery_client: Arc<std::sync::RwLock<Option<Arc<dyn TransportClient>>>>,
 
     // Atomic fields for lock-free reads
@@ -449,7 +449,7 @@ impl RequestBasedMetadata {
         // **Java**: ClientRoutingStrategyType clientRoutingStrategyType = clientConfig.getClientRoutingStrategyType(); (line 67)
         // **Java**: LOGGER.info("Chose the following routing strategy: {} for store: {}", clientRoutingStrategyType, storeName);
 
-        // **Java**: this.routingStrategy = getRoutingStrategy(clientRoutingStrategyType); (line 54)
+        // **Java**: this.routingStrategy = getRoutingStrategy(clientRoutingStrategyType); (`AbstractStoreMetadata.java` line 73)
         // Note: In Java, getRoutingStrategy(clientRoutingStrategyType) accesses this.clientConfig and this.storeName
         // In Rust, we pass them explicitly since we're calling during construction before self exists
         let routing_strategy = Self::get_routing_strategy(
@@ -822,7 +822,7 @@ impl RequestBasedMetadata {
         request_context: &mut GetRequestContext<K>,
     ) -> VeniceResult<()> {
         // 1. Set server cluster name
-        // Java: requestContext.setServerClusterName(getClusterName()); (line 240)
+        // Java: requestContext.setServerClusterName(getClusterName()); (`AbstractStoreMetadata.java` line 240)
         let cluster_name = (**self.server_cluster_name.load()).clone();
         request_context
             .base_mut()
@@ -1920,7 +1920,7 @@ impl RequestBasedMetadata {
         }
 
         // 10. Warmup connections if enabled
-        // Java: lines 472-475
+        // Java: `RequestBasedMetadata.java` lines 622-625
         if self.config.is_metadata_conn_warmup_enabled {
             let _ = self
                 .warmup_connection_to_instances(fetched_current_version, partition_count)
@@ -1928,7 +1928,7 @@ impl RequestBasedMetadata {
         }
 
         // 11. Evict inactive versions
-        // Java: lines 478-483
+        // Java: `RequestBasedMetadata.java` lines 627-637
         let active_versions: std::collections::HashSet<i32> =
             response.versions.into_iter().collect();
         // Java evicts versionCompressionStrategyMap too (line 634). It keeps retired versions'
