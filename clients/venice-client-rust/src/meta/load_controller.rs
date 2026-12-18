@@ -195,11 +195,15 @@ impl LoadControllerCore {
         created_at_ms: u64,
     ) -> Self {
         // `ClientConfigBuilder` rejects an interval that is not smaller than the window, as
-        // Java's `LoadController` constructor does. `InstanceHealthMonitorConfig` is public and
-        // bypasses that check, so the interval is capped here instead. Zero is left alone: Java
-        // accepts it and schedules the next update at `now + 0`, recomputing on every read.
-        let window_secs = window_size_secs.max(1);
-        let update_interval_secs = update_interval_secs.min(window_secs.saturating_sub(1));
+        // Java's `LoadController` constructor does. `InstanceHealthMonitorConfig` and
+        // `ClientConfig` are public and bypass that check, so the interval is capped here
+        // instead. Zero is left alone: Java accepts it and schedules the next update at
+        // `now + 0`, recomputing on every read.
+        //
+        // Java's window is an `int` number of seconds, so it is capped there too, which also
+        // keeps the conversions to milliseconds below from overflowing.
+        let window_secs = window_size_secs.clamp(1, i32::MAX as u64);
+        let update_interval_secs = update_interval_secs.min(window_secs - 1);
         // The same escape hatch admits a non-finite ratio or multiplier. Rust's `f64::min` and
         // `max` ignore NaN where Java's `Math.min`/`max` propagate it, so a NaN ceiling would
         // lift the cap here while disabling shedding entirely in Java.
@@ -611,7 +615,8 @@ mod tests {
     /// the condition Java's `LoadController` constructor throws on.
     ///
     /// A zero interval is left alone rather than floored: Java accepts it and recomputes the
-    /// ratio on every read.
+    /// ratio on every read. A window beyond Java's `int` seconds is capped there, so converting
+    /// it to milliseconds cannot overflow.
     #[tokio::test(start_paused = true)]
     async fn test_direct_construction_cannot_produce_an_interval_at_or_above_the_window() {
         for (window, interval, expected_interval_secs) in [
@@ -621,6 +626,7 @@ mod tests {
             (1, 5, 0),
             (2, 2, 1),
             (5, 99, 4),
+            (u64::MAX, u64::MAX, i32::MAX as u64 - 1),
         ] {
             let controller = InstanceLoadController::new(&InstanceHealthMonitorConfig {
                 load_controller_enabled: true,
