@@ -1809,8 +1809,16 @@ impl AvroGenericStoreClient {
                 message: error_message,
                 app_status: SC_BAD_GATEWAY as u16,
             });
-            self.client_metrics
-                .record_request_rejection(request_type, RejectionReason::NoReplicasAvailable);
+            // **Java**: `if (requestContext.noAvailableReplica) clientStats
+            // .recordNoAvailableReplicaRequest()` in StatsAvroGenericStoreClient, which sits above
+            // the retry layer and reads only the original request's context. A retry attempt, or
+            // one the race discarded, records nothing, so one caller request counts once.
+            if !request_context.base().is_retry_request()
+                && !abandon_signal.is_some_and(|s| s.is_marked())
+            {
+                self.client_metrics
+                    .record_request_rejection(request_type, RejectionReason::NoReplicasAvailable);
+            }
         }
 
         // Java: composeURIForMultiKeyRequest(requestContext) (line 373)

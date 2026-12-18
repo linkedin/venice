@@ -2081,6 +2081,65 @@ async fn a_partial_batch_get_with_a_partition_without_replicas_reports_502() {
     );
 }
 
+/// Only the original multi-key request reports a partition with no replica, as in Java, whose
+/// stats layer sits above the retry layer and reads `noAvailableReplica` from the original
+/// request's context alone. A retry attempt, and an attempt the race already discarded, record
+/// no `NO_REPLICAS_AVAILABLE` rejection, so one caller request counts once.
+#[tokio::test]
+async fn only_the_original_multi_key_request_reports_no_replicas() {
+    const STORE: &str = "multi_key_no_replica_rejection_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let client = make_batch_get_client_missing_a_partition(
+        STORE,
+        Arc::new(BatchGetTransportClient::new(&[])),
+        meter,
+    );
+    let rejections = || {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            crate::metrics::METRIC_REQUEST_REJECTION_COUNT,
+            crate::metrics::DIM_REJECTION_REASON,
+            "no_replicas_available",
+        )
+    };
+    let run = |context: BatchGetRequestContext<VeniceKey<String>>,
+               abandon_signal: Option<AbandonSignal>| {
+        let client = &client;
+        async move {
+            let (mut rx, task, _) = client
+                .stream_batch_get_internal(
+                    keys_spanning_two_partitions(),
+                    context,
+                    RequestType::MultiGetStreaming,
+                    &CallContext::empty(),
+                    abandon_signal.as_ref(),
+                    raw_entity(),
+                )
+                .await
+                .expect("the request starts");
+            while rx.recv().await.is_some() {}
+            task.await.expect("the orchestrator finishes");
+        }
+    };
+
+    let mut retry = MultiKeyRequestContext::new(16, true);
+    retry.base_mut().set_retry_request(true);
+    run(BatchGetRequestContext::from_inner(retry), None).await;
+    assert_eq!(rejections(), 0, "a retry attempt");
+
+    let discarded = AbandonSignal::new();
+    discarded.mark();
+    run(BatchGetRequestContext::new(16, true), Some(discarded)).await;
+    assert_eq!(rejections(), 0, "an attempt the race discarded");
+
+    run(BatchGetRequestContext::new(16, true), None).await;
+    assert_eq!(rejections(), 1, "the original request");
+}
+
 /// A single get whose value does not read fails, as a value that fails to deserialize does in
 /// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
 /// and the route, which answered, stays healthy.
