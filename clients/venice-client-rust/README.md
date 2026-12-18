@@ -93,7 +93,8 @@ and, if the servers require it, a client certificate.
 
 The client records OpenTelemetry metrics through the global meter provider. Names follow the Java client:
 `venice.fast_client.*` in snake_case by default, or camelCase or PascalCase with
-`ClientConfigBuilder::metric_naming_format` (`config::MetricNamingFormat`).
+`ClientConfigBuilder::metric_naming_format` (`config::MetricNamingFormat`). As in Java, the per-replica `route.*`
+metrics are off by default; `ClientConfigBuilder::disable_route_metrics(false)` turns them on.
 
 ## Development
 

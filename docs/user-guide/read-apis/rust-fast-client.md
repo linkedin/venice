@@ -185,9 +185,18 @@ for mutual TLS. Routers and servers announce `http://` URIs to D2, so for TLS th
 
 ## Metrics
 
-The client records the Java Fast Client's OpenTelemetry metrics, with the same names and dimensions, on the global
-OpenTelemetry meter provider. Names are snake case (`venice.fast_client.call_count`) by default; `metric_naming_format`
-switches them to camel or Pascal case.
+The client records the Java Fast Client's OpenTelemetry metrics on the global OpenTelemetry meter provider, with Java's
+names, dimensions and dimension values. Names are snake case (`venice.fast_client.call_count`) by default;
+`metric_naming_format` switches them to camel or Pascal case. As in Java, `venice.cluster.name` is `unknown_cluster`
+until the client discovers the store's cluster.
 
 As in Java, the per-replica `route.*` metrics, a series for every server the client reads from, are off by default.
 `disable_route_metrics(false)` turns them on.
+
+The output differs from Java's in three ways:
+
+- `venice.fast_client.transport_time`, the time a request spends in the HTTP transport, has no Java counterpart.
+- A status code Java's `HttpResponseStatusEnum` does not list, such as a server's 529, is published as its number, where
+  Java publishes `0`.
+- The request metrics are recorded below the retry layer. When a request's first attempt fails and a retry then answers
+  it, both attempts are recorded, where Java records the request once.

@@ -152,11 +152,12 @@ timeouts, rate limiting by the server, and transport errors.
 
 ### Metrics
 
-The client records the metrics of the Java Fast Client's OpenTelemetry integration, with the same names and dimensions,
-on the global OpenTelemetry meter provider; the application chooses the exporter. Names are snake case by default, as in
-Java, and can be switched to camel or Pascal case like `VeniceOpenTelemetryMetricNamingFormat`. The crate starts on
-`opentelemetry` 0.24, the version LinkedIn's services use; an application must install its meter provider through that
-version for the metrics to reach it. Following newer `opentelemetry` releases is a follow-up.
+The client records the metrics of the Java Fast Client's OpenTelemetry integration, with Java's names, dimensions and
+dimension values, on the global OpenTelemetry meter provider; the application chooses the exporter. The per-replica
+route metrics are off by default, as in Java, and the user guide lists where the output differs. Names are snake case by
+default, as in Java, and can be switched to camel or Pascal case like `VeniceOpenTelemetryMetricNamingFormat`. The crate
+starts on `opentelemetry` 0.24, the version LinkedIn's services use; an application must install its meter provider
+through that version for the metrics to reach it. Following newer `opentelemetry` releases is a follow-up.
 
 ## Proposed Design
 
