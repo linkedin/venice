@@ -138,9 +138,11 @@ service name into hosts. Two implementations ship with the crate:
 - `ZkD2ServiceTransportFactory` (cargo feature `zookeeper`) reads `/d2/services/<service>`, the record of the service's
   cluster under `/d2/clusters/<cluster>`, and the hosts announced under `/d2/uris/<cluster>`, as written by
   `D2ConfigUtils` in routers and servers when `router.d2.announce.enabled` and `server.d2.announce.enabled` are set. It
-  honors the service's path and prioritized schemes, hosts banned in the service or the cluster record, and host
-  weights, and follows changes to all three through ZooKeeper watches. As in rest.li, a service whose cluster has no
-  record has no hosts.
+  honors the service's path and prioritized schemes, host weights, and hosts banned in the cluster record, as rest.li
+  does. Hosts banned in the service record are skipped too, which rest.li in effect never does: it keeps those bans as
+  strings in a `Set<URI>`, so they never match. It watches the service record, the cluster record and the host list, and
+  reads a host's record when the host joins, as rest.li does; a host record changed in place is seen within five
+  minutes. As in rest.li, a service whose cluster has no record has no hosts.
 - `StaticServiceTransportFactory` takes fixed host lists, for tests or for deployments behind load balancers.
 
 Applications with their own service discovery implement the trait.
@@ -260,8 +262,9 @@ documentation. The Rust page in the read APIs documentation covers usage.
 TLS is provided by `rustls` and configured by the application; mutual TLS is supported by passing a client certificate.
 The configuration applies to `https://` hosts. Which scheme a host has comes from discovery and, for storage reads, from
 the replica URLs in the store's metadata; the client does not refuse `http://` hosts when it has a TLS configuration.
-The client does not implement access control; servers enforce it as they do for the Java client. Dependencies are
-checked by `cargo deny` (licenses and advisories) in CI.
+Without one, ZooKeeper discovery passes over the `https` scheme, as D2 does when SSL is not enabled, so a service that
+lists only `https` has no hosts for such a client. The client does not implement access control; servers enforce it as
+they do for the Java client. Dependencies are checked by `cargo deny` (licenses and advisories) in CI.
 
 ## Development Milestones
 

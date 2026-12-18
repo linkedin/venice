@@ -199,7 +199,9 @@ with SSL enabled, so a plaintext deployment such as the quickstart is read over 
 either version. For `https://` hosts, pass a `rustls::ClientConfig` with `tls_config`, including a client certificate
 for mutual TLS. Routers and servers announce `http://` URIs to D2, so for TLS the hosts have to be announced as
 `https://` by other means, under services that list `https` in `prioritizedSchemes`, or listed with
-`StaticServiceTransportFactory`.
+`StaticServiceTransportFactory`. Without a TLS configuration, ZooKeeper discovery passes over the `https` scheme, as D2
+does when SSL is not enabled: of a service that lists `https` and then `http`, the client uses the `http` hosts, and a
+service that lists only `https` has no hosts for it.
 
 Reads go to the servers' HTTP API through the client's `HyperHttpClient`, and so do the client's other requests to the
 replicas: heartbeats, connection warmup and dictionary fetches. An application can pass a client of its own with
@@ -212,10 +214,14 @@ entirely.
 The client's background work runs on tasks it spawns on the Tokio runtime that `start()` runs on, where Java takes a
 `metadataRefreshExecutor`: the metadata refresh, every `metadata_refresh_interval` (60 seconds by default), the replica
 heartbeats, every `heartbeat_interval`, and connection warmup. `close()` stops the refresh, the heartbeat rounds and the
-warmups; a heartbeat already sent ends on its own within `heartbeat_request_timeout`. A read decodes its values on the
-runtime it runs on, where Java takes a `deserializationExecutor`: a single get on the calling task, or with long-tail
-retry on the task the client runs each attempt on, and each batch-get and compute route on Tokio's blocking pool, which
-the runtime builder's `max_blocking_threads` sizes.
+warmups; a heartbeat already sent ends on its own within `heartbeat_request_timeout`. With
+`ZkD2ServiceTransportFactory`, the ZooKeeper session runs on the runtime that called `connect()`, and each transport the
+factory creates watches ZooKeeper from a task on the runtime that created it: the one the client is created on for the
+cluster discovery service, and the one `start()` runs on for the server service. If the session's runtime stops, the
+factory opens a new session at its next read; if a transport's runtime stops, that transport keeps its last hosts. A
+read decodes its values on the runtime it runs on, where Java takes a `deserializationExecutor`: a single get on the
+calling task, or with long-tail retry on the task the client runs each attempt on, and each batch-get and compute route
+on Tokio's blocking pool, which the runtime builder's `max_blocking_threads` sizes.
 
 `execution_context_provider` sets up the application's own context, such as a tracing span or thread-local values,
 around that decoding, as Java's `ExecutionContextProvider` does. The client captures the context once per read, on the
