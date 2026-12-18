@@ -133,10 +133,13 @@ for (key, result) in &results {
 `project` returns value fields as they are stored. `dot_product`, `cosine_similarity` and `hadamard_product` run on a
 field that holds an array of floats, and `count` on an array or a map, each writing its result into a new field. As in
 Java, the client checks the request against the store's latest value schema, and builds the result schema from it,
-before sending anything. A result field is null when the value's field is null. When a server cannot compute it, for
-example because a vector's length differs from the stored one, `ComputeResult::get` returns the server's error for that
-field. `streaming_execute_with_receiver` delivers each key's result as its route completes, and `streaming_execute`
-collects them with the keys the store does not have.
+before sending anything. A projected field that schema does not have fails the request, unless
+`projection_field_validation_enabled(false)` is set in the client config, as Java's
+`setProjectionFieldValidationEnabled` allows, in which case the field is left out of the request and its results. A
+result field is null when the value's field is null. When a server cannot compute it, for example because a vector's
+length differs from the stored one, `ComputeResult::get` returns the server's error for that field.
+`streaming_execute_with_receiver` delivers each key's result as its route completes, and `streaming_execute` collects
+them with the keys the store does not have.
 
 The store needs read compute enabled, for example with the admin tool's `--update-store` and
 `--read-computation-enabled true`.

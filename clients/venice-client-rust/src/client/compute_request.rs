@@ -98,7 +98,10 @@ impl<'a> ComputeRequestBuilder<'a> {
     }
 
     /// Return these value fields with each result, as they are stored. A field named more than
-    /// once is returned once.
+    /// once is returned once. A field the store's latest value schema does not have fails the
+    /// request, unless projection field validation is turned off in the client config
+    /// ([`projection_field_validation_enabled`](crate::config::ClientConfigBuilder::projection_field_validation_enabled)),
+    /// in which case the field is left out of the request and its results.
     ///
     /// **Java equivalent**: `ComputeRequestBuilder.project(String...)`
     pub fn project<I, S>(mut self, fields: I) -> Self
@@ -297,6 +300,7 @@ impl<'a> ComputeRequestBuilder<'a> {
                 self.client.store_name(),
                 &value_schema,
                 &self.projections,
+                self.client.projection_field_validation_enabled(),
                 &operations,
             )?
             .to_string();
@@ -501,11 +505,14 @@ fn encode_request(operations: &[&Operation], result_schema: &str) -> VeniceResul
 /// Check the request against the value schema and build the result schema, as Java's
 /// `AvroComputeRequestBuilderV3.getResultSchema()` does: the projected fields as the value schema
 /// defines them, then the dot product, cosine similarity and Hadamard product results, the
-/// computation error map, and the count results.
+/// computation error map, and the count results. Without `validate_projections`, a projected
+/// field the value schema does not have is left out rather than failing the request, as Java's
+/// `getCommonResultFields` leaves it out when `projectionFieldValidation` is off.
 fn build_result_schema(
     store_name: &str,
     value_schema: &ValueSchema,
     projections: &[String],
+    validate_projections: bool,
     operations: &[&Operation],
 ) -> VeniceResult<Json> {
     if value_schema.field(COMPUTATION_ERROR_MAP_FIELD).is_some() {
@@ -516,10 +523,15 @@ fn build_result_schema(
     }
     let mut projected = Vec::with_capacity(projections.len());
     for projection in projections {
-        let field_type = value_schema.field(projection).ok_or_else(|| {
-            VeniceError::SchemaError(format!("Unknown project field: {projection}"))
-        })?;
-        projected.push((projection, field_type));
+        match value_schema.field(projection) {
+            Some(field_type) => projected.push((projection, field_type)),
+            None if validate_projections => {
+                return Err(VeniceError::SchemaError(format!(
+                    "Unknown project field: {projection}"
+                )));
+            }
+            None => {}
+        }
     }
     let mut result_fields = HashSet::new();
     for op in operations {

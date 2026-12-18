@@ -1531,6 +1531,39 @@ async fn compute_projects_fields_and_runs_operations_on_the_servers() {
     }
 }
 
+/// A projected field the latest value schema does not have fails the request, unless projection
+/// field validation is off, in which case the field is left out and the rest computes.
+#[tokio::test]
+async fn an_unknown_projected_field_fails_unless_projection_validation_is_off() {
+    let (client, _) = compute_client(ClientConfig::for_test());
+    let error = client
+        .compute()
+        .project(["name", "not_yet"])
+        .execute(string_keys(&["k1"]), &NoContext)
+        .await
+        .expect_err("validation is on by default");
+    assert!(
+        matches!(&error, VeniceError::SchemaError(m) if m == "Unknown project field: not_yet"),
+        "got {error:?}"
+    );
+
+    let (client, _) = compute_client(
+        ClientConfig::test_builder()
+            .projection_field_validation_enabled(false)
+            .build()
+            .expect("valid config"),
+    );
+    let results = client
+        .compute()
+        .project(["name", "not_yet"])
+        .execute(string_keys(&["k1"]), &NoContext)
+        .await
+        .expect("the unknown field is left out");
+    let k1 = &results[&VeniceKey::from_string("k1".to_string())];
+    assert_eq!(k1.get_string("name").unwrap(), "ann");
+    assert!(!k1.fields().contains_key("not_yet"));
+}
+
 /// The streaming forms deliver each key as it arrives and a key the store does not have with
 /// `None`. A result that does not decode fails its route, so without retry its key gets no item,
 /// as a failed route's keys get none in Java's partial streaming.

@@ -169,6 +169,12 @@ pub struct ClientConfig {
     /// **Java field**: `ClientConfig.computeRetryRangeExplicit`
     pub compute_retry_range_explicit: bool,
 
+    /// Whether a read compute request fails when it projects a field the store's latest value
+    /// schema does not have (see `ClientConfigBuilder::projection_field_validation_enabled`).
+    ///
+    /// **Java field**: `ClientConfig.projectionFieldValidation`
+    pub projection_field_validation_enabled: bool,
+
     // D2 service discovery configuration
     /// D2 service name for cluster discovery
     pub cluster_discovery_d2_service: String,
@@ -456,6 +462,10 @@ impl std::fmt::Debug for ClientConfig {
                 &self.long_tail_retry_enabled_for_compute,
             )
             .field(
+                "projection_field_validation_enabled",
+                &self.projection_field_validation_enabled,
+            )
+            .field(
                 "cluster_discovery_d2_service",
                 &self.cluster_discovery_d2_service,
             )
@@ -560,6 +570,7 @@ mod tests {
         assert!(config.long_tail_retry_enabled_for_single_get);
         assert!(config.long_tail_retry_enabled_for_batch_get);
         assert!(!config.long_tail_retry_enabled_for_compute);
+        assert!(config.projection_field_validation_enabled);
         assert_eq!(
             config.long_tail_retry_threshold_for_single_get,
             Duration::from_micros(1000)

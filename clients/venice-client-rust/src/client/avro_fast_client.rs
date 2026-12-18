@@ -90,6 +90,8 @@ pub struct AvroFastClient {
     store_load_controller: Option<Arc<StoreLoadController>>,
     /// Result schemas built for [`compute`](Self::compute) requests.
     compute_result_schemas: ResultSchemaCache,
+    /// Whether a compute request may project only fields the latest value schema has.
+    projection_field_validation_enabled: bool,
     /// Decodes a value against the writer schema the server named, inside the request that
     /// fetched it.
     generic_read: ValueRead<EntityResponse, AvroValue>,
@@ -137,6 +139,7 @@ impl AvroFastClient {
             long_tail_retry_enabled_for_compute: config.long_tail_retry_enabled_for_compute,
             store_load_controller: StoreLoadController::from_config(config).map(Arc::new),
             compute_result_schemas: ResultSchemaCache::default(),
+            projection_field_validation_enabled: config.projection_field_validation_enabled,
             generic_read,
         }
     }
@@ -625,6 +628,10 @@ impl AvroFastClient {
     /// The result schemas this client's compute requests have built.
     pub(crate) fn compute_result_schemas(&self) -> &ResultSchemaCache {
         &self.compute_result_schemas
+    }
+
+    pub(crate) fn projection_field_validation_enabled(&self) -> bool {
+        self.projection_field_validation_enabled
     }
 
     /// Server-side compute: dispatches the caller-built, Avro-encoded

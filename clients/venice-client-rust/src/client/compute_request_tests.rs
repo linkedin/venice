@@ -14,12 +14,22 @@ fn result_schema(
     projections: &[&str],
     operations: &[Operation],
 ) -> VeniceResult<Json> {
+    result_schema_with_validation(value_schema, projections, true, operations)
+}
+
+fn result_schema_with_validation(
+    value_schema: &str,
+    projections: &[&str],
+    validate_projections: bool,
+    operations: &[Operation],
+) -> VeniceResult<Json> {
     let value_schema = ValueSchema::parse(value_schema)?;
     let projections: Vec<String> = projections.iter().map(|p| p.to_string()).collect();
     build_result_schema(
         "my-store",
         &value_schema,
         &projections,
+        validate_projections,
         &in_request_order(operations),
     )
 }
@@ -171,6 +181,25 @@ fn references_resolve_as_javas_parser_resolves_them() {
         json!({"type": "map", "values": {"type": "fixed", "name": "Hash", "namespace": "com.dotted", "size": 2}})
     );
     Schema::parse_str(&schema.to_string()).expect("the result schema parses");
+}
+
+/// With projection field validation off, only projections are relaxed: an unknown projected field
+/// is left out of the result schema, as Java leaves it out, and an operation is still checked.
+#[test]
+fn without_projection_validation_an_unknown_projected_field_is_left_out() {
+    let schema = result_schema_with_validation(VECTORS, &["name", "missing"], false, &[])
+        .expect("the result schema builds");
+    let types = projected_types(&schema);
+    assert!(types.contains_key("name"));
+    assert!(!types.contains_key("missing"));
+
+    let dot_product = op(OperationKind::DotProduct, "missing", &[1.0], "r");
+    let error = result_schema_with_validation(VECTORS, &[], false, &[dot_product])
+        .expect_err("operations are still checked");
+    assert!(
+        matches!(&error, VeniceError::SchemaError(m) if m == "Unknown DOT_PRODUCT field: missing"),
+        "got {error:?}"
+    );
 }
 
 /// Each check fails as Java's builder fails it, with its message.

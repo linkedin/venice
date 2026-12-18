@@ -70,6 +70,7 @@ pub struct ClientConfigBuilder {
     long_tail_range_based_retry_threshold_for_batch_get: Option<String>,
     long_tail_range_based_retry_threshold_for_compute: Option<String>,
     long_tail_retry_enabled_for_compute: Option<bool>,
+    projection_field_validation_enabled: Option<bool>,
 
     // D2 configuration
     cluster_discovery_d2_service: Option<String>,
@@ -232,6 +233,16 @@ impl ClientConfigBuilder {
     /// Enable or disable long-tail retry for compute operations
     pub fn long_tail_retry_enabled_for_compute(mut self, enabled: bool) -> Self {
         self.long_tail_retry_enabled_for_compute = Some(enabled);
+        self
+    }
+
+    /// Whether a read compute request that projects a field the store's latest value schema does
+    /// not have fails, which it does by default. When off, such a field is left out of the request
+    /// and its results, so a caller can name a field before the schema that adds it is the latest.
+    ///
+    /// **Java**: `setProjectionFieldValidationEnabled`, on by default
+    pub fn projection_field_validation_enabled(mut self, enabled: bool) -> Self {
+        self.projection_field_validation_enabled = Some(enabled);
         self
     }
 
@@ -939,6 +950,9 @@ impl ClientConfigBuilder {
             long_tail_retry_enabled_for_compute: self
                 .long_tail_retry_enabled_for_compute
                 .unwrap_or(false),
+            projection_field_validation_enabled: self
+                .projection_field_validation_enabled
+                .unwrap_or(true),
 
             cluster_discovery_d2_service: self
                 .cluster_discovery_d2_service
