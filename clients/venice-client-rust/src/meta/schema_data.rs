@@ -129,10 +129,11 @@ impl SchemaData {
     /// matches, defaults and docs included, else the largest id among them all. This gives the
     /// same id as Java's `AvroSchemaUtils.getSchemaIdCanonicalMatch`.
     pub(crate) fn get_schema_id(&self, schema: &Schema) -> Option<i32> {
+        let canonical = schema.canonical_form();
         let canonical_matches: Vec<(i32, &Schema)> = self
             .value_schemas
             .iter()
-            .filter(|(_, entry)| entry.get_schema() == schema)
+            .filter(|(_, entry)| entry.get_schema().canonical_form() == canonical)
             .map(|(id, entry)| (*id, entry.get_schema()))
             .collect();
         let full = serde_json::to_value(schema).ok();
@@ -176,6 +177,12 @@ mod tests {
             "largest canonical match"
         );
         assert_eq!(lookup(r#""string""#), None);
+        let renamed = record_schema(1).replace(r#""name":"f""#, r#""name":"renamed""#);
+        assert_eq!(
+            lookup(&renamed),
+            None,
+            "a renamed field is not a canonical match"
+        );
 
         let mut single = SchemaData::new("store".to_string());
         let schema_str = record_schema(1);

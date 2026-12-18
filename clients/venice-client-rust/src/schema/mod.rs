@@ -343,9 +343,150 @@ pub fn serialize_key<K: Serialize>(schema: &Schema, key: &K) -> VeniceResult<Vec
         }
         other => other,
     };
-    to_avro_datum(schema, value).map_err(|e| {
+    encode_key_datum(schema, value).map_err(|e| {
         VeniceError::SerializationError(format!("Failed to serialize key to Avro binary: {}", e))
     })
+}
+
+fn encode_key_datum(schema: &Schema, value: AvroValue) -> Result<Vec<u8>, apache_avro::Error> {
+    let order_maps = contains_avro_map(&value);
+    let bytes = to_avro_datum(schema, value)?;
+    if !order_maps {
+        return Ok(bytes);
+    }
+
+    // Rewrite the encoder's output rather than resolving values again. Re-encoding a
+    // non-map field could change its bytes (for example, the case of a UUID string).
+    let mut input = Cursor::new(bytes.as_slice());
+    let resolved = ResolvedSchema::try_from(schema)?;
+    let mut ordered = Vec::with_capacity(bytes.len());
+    order_key_maps(
+        &mut input,
+        &mut ordered,
+        schema,
+        resolved.get_names(),
+        &schema.namespace(),
+    )?;
+    if input.position() != bytes.len() as u64 {
+        return Err(apache_avro::Error::Validation);
+    }
+    Ok(ordered)
+}
+
+fn contains_avro_map(value: &AvroValue) -> bool {
+    match value {
+        AvroValue::Map(_) => true,
+        AvroValue::Array(items) => items.iter().any(contains_avro_map),
+        AvroValue::Record(fields) => fields.iter().any(|(_, value)| contains_avro_map(value)),
+        AvroValue::Union(_, value) => contains_avro_map(value),
+        _ => false,
+    }
+}
+
+fn order_key_maps(
+    input: &mut Cursor<&[u8]>,
+    bytes: &mut Vec<u8>,
+    schema: &Schema,
+    names: &NamesRef<'_>,
+    namespace: &Namespace,
+) -> Result<(), apache_avro::Error> {
+    use avro_binary::{write_bytes, write_long};
+
+    match schema {
+        Schema::Ref { name } => {
+            let name = name.fully_qualified_name(namespace);
+            let schema = names
+                .get(&name)
+                .ok_or_else(|| apache_avro::Error::SchemaResolutionError(name.clone()))?;
+            order_key_maps(input, bytes, schema, names, &name.namespace)?;
+        }
+        Schema::Record(record) => {
+            let namespace = record.name.fully_qualified_name(namespace).namespace;
+            for field in &record.fields {
+                order_key_maps(input, bytes, &field.schema, names, &namespace)?;
+            }
+        }
+        Schema::Union(union) => {
+            let index = read_key_long(input)?;
+            let branch_index =
+                usize::try_from(index).map_err(|_| apache_avro::Error::FindUnionVariant)?;
+            let branch = union
+                .variants()
+                .get(branch_index)
+                .ok_or(apache_avro::Error::FindUnionVariant)?;
+            write_long(bytes, index);
+            order_key_maps(input, bytes, branch, names, namespace)?;
+        }
+        Schema::Array(array) => {
+            let count = read_key_collection_size(input, bytes)?;
+            for _ in 0..count {
+                order_key_maps(input, bytes, &array.items, names, namespace)?;
+            }
+            finish_key_collection(input, bytes, count)?;
+        }
+        Schema::Map(map) => {
+            let count = read_key_collection_size(input, bytes)?;
+            let mut entries = Vec::new();
+            let mut values = Vec::new();
+            for _ in 0..count {
+                let AvroValue::String(key) = from_avro_datum(&Schema::String, input, None)? else {
+                    return Err(apache_avro::Error::Validation);
+                };
+                let start = values.len();
+                order_key_maps(input, &mut values, &map.types, names, namespace)?;
+                entries.push((key, start..values.len()));
+            }
+            // Venice's DeterministicMapOrderGenericDatumWriter uses Java String order.
+            entries.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            for (key, range) in entries {
+                write_bytes(bytes, key.as_bytes());
+                bytes.extend_from_slice(&values[range]);
+            }
+            finish_key_collection(input, bytes, count)?;
+        }
+        _ => {
+            let start = input.position() as usize;
+            from_avro_datum(schema, input, None)?;
+            let end = input.position() as usize;
+            bytes.extend_from_slice(&input.get_ref()[start..end]);
+        }
+    }
+    Ok(())
+}
+
+fn read_key_long(input: &mut Cursor<&[u8]>) -> Result<i64, apache_avro::Error> {
+    match from_avro_datum(&Schema::Long, input, None)? {
+        AvroValue::Long(value) => Ok(value),
+        _ => Err(apache_avro::Error::Validation),
+    }
+}
+
+// apache-avro's datum encoder writes one positive block followed by zero, or
+// just zero when the array or map is empty.
+fn read_key_collection_size(
+    input: &mut Cursor<&[u8]>,
+    output: &mut Vec<u8>,
+) -> Result<i64, apache_avro::Error> {
+    let count = read_key_long(input)?;
+    if count < 0 {
+        return Err(apache_avro::Error::Validation);
+    }
+    avro_binary::write_long(output, count);
+    Ok(count)
+}
+
+fn finish_key_collection(
+    input: &mut Cursor<&[u8]>,
+    output: &mut Vec<u8>,
+    count: i64,
+) -> Result<(), apache_avro::Error> {
+    if count > 0 {
+        if read_key_long(input)? != 0 {
+            return Err(apache_avro::Error::Validation);
+        }
+        avro_binary::write_long(output, 0);
+    }
+    Ok(())
 }
 
 /// Reject overflowing `long` to `int` conversions along the path `Value::resolve` takes.
@@ -1638,6 +1779,53 @@ mod tests {
             Err(VeniceError::SerializationError(message)) if message.contains("version")
                 && message.contains("does not fit")
         ));
+    }
+
+    #[test]
+    fn test_serialize_key_matches_java_nested_map_bytes() {
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"Key","fields":[
+                 {"name":"parts","type":{"type":"array","items":{
+                   "type":"record","name":"Part","fields":[
+                     {"name":"tags","type":["null",{"type":"map","values":"long"}]}]}}}]}"#,
+        )
+        .unwrap();
+        let key = serde_json::json!({
+            "parts": [{"tags": {"\u{e000}": 11, "z": 3, "\u{10000}": 7, "a": 1}}],
+        });
+        // Generated with Venice's DeterministicMapOrderGenericDatumWriter using String keys.
+        // U+10000 comes before U+E000 in Java String order, although their UTF-8 bytes sort
+        // in the opposite order.
+        let java = [
+            0x02, 0x02, 0x08, 0x02, 0x61, 0x02, 0x02, 0x7a, 0x06, 0x08, 0xf0, 0x90, 0x80, 0x80,
+            0x0e, 0x06, 0xee, 0x80, 0x80, 0x16, 0x00, 0x00,
+        ];
+        for _ in 0..16 {
+            assert_eq!(serialize_key(&schema, &key).unwrap(), java);
+        }
+    }
+
+    #[test]
+    fn test_ordering_a_key_map_preserves_other_field_bytes() {
+        #[derive(Serialize)]
+        struct Key<'a> {
+            id: &'a str,
+            labels: BTreeMap<&'a str, i64>,
+        }
+
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"Key","fields":[
+                 {"name":"id","type":{"type":"string","logicalType":"uuid"}},
+                 {"name":"labels","type":{"type":"map","values":"long"}}]}"#,
+        )
+        .unwrap();
+        let key = Key {
+            id: "01234567-89AB-CDEF-0123-456789ABCDEF",
+            labels: BTreeMap::from([("z", 2), ("a", 1)]),
+        };
+        let mut expected = to_avro_datum(&Schema::String, key.id.to_string()).unwrap();
+        expected.extend([0x04, 0x02, b'a', 0x02, 0x02, b'z', 0x04, 0x00]);
+        assert_eq!(serialize_key(&schema, &key).unwrap(), expected);
     }
 
     /// A field the schema does not declare is rejected rather than dropped.
