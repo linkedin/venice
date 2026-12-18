@@ -500,6 +500,29 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Run a retried multi-key request in a task of its own and wait for its answer.
+///
+/// A caller that drops the returned future stops waiting but cancels nothing: the request runs on
+/// as if it were still awaited, so the retry still fires at the threshold, the attempt that loses
+/// the race is still marked discarded, both attempts finish (the original's Helix group latency is
+/// recorded when it completes) and the request records its metrics once. Racing the attempts in
+/// the caller's own future would drop the race with the future.
+///
+/// **Java**: cancelling the caller's future does not reach the requests under it.
+/// `HelixGroupRoutingStrategy` records the group latency when the request's result future
+/// completes (lines 108-112), and `StatsAvroGenericStoreClient.recordRequestMetrics` records the
+/// request from the retry layer's own future (line 143).
+async fn run_to_completion<R: Send + 'static>(
+    request: impl Future<Output = VeniceResult<R>> + Send + 'static,
+    operation: &str,
+) -> VeniceResult<R> {
+    tokio::spawn(request).await.unwrap_or_else(|e| {
+        Err(VeniceError::ClientException(format!(
+            "{operation} task died: {e}"
+        )))
+    })
+}
+
 impl RetriableAvroGenericStoreClient {
     /// Create a new `RetriableAvroGenericStoreClient`.
     ///
@@ -1388,6 +1411,8 @@ impl RetriableAvroGenericStoreClient {
             });
             (rx, task, retry_ctx)
         };
+        // Cancels the original only if the task running this race is itself aborted: a caller that
+        // stops waiting does not drop the race (see `run_to_completion`).
         let mut initial_guard = AbortOnDrop::new(initial_task.abort_handle());
 
         let delegate = Arc::clone(&self.delegate);
@@ -1546,9 +1571,17 @@ impl RetriableAvroGenericStoreClient {
         // (RetriableAvroGenericStoreClient.java line 262-263)
         match self.get_batch_get_retry_threshold(keys.len()) {
             Some(threshold) => {
-                let result = self
-                    .batch_get_with_retry(keys, threshold, call_context, false, read)
-                    .await?;
+                let retry_client = self.clone();
+                let call_context = call_context.clone();
+                let result = run_to_completion(
+                    async move {
+                        retry_client
+                            .batch_get_with_retry(keys, threshold, &call_context, false, read)
+                            .await
+                    },
+                    "batch_get_with_retry",
+                )
+                .await?;
                 Ok(result.answered)
             }
             None => self.delegate.batch_get_read(keys, call_context, read).await,
@@ -1570,9 +1603,17 @@ impl RetriableAvroGenericStoreClient {
             None => return self.delegate.stream_batch_get(keys, call_context).await,
         };
         let total_keys = keys.len();
-        let result = self
-            .batch_get_with_retry(keys, threshold, call_context, true, raw_entity())
-            .await?;
+        let retry_client = self.clone();
+        let call_context = call_context.clone();
+        let result = run_to_completion(
+            async move {
+                retry_client
+                    .batch_get_with_retry(keys, threshold, &call_context, true, raw_entity())
+                    .await
+            },
+            "batch_get_with_retry",
+        )
+        .await?;
         // Without retry, the collected stream fails on the 429's error item.
         if result.rate_exceeded {
             return Err(VeniceError::RateExceeded);
@@ -1707,18 +1748,26 @@ impl RetriableAvroGenericStoreClient {
                     .await;
             }
         };
-        let result = self
-            .compute_with_retry(
-                keys,
-                threshold,
-                compute_request_bytes,
-                value_schema_id,
-                body_transcode_time_ns,
-                call_context,
-                false,
-                read,
-            )
-            .await?;
+        let retry_client = self.clone();
+        let call_context = call_context.clone();
+        let result = run_to_completion(
+            async move {
+                retry_client
+                    .compute_with_retry(
+                        keys,
+                        threshold,
+                        compute_request_bytes,
+                        value_schema_id,
+                        body_transcode_time_ns,
+                        &call_context,
+                        false,
+                        read,
+                    )
+                    .await
+            },
+            "compute_with_retry",
+        )
+        .await?;
         Ok(result.answered)
     }
 
