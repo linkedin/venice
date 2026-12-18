@@ -1154,7 +1154,7 @@ async fn a_shed_read_is_recorded_as_a_rejection_and_a_429_call() {
         &reader,
         "venice.fast_client.request.rejection_count",
         "venice.request.rejection_reason",
-        "THROTTLED_BY_LOAD_CONTROLLER",
+        "throttled_by_load_controller",
     );
     assert_eq!(rejections as usize, shed);
     // Sent reads fail with the server's 429 and shed ones with the client's.

@@ -33,10 +33,11 @@ pub(crate) enum RequestRetryType {
 }
 
 impl RequestRetryType {
+    /// **Java**: `RequestRetryType.getDimensionValue()`, the lowercase constant name.
     pub(crate) fn dimension_value(self) -> &'static str {
         match self {
-            RequestRetryType::LongTailRetry => "LONG_TAIL_RETRY",
-            RequestRetryType::ErrorRetry => "ERROR_RETRY",
+            RequestRetryType::LongTailRetry => "long_tail_retry",
+            RequestRetryType::ErrorRetry => "error_retry",
         }
     }
 }

@@ -355,7 +355,7 @@ impl ClientMetrics {
                 self.names.dim_request_method,
                 request_type.dimension_value(),
             ),
-            KeyValue::new(self.names.dim_fanout_type, "ORIGINAL"),
+            KeyValue::new(self.names.dim_fanout_type, "original"),
         ];
         self.inner
             .request_fanout_count
@@ -1155,7 +1155,7 @@ mod tests {
             &reader,
             METRIC_ROUTE_REJECTION_RATIO,
             DIM_REJECTION_REASON,
-            "THROTTLED_BY_LOAD_CONTROLLER",
+            "throttled_by_load_controller",
         );
         assert!(
             (by_reason - 0.25).abs() < f64::EPSILON,

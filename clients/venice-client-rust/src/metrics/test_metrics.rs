@@ -5,7 +5,7 @@
 
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::data::{
-    Histogram as HistogramData, ResourceMetrics, ScopeMetrics, Sum, Temporality,
+    Gauge, Histogram as HistogramData, ResourceMetrics, ScopeMetrics, Sum, Temporality,
 };
 use opentelemetry_sdk::metrics::reader::{AggregationSelector, MetricReader, TemporalitySelector};
 use opentelemetry_sdk::metrics::{
@@ -134,4 +134,36 @@ pub(crate) fn get_histogram_sum_with_dimension(
         .filter(|dp| has_dimension(&dp.attributes, dimension_key, dimension_value))
         .map(|dp| dp.sum)
         .sum()
+}
+
+/// The name and attributes of every data point the reader collects, whatever the instrument.
+pub(crate) fn data_point_attributes(
+    reader: &TestMetricReader,
+) -> Vec<(String, Vec<opentelemetry::KeyValue>)> {
+    let mut points = Vec::new();
+    for scope in collect_metrics(reader) {
+        for metric in &scope.metrics {
+            let data = metric.data.as_any();
+            macro_rules! collect {
+                ($($kind:ty),*) => {$(
+                    if let Some(series) = data.downcast_ref::<$kind>() {
+                        for point in &series.data_points {
+                            points.push((metric.name.to_string(), point.attributes.clone()));
+                        }
+                    }
+                )*};
+            }
+            collect!(
+                Sum<u64>,
+                Sum<i64>,
+                Sum<f64>,
+                HistogramData<u64>,
+                HistogramData<f64>,
+                Gauge<u64>,
+                Gauge<i64>,
+                Gauge<f64>
+            );
+        }
+    }
+    points
 }

@@ -266,10 +266,11 @@ pub(crate) enum RejectionReason {
 }
 
 impl RejectionReason {
+    /// **Java**: `RejectionReason.getDimensionValue()`, the lowercase constant name.
     pub fn dimension_value(&self) -> &'static str {
         match self {
-            RejectionReason::ThrottledByLoadController => "THROTTLED_BY_LOAD_CONTROLLER",
-            RejectionReason::NoReplicasAvailable => "NO_REPLICAS_AVAILABLE",
+            RejectionReason::ThrottledByLoadController => "throttled_by_load_controller",
+            RejectionReason::NoReplicasAvailable => "no_replicas_available",
         }
     }
 }
@@ -374,5 +375,59 @@ mod status_mapping_tests {
         let app = app_http_status_from_error(&VeniceError::Timeout);
         assert_eq!(app, SC_INTERNAL_SERVER_ERROR as u16);
         assert_ne!(app, SC_GONE as u16);
+    }
+
+    /// Enum-valued dimensions carry Java's values: `VeniceDimensionInterface.getDimensionValue()`
+    /// is the lowercase constant name, except where Java overrides it (the stream progress and the
+    /// HTTP status code and its category).
+    #[test]
+    fn enum_dimension_values_are_javas_lowercase_names() {
+        use crate::meta::retry_manager::RequestRetryType;
+        assert_eq!(
+            [
+                RejectionReason::ThrottledByLoadController.dimension_value(),
+                RejectionReason::NoReplicasAvailable.dimension_value(),
+                RequestRetryType::LongTailRetry.dimension_value(),
+                RequestRetryType::ErrorRetry.dimension_value(),
+            ],
+            [
+                "throttled_by_load_controller",
+                "no_replicas_available",
+                "long_tail_retry",
+                "error_retry",
+            ]
+        );
+
+        // Every enum-valued attribute the client publishes is lowercase, the ones written as
+        // literals at the recording site included.
+        let (reader, provider) = super::test_metrics::setup_test_metrics();
+        let _instruments = super::test_util::record_every_instrument(
+            &crate::config::ClientConfig::for_test(),
+            &provider,
+        );
+        let enum_dimensions = [
+            DIM_REQUEST_METHOD,
+            DIM_RESPONSE_STATUS_CATEGORY,
+            DIM_REJECTION_REASON,
+            DIM_INSTANCE_ERROR_TYPE,
+            DIM_FANOUT_TYPE,
+            DIM_RETRY_TYPE,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (metric, attributes) in super::test_metrics::data_point_attributes(&reader) {
+            for attribute in attributes {
+                let key = attribute.key.as_str();
+                if enum_dimensions.contains(&key) {
+                    let value = attribute.value.to_string();
+                    assert_eq!(value, value.to_lowercase(), "{metric}: {key}");
+                    seen.insert(key.to_string());
+                }
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            enum_dimensions.len(),
+            "dimensions seen: {seen:?}"
+        );
     }
 }

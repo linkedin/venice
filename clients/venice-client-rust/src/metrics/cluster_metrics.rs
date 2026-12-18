@@ -185,21 +185,21 @@ impl ClusterMetrics {
             blocked_count as u64,
             &[
                 KeyValue::new(self.names.dim_store_name, store_name.clone()),
-                KeyValue::new(self.names.dim_instance_error_type, "BLOCKED"),
+                KeyValue::new(self.names.dim_instance_error_type, "blocked"),
             ],
         );
         self.inner.instance_error_count.record(
             unhealthy_count as u64,
             &[
                 KeyValue::new(self.names.dim_store_name, store_name.clone()),
-                KeyValue::new(self.names.dim_instance_error_type, "UNHEALTHY"),
+                KeyValue::new(self.names.dim_instance_error_type, "unhealthy"),
             ],
         );
         self.inner.instance_error_count.record(
             overloaded_count as u64,
             &[
                 KeyValue::new(self.names.dim_store_name, store_name),
-                KeyValue::new(self.names.dim_instance_error_type, "OVERLOADED"),
+                KeyValue::new(self.names.dim_instance_error_type, "overloaded"),
             ],
         );
     }
