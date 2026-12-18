@@ -1536,16 +1536,34 @@ impl AvroGenericStoreClient {
             let mut success_key_count = 0u32;
 
             for record in records {
-                // Java batch_get uses keyIndex as a direct non-negative index into
-                // the route's key list. Negative keyIndex handling only exists in
-                // the compute path (via AbstractRecordStreamDecoder).
-                // Java: batchGetTransportRequestCompletionHandler uses record.keyIndex
-                // directly — no Math.abs(), no negative-index protocol.
-                let idx = record.key_index as usize;
-                if idx >= route_keys.len() {
+                // Batch get uses keyIndex as a direct index into the route's key list; the
+                // negative "key does not exist" sentinel exists only for compute. An index that
+                // names no key fails the route with the records before it delivered.
+                // **Java**: `keyInfos.get(r.keyIndex)` in `decodeBatchGetResponse` throws, and
+                // `batchGetTransportRequestCompletionHandler` fails the route.
+                let Some(idx) = usize::try_from(record.key_index)
+                    .ok()
+                    .filter(|&idx| idx < route_keys.len())
+                else {
+                    return RouteResponseResult::RouteErrorAfterRecords {
+                        items,
+                        success_key_count,
+                        error: VeniceError::ClientException(format!(
+                            "Invalid keyIndex {} in batch-get response for store {} \
+                             (expected [0, {}))",
+                            record.key_index,
+                            store_name,
+                            route_keys.len()
+                        )),
+                    };
+                };
+                // A key the response answers twice is delivered once, as the compute handler
+                // does. The channel holds one item per key, so repeated keys could fill it while
+                // a caller that stopped reading at an error waits for the request to end. Java
+                // has no such bound and hands the callback every record.
+                if !keys_seen.insert(idx) {
                     continue;
                 }
-                keys_seen.insert(idx);
                 let ki = &route_keys[idx];
 
                 let decompression_start = Instant::now();

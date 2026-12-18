@@ -1080,6 +1080,71 @@ async fn a_record_that_fails_to_decompress_fails_its_route() {
     );
 }
 
+/// A record whose keyIndex names no key of the route fails the route, as Java's
+/// `keyInfos.get(r.keyIndex)` throws in `decodeBatchGetResponse`. Skipping it would report the
+/// key it should have answered as missing, and the retry layer would never ask for it again.
+#[tokio::test]
+async fn a_record_with_an_invalid_key_index_fails_its_route() {
+    for bad_index in [-1, 2] {
+        let transport = Arc::new(BatchGetTransportClient::new(&[
+            (0, b"val_a".to_vec(), 1),
+            (bad_index, b"val_b".to_vec(), 1),
+        ]));
+        let client = make_batch_get_client(transport).await;
+        let keys: HashSet<VeniceKey<String>> = ["key_a", "key_b"]
+            .iter()
+            .map(|s| VeniceKey::from_string(s.to_string()))
+            .collect();
+
+        let mut handle = client
+            .stream_batch_get_with_receiver(keys.clone(), &test_context())
+            .await
+            .unwrap();
+        let mut entries = Vec::new();
+        while let Some(item) = handle.rx.recv().await {
+            let (_, value) = item.unwrap();
+            entries.push(value.map(|v| v.avro_value.to_vec()));
+        }
+        assert_eq!(
+            entries,
+            vec![Some(b"val_a".to_vec())],
+            "keyIndex {bad_index}"
+        );
+
+        let result = client.batch_get(keys, &test_context()).await;
+        assert!(
+            matches!(result, Err(VeniceError::ClientException(ref msg))
+                if msg.contains(&format!("Invalid keyIndex {bad_index}"))),
+            "keyIndex {bad_index}: expected the route failure, got {result:?}"
+        );
+    }
+}
+
+/// A key the response answers twice is delivered once. The channel is sized for one item per
+/// key, so a server repeating keys could otherwise fill it while a caller that stopped reading
+/// at an error waits for the request to finish.
+#[tokio::test]
+async fn a_repeated_key_index_is_delivered_once() {
+    let transport = Arc::new(BatchGetTransportClient::new(&[
+        (0, b"first".to_vec(), 1),
+        (0, b"second".to_vec(), 1),
+        (0, b"third".to_vec(), 1),
+    ]));
+    let client = make_batch_get_client(transport).await;
+    let keys: HashSet<VeniceKey<String>> = HashSet::from([VeniceKey::from_string("k".into())]);
+
+    let mut handle = client
+        .stream_batch_get_with_receiver(keys, &test_context())
+        .await
+        .unwrap();
+    let mut entries = Vec::new();
+    while let Some(item) = handle.rx.recv().await {
+        let (_, value) = item.unwrap();
+        entries.push(value.map(|v| v.avro_value.to_vec()));
+    }
+    assert_eq!(entries, vec![Some(b"first".to_vec())]);
+}
+
 #[tokio::test]
 async fn test_stream_batch_get_with_receiver_not_found_keys() {
     // Server returns empty response — all keys are "not found"
