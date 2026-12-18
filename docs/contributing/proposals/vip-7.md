@@ -56,6 +56,8 @@ A non-JVM Fast Client is acceptable only if:
      config builder rejects both.
    - The Java client's latency-adaptive Helix group selection.
    - The Java client's record cache, enabled with `setMaxCacheSizeInBytes`.
+   - Reads over gRPC, which the Java client offers with `setUseGrpc`, and read transports other than HTTP, such as the
+     caller-supplied R2 client Java takes.
    - Any change to servers, routers or controllers.
 
 ## Project Justification
@@ -118,7 +120,9 @@ thresholds, metadata refresh interval, request timeouts, and so on, with the sam
 
 By default the client uses HTTP/2 when it negotiates it over TLS and HTTP/1.1 otherwise. Storage nodes accept HTTP/2
 only with SSL enabled, routers only when `router.http2.inbound.enabled` is set, and the quickstart cluster uses neither.
-Applications can also require HTTP/2 or HTTP/1.1.
+Applications can also require HTTP/2 or HTTP/1.1. Reads always use the servers' HTTP API, through the HTTP client the
+builder makes, whose requests HTTP middleware can wrap, or one the application passes in; a `ServiceTransportFactory`
+replaces only the transports for discovery and metadata.
 
 ### Service discovery
 

@@ -88,7 +88,9 @@ cargo run --example read_store --features zookeeper -- localhost:2181 test-store
 `ClientConfigBuilder::http_protocol` chooses the HTTP version. The default, `HttpProtocol::Auto`, uses HTTP/2 when a TLS
 server negotiates it and HTTP/1.1 otherwise. A Venice server enables HTTP/2 only over TLS, so plaintext connections use
 HTTP/1.1. `https://` hosts need a `rustls` configuration (`ClientConfigBuilder::tls_config`) with the roots to trust
-and, if the servers require it, a client certificate.
+and, if the servers require it, a client certificate. Reads always go to the servers' HTTP API; the client has no gRPC
+transport. `ClientConfigBuilder::http_client` takes an HTTP client of your own, and `http_middleware` wraps the requests
+of the one the builder makes.
 
 ### Metrics
 

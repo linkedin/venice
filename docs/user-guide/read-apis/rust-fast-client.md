@@ -201,6 +201,14 @@ for mutual TLS. Routers and servers announce `http://` URIs to D2, so for TLS th
 `https://` by other means, under services that list `https` in `prioritizedSchemes`, or listed with
 `StaticServiceTransportFactory`.
 
+Reads go to the servers' HTTP API through the client's `HyperHttpClient`, and so do the client's other requests to the
+replicas: heartbeats, connection warmup and dictionary fetches. An application can pass a client of its own with
+`http_client`, or have every request of the one the builder makes go through an `HttpMiddleware`, for example to add
+headers or record traces. Neither replaces HTTP: the client has no gRPC transport for reads, as Java's `setUseGrpc`
+provides, and takes no other transport for them, as a caller-supplied R2 client does in Java. A
+`ServiceTransportFactory` supplies the transports for cluster discovery and the store's metadata, and can replace those
+entirely.
+
 The client's background work runs on tasks it spawns on the Tokio runtime that `start()` runs on, where Java takes a
 `metadataRefreshExecutor`: the metadata refresh, every `metadata_refresh_interval` (60 seconds by default), the replica
 heartbeats, every `heartbeat_interval`, and connection warmup. `close()` stops the refresh and the heartbeats. A read
