@@ -64,8 +64,9 @@ impl D2Service {
     /// those with the first scheme in `prioritizedSchemes` that has any hosts are kept; a service
     /// that lists no schemes has no usable hosts, as in rest.li. Unless `https` says the client
     /// can send `https` requests, the `https` scheme is passed over, as rest.li passes it over
-    /// when SSL is not enabled. Without a cluster record there are no usable hosts either:
-    /// rest.li fails such requests (`PEGA_1008`).
+    /// when SSL is not enabled. If only otherwise eligible HTTPS hosts remain, mark the empty
+    /// set as a TLS mismatch, distinct from a service without hosts. Without a cluster record
+    /// there are no usable hosts either: rest.li fails such requests (`PEGA_1008`).
     pub(crate) fn endpoints<'a>(
         &self,
         cluster: Option<&D2Cluster>,
@@ -89,12 +90,8 @@ impl D2Service {
             .map(|uri| trim_trailing_slash(uri))
             .collect();
         let path = self.service_path();
+        let mut skipped_https_hosts = false;
         for scheme in self.prioritized_schemes.iter().flatten() {
-            // Java: SimpleLoadBalancerState.getStrategiesForService skips "https" when SSL is not
-            // enabled.
-            if !https && is_https(scheme) {
-                continue;
-            }
             let set = EndpointSet::new(
                 weights
                     .iter()
@@ -102,11 +99,22 @@ impl D2Service {
                     .filter(|(uri, _)| has_scheme(uri, scheme))
                     .map(|(uri, weight)| Endpoint::new(format!("{uri}{path}"), *weight)),
             );
-            if !set.is_empty() {
-                return set;
+            if set.is_empty() {
+                continue;
             }
+            // Java: SimpleLoadBalancerState.getStrategiesForService skips "https" when SSL is not
+            // enabled.
+            if !https && is_https(scheme) {
+                skipped_https_hosts = true;
+                continue;
+            }
+            return set;
         }
-        EndpointSet::default()
+        if skipped_https_hosts {
+            EndpointSet::tls_mismatch()
+        } else {
+            EndpointSet::default()
+        }
     }
 
     /// The service path without a trailing `/`, or an empty string when it is `/` or unset.
@@ -317,13 +325,16 @@ mod tests {
             hosts(&no_tls),
             [("http://127.0.0.1:17080".to_string(), 1.0)]
         );
+        assert!(!no_tls.requires_tls());
         let https_only =
             service(r#"{"clusterName":"c","path":"/","prioritizedSchemes":["https"]}"#);
-        assert!(
-            https_only
-                .endpoints(Some(&D2Cluster::default()), &both, false)
-                .is_empty()
-        );
+        let mismatch = https_only.endpoints(Some(&D2Cluster::default()), &both, false);
+        assert!(mismatch.is_empty() && mismatch.requires_tls());
+        let cluster_with_ban = D2Cluster {
+            banned_uris: Some(vec!["https://127.0.0.1:17443".to_string()]),
+        };
+        let no_usable_hosts = https_only.endpoints(Some(&cluster_with_ban), &both, false);
+        assert!(no_usable_hosts.is_empty() && !no_usable_hosts.requires_tls());
         assert!(
             https_only
                 .describe(None, false)

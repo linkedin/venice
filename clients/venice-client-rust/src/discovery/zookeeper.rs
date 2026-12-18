@@ -234,7 +234,7 @@ impl ZkD2ServiceTransportFactory {
                 self.inner.base_path
             )));
         };
-        if snapshot.endpoints.is_empty() {
+        if snapshot.endpoints.is_empty() && !snapshot.endpoints.requires_tls() {
             log::warn!(
                 "D2 service '{service_name}' has no usable hosts yet ({} announced; {}); requests \
                  fail until hosts appear",
@@ -1142,6 +1142,78 @@ mod tests {
         )
         .await;
         registry.remove().await;
+    }
+
+    #[tokio::test]
+    async fn start_distinguishes_https_only_metadata_from_an_empty_d2_service() {
+        use crate::client::AvroFastClient;
+        use crate::config::ClientConfig;
+        use crate::transport::HttpProtocol;
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper_util::rt::TokioIo;
+
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        registry.register_service("discovery", "router").await;
+        registry
+            .register_service_with_schemes("metadata", "server", &["https"])
+            .await;
+        let https_host = registry
+            .announce("server", "https://127.0.0.1:17443", 1.0)
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_url = format!("http://{}", listener.local_addr().unwrap());
+        registry.announce("router", &router_url, 1.0).await;
+        let router = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = hyper::service::service_fn(|request: hyper::Request<_>| async move {
+                    assert_eq!(request.uri().path(), "/discover_cluster/test_store");
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                        Bytes::from_static(
+                            br#"{"name":"test_store","cluster":"server","serverD2Service":"metadata"}"#,
+                        ),
+                    )))
+                });
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), handler)
+                        .await;
+                });
+            }
+        });
+
+        let factory = Arc::new(registry.factory(&address).await);
+        let config = ClientConfig::test_builder()
+            .cluster_discovery_d2_service("discovery")
+            .service_transport_factory(factory.clone())
+            .http_protocol(HttpProtocol::Http1)
+            .build()
+            .unwrap();
+        let client = AvroFastClient::new(config.clone()).await.unwrap();
+        let started = tokio::time::timeout(Duration::from_secs(5), client.start()).await;
+        client.close().await.unwrap();
+
+        registry.withdraw(&https_host).await;
+        let empty = factory
+            .create_transport("metadata", config.http_client.clone())
+            .await
+            .unwrap();
+        let empty_error = empty.get("/metadata/test_store").await.unwrap_err();
+
+        router.abort();
+        registry.remove().await;
+        assert!(
+            matches!(&started, Ok(Err(VeniceError::ConfigError(message)))
+                if message.contains("metadata") && message.contains("TLS")),
+            "expected startup to report the TLS mismatch, got {started:?}"
+        );
+        assert!(
+            matches!(&empty_error, VeniceError::ServiceDiscovery(message)
+                if message.contains("no hosts available")),
+            "an empty service should stay retryable: {empty_error:?}"
+        );
     }
 
     #[tokio::test]

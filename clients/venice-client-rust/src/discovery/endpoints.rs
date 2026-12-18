@@ -53,6 +53,7 @@ pub struct EndpointSet {
     endpoints: Vec<Endpoint>,
     /// Running total of weights, parallel to `endpoints`.
     cumulative: Vec<f64>,
+    requires_tls: bool,
 }
 
 impl EndpointSet {
@@ -71,7 +72,20 @@ impl EndpointSet {
         Self {
             endpoints: kept,
             cumulative,
+            requires_tls: false,
         }
+    }
+
+    #[cfg(any(feature = "zookeeper", test))]
+    pub(crate) fn tls_mismatch() -> Self {
+        Self {
+            requires_tls: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn requires_tls(&self) -> bool {
+        self.requires_tls
     }
 
     /// The hosts, in a stable order.
@@ -118,7 +132,8 @@ impl Drop for AbortOnDrop {
 /// Sends each request to one of the service's current hosts through an HTTP transport that takes
 /// absolute URLs. If a host cannot be reached (connection error or timeout), the request moves to
 /// another host, up to [`Self::DEFAULT_MAX_ATTEMPTS`] hosts in total. HTTP error responses are
-/// returned as they are, without trying another host.
+/// returned as they are, without trying another host. Failover does not change a host's
+/// selection weight for future requests.
 pub struct ServiceTransportClient {
     service_name: String,
     endpoints: Arc<ArcSwap<EndpointSet>>,
@@ -180,6 +195,12 @@ impl ServiceTransportClient {
     ) -> VeniceResult<TransportClientResponse> {
         let set = self.endpoints.load_full();
         let Some(first) = set.pick(self.next_ticket.fetch_add(1, Ordering::Relaxed)) else {
+            if set.requires_tls() {
+                return Err(VeniceError::ConfigError(format!(
+                    "D2 service '{}' has only HTTPS hosts, but the HTTP client has no TLS configuration",
+                    self.service_name
+                )));
+            }
             return Err(VeniceError::ServiceDiscovery(format!(
                 "no hosts available for service '{}'",
                 self.service_name

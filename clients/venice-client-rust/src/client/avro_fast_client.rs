@@ -162,8 +162,8 @@ impl AvroFastClient {
 
     /// Start the client — performs service discovery and the initial metadata
     /// fetch, then starts the background refresh. Returns a configuration error when the
-    /// servers refuse the store's metadata, as they do for a store without storage-node read
-    /// quota.
+    /// servers refuse the store's metadata, or when the metadata service requires TLS and the
+    /// client has no TLS configuration.
     #[tracing::instrument(skip(self), fields(store_name = %self.inner.get_store_name(), operation = "start"))]
     pub async fn start(&self) -> VeniceResult<()> {
         self.inner.start().await
