@@ -15,6 +15,7 @@ The API is not stable yet.
 - Background metadata refresh, partition-aware routing (least-loaded, or by Helix group with least-loaded or round-robin
   group selection) and instance health tracking
 - Stores with custom partitioners, through factories registered by class name
+- Listeners for current-version switches and store configuration changes
 - Long-tail retry with a retry budget and the thresholds a cluster advertises, and client-side load control per replica
   (529) and per store (429)
 - NO_OP, GZIP and ZSTD_WITH_DICT compression

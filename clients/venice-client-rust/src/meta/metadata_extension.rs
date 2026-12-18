@@ -26,7 +26,10 @@ pub trait MetadataExtension: Send + Sync + 'static {
     ///
     /// Runs inside the refresh, after the new schemas and routing information
     /// are published. Implementations decide themselves whether anything
-    /// changed since the previous call.
+    /// changed since the previous call. To follow the store's current version
+    /// and store-level configuration, register a
+    /// [`StoreVersionSwitchListener`](crate::meta::StoreVersionSwitchListener) or a
+    /// [`StoreConfigChangeListener`](crate::meta::StoreConfigChangeListener).
     async fn on_metadata_refreshed(&self, max_value_schema_id: i32);
 
     /// Transcoder for keys that are not given as Avro values. When this returns

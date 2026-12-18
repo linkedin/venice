@@ -3518,6 +3518,124 @@ async fn a_refresh_fetches_the_dictionary_from_a_replica_of_the_version() {
     );
 }
 
+/// **Java equivalent**: the version-switch and store-config listener tests in
+/// `RequestBasedMetadataTest`
+#[tokio::test]
+async fn listeners_are_told_about_version_switches_and_store_config_changes() {
+    let client = ScriptedMetadataClient::new();
+    let metadata = Arc::new(discovered_over(&client).await);
+
+    // Each switch with the version the metadata returned while the listener ran.
+    let switches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
+    fn failing_listener(_: i32, _: i32) {
+        panic!("a failing listener");
+    }
+    fn failing_config_listener(_: Option<&StoreConfigSnapshot>, _: &StoreConfigSnapshot) {
+        panic!("a failing listener");
+    }
+    metadata.register_version_switch_listener(Arc::new(failing_listener));
+    metadata.register_store_config_change_listener(Arc::new(failing_config_listener));
+    let recorder: Arc<dyn StoreVersionSwitchListener> = {
+        let switches = Arc::clone(&switches);
+        let metadata = Arc::downgrade(&metadata);
+        Arc::new(move |previous: i32, new: i32| {
+            let served = metadata.upgrade().unwrap().get_current_store_version();
+            switches.lock().unwrap().push((previous, new, served.ok()));
+        })
+    };
+    metadata.register_version_switch_listener(Arc::clone(&recorder));
+    metadata.register_version_switch_listener(recorder);
+    {
+        let snapshots = Arc::clone(&snapshots);
+        metadata.register_store_config_change_listener(Arc::new(
+            move |previous: Option<&StoreConfigSnapshot>, current: &StoreConfigSnapshot| {
+                snapshots
+                    .lock()
+                    .unwrap()
+                    .push((previous.copied(), *current));
+            },
+        ));
+    }
+    let snapshot = |read_mode, storage_mode| StoreConfigSnapshot {
+        batch_get_limit: 100,
+        external_storage_read_mode: read_mode,
+        current_version_storage_mode: storage_mode,
+    };
+    let initial = snapshot(ExternalStorageReadMode::VeniceOnly, StorageMode::Internal);
+
+    metadata.refresh_internal().await.expect("first refresh");
+    assert_eq!(*switches.lock().unwrap(), vec![(-1, 1, Some(1))]);
+    assert_eq!(*snapshots.lock().unwrap(), vec![(None, initial)]);
+
+    metadata
+        .refresh_internal()
+        .await
+        .expect("unchanged refresh");
+    assert_eq!(
+        switches.lock().unwrap().len(),
+        1,
+        "no switch without a change"
+    );
+    assert_eq!(snapshots.lock().unwrap().len(), 1, "no change, no call");
+
+    client.edit(|m| m.external_storage_read_mode = ExternalStorageReadMode::ExternalOnly as i32);
+    metadata
+        .refresh_internal()
+        .await
+        .expect("read mode refresh");
+    let external = snapshot(ExternalStorageReadMode::ExternalOnly, StorageMode::Internal);
+    assert_eq!(snapshots.lock().unwrap()[1], (Some(initial), external));
+
+    // Version 2 writes to external storage too, but its partition 1 has no replica yet, so the
+    // client keeps serving version 1 and the snapshot keeps version 1's storage mode.
+    client.edit(|m| {
+        let version = m.version_properties.as_mut().unwrap();
+        version.current_version = 2;
+        version.storage_mode = StorageMode::DualWrite as i32;
+        m.versions = vec![1, 2];
+        m.routing_info.as_mut().unwrap().remove("1");
+    });
+    metadata
+        .refresh_internal()
+        .await
+        .expect("deferred switch refresh");
+    assert_eq!(switches.lock().unwrap().len(), 1, "the switch waits");
+    assert_eq!(
+        snapshots.lock().unwrap().len(),
+        2,
+        "version 1 is still served"
+    );
+
+    client.edit(|m| {
+        m.routing_info
+            .as_mut()
+            .unwrap()
+            .insert("1".to_string(), vec!["http://host1:8080".to_string()]);
+    });
+    metadata.refresh_internal().await.expect("switch refresh");
+    assert_eq!(switches.lock().unwrap()[1], (1, 2, Some(2)));
+    let dual_write = snapshot(
+        ExternalStorageReadMode::ExternalOnly,
+        StorageMode::DualWrite,
+    );
+    assert_eq!(snapshots.lock().unwrap()[2], (Some(external), dual_write));
+
+    // Values this client does not know read as the modes that keep reads on Venice.
+    client.edit(|m| {
+        m.external_storage_read_mode = 9;
+        m.version_properties.as_mut().unwrap().current_version = 3;
+        m.version_properties.as_mut().unwrap().storage_mode = 42;
+        m.versions = vec![2, 3];
+    });
+    metadata
+        .refresh_internal()
+        .await
+        .expect("unknown values refresh");
+    assert_eq!(switches.lock().unwrap()[2], (2, 3, Some(3)));
+    assert_eq!(snapshots.lock().unwrap()[3], (Some(dual_write), initial));
+}
+
 /// The replicas of a dictionary fetch are each replica once, in a random order so that a
 /// fleet of clients spreads its fetches.
 #[test]

@@ -46,6 +46,7 @@ use crate::config::ClientConfig;
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::RequestBasedMetadata;
 use crate::meta::load_controller::StoreLoadController;
+use crate::meta::store_listeners::{StoreConfigChangeListener, StoreVersionSwitchListener};
 use crate::metrics::{RejectionReason, RequestOutcome, SC_TOO_MANY_REQUESTS};
 use crate::schema;
 use crate::transport::RequestExtension;
@@ -189,6 +190,27 @@ impl AvroFastClient {
     /// The store metadata this client routes with.
     pub fn metadata(&self) -> &Arc<RequestBasedMetadata> {
         self.inner.metadata()
+    }
+
+    /// Tell `listener` whenever a metadata refresh switches the store's current version. Register
+    /// before [`start`](Self::start) to be told about the first refresh's switch.
+    ///
+    /// **Java method**: `DispatchingAvroGenericStoreClient.registerVersionSwitchListener`
+    pub fn register_version_switch_listener(&self, listener: Arc<dyn StoreVersionSwitchListener>) {
+        self.metadata().register_version_switch_listener(listener);
+    }
+
+    /// Tell `listener` whenever a metadata refresh observes a change in the store-level
+    /// configuration. Register before [`start`](Self::start) to be told about the first
+    /// refresh's snapshot.
+    ///
+    /// **Java method**: `DispatchingAvroGenericStoreClient.registerStoreConfigChangeListener`
+    pub fn register_store_config_change_listener(
+        &self,
+        listener: Arc<dyn StoreConfigChangeListener>,
+    ) {
+        self.metadata()
+            .register_store_config_change_listener(listener);
     }
 
     /// Name of the store this client reads.

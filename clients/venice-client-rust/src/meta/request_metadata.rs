@@ -39,6 +39,10 @@ use crate::meta::least_loaded_routing_strategy::LeastLoadedRoutingStrategy;
 use crate::meta::metadata_extension::MetadataExtension;
 use crate::meta::metadata_response::MetadataResponseRecord;
 use crate::meta::schema_data::{SchemaData, SchemaEntry};
+use crate::meta::store_listeners::{
+    ExternalStorageReadMode, StorageMode, StoreChanges, StoreConfigChangeListener,
+    StoreConfigSnapshot, StoreListeners, StoreVersionSwitchListener,
+};
 use crate::partitioner::DEFAULT_PARTITIONER_CLASS;
 use crate::schema::{load_multi_get_request_schema, load_multi_get_response_schema};
 use crate::transport::{CompressionStrategy, TransportClient, TransportClientResponse};
@@ -140,6 +144,22 @@ pub struct RequestBasedMetadata {
 
     /// **Java**: `private final AtomicInteger batchGetLimit` (line 110)
     batch_get_limit: Arc<AtomicI32>,
+
+    /// The store's external storage read mode as the last metadata response sent it, decoded when
+    /// a snapshot is built.
+    /// **Java**: `private int externalStorageReadModeRaw`
+    external_storage_read_mode: Arc<AtomicI32>,
+
+    /// Storage mode per version, from the metadata of each version the servers reported as current.
+    /// **Java**: `private final Map<Integer, StorageMode> versionStorageModeMap`
+    version_storage_mode_map: Arc<DashMap<i32, StorageMode>>,
+
+    /// The snapshot the last successful refresh built, written under `update_cache_mutex`.
+    /// **Java**: `private StoreConfigSnapshot lastStoreConfigSnapshot`
+    last_store_config_snapshot: Arc<std::sync::Mutex<Option<StoreConfigSnapshot>>>,
+
+    /// Listeners told about version switches and store configuration changes.
+    listeners: Arc<StoreListeners>,
 
     /// **Java**: `private volatile boolean isReady` (line 113)
     is_ready: Arc<AtomicBool>,
@@ -430,6 +450,12 @@ impl RequestBasedMetadata {
             current_version: Arc::new(AtomicI32::new(-1)),
             latest_super_set_value_schema_id: Arc::new(AtomicI32::new(-1)),
             batch_get_limit: Arc::new(AtomicI32::new(0)),
+            external_storage_read_mode: Arc::new(AtomicI32::new(
+                ExternalStorageReadMode::VeniceOnly as i32,
+            )),
+            version_storage_mode_map: Arc::new(DashMap::new()),
+            last_store_config_snapshot: Arc::new(std::sync::Mutex::new(None)),
+            listeners: Arc::new(StoreListeners::default()),
             is_ready: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
             server_cluster_name,
@@ -1157,6 +1183,7 @@ impl RequestBasedMetadata {
         self.version_partition_count_map.clear();
         self.version_zstd_dictionary_map.clear();
         self.version_compression_strategy_map.clear();
+        self.version_storage_mode_map.clear();
         self.helix_group_info.clear();
     }
 
@@ -1585,7 +1612,11 @@ impl RequestBasedMetadata {
     /// 4. Warms up connections
     /// 5. Evicts inactive versions
     /// 6. Switches current version if appropriate
-    pub(crate) async fn update_cache(&self, on_demand_refresh: bool) -> VeniceResult<()> {
+    ///
+    /// Returns the changes to tell the listeners about. The caller tells them once readiness is
+    /// set and this method has released its lock, so a listener can read the new state, as
+    /// Java's `refresh()` runs the callbacks `updateCache` returns.
+    pub(crate) async fn update_cache(&self, on_demand_refresh: bool) -> VeniceResult<StoreChanges> {
         // Synchronized update - only one update at a time
         let _lock = self.update_cache_mutex.lock().await;
 
@@ -1639,6 +1670,9 @@ impl RequestBasedMetadata {
         // Java: batchGetLimit.set(metadataResponse.getBatchGetLimit()) (line 398)
         self.batch_get_limit
             .store(response.batch_get_limit, Ordering::Release);
+        // Java: externalStorageReadModeRaw = metadataResponse.getExternalStorageReadMode()
+        self.external_storage_read_mode
+            .store(response.external_storage_read_mode, Ordering::Release);
 
         // 4. Record the compression strategy for this version. A ZstdWithDict dictionary is
         // fetched below, from the replicas this response names.
@@ -1647,6 +1681,11 @@ impl RequestBasedMetadata {
                 .unwrap_or(CompressionStrategy::NoOp);
         self.version_compression_strategy_map
             .insert(fetched_current_version, compression_strategy);
+        // Java: versionStorageModeMap.put(fetchedCurrentVersion, decodeStorageMode(...))
+        self.version_storage_mode_map.insert(
+            fetched_current_version,
+            self.decode_storage_mode(version_properties.storage_mode),
+        );
 
         // 5. Update partition count map
         // Java: versionPartitionCountMap.put(fetchedCurrentVersion, partitionCount) (line 415)
@@ -1811,6 +1850,8 @@ impl RequestBasedMetadata {
             .retain(|&version, _| active_versions.contains(&version));
         self.version_zstd_dictionary_map
             .retain(|&version, _| active_versions.contains(&version));
+        self.version_storage_mode_map
+            .retain(|&version, _| active_versions.contains(&version));
 
         // Reconcile instance-health tracking with the live serving set (all active versions'
         // replicas) so departed hosts stop being tracked and heartbeated.
@@ -1823,6 +1864,8 @@ impl RequestBasedMetadata {
             .collect();
         self.instance_health_monitor
             .update_live_instance_set(live_instances);
+
+        let mut changes = StoreChanges::default();
 
         // 12. Check whether to switch to fetched version
         // Java: whetherToSwitchToFetchedCurrentVersion(...) (lines 484-490)
@@ -1841,13 +1884,16 @@ impl RequestBasedMetadata {
             partition_count,
             &routing_info_map,
         ) {
-            self.current_version
-                .store(fetched_current_version, Ordering::Release);
+            let previous_version = self
+                .current_version
+                .swap(fetched_current_version, Ordering::AcqRel);
             // **Java**: clusterStats.updateCurrentVersion(fetchedCurrentVersion); (line 499)
             self.cluster_metrics
                 .record_current_version(fetched_current_version);
             // Reset retry counter on successful switch
             self.version_switch_retry_count.store(0, Ordering::Release);
+            // Java: pendingCallbacks.add(buildVersionSwitchCallback(previousVersion, ...))
+            changes.version_switch = Some((previous_version, fetched_current_version));
         } else if self.current_version.load(Ordering::Acquire) != fetched_current_version {
             // Version not switched - increment retry counter and log
             let retries = self
@@ -1884,10 +1930,21 @@ impl RequestBasedMetadata {
         // Update after all metadata updates succeed.
         self.cluster_metrics.update_cache_timestamp();
 
+        // Java queues the store-config callback last, so its listeners see the committed cache.
+        let snapshot = self.build_store_config_snapshot();
+        let previous_snapshot = self
+            .last_store_config_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(snapshot);
+        if previous_snapshot != Some(snapshot) {
+            changes.store_config_change = Some((previous_snapshot, snapshot));
+        }
+
         // **Java**: `retryPolicySnapshot = candidateRetryPolicy;`
         self.retry_policy.store(Arc::new(candidate_retry_policy));
 
-        Ok(())
+        Ok(changes)
     }
 
     /// Parse the retry policy a refresh fetched from `cluster`.
@@ -2037,12 +2094,87 @@ impl RequestBasedMetadata {
     /// **Java method**: `private void refresh()`
     /// (RequestBasedMetadata.java lines 624-649)
     async fn refresh_internal(&self) -> VeniceResult<()> {
-        self.update_cache(false).await?;
+        let changes = self.update_cache(false).await?;
         if !self.is_ready() {
             self.is_ready.store(true, Ordering::Release);
             self.ready_notify.notify_waiters();
         }
+        // Java: the deferred listener callbacks run once isReady is set.
+        self.listeners.notify(&self.store_name, changes);
         Ok(())
+    }
+
+    /// The store-level configuration the cache holds now.
+    ///
+    /// **Java method**: `private StoreConfigSnapshot buildStoreConfigSnapshot()`
+    fn build_store_config_snapshot(&self) -> StoreConfigSnapshot {
+        let raw_read_mode = self.external_storage_read_mode.load(Ordering::Acquire);
+        let external_storage_read_mode = ExternalStorageReadMode::from_i32(raw_read_mode)
+            .unwrap_or_else(|| {
+                warn!(
+                    "Unknown externalStorageReadMode value {raw_read_mode} from metadata response \
+                     for store: {}; coercing to VENICE_ONLY. This client may be behind the \
+                     server's ExternalStorageReadMode enum.",
+                    self.store_name
+                );
+                ExternalStorageReadMode::VeniceOnly
+            });
+        // Java resolves the storage mode of the version being served, not the fetched one,
+        // since the switch to a fetched version can wait for its partitions to be ready.
+        let current_version_storage_mode = self
+            .version_storage_mode_map
+            .get(&self.current_version.load(Ordering::Acquire))
+            .map(|mode| *mode)
+            .unwrap_or_default();
+        StoreConfigSnapshot {
+            batch_get_limit: self.get_batch_get_limit(),
+            external_storage_read_mode,
+            current_version_storage_mode,
+        }
+    }
+
+    /// The storage mode with wire value `raw`, [`StorageMode::Internal`] for a value this client
+    /// does not know, so reads never treat an unknown mode as one that uses external storage.
+    ///
+    /// **Java method**: `private StorageMode decodeStorageMode(int raw)`
+    fn decode_storage_mode(&self, raw: i32) -> StorageMode {
+        StorageMode::from_i32(raw).unwrap_or_else(|| {
+            warn!(
+                "Unknown current-version storageMode value {raw} from metadata response for \
+                 store: {}; coercing to INTERNAL. This client may be behind the server's \
+                 StorageMode enum.",
+                self.store_name
+            );
+            StorageMode::Internal
+        })
+    }
+
+    /// Tell `listener` whenever a metadata refresh switches the store's current version.
+    ///
+    /// Register before `start()` to be told about the first refresh's switch, from version `-1`.
+    /// A listener registered later is told only about later switches. Registering the same
+    /// listener again does nothing. See [`StoreVersionSwitchListener`] for when and where
+    /// listeners run.
+    ///
+    /// **Java method**: `public void registerVersionSwitchListener(StoreVersionSwitchListener listener)`
+    pub fn register_version_switch_listener(&self, listener: Arc<dyn StoreVersionSwitchListener>) {
+        self.listeners.register_version_switch(listener);
+    }
+
+    /// Tell `listener` whenever a metadata refresh observes a change in the store-level
+    /// configuration, the [`StoreConfigSnapshot`].
+    ///
+    /// Register before `start()` to be told about the first refresh's snapshot, with no previous
+    /// one. A listener registered later is told only about later changes. Registering the same
+    /// listener again does nothing. See [`StoreConfigChangeListener`] for when and where
+    /// listeners run.
+    ///
+    /// **Java method**: `public void registerStoreConfigChangeListener(StoreConfigChangeListener listener)`
+    pub fn register_store_config_change_listener(
+        &self,
+        listener: Arc<dyn StoreConfigChangeListener>,
+    ) {
+        self.listeners.register_store_config_change(listener);
     }
 
     fn log_refresh_failure(&self, e: &VeniceError) {
@@ -2479,6 +2611,10 @@ impl RequestBasedMetadata {
             current_version: Arc::clone(&self.current_version),
             latest_super_set_value_schema_id: Arc::clone(&self.latest_super_set_value_schema_id),
             batch_get_limit: Arc::clone(&self.batch_get_limit),
+            external_storage_read_mode: Arc::clone(&self.external_storage_read_mode),
+            version_storage_mode_map: Arc::clone(&self.version_storage_mode_map),
+            last_store_config_snapshot: Arc::clone(&self.last_store_config_snapshot),
+            listeners: Arc::clone(&self.listeners),
             is_ready: Arc::clone(&self.is_ready),
             closed: Arc::clone(&self.closed),
             server_cluster_name: Arc::clone(&self.server_cluster_name),

@@ -53,6 +53,7 @@ pub mod request_metadata;
 #[allow(dead_code)]
 pub(crate) mod retry_manager;
 pub(crate) mod schema_data;
+pub mod store_listeners;
 #[allow(dead_code)]
 pub(crate) mod token_bucket;
 pub mod types;
@@ -73,4 +74,8 @@ pub use metadata_fetch_mode::StoreMetadataFetchMode;
 pub use crate::client::request_context::{RequestContext, RequestType};
 pub use metadata_response::{MetadataResponseRecord, VersionProperties};
 pub use request_metadata::RequestBasedMetadata;
+pub use store_listeners::{
+    ExternalStorageReadMode, StorageMode, StoreConfigChangeListener, StoreConfigSnapshot,
+    StoreVersionSwitchListener,
+};
 pub use types::{INVALID_VALUE_SCHEMA_ID, ReplicaInstance, RoutingTable, SchemaInfo, StoreVersion};

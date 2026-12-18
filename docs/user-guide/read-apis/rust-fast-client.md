@@ -144,6 +144,24 @@ them with the keys the store does not have.
 The store needs read compute enabled, for example with the admin tool's `--update-store` and
 `--read-computation-enabled true`.
 
+### Following Store Changes
+
+`register_version_switch_listener` and `register_store_config_change_listener` tell a listener when a metadata refresh
+switches the store's current version, and when it sees a change in the store-level configuration: the batch-get limit,
+the external storage read mode and the storage mode of the version being served. They are Java's
+`StoreVersionSwitchListener` and `StoreConfigChangeListener`. Register them before `start()` to be told about the first
+refresh, which reports the previous version as `-1` and no previous configuration:
+
+```rust
+client.register_version_switch_listener(Arc::new(|previous: i32, new: i32| {
+    println!("serving version {new} after {previous}");
+}));
+client.start().await?;
+```
+
+A listener runs once the refresh has committed the change, so the client already serves it, on the task doing the
+refresh. Listeners run one after another and should return quickly. One that panics is logged, and the others still run.
+
 ## Configuration
 
 `ClientConfig::builder()` mirrors the Java client's settings: routing strategy, long-tail retry, instance health
