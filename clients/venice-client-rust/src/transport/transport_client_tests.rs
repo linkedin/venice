@@ -308,13 +308,20 @@ fn test_parse_venice_headers_missing_defaults() {
     assert_eq!(compression, CompressionStrategy::NoOp);
 }
 
+/// A schema id header that is present but not an integer fails the response, as Java's
+/// `Integer.parseInt(schemaIdHeader)` throws (R2TransportClient), instead of giving a successful
+/// read with schema id -1. An absent header still gives -1 (see the test above).
 #[test]
-fn test_parse_venice_headers_unparseable_schema_id_defaults() {
-    let mut headers = HeaderMap::new();
-    headers.insert("X-VENICE-SCHEMA-ID", "not-a-number".parse().unwrap());
-
-    let (schema_id, _) = parse_venice_headers(&headers).unwrap();
-    assert_eq!(schema_id, INVALID_VALUE_SCHEMA_ID);
+fn test_parse_venice_headers_unparseable_schema_id_fails() {
+    for value in ["not-a-number", "1.5", "99999999999"] {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-VENICE-SCHEMA-ID", value.parse().unwrap());
+        let err = parse_venice_headers(&headers).expect_err(value);
+        assert!(
+            matches!(err, VeniceError::TransportError(ref e) if e.to_string().contains("X-VENICE-SCHEMA-ID")),
+            "{value}: {err:?}"
+        );
+    }
 }
 
 /// A compression strategy header that is present but not a strategy this client knows fails

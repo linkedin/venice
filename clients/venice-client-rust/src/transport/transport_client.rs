@@ -32,7 +32,6 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use log::warn;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,31 +69,32 @@ pub fn check_http_status(status: hyper::StatusCode, request_path: &str) -> Venic
 
 /// Extract Venice-specific response headers from an HTTP response.
 ///
-/// Parses `X-VENICE-SCHEMA-ID` and `X-VENICE-COMPRESSION-STRATEGY` headers. A missing schema id,
-/// or one that does not parse, gives `INVALID_VALUE_SCHEMA_ID`, and a missing compression
-/// strategy means the body is not compressed. A compression strategy that is present but not one
-/// this client knows fails the response: reading the body as uncompressed would return still
-/// compressed bytes as a successful read.
+/// Parses `X-VENICE-SCHEMA-ID` and `X-VENICE-COMPRESSION-STRATEGY` headers. A missing schema id
+/// gives `INVALID_VALUE_SCHEMA_ID`, and a missing compression strategy means the body is not
+/// compressed. A header that is present but does not parse fails the response: a schema id that
+/// is not an integer would otherwise give a successful read with no usable schema, and a
+/// compression strategy this client does not know would return still compressed bytes as a
+/// successful read.
 ///
-/// Mirrors `D2TransportClientCallback.onSuccess()` (lines 387-406 in the Java source), where
-/// `CompressionStrategy.valueOf(Integer.parseInt(compressionHeader))` throws on such a value.
+/// Mirrors `R2TransportClientCallback.onSuccess()` in the Java fast client, where
+/// `Integer.parseInt(schemaIdHeader)` and
+/// `CompressionStrategy.valueOf(Integer.parseInt(compressionHeader))` throw on such values.
 #[doc(hidden)]
 pub fn parse_venice_headers(
     headers: &hyper::HeaderMap,
 ) -> VeniceResult<(i32, CompressionStrategy)> {
-    // Java: if (HttpStatus.SC_OK == statusCode) { schemaId = parseInt(schemaIdHeader) }
+    // Java: if (schemaIdHeader != null) { schemaId = Integer.parseInt(schemaIdHeader); }
     let schema_id = match headers.get("X-VENICE-SCHEMA-ID") {
         None => INVALID_VALUE_SCHEMA_ID,
-        Some(v) => match v.to_str().ok().and_then(|s| s.parse::<i32>().ok()) {
-            Some(id) => id,
-            None => {
-                warn!(
-                    "X-VENICE-SCHEMA-ID header present but could not be parsed: {:?}",
-                    v
-                );
-                INVALID_VALUE_SCHEMA_ID
-            }
-        },
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .ok_or_else(|| {
+                VeniceError::TransportError(anyhow::anyhow!(
+                    "the X-VENICE-SCHEMA-ID response header {v:?} is not a schema id"
+                ))
+            })?,
     };
 
     // Java: compressionStrategy = CompressionStrategy.valueOf(parseInt(compressionHeader))
