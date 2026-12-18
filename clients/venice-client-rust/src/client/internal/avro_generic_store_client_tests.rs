@@ -2183,6 +2183,52 @@ async fn a_healthy_multi_key_request_without_values_reports_404() {
     }
 }
 
+/// Java records the instance error counts in `recordPerRouteMetrics`, which does nothing until a
+/// route was sent (`if (requestSentTimestampNS > 0)`, StatsAvroGenericStoreClient). A multi-key
+/// request whose every partition has no replica sends nothing and records none.
+#[tokio::test]
+async fn instance_errors_are_counted_only_when_a_route_was_sent() {
+    for (replica, expected_records) in [(None, 0), (Some("http://host1:8080"), 1)] {
+        let config = ClientConfig::for_test();
+        let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(ValueTransportClient(vec![])),
+        ));
+        metadata.set_ready_with_version(1);
+        metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+        metadata.set_key_schema_for_test("\"string\"");
+        if let Some(replica) = replica {
+            metadata.insert_replicas_for_test(1, 0, vec![replica.to_string()]);
+            metadata.update_helix_group_info_for_test(HashMap::from([(replica.to_string(), 0)]));
+        }
+        metadata.init_multi_get_schemas_for_test();
+        let client = AvroGenericStoreClient::new_with_transport(
+            metadata,
+            config,
+            Arc::new(BatchGetTransportClient::new(&[])),
+        );
+
+        let keys: HashSet<VeniceKey<String>> = ["key1"]
+            .iter()
+            .map(|s| VeniceKey::from_string(s.to_string()))
+            .collect();
+        let response = client
+            .stream_batch_get(keys, &test_context())
+            .await
+            .expect("partial mode completes");
+        assert_eq!(response.is_full_response, replica.is_some());
+
+        assert_eq!(
+            client
+                .metadata()
+                .get_cluster_metrics()
+                .instance_error_records_for_test(),
+            expected_records,
+            "replica: {replica:?}"
+        );
+    }
+}
+
 /// A single get whose value does not read fails, as a value that fails to deserialize does in
 /// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
 /// and the route, which answered, stays healthy.

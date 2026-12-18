@@ -1862,6 +1862,10 @@ impl AvroGenericStoreClient {
             // Set when the fan-out is aborted with a definite cause, so the generic
             // "route did not complete" error below does not mask it.
             let mut fatal_error_sent = false;
+            // Whether a route was sent. Java's `recordPerRouteMetrics` does nothing until one was
+            // (`requestSentTimestampNS > 0`), so a request with no route records no instance
+            // error counts.
+            let mut route_sent = false;
             let route_results: Arc<tokio::sync::Mutex<Vec<bool>>> =
                 Arc::new(tokio::sync::Mutex::new(vec![false; routes.len()]));
             let success_key_counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1899,6 +1903,7 @@ impl AvroGenericStoreClient {
 
                 // Java: requestContext.recordRequestSentTimeStamp(route); (line 382)
                 request_context.record_request_sent_timestamp();
+                route_sent = true;
 
                 // Java: routeRequestFuture = metadata.trackHealthBasedOnRequestToInstance(...) (line 385-386)
                 let mut request_tracker = metadata.track_health_based_on_request_to_instance(route);
@@ -2215,12 +2220,15 @@ impl AvroGenericStoreClient {
                 // recordUnhealthyInstanceCount / recordOverloadedInstanceCount, once per
                 // caller-visible request from
                 // StatsAvroGenericStoreClient.recordPerRouteMetrics -- which sits above the
-                // retry layer and so never sees an individual attempt.
-                metadata.get_cluster_metrics().record_instance_error_counts(
-                    health_monitor.get_blocked_instance_count(),
-                    health_monitor.get_unhealthy_instance_count(),
-                    health_monitor.get_overloaded_instance_count(),
-                );
+                // retry layer and so never sees an individual attempt, and records them only
+                // once a route was sent.
+                if route_sent {
+                    metadata.get_cluster_metrics().record_instance_error_counts(
+                        health_monitor.get_blocked_instance_count(),
+                        health_monitor.get_unhealthy_instance_count(),
+                        health_monitor.get_overloaded_instance_count(),
+                    );
+                }
 
                 // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
                 client_metrics.record_request_serialization_time(

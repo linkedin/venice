@@ -62,6 +62,10 @@ pub(crate) struct ClusterMetrics {
     #[cfg(test)]
     cluster: ClusterNameDimension,
 
+    /// How many times the instance error counts were recorded, kept for tests to read.
+    #[cfg(test)]
+    instance_error_records: Arc<std::sync::atomic::AtomicUsize>,
+
     /// Monotonic origin for `last_refresh_ms`. Staleness is a local elapsed time — written on
     /// refresh, read on scrape — so it never leaves this process.
     origin: Instant,
@@ -166,6 +170,8 @@ impl ClusterMetrics {
             origin,
             #[cfg(test)]
             cluster: cluster_for_test,
+            #[cfg(test)]
+            instance_error_records: Arc::default(),
         }
     }
 
@@ -173,6 +179,12 @@ impl ClusterMetrics {
     #[cfg(test)]
     pub(crate) fn cluster_for_test(&self) -> String {
         self.cluster.value()
+    }
+
+    /// How many times [`record_instance_error_counts`](Self::record_instance_error_counts) ran.
+    #[cfg(test)]
+    pub(crate) fn instance_error_records_for_test(&self) -> usize {
+        self.instance_error_records.load(Ordering::Relaxed)
     }
 
     /// Record a version update failure.
@@ -221,6 +233,8 @@ impl ClusterMetrics {
         unhealthy_count: u32,
         overloaded_count: u32,
     ) {
+        #[cfg(test)]
+        self.instance_error_records.fetch_add(1, Ordering::Relaxed);
         let store_name = self.store_name.to_string();
         self.inner.instance_error_count.record(
             blocked_count as u64,
