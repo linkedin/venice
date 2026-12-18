@@ -117,13 +117,21 @@ impl AvroFastClient {
     ///
     /// # Errors
     /// * [`VeniceError::ConfigError`] — `config` holds a retry setting Java's `ClientConfig` or
-    ///   `RetriableAvroGenericStoreClient` rejects: see [`RetriableAvroGenericStoreClient::new`]
+    ///   `RetriableAvroGenericStoreClient` rejects: see [`RetriableAvroGenericStoreClient::new`];
+    ///   or a setting [`ClientConfigBuilder::build`](crate::config::ClientConfigBuilder::build)
+    ///   rejects as unsupported, a VSON store or `har_clusters`, set on the config's public fields
     ///
     /// **Java**: `ClientFactory.buildGenericStoreClient` (`ClientFactory.java:113-115`)
     pub fn from_store_client(
         inner: Arc<AvroGenericStoreClient>,
         config: &ClientConfig,
     ) -> VeniceResult<Self> {
+        if let Some(message) = crate::config::client_config_builder::unsupported_setting(
+            config.vson_store,
+            Some(&config.har_clusters),
+        ) {
+            return Err(VeniceError::ConfigError(message));
+        }
         let retry_client = if config.long_tail_retry_enabled_for_single_get
             || config.long_tail_retry_enabled_for_batch_get
             || config.long_tail_retry_enabled_for_compute

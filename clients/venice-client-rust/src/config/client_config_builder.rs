@@ -933,13 +933,11 @@ impl ClientConfigBuilder {
             }
         }
 
-        // VSON stores and the switch to Helix-assisted routing for HAR clusters do not exist in
-        // this client, so enabling either would report a feature that is not there. The value
-        // checks above run first, so a bad value is still reported as such.
-        if self.vson_store.unwrap_or(false) {
-            return Err(ConfigError::InvalidConfig(
-                "vson_store(true) is not supported".to_string(),
-            ));
+        // The value checks above run first, so a bad value is still reported as such.
+        if let Some(message) =
+            unsupported_setting(self.vson_store.unwrap_or(false), self.har_clusters.as_ref())
+        {
+            return Err(ConfigError::InvalidConfig(message));
         }
         if self
             .partitioner_factories
@@ -948,14 +946,6 @@ impl ClientConfigBuilder {
             return Err(ConfigError::InvalidConfig(format!(
                 "partitioner_factory cannot replace the built-in {DEFAULT_PARTITIONER_CLASS}"
             )));
-        }
-        if self.har_clusters.as_ref().is_some_and(|c| !c.is_empty()) {
-            return Err(ConfigError::InvalidConfig(
-                "har_clusters is not supported: this client does not switch to HelixAssisted \
-                 routing for the clusters in it. Set \
-                 client_routing_strategy_type(ClientRoutingStrategyType::HelixAssisted) instead"
-                    .to_string(),
-            ));
         }
 
         // Both intervals are kept in whole seconds. The heartbeat loop ticks on a
@@ -1988,6 +1978,28 @@ mod load_controller_validation_tests {
             .build()
             .expect("a valid window/interval pair must build");
     }
+}
+
+/// The message for a setting this client does not support, if `vson_store` or `har_clusters` holds
+/// one. VSON stores and the switch to Helix-assisted routing for HAR clusters do not exist in this
+/// client, so enabling either would report a feature that is not there. `build()` rejects them,
+/// and since `ClientConfig`'s fields are public, so does the client when it is created.
+pub(crate) fn unsupported_setting(
+    vson_store: bool,
+    har_clusters: Option<&HashSet<String>>,
+) -> Option<String> {
+    if vson_store {
+        return Some("vson_store(true) is not supported".to_string());
+    }
+    if har_clusters.is_some_and(|c| !c.is_empty()) {
+        return Some(
+            "har_clusters is not supported: this client does not switch to HelixAssisted \
+             routing for the clusters in it. Set \
+             client_routing_strategy_type(ClientRoutingStrategyType::HelixAssisted) instead"
+                .to_string(),
+        );
+    }
+    None
 }
 
 #[cfg(test)]

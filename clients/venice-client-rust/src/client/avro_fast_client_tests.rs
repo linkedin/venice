@@ -1571,6 +1571,35 @@ async fn streaming_reads_alone_never_raise_the_store_ratio() {
     assert_eq!(transport.calls(), 250, "nothing is shed");
 }
 
+/// `ClientConfig`'s fields are public, so a setting `build()` rejects can still be set on a built
+/// config. Creating a client from it fails as `build()` does, rather than reading a VSON store as
+/// Avro or routing as if `har_clusters` were empty.
+#[test]
+fn a_client_rejects_unsupported_settings_set_after_build() {
+    let mut vson = ClientConfig::for_test();
+    vson.vson_store = true;
+    let mut har = ClientConfig::for_test();
+    har.har_clusters = HashSet::from(["cluster1".to_string()]);
+    for (setting, config) in [("vson_store", vson), ("har_clusters", har)] {
+        let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            CountingTransport::new(Duration::ZERO, Some(Vec::new())),
+        ));
+        let inner = Arc::new(AvroGenericStoreClient::new_with_transport(
+            metadata,
+            config.clone(),
+            FailingTransport::new(|| VeniceError::RateExceeded),
+        ));
+        let error = AvroFastClient::from_store_client(inner, &config)
+            .err()
+            .unwrap_or_else(|| panic!("{setting} is rejected"));
+        assert!(
+            matches!(error, VeniceError::ConfigError(ref m) if m.contains(setting)),
+            "{error:?}"
+        );
+    }
+}
+
 /// The collected partial reads fail only when the store-level load controller sheds the request,
 /// as Java's do: a read the controller admits and the servers reject for read quota comes back as
 /// a map without the rejected keys, with `is_full_response` false. On the stream the two are the
