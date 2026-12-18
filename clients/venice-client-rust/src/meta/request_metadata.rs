@@ -2391,6 +2391,9 @@ impl RequestBasedMetadata {
                      when the store does not have storage-node read quota enabled",
                     self.store_name, path
                 )),
+                // A transport's configuration error, such as https hosts for a client without
+                // TLS, stays one, so start() returns it instead of retrying.
+                e @ VeniceError::ConfigError(_) => e,
                 other => VeniceError::MetadataError(format!(
                     "Failed to fetch metadata for store '{}' at path '{}': {}",
                     self.store_name, path, other

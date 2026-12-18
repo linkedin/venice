@@ -3405,6 +3405,42 @@ impl TransportClient for MockMetadataStatusClient {
     }
 }
 
+/// Fails every metadata fetch with a transport's configuration error.
+struct MockMetadataConfigErrorClient;
+
+#[async_trait]
+impl TransportClient for MockMetadataConfigErrorClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/metadata/") {
+            return Err(VeniceError::ConfigError(
+                "the HTTP client has no TLS configuration".to_string(),
+            ));
+        }
+        MockMetadataHttpClient {
+            return_discovery: true,
+        }
+        .get(request_path)
+        .await
+    }
+}
+
+/// A transport's configuration error, such as https hosts for a client without TLS, can't go
+/// away by retrying, so start() returns it as it returns a refused fetch.
+#[tokio::test(start_paused = true)]
+async fn start_returns_a_transport_configuration_error() {
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        Arc::new(MockMetadataConfigErrorClient),
+    );
+    metadata.set_metadata_transport_client(Arc::new(MockMetadataConfigErrorClient));
+    let wait = Duration::from_secs(INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS * 3);
+    match tokio::time::timeout(wait, metadata.start()).await {
+        Ok(Err(VeniceError::ConfigError(msg))) => assert!(msg.contains("TLS"), "{msg}"),
+        other => panic!("expected a ConfigError from start(), got {other:?}"),
+    }
+    metadata.close().await;
+}
+
 /// Servers refuse metadata for a store without storage-node read quota (HTTP 403). As in Java,
 /// `start()` then returns a configuration error, after the one retry with rediscovery, and
 /// leaves no refresh loop behind. Any other failure is retried until the metadata arrives.
