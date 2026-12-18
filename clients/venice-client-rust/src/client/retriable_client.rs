@@ -657,7 +657,7 @@ impl RetriableAvroGenericStoreClient {
         ctx: &impl RequestExtension,
         read: ValueRead<EntityResponse, T>,
     ) -> VeniceResult<Option<T>> {
-        let call_context = &CallContext::new(ctx);
+        let call_context = &self.delegate.call_context(ctx);
         debug!(
             "Retriable single-get: threshold={:?}, retry_manager={}",
             self.long_tail_retry_threshold_for_single_get,
@@ -1513,7 +1513,7 @@ impl RetriableAvroGenericStoreClient {
         ctx: &impl RequestExtension,
         read: ValueRead<EntityResponse, T>,
     ) -> VeniceResult<HashMap<K, T>> {
-        let call_context = &CallContext::new(ctx);
+        let call_context = &self.delegate.call_context(ctx);
         // **Java**: `getLongTailRetryThresholdForBatchGetInMicroSeconds(keys.size())`
         // (RetriableAvroGenericStoreClient.java line 262-263)
         match self.get_batch_get_retry_threshold(keys.len()) {
@@ -1536,7 +1536,7 @@ impl RetriableAvroGenericStoreClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<VeniceResponseMap<K>> {
-        let call_context = &CallContext::new(ctx);
+        let call_context = &self.delegate.call_context(ctx);
         let threshold = match self.get_batch_get_retry_threshold(keys.len()) {
             Some(t) => t,
             None => return self.delegate.stream_batch_get(keys, call_context).await,
@@ -1595,7 +1595,7 @@ impl RetriableAvroGenericStoreClient {
         ctx: &impl RequestExtension,
         read: ValueRead<EntityResponse, T>,
     ) -> VeniceResult<StreamingHandle<K, T>> {
-        let call_context = &CallContext::new(ctx);
+        let call_context = &self.delegate.call_context(ctx);
         let threshold = match self.get_batch_get_retry_threshold(keys.len()) {
             Some(t) => t,
             None => {
@@ -1660,7 +1660,7 @@ impl RetriableAvroGenericStoreClient {
         ctx: &impl RequestExtension,
         read: ValueRead<Vec<u8>, T>,
     ) -> VeniceResult<HashMap<K, T>> {
-        let call_context = &CallContext::new(ctx);
+        let call_context = &self.delegate.call_context(ctx);
         // **Java**: `getLongTailRetryThresholdForComputeInMicroSeconds(keys.size())`
         // (RetriableAvroGenericStoreClient.java line 281)
         let threshold = match self.get_compute_retry_threshold(keys.len()) {
@@ -1732,7 +1732,7 @@ impl RetriableAvroGenericStoreClient {
         ctx: &impl RequestExtension,
         read: ValueRead<Vec<u8>, T>,
     ) -> VeniceResult<StreamingHandle<K, T>> {
-        let call_context = &CallContext::new(ctx);
+        let call_context = &self.delegate.call_context(ctx);
         let threshold = match self.get_compute_retry_threshold(keys.len()) {
             Some(t) => t,
             None => {

@@ -10,7 +10,10 @@ use crate::meta::instance_health_monitor_config::InstanceHealthMonitorConfig;
 use crate::meta::{ClientRoutingStrategyType, MetadataExtensionFactory};
 use crate::metrics::{MetricNamingFormat, MetricsSettings};
 use crate::partitioner::VenicePartitionerFactory;
-use crate::transport::{HttpMiddleware, HttpProtocol, HyperHttpClient, ServiceTransportFactory};
+use crate::transport::{
+    ExecutionContextProvider, HttpMiddleware, HttpProtocol, HyperHttpClient,
+    ServiceTransportFactory,
+};
 use std::sync::Arc;
 
 // Re-export hyper-client pool defaults so callers can resolve them through
@@ -197,6 +200,12 @@ pub struct ClientConfig {
     /// Middleware the builder applied to [`http_client`](Self::http_client).
     /// `None` when the caller supplied the HTTP client.
     pub http_middleware: Option<Arc<dyn HttpMiddleware>>,
+
+    /// Captures the application's execution context when a read starts, so the read's values are
+    /// decoded under it (see [`ExecutionContextProvider`]). `None` by default.
+    ///
+    /// **Java field**: `ClientConfig.executionContextProvider`
+    pub execution_context_provider: Option<Arc<dyn ExecutionContextProvider>>,
 
     /// Creates the per-store [`MetadataExtension`](crate::meta::MetadataExtension)
     /// that follows metadata refreshes.
@@ -537,6 +546,10 @@ impl std::fmt::Debug for ClientConfig {
                 &self.service_transport_factory.is_some(),
             )
             .field("tls_config", &self.tls_config.is_some())
+            .field(
+                "execution_context_provider",
+                &self.execution_context_provider.is_some(),
+            )
             .field("http_middleware", &self.http_middleware)
             .field(
                 "metadata_extension_factory",

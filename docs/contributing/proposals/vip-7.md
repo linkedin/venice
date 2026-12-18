@@ -106,7 +106,9 @@ reads return each value's bytes with the id of its writer schema instead, for ap
 themselves, as Java's `setValueDeserializerFactory` lets them. `compute()` builds a read compute request, as Java's
 `compute()` does: projections and vector operations that run on the servers, checked against the store's latest value
 schema before anything is sent. Every call also takes a context value that the client attaches to each HTTP request it
-sends for that call, so that HTTP middleware (tracing, request headers) can read it; `NoContext` when there is none.
+sends for that call, so that HTTP middleware (tracing, request headers) can read it; `NoContext` when there is none. An
+execution context provider, as in Java, lets an application decode a read's values under its own context, captured when
+the read starts.
 
 ### Configuration
 

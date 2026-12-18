@@ -48,7 +48,7 @@ use crate::meta::RequestBasedMetadata;
 use crate::meta::load_controller::StoreLoadController;
 use crate::metrics::{RejectionReason, RequestOutcome, SC_TOO_MANY_REQUESTS};
 use crate::schema;
-use crate::transport::{CallContext, RequestExtension};
+use crate::transport::RequestExtension;
 use apache_avro::Schema;
 use apache_avro::schema::{Name, Namespace, ResolvedSchema};
 use apache_avro::types::Value as AvroValue;
@@ -326,7 +326,7 @@ impl AvroFastClient {
                         decode_entity_response_as(metadata, &entity, reader_schema, &names)
                     };
                     self.inner
-                        .get_read(key, &CallContext::new(ctx), &read)
+                        .get_read(key, &self.inner.call_context(ctx), &read)
                         .await
                 }
             }
@@ -496,7 +496,7 @@ impl AvroFastClient {
                 Some(retry) => retry.get_read(key, ctx, read).await,
                 None => {
                     self.inner
-                        .get_read(key, &CallContext::new(ctx), &*read)
+                        .get_read(key, &self.inner.call_context(ctx), &*read)
                         .await
                 }
             }
@@ -528,7 +528,7 @@ impl AvroFastClient {
                 Some(retry) => retry.batch_get_read(keys, ctx, read).await,
                 None => {
                     self.inner
-                        .batch_get_read(keys, &CallContext::new(ctx), read)
+                        .batch_get_read(keys, &self.inner.call_context(ctx), read)
                         .await
                 }
             }
@@ -611,7 +611,7 @@ impl AvroFastClient {
             }
             None => {
                 self.inner
-                    .stream_batch_get_with_receiver_read(keys, &CallContext::new(ctx), read)
+                    .stream_batch_get_with_receiver_read(keys, &self.inner.call_context(ctx), read)
                     .await
             }
         }
@@ -699,7 +699,7 @@ impl AvroFastClient {
                             compute_request_bytes,
                             value_schema_id,
                             body_transcode_time_ns,
-                            &CallContext::new(ctx),
+                            &self.inner.call_context(ctx),
                             read,
                         )
                         .await
@@ -768,7 +768,7 @@ impl AvroFastClient {
                             compute_request_bytes,
                             value_schema_id,
                             body_transcode_time_ns,
-                            &CallContext::new(ctx),
+                            &self.inner.call_context(ctx),
                             read,
                         )
                         .await

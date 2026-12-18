@@ -8,6 +8,10 @@
 //!
 //! Callers that have nothing to propagate pass [`NoContext`].
 //!
+//! State an application keeps in thread-local or task-local storage does not follow the work the
+//! client does on tasks and threads of its own. An [`ExecutionContextProvider`] lets the client
+//! capture it when a read starts and restore it around the read's value decoding.
+//!
 //! [`HttpMiddleware`]: crate::transport::HttpMiddleware
 
 use std::any::Any;
@@ -30,6 +34,37 @@ impl<T: Clone + Send + Sync + 'static> RequestExtension for T {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoContext;
 
+/// Captures an application's execution context when a read starts, so the client can decode the
+/// read's values under it.
+///
+/// Set one with `ClientConfigBuilder::execution_context_provider`. The client then calls
+/// [`capture`](Self::capture) once per read, on the task that called the read, and decodes the
+/// read's values under the [`CapturedContext`] it returns: a single get's value on the task running
+/// the request, which with long-tail retry is a task of the client's own, and each batch-get and
+/// compute route's values on the Tokio runtime's blocking pool. Typed reads run the caller's
+/// `Deserialize` implementation there.
+///
+/// Routing and the HTTP exchange do not run under the captured context; an
+/// [`HttpMiddleware`](crate::transport::HttpMiddleware) gets the read's [`RequestExtension`] value
+/// instead. Metadata refreshes, heartbeats and connection warmup run on the client's background
+/// tasks and belong to no read.
+///
+/// **Java**: `com.linkedin.venice.fastclient.ExecutionContextProvider`
+pub trait ExecutionContextProvider: Send + Sync {
+    /// Capture the calling task's context. The client may run the result on several threads at
+    /// once and more than once.
+    fn capture(&self) -> Arc<dyn CapturedContext>;
+}
+
+/// An execution context captured when a read started (see [`ExecutionContextProvider`]).
+///
+/// **Java**: `ExecutionContextProvider.CapturedContext`
+pub trait CapturedContext: Send + Sync {
+    /// Run `task` synchronously, exactly once, under this context, and restore the thread's
+    /// previous context afterwards, also when `task` panics.
+    fn run(&self, task: &mut dyn FnMut());
+}
+
 /// The caller's context for one client call, in the form the transport applies
 /// to each outgoing request.
 ///
@@ -38,6 +73,8 @@ pub struct NoContext;
 #[derive(Clone, Default)]
 pub struct CallContext {
     extensions: Option<Arc<http::Extensions>>,
+    /// The execution context captured when the read started, if the client has a provider.
+    execution: Option<Arc<dyn CapturedContext>>,
 }
 
 impl CallContext {
@@ -62,7 +99,38 @@ impl CallContext {
         extensions.insert(value.clone());
         Self {
             extensions: Some(Arc::new(extensions)),
+            execution: None,
         }
+    }
+
+    /// This context, carrying `execution` as the read's captured execution context.
+    pub(crate) fn with_execution_context(mut self, execution: Arc<dyn CapturedContext>) -> Self {
+        self.execution = Some(execution);
+        self
+    }
+
+    /// Whether an execution context was captured for this read.
+    pub(crate) fn has_execution_context(&self) -> bool {
+        self.execution.is_some()
+    }
+
+    /// Run `work` under the read's captured execution context, or directly when none was captured.
+    ///
+    /// # Panics
+    ///
+    /// If the captured context's [`run`](CapturedContext::run) returns without running the task.
+    pub(crate) fn run<T>(&self, work: impl FnOnce() -> T) -> T {
+        let Some(execution) = &self.execution else {
+            return work();
+        };
+        let mut work = Some(work);
+        let mut output = None;
+        execution.run(&mut || {
+            if let Some(work) = work.take() {
+                output = Some(work());
+            }
+        });
+        output.expect("CapturedContext::run must run the task it is given")
     }
 
     /// Whether this context adds anything to outgoing requests.
@@ -87,6 +155,7 @@ impl fmt::Debug for CallContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallContext")
             .field("is_empty", &self.is_empty())
+            .field("has_execution_context", &self.has_execution_context())
             .finish()
     }
 }

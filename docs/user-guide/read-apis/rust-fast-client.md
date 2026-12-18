@@ -183,6 +183,21 @@ for mutual TLS. Routers and servers announce `http://` URIs to D2, so for TLS th
 `https://` by other means, under services that list `https` in `prioritizedSchemes`, or listed with
 `StaticServiceTransportFactory`.
 
+The client's background work runs on tasks it spawns on the Tokio runtime that `start()` runs on, where Java takes a
+`metadataRefreshExecutor`: the metadata refresh, every `metadata_refresh_interval` (60 seconds by default), the replica
+heartbeats, every `heartbeat_interval`, and connection warmup. `close()` stops the refresh and the heartbeats. A read
+decodes its values on the runtime it runs on, where Java takes a `deserializationExecutor`: a single get on the calling
+task, or with long-tail retry on the task the client runs each attempt on, and each batch-get and compute route on
+Tokio's blocking pool, which the runtime builder's `max_blocking_threads` sizes.
+
+`execution_context_provider` sets up the application's own context, such as a tracing span or thread-local values,
+around that decoding, as Java's `ExecutionContextProvider` does. The client captures the context once per read, on the
+task that called the read, and decodes each of the read's values under it, including the `Deserialize` implementation of
+a typed read. Routing and the HTTP exchange do not run under it. An `HttpMiddleware` reads the context value passed to
+the read instead, which the client attaches to each HTTP request it sends for the read. The background work belongs to
+no read and runs under no captured context. Java also runs its streaming callbacks under the captured context. A Rust
+stream hands its items over a channel that the caller reads on its own task, so no code of the caller's runs there.
+
 ## Metrics
 
 The client records the Java Fast Client's OpenTelemetry metrics on the global OpenTelemetry meter provider, with Java's

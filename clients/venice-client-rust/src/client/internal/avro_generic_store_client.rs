@@ -348,6 +348,21 @@ impl AvroGenericStoreClient {
         .with_cluster_name(metadata.cluster_name_dimension())
     }
 
+    /// The context of one read made with `ctx`, carrying the application's execution context
+    /// when the configuration has a provider.
+    ///
+    /// Call it on the task that called the read, before the read moves to tasks of its own: the
+    /// provider captures that task's context. A context that already carries one is kept.
+    pub(crate) fn call_context(&self, ctx: &impl RequestExtension) -> CallContext {
+        let call_context = CallContext::new(ctx);
+        match &self.config.execution_context_provider {
+            Some(provider) if !call_context.has_execution_context() => {
+                call_context.with_execution_context(provider.capture())
+            }
+            _ => call_context,
+        }
+    }
+
     /// Get a reference to the store metadata.
     #[doc(hidden)]
     pub fn metadata(&self) -> &Arc<RequestBasedMetadata> {
@@ -391,7 +406,7 @@ impl AvroGenericStoreClient {
     ) -> VeniceResult<Option<EntityResponse>> {
         self.get_speculative(
             key,
-            &CallContext::new(ctx),
+            &self.call_context(ctx),
             SpeculativeAttempt::default(),
             &*raw_entity(),
         )
@@ -686,10 +701,13 @@ impl AvroGenericStoreClient {
                             decompression_start.elapsed().as_secs_f64() * 1000.0,
                         );
                         // **Java**: V value = tryToDeserialize(deserializer, data, response.getSchemaId(), key); (line 253)
-                        read(EntityResponse {
-                            avro_key: request_context.get_serialized_key().to_vec(),
-                            venice_avro_schema_id: response.schema_id,
-                            avro_value: decompressed_data,
+                        // under the captured execution context (ExecutionContextUtils.wrap)
+                        call_context.run(|| {
+                            read(EntityResponse {
+                                avro_key: request_context.get_serialized_key().to_vec(),
+                                venice_avro_schema_id: response.schema_id,
+                                avro_value: decompressed_data,
+                            })
                         })
                     }
                     Err(e) => Err(e),
@@ -813,7 +831,7 @@ impl AvroGenericStoreClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, EntityResponse>> {
-        self.batch_get_read(keys, &CallContext::new(ctx), raw_entity())
+        self.batch_get_read(keys, &self.call_context(ctx), raw_entity())
             .await
     }
 
@@ -900,7 +918,7 @@ impl AvroGenericStoreClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, EntityResponse>> {
-        self.stream_batch_get_with_receiver_read(keys, &CallContext::new(ctx), raw_entity())
+        self.stream_batch_get_with_receiver_read(keys, &self.call_context(ctx), raw_entity())
             .await
     }
 
@@ -943,7 +961,7 @@ impl AvroGenericStoreClient {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<VeniceResponseMap<K>> {
-        let call_context = CallContext::new(ctx);
+        let call_context = self.call_context(ctx);
         // Java: new BatchGetRequestContext<>(keys.size(), true) (line 70)
         let key_count = keys.len();
         let ctx = BatchGetRequestContext::<K>::new(key_count, true);
@@ -1039,7 +1057,7 @@ impl AvroGenericStoreClient {
             compute_request_bytes,
             value_schema_id,
             body_transcode_time_ns,
-            &CallContext::new(ctx),
+            &self.call_context(ctx),
             raw_bytes(),
         )
         .await
@@ -1102,7 +1120,7 @@ impl AvroGenericStoreClient {
             compute_request_bytes,
             value_schema_id,
             body_transcode_time_ns,
-            &CallContext::new(ctx),
+            &self.call_context(ctx),
             raw_bytes(),
         )
         .await
@@ -1916,13 +1934,18 @@ impl AvroGenericStoreClient {
                             let handler = Arc::clone(&route_response_handler);
                             let keys_for_handler = route_keys;
                             let store_name_for_handler = store_name.clone();
+                            // **Java**: ExecutionContextUtils.runAsync(executionContext, task,
+                            // deserializationExecutor)
+                            let decode_context = call_context.clone();
                             match tokio::task::spawn_blocking(move || {
-                                handler(
-                                    &keys_for_handler,
-                                    &response,
-                                    &store_name_for_handler,
-                                    current_version,
-                                )
+                                decode_context.run(|| {
+                                    handler(
+                                        &keys_for_handler,
+                                        &response,
+                                        &store_name_for_handler,
+                                        current_version,
+                                    )
+                                })
                             })
                             .await
                             {

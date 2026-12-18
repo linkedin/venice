@@ -606,6 +606,133 @@ impl TransportClient for MultiGetTransport {
     }
 }
 
+thread_local! {
+    /// Set while a test's captured execution context runs a task on this thread.
+    static IN_CAPTURED_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A captured context that marks the thread while it runs a task, and restores the mark when the
+/// task panics too.
+struct MarkingContext;
+
+impl crate::transport::CapturedContext for MarkingContext {
+    fn run(&self, task: &mut dyn FnMut()) {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                IN_CAPTURED_CONTEXT.set(self.0);
+            }
+        }
+        let _restore = Restore(IN_CAPTURED_CONTEXT.replace(true));
+        task();
+    }
+}
+
+/// Counts the reads that captured a context.
+#[derive(Default)]
+struct CountingProvider(AtomicUsize);
+
+impl crate::transport::ExecutionContextProvider for CountingProvider {
+    fn capture(&self) -> Arc<dyn crate::transport::CapturedContext> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Arc::new(MarkingContext)
+    }
+}
+
+/// A value whose deserialization notes whether it ran under the captured context.
+#[derive(Debug)]
+struct DecodedUnderContext(bool);
+
+impl<'de> serde::Deserialize<'de> for DecodedUnderContext {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(DecodedUnderContext(IN_CAPTURED_CONTEXT.get()))
+    }
+}
+
+/// With an execution context provider, each read captures the context once, on the calling task,
+/// and decodes its values under it: a single get on the request's task and a batch get on the
+/// blocking pool, with and without long-tail retry. Without a provider, nothing runs under it.
+#[tokio::test]
+async fn reads_decode_their_values_under_the_captured_execution_context() {
+    let key = VeniceKey::from_string("k1".to_string());
+    for retry in [false, true] {
+        for with_provider in [true, false] {
+            let provider = Arc::new(CountingProvider::default());
+            let mut builder = ClientConfig::test_builder()
+                .long_tail_retry_enabled_for_single_get(retry)
+                .long_tail_retry_enabled_for_batch_get(retry);
+            if with_provider {
+                builder = builder.execution_context_provider(provider.clone());
+            }
+            let config = builder.build().expect("valid config");
+
+            let single = make_client(
+                config.clone(),
+                CountingTransport::new(Duration::ZERO, Some(encoded_entity(vec![0xbe], 42))),
+            );
+            let value: Option<DecodedUnderContext> = single
+                .get_typed(&key, &evolved_entity_schema(), &NoContext)
+                .await
+                .expect("read succeeds");
+            assert_eq!(
+                value.expect("key present").0,
+                with_provider,
+                "single get, retry {retry}"
+            );
+
+            let batch = make_client(
+                config,
+                Arc::new(MultiGetTransport {
+                    values: HashMap::from([("k1".to_string(), encoded_entity(vec![0xbe], 42))]),
+                }),
+            );
+            let values: HashMap<_, DecodedUnderContext> = batch
+                .batch_get_typed(
+                    HashSet::from([key.clone()]),
+                    &evolved_entity_schema(),
+                    &NoContext,
+                )
+                .await
+                .expect("read succeeds");
+            assert_eq!(
+                values.get(&key).expect("key present").0,
+                with_provider,
+                "batch get, retry {retry}"
+            );
+
+            let expected_captures = if with_provider { 2 } else { 0 };
+            assert_eq!(
+                provider.0.load(Ordering::SeqCst),
+                expected_captures,
+                "one capture per read, retry {retry}"
+            );
+            assert!(
+                !IN_CAPTURED_CONTEXT.get(),
+                "the calling thread is left unmarked"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_reenters_the_client_keeps_the_context_it_captured() {
+    let provider = Arc::new(CountingProvider::default());
+    let config = ClientConfig::test_builder()
+        .execution_context_provider(provider.clone())
+        .build()
+        .expect("valid config");
+    let client = make_client(config, CountingTransport::new(Duration::ZERO, None));
+
+    // The retry layer passes its context to the client's own entry points when it does not
+    // retry a stream (no threshold for the key count).
+    let captured = client.inner.call_context(&NoContext);
+    let reentered = client.inner.call_context(&captured);
+
+    assert!(reentered.has_execution_context());
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1, "captured once");
+}
+
 #[tokio::test]
 async fn batch_get_typed_reads_each_found_value_into_the_requested_type() {
     let values = (1..=3)

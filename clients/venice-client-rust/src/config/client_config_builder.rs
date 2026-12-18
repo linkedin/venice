@@ -23,7 +23,8 @@ use crate::partitioner::{
     DEFAULT_PARTITIONER_CLASS, VenicePartitioner, VenicePartitionerFactory, VeniceProperties,
 };
 use crate::transport::{
-    HttpClientOptions, HttpMiddleware, HttpProtocol, HyperHttpClient, ServiceTransportFactory,
+    ExecutionContextProvider, HttpClientOptions, HttpMiddleware, HttpProtocol, HyperHttpClient,
+    ServiceTransportFactory,
 };
 
 /// Error type for configuration errors
@@ -75,6 +76,7 @@ pub struct ClientConfigBuilder {
     // D2 configuration
     cluster_discovery_d2_service: Option<String>,
     service_transport_factory: Option<Arc<dyn ServiceTransportFactory>>,
+    execution_context_provider: Option<Arc<dyn ExecutionContextProvider>>,
 
     // Metadata configuration
     store_metadata_fetch_mode: Option<StoreMetadataFetchMode>,
@@ -262,6 +264,19 @@ impl ClientConfigBuilder {
     /// **Java method**: `public ClientConfigBuilder setD2Client(D2Client d2Client)`
     pub fn service_transport_factory(mut self, factory: Arc<dyn ServiceTransportFactory>) -> Self {
         self.service_transport_factory = Some(factory);
+        self
+    }
+
+    /// Set the provider that captures the application's execution context when a read starts, so
+    /// the client decodes the read's values under it, on the tasks and threads it runs them on.
+    /// See [`ExecutionContextProvider`] for which work runs under the captured context.
+    ///
+    /// **Java method**: `public ClientConfigBuilder setExecutionContextProvider(ExecutionContextProvider)`
+    pub fn execution_context_provider(
+        mut self,
+        provider: Arc<dyn ExecutionContextProvider>,
+    ) -> Self {
+        self.execution_context_provider = Some(provider);
         self
     }
 
@@ -969,6 +984,7 @@ impl ClientConfigBuilder {
                 .cluster_discovery_d2_service
                 .unwrap_or_else(|| DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME.to_string()),
             service_transport_factory: self.service_transport_factory,
+            execution_context_provider: self.execution_context_provider,
             http_client,
             tls_config,
             http_middleware,

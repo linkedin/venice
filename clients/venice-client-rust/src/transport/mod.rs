@@ -46,7 +46,9 @@ pub mod transport_client;
 pub mod types;
 
 // Re-export commonly used types
-pub use context::{CallContext, NoContext, RequestExtension};
+pub use context::{
+    CallContext, CapturedContext, ExecutionContextProvider, NoContext, RequestExtension,
+};
 pub use middleware::{BoxHttpService, HttpMiddleware};
 pub use transport_client::{HttpClientOptions, HttpProtocol, HyperHttpClient};
 pub use types::{
