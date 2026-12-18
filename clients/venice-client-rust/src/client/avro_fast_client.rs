@@ -53,6 +53,7 @@ use crate::transport::RequestExtension;
 use apache_avro::Schema;
 use apache_avro::schema::{Name, Namespace, ResolvedSchema};
 use apache_avro::types::Value as AvroValue;
+use dashmap::DashMap;
 use serde::de::DeserializeOwned;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
@@ -89,6 +90,8 @@ pub struct AvroFastClient {
     compute_result_schemas: ResultSchemaCache,
     /// Whether a compute request may project only fields the latest value schema has.
     projection_field_validation_enabled: bool,
+    /// The schemas values are decoded with, by the writer schema id the server names.
+    writer_schemas: Arc<WriterSchemas>,
     /// Decodes a value against the writer schema the server named, inside the request that
     /// fetched it.
     generic_read: ValueRead<EntityResponse, AvroValue>,
@@ -133,15 +136,18 @@ impl AvroFastClient {
             None
         };
 
-        let metadata = Arc::clone(inner.metadata());
-        let generic_read: ValueRead<EntityResponse, AvroValue> =
-            Arc::new(move |entity: EntityResponse| decode_entity_response(&metadata, &entity));
+        let writer_schemas = Arc::new(WriterSchemas::new(Arc::clone(inner.metadata())));
+        let generic_read: ValueRead<EntityResponse, AvroValue> = {
+            let writer_schemas = Arc::clone(&writer_schemas);
+            Arc::new(move |entity: EntityResponse| decode_entity_response(&writer_schemas, &entity))
+        };
         Ok(Self {
             inner,
             retry_client,
             store_load_controller: StoreLoadController::from_config(config).map(Arc::new),
             compute_result_schemas: ResultSchemaCache::default(),
             projection_field_validation_enabled: config.projection_field_validation_enabled,
+            writer_schemas,
             generic_read,
         })
     }
@@ -208,6 +214,10 @@ impl AvroFastClient {
     /// `AvroGenericStoreClient<K, GenericRecord>` returns a deserialized
     /// `GenericRecord`.
     ///
+    /// A logical type comes back as the type it is stored as, as from Java's generic client,
+    /// which applies no logical-type conversion: a `uuid` as its string or 16-byte fixed, a
+    /// `timestamp-millis` as a long, a `date` as an int, a `decimal` as its bytes or fixed.
+    ///
     /// The value is decoded inside the request that fetched it, as in Java: a value that does
     /// not decode fails that attempt, so with long-tail retry enabled the client makes an error
     /// retry against another replica instead of returning the error.
@@ -260,6 +270,12 @@ impl AvroFastClient {
     /// it applies no aliases, so a renamed field reads as missing, and it does not compare enum
     /// or fixed names.
     ///
+    /// Logical types play no part, as in Java's resolver, which goes by `Schema.getType()`: a
+    /// field resolves by the type it is stored as, so a `timestamp-millis` reads into an `i64`
+    /// whether the writer, the reader or both declare it, a `decimal` into its bytes and a `uuid`
+    /// into its string. A reader schema cannot declare a `uuid` on a `fixed`, since apache-avro
+    /// parses that as a `uuid` string; declare a plain `fixed` instead.
+    ///
     /// This is the counterpart of Java's specific-record client
     /// (`ClientConfig.setSpecificValueClass`), whose generated class supplies the reader schema.
     /// Here the caller passes the schema with each read. As with [`get`](Self::get), the value is
@@ -273,7 +289,9 @@ impl AvroFastClient {
     ///
     /// # Errors
     /// * [`VeniceError::SchemaError`] — metadata holds no writer schema for the id the server
-    ///   reported, or the writer schema cannot be resolved to `reader_schema`
+    ///   reported, the writer schema cannot be resolved to `reader_schema`, or `reader_schema`
+    ///   has a union with two branches of one type once its logical types are removed, such as
+    ///   `long` and `timestamp-millis`, which Java's parser rejects
     /// * [`VeniceError::DeserializationError`] — the value does not decode cleanly against its
     ///   writer schema, or the resolved value does not fit `V`
     /// * anything [`get`](Self::get) returns for routing, transport or quota failures
@@ -310,19 +328,25 @@ impl AvroFastClient {
         reader_schema: &Schema,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<Option<V>> {
-        let metadata = self.inner.metadata();
+        let reader_schema = schema::without_logical_types(reader_schema)?;
+        let reader_schema: &Schema = &reader_schema;
         self.load_controlled(RequestType::SingleGet, 1, async {
             match self.retry_client.as_ref() {
                 // The retry layer runs each attempt on its own task, so the read owns its schema.
                 Some(retry) => {
                     retry
-                        .get_read(key, ctx, self.typed_read(reader_schema))
+                        .get_read(key, ctx, self.typed_read(reader_schema)?)
                         .await
                 }
                 None => {
                     let names = reader_names(reader_schema);
                     let read = |entity: EntityResponse| {
-                        decode_entity_response_as(metadata, &entity, reader_schema, &names)
+                        decode_entity_response_as(
+                            &self.writer_schemas,
+                            &entity,
+                            reader_schema,
+                            &names,
+                        )
                     };
                     self.inner
                         .get_read(key, &self.inner.call_context(ctx), &read)
@@ -348,7 +372,7 @@ impl AvroFastClient {
         reader_schema: &Schema,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, V>> {
-        self.read_many(keys, ctx, self.typed_read(reader_schema))
+        self.read_many(keys, ctx, self.typed_read(reader_schema)?)
             .await
     }
 
@@ -378,7 +402,7 @@ impl AvroFastClient {
         self.load_controlled_stream(
             RequestType::MultiGetStreaming,
             key_count,
-            self.dispatch_stream_read(keys, ctx, self.typed_read(reader_schema)),
+            self.dispatch_stream_read(keys, ctx, self.typed_read(reader_schema)?),
         )
         .await
     }
@@ -535,21 +559,25 @@ impl AvroFastClient {
         .await
     }
 
-    /// A read of each value into `V` through `reader_schema`. It owns a copy of the schema, since
-    /// routes and retry attempts read on tasks of their own.
+    /// A read of each value into `V` through `reader_schema`, without its logical types. It owns
+    /// a copy of the schema, since routes and retry attempts read on tasks of their own.
+    ///
+    /// # Errors
+    /// [`VeniceError::SchemaError`] if `reader_schema` holds a union that does not hold without
+    /// its logical types: see [`schema::without_logical_types`].
     fn typed_read<V: DeserializeOwned + Send + 'static>(
         &self,
         reader_schema: &Schema,
-    ) -> ValueRead<EntityResponse, V> {
-        let metadata = Arc::clone(self.inner.metadata());
-        let names: HashMap<Name, Schema> = reader_names(reader_schema)
+    ) -> VeniceResult<ValueRead<EntityResponse, V>> {
+        let writer_schemas = Arc::clone(&self.writer_schemas);
+        let reader_schema = schema::without_logical_types(reader_schema)?.into_owned();
+        let names: HashMap<Name, Schema> = reader_names(&reader_schema)
             .into_iter()
             .map(|(name, schema)| (name, schema.clone()))
             .collect();
-        let reader_schema = reader_schema.clone();
-        Arc::new(move |entity: EntityResponse| {
-            decode_entity_response_as(&metadata, &entity, &reader_schema, &names)
-        })
+        Ok(Arc::new(move |entity: EntityResponse| {
+            decode_entity_response_as(&writer_schemas, &entity, &reader_schema, &names)
+        }))
     }
 
     /// Streaming batch get collecting raw [`EntityResponse`]s into a
@@ -917,6 +945,54 @@ impl Drop for ResponseRecorder {
     }
 }
 
+/// The writer schemas values are decoded with, by value schema id: each without its logical
+/// types, so a value decodes into the type it is stored as, as Java returns it (see
+/// [`schema::parse_without_logical_types`]). A schema without logical types is the one metadata
+/// parsed.
+///
+/// **Java**: `AvroStoreDeserializerCache`, which keeps a deserializer per writer schema id.
+struct WriterSchemas {
+    metadata: Arc<RequestBasedMetadata>,
+    decoding: DashMap<i32, Arc<Schema>>,
+}
+
+impl WriterSchemas {
+    fn new(metadata: Arc<RequestBasedMetadata>) -> Self {
+        Self {
+            metadata,
+            decoding: DashMap::new(),
+        }
+    }
+
+    /// The schema a value written with value schema `id` is decoded with, or `None` when
+    /// metadata does not hold schema `id`.
+    ///
+    /// # Errors
+    /// [`VeniceError::SchemaError`] if the schema does not parse without its logical types.
+    fn get(&self, id: i32) -> VeniceResult<Option<Arc<Schema>>> {
+        if let Some(schema) = self.decoding.get(&id) {
+            return Ok(Some(Arc::clone(schema.value())));
+        }
+        let Some(json) = self.metadata.get_value_schema_str(id) else {
+            return Ok(None);
+        };
+        let schema = if json.contains("logicalType") {
+            Arc::new(schema::parse_without_logical_types(&json).map_err(|e| {
+                VeniceError::SchemaError(format!(
+                    "value schema id {id} does not parse without its logical types: {e}"
+                ))
+            })?)
+        } else {
+            match self.metadata.get_value_schema(id) {
+                Some(schema) => schema,
+                None => return Ok(None),
+            }
+        };
+        self.decoding.insert(id, Arc::clone(&schema));
+        Ok(Some(schema))
+    }
+}
+
 /// Decode one [`EntityResponse`] against the writer schema the server named.
 ///
 /// The schema id travels with the response because Avro is untagged: a value
@@ -924,11 +1000,11 @@ impl Drop for ResponseRecorder {
 /// that way misaligns every field after the first difference rather than
 /// failing outright. So the id is looked up rather than assumed.
 fn decode_entity_response(
-    metadata: &RequestBasedMetadata,
+    writer_schemas: &WriterSchemas,
     response: &EntityResponse,
 ) -> VeniceResult<AvroValue> {
     decode_with_writer_schema(
-        metadata.get_value_schema(response.venice_avro_schema_id),
+        writer_schemas.get(response.venice_avro_schema_id)?,
         response.venice_avro_schema_id,
         response.avro_value.as_ref(),
     )
@@ -990,12 +1066,12 @@ pub(crate) async fn collect_response_map<K: VeniceKeyBound, V>(
 /// [`decode_entity_response`], then resolution to `reader_schema` and deserialization into `V`.
 /// `names` holds the named types `reader_schema` defines (see [`reader_names`]).
 fn decode_entity_response_as<V: DeserializeOwned, S: Borrow<Schema> + Debug>(
-    metadata: &RequestBasedMetadata,
+    writer_schemas: &WriterSchemas,
     response: &EntityResponse,
     reader_schema: &Schema,
     names: &HashMap<Name, S>,
 ) -> VeniceResult<V> {
-    let value = decode_entity_response(metadata, response)?;
+    let value = decode_entity_response(writer_schemas, response)?;
     read_as(value, reader_schema, names, response.venice_avro_schema_id)
 }
 
@@ -1033,7 +1109,9 @@ fn read_as<V: DeserializeOwned, S: Borrow<Schema> + Debug>(
 }
 
 /// Rejects a conversion that `Value::resolve` in apache-avro 0.17 performs but Avro's resolution
-/// rules do not allow, so that a value cannot change on its way into the reader type. The resolver
+/// rules do not allow, so that a value cannot change on its way into the reader type. Neither
+/// schema has logical types by then, so apache-avro's logical-type resolution, which reads a
+/// `fixed` or `bytes` as a `decimal` whatever the decimal is stored as, never runs. The resolver
 /// casts a `long` read as an `int` with `as i32`, so an out-of-range value wraps; it narrows a
 /// `double` read as a `float`; and it reads an array of bytes as `bytes`, a `fixed` or `bytes`
 /// as one another or as a `string`, a `string` as an enum and a map as a record. Avro allows only

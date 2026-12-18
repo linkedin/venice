@@ -442,6 +442,230 @@ async fn get_returns_the_decoded_value() {
     }
 }
 
+/// A value schema whose fields carry logical types: a `uuid` string, a `uuid` fixed, a
+/// `timestamp-millis`, a `date`, a `decimal` and two `duration`s.
+const LOGICAL_TYPES_SCHEMA: &str = r#"{"type":"record","name":"Event","fields":[
+     {"name":"id","type":{"type":"string","logicalType":"uuid"}},
+     {"name":"raw_id","type":{"type":"fixed","name":"RawId","size":16,"logicalType":"uuid"}},
+     {"name":"at","type":{"type":"long","logicalType":"timestamp-millis"}},
+     {"name":"day","type":{"type":"int","logicalType":"date"}},
+     {"name":"amount","type":{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}},
+     {"name":"wait","type":{"type":"fixed","name":"Wait","size":12,"logicalType":"duration"}},
+     {"name":"timeout","type":{"type":"fixed","name":"Timeout","size":12,"logicalType":"duration"}}]}"#;
+
+/// [`LOGICAL_TYPES_SCHEMA`] without its logical types: the types its values are stored as.
+const PLAIN_TYPES_SCHEMA: &str = r#"{"type":"record","name":"Event","fields":[
+     {"name":"id","type":"string"},
+     {"name":"raw_id","type":{"type":"fixed","name":"RawId","size":16}},
+     {"name":"at","type":"long"},
+     {"name":"day","type":"int"},
+     {"name":"amount","type":"bytes"},
+     {"name":"wait","type":{"type":"fixed","name":"Wait","size":12}},
+     {"name":"timeout","type":{"type":"fixed","name":"Timeout","size":12}}]}"#;
+
+/// The fields of an [`LOGICAL_TYPES_SCHEMA`] value, as the types they are stored as.
+fn plain_event_fields(id: &str) -> Vec<(String, AvroValue)> {
+    vec![
+        ("id".to_string(), AvroValue::String(id.to_string())),
+        (
+            "raw_id".to_string(),
+            AvroValue::Fixed(16, (0..16).collect()),
+        ),
+        ("at".to_string(), AvroValue::Long(1_700_000_000_000)),
+        ("day".to_string(), AvroValue::Int(19_000)),
+        ("amount".to_string(), AvroValue::Bytes(vec![0x04, 0xd2])),
+        ("wait".to_string(), AvroValue::Fixed(12, vec![1; 12])),
+        ("timeout".to_string(), AvroValue::Fixed(12, vec![2; 12])),
+    ]
+}
+
+/// A client whose value schema 1 is `writer_schema`, answering every read with `value`.
+fn make_client_for_schema(writer_schema: &str, value: Vec<u8>) -> AvroFastClient {
+    let client = make_client(
+        ClientConfig::for_test(),
+        CountingTransport::new(Duration::ZERO, Some(value)),
+    );
+    client
+        .metadata()
+        .insert_value_schema_str_for_test(1, writer_schema.to_string());
+    client
+}
+
+/// A value decodes into the types its logical types are stored as, as Java returns it. In
+/// particular a 16-byte string with a `uuid` logical type stays that string, where reading it as
+/// the 16 raw bytes of a UUID would turn it into a different one, and a `uuid` fixed is read
+/// without the length prefix its encoding does not have.
+///
+/// **Java**: `FastAvroGenericDeserializer` builds fast-avro's `FastGenericDatumReader` without a
+/// `GenericData`, and Avro 1.10's `GenericData` registers no conversions.
+#[tokio::test]
+async fn a_value_decodes_into_the_types_its_logical_types_are_stored_as() {
+    let plain = Schema::parse_str(PLAIN_TYPES_SCHEMA).expect("schema parses");
+    let fields = plain_event_fields("ABCDEFGHIJKLMNOP");
+    let bytes =
+        apache_avro::to_avro_datum(&plain, AvroValue::Record(fields.clone())).expect("encodes");
+    let client = make_client_for_schema(LOGICAL_TYPES_SCHEMA, bytes);
+
+    let value = client
+        .get(&VeniceKey::from_string("k".to_string()), &NoContext)
+        .await
+        .expect("read succeeds")
+        .expect("key present");
+
+    assert_eq!(value, AvroValue::Record(fields));
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct PlainEvent {
+    id: String,
+    #[serde(with = "serde_bytes")]
+    raw_id: Vec<u8>,
+    at: i64,
+    day: i32,
+    #[serde(with = "serde_bytes")]
+    amount: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wait: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    timeout: Vec<u8>,
+}
+
+fn plain_event(id: &str) -> PlainEvent {
+    PlainEvent {
+        id: id.to_string(),
+        raw_id: (0..16).collect(),
+        at: 1_700_000_000_000,
+        day: 19_000,
+        amount: vec![0x04, 0xd2],
+        wait: vec![1; 12],
+        timeout: vec![2; 12],
+    }
+}
+
+/// A typed read resolves a field by the type it is stored as, so a reader can declare a writer's
+/// `timestamp-millis` as a plain `long`, and a plain `long` as a `timestamp-millis`, and likewise
+/// for the other logical types.
+///
+/// **Java**: Avro 1.10's `ResolvingGrammarGenerator` matches the writer and reader by
+/// `Schema.getType()` and never looks at the logical type.
+#[tokio::test]
+async fn a_typed_read_resolves_a_logical_type_by_the_type_it_is_stored_as() {
+    let key = VeniceKey::from_string("k".to_string());
+    let plain = Schema::parse_str(PLAIN_TYPES_SCHEMA).expect("schema parses");
+    let uuid = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+    let bytes = apache_avro::to_avro_datum(&plain, AvroValue::Record(plain_event_fields(uuid)))
+        .expect("encodes");
+
+    // The writer's logical types, read as plain types.
+    let client = make_client_for_schema(LOGICAL_TYPES_SCHEMA, bytes.clone());
+    let event: Option<PlainEvent> = client
+        .get_typed(&key, &plain, &NoContext)
+        .await
+        .expect("a logical type reads as the type it is stored as");
+    assert_eq!(event, Some(plain_event(uuid)));
+
+    // Plain writer types, read with logical types. The `uuid` fixed is left out: apache-avro
+    // parses it without its size, so a reader cannot declare it.
+    let reader = Schema::parse_str(&LOGICAL_TYPES_SCHEMA.replace(
+        r#"{"type":"fixed","name":"RawId","size":16,"logicalType":"uuid"}"#,
+        r#"{"type":"fixed","name":"RawId","size":16}"#,
+    ))
+    .expect("schema parses");
+    let client = make_client_for_schema(PLAIN_TYPES_SCHEMA, bytes);
+    let event: Option<PlainEvent> = client
+        .get_typed(&key, &reader, &NoContext)
+        .await
+        .expect("a plain type reads as a logical type stored as it");
+    assert_eq!(event, Some(plain_event(uuid)));
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Amount {
+    #[serde(with = "serde_bytes")]
+    amount: Vec<u8>,
+}
+
+/// Read an `amount` written as `writer_type` holding `value` with a reader declaring it as
+/// `reader_type`.
+async fn read_amount(
+    writer_type: &str,
+    value: AvroValue,
+    reader_type: &str,
+) -> VeniceResult<Option<Amount>> {
+    let record = |field_type: &str| {
+        format!(
+            r#"{{"type":"record","name":"r","fields":[{{"name":"amount","type":{field_type}}}]}}"#
+        )
+    };
+    let writer = record(writer_type);
+    let bytes = apache_avro::to_avro_datum(
+        &Schema::parse_str(&writer).expect("schema parses"),
+        AvroValue::Record(vec![("amount".to_string(), value)]),
+    )
+    .expect("encodes");
+    let reader = Schema::parse_str(&record(reader_type)).expect("schema parses");
+    make_client_for_schema(&writer, bytes)
+        .get_typed(
+            &VeniceKey::from_string("k".to_string()),
+            &reader,
+            &NoContext,
+        )
+        .await
+}
+
+/// A typed read checks a field by the type it is stored as on both sides, so a reader `decimal`
+/// takes neither a fixed into bytes, bytes into a fixed, nor a fixed of another size, all of
+/// which apache-avro's decimal resolution lets through, and a reader `big-decimal` reads the bytes
+/// it is stored as, where apache-avro's resolution panics on bytes that do not hold one.
+#[tokio::test]
+async fn a_typed_read_checks_a_logical_type_by_the_type_it_is_stored_as() {
+    let fixed = r#"{"type":"fixed","name":"A","size":2}"#;
+    let stored = || AvroValue::Fixed(2, vec![0x04, 0xd2]);
+    let rejected = |result: VeniceResult<Option<Amount>>, case: &str| {
+        assert!(
+            matches!(result, Err(VeniceError::SchemaError(_))),
+            "{case}: expected a SchemaError, got {result:?}"
+        );
+    };
+
+    rejected(
+        read_amount(
+            fixed,
+            stored(),
+            r#"{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}"#,
+        )
+        .await,
+        "a fixed read as a bytes decimal",
+    );
+    let fixed_decimal =
+        r#"{"type":"fixed","name":"A","size":4,"logicalType":"decimal","precision":4,"scale":2}"#;
+    rejected(
+        read_amount(
+            r#""bytes""#,
+            AvroValue::Bytes(vec![0x04, 0xd2]),
+            fixed_decimal,
+        )
+        .await,
+        "bytes read as a fixed decimal",
+    );
+    rejected(
+        read_amount(fixed, stored(), fixed_decimal).await,
+        "a fixed read as a fixed decimal of another size",
+    );
+    assert_eq!(
+        read_amount(
+            r#""bytes""#,
+            AvroValue::Bytes(vec![0x04, 0xd2]),
+            r#"{"type":"bytes","logicalType":"big-decimal"}"#,
+        )
+        .await
+        .expect("a big-decimal reads as the bytes it is stored as"),
+        Some(Amount {
+            amount: vec![0x04, 0xd2]
+        })
+    );
+}
+
 #[tokio::test]
 async fn get_reports_a_miss_as_none() {
     let client = make_client(

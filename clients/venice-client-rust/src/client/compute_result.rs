@@ -11,11 +11,12 @@ pub const COMPUTATION_ERROR_MAP_FIELD: &str = "__veniceComputationError__";
 ///
 /// Covers every value a compute result can hold. A projected field keeps the type it has in
 /// the value schema, so a result can carry any Avro value: a union arrives as the value of its
-/// branch, and a logical type as its underlying Avro type (`date` and `time-millis` as
-/// [`Int`](Self::Int), `time-micros` and the timestamps as [`Long`](Self::Long), `decimal` as
-/// the [`Bytes`](Self::Bytes) of its unscaled value, `duration` as its 12
-/// [`Fixed`](Self::Fixed) bytes, `uuid` as a [`String`](Self::String)), except `big-decimal`,
-/// which arrives as the [`String`](Self::String) of its decimal value.
+/// branch, and a logical type as the type it is stored as, as from Java, which applies no
+/// logical-type conversion (`date` and `time-millis` as [`Int`](Self::Int), `time-micros` and the
+/// timestamps as [`Long`](Self::Long), `decimal` as the [`Bytes`](Self::Bytes) or
+/// [`Fixed`](Self::Fixed) of its unscaled value, `big-decimal` as its [`Bytes`](Self::Bytes),
+/// `duration` as its 12 [`Fixed`](Self::Fixed) bytes, `uuid` as the [`String`](Self::String) or
+/// 16-byte [`Fixed`](Self::Fixed) it is stored as).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ComputeValue {

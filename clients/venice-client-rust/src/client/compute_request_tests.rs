@@ -311,6 +311,35 @@ fn the_value_schema_has_to_be_a_record_without_the_error_map_field() {
 }
 
 /// **Java**: `ComputeUtils.removeAvroIllegalCharacter(storeName) + "_VeniceComputeResult"`.
+/// A result decodes into the types its logical types are stored as, as Java decodes it: a
+/// 16-byte `uuid` string stays that string, where reading it as the 16 raw bytes of a UUID would
+/// turn it into a different one, and a `uuid` fixed is read without a length prefix.
+#[test]
+fn a_result_decodes_into_the_types_its_logical_types_are_stored_as() {
+    let value_schema = r#"{"type":"record","name":"Value","fields":[
+        {"name":"id","type":{"type":"string","logicalType":"uuid"}},
+        {"name":"raw_id","type":{"type":"fixed","name":"RawId","size":16,"logicalType":"uuid"}}]}"#;
+    let json = result_schema(value_schema, &["id", "raw_id"], &[])
+        .expect("the result schema builds")
+        .to_string();
+    // id: a 16-byte string; raw_id: 16 fixed bytes; the error map: empty.
+    let mut bytes = vec![0x20];
+    bytes.extend_from_slice(b"ABCDEFGHIJKLMNOP");
+    bytes.extend(0..16u8);
+    bytes.push(0x00);
+
+    let result = ResultSchema::parse(json)
+        .expect("the result schema parses")
+        .decode(&bytes)
+        .expect("the result decodes");
+
+    assert_eq!(result.get_string("id").unwrap(), "ABCDEFGHIJKLMNOP");
+    assert_eq!(
+        result.get("raw_id").unwrap(),
+        &crate::client::compute_result::ComputeValue::Fixed((0..16).collect())
+    );
+}
+
 #[test]
 fn the_result_record_is_named_after_the_store() {
     assert_eq!(

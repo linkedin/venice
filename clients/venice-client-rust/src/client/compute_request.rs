@@ -304,13 +304,12 @@ impl<'a> ComputeRequestBuilder<'a> {
                 &operations,
             )?
             .to_string();
-            let schema = Schema::parse_str(&json).map_err(|e| {
+            ResultSchema::parse(json).map_err(|e| {
                 VeniceError::SchemaError(format!(
                     "the compute result schema does not parse: {e} (value schema id \
                      {value_schema_id})"
                 ))
-            })?;
-            Ok(ResultSchema { schema, json })
+            })
         })?;
         let request = encode_request(&operations, &result_schema.json)?;
         Ok(PreparedRequest {
@@ -402,11 +401,23 @@ struct PreparedRequest {
 /// A compute result schema, parsed, and as the JSON text the request carries.
 #[derive(Debug)]
 pub(crate) struct ResultSchema {
+    /// What results are decoded with: the schema without its logical types.
     schema: Schema,
     json: String,
 }
 
 impl ResultSchema {
+    /// Parse the JSON text a request carries. Results are decoded without its logical types, so
+    /// a projected field comes back as the type it is stored as (see
+    /// [`schema::parse_without_logical_types`]).
+    ///
+    /// **Java**: `DispatchingAvroGenericStoreClient.getComputeResultRecordDeserializer`, which
+    /// decodes with fast-avro's generic deserializer, as values are.
+    fn parse(json: String) -> Result<Self, String> {
+        let schema = schema::parse_without_logical_types(&json)?;
+        Ok(Self { schema, json })
+    }
+
     /// A read that decodes each result inside its route.
     fn read(self: &Arc<Self>) -> ValueRead<Vec<u8>, ComputeResult> {
         let result_schema = Arc::clone(self);

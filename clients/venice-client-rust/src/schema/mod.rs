@@ -4,8 +4,13 @@
 
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::metadata_response::MetadataResponseRecord;
+use apache_avro::schema::{
+    ArraySchema, FixedSchema, MapSchema, Name, RecordField, RecordSchema, UnionSchema,
+};
 use apache_avro::{Schema, from_avro_datum, to_avro_datum, to_value, types::Value as AvroValue};
 use serde::Serialize;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::Cursor;
 
 pub(crate) mod avro_binary;
@@ -489,6 +494,173 @@ pub fn decode_avro_checked(writer_schema: &Schema, bytes: &[u8]) -> VeniceResult
     // dead code that looked like a safety net. If a case is ever found that
     // only it catches, add it back together with that case as a test.
     Ok(value)
+}
+
+/// Parse `schema_json` with every logical type removed, so a value decodes into the type it is
+/// stored as: a `uuid` string into a string and a `uuid` fixed into a fixed, a `timestamp-millis`
+/// into a long, a `date` into an int, a `decimal` into bytes or a fixed. Defaults are kept as
+/// written.
+///
+/// Removing them also keeps apache-avro from reading a 16-byte string with a `uuid` logical type
+/// as the 16 raw bytes of a UUID, which turns it into a different string, and from reading a
+/// `uuid` fixed with a length prefix the fixed encoding does not have.
+///
+/// **Java**: the fast client decodes values with fast-avro's `FastGenericDatumReader`, which
+/// `FastAvroGenericDeserializer` builds without a `GenericData`, so fast-avro applies no
+/// conversion, and Avro 1.10's `GenericData` registers none either.
+///
+/// # Errors
+/// Why the schema does not parse: `schema_json` is not JSON, or is not an Avro schema once its
+/// logical types are removed.
+pub(crate) fn parse_without_logical_types(schema_json: &str) -> Result<Schema, String> {
+    let mut json: serde_json::Value =
+        serde_json::from_str(schema_json).map_err(|e| format!("the schema is not JSON: {e}"))?;
+    remove_logical_types(&mut json);
+    Schema::parse(&json).map_err(|e| e.to_string())
+}
+
+/// Remove every `logicalType` attribute from a schema's JSON, leaving default values alone: a
+/// default is a value, not a schema.
+fn remove_logical_types(json: &mut serde_json::Value) {
+    match json {
+        serde_json::Value::Object(object) => {
+            object.remove("logicalType");
+            for (key, value) in object.iter_mut() {
+                if key != "default" {
+                    remove_logical_types(value);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(remove_logical_types),
+        _ => {}
+    }
+}
+
+/// `schema` with every logical type replaced by the type it is stored as, as
+/// [`parse_without_logical_types`] does to a schema's JSON. Borrowed when `schema` has none.
+///
+/// A `duration` becomes a 12-byte fixed with a name of its own, since apache-avro keeps no name
+/// for it. A `uuid` becomes a string, since apache-avro parses a `uuid` on a 16-byte fixed as a
+/// `uuid` string too.
+///
+/// # Errors
+/// [`VeniceError::SchemaError`] if a union then has two branches of one type, such as `long` and
+/// `timestamp-millis`, a union Java's parser rejects outright.
+pub(crate) fn without_logical_types(schema: &Schema) -> VeniceResult<Cow<'_, Schema>> {
+    if !has_logical_type(schema) {
+        return Ok(Cow::Borrowed(schema));
+    }
+    let mut durations = 0;
+    replace_logical_types(schema, &mut durations).map(Cow::Owned)
+}
+
+fn has_logical_type(schema: &Schema) -> bool {
+    match schema {
+        Schema::Decimal(_)
+        | Schema::BigDecimal
+        | Schema::Uuid
+        | Schema::Date
+        | Schema::TimeMillis
+        | Schema::TimeMicros
+        | Schema::TimestampMillis
+        | Schema::TimestampMicros
+        | Schema::TimestampNanos
+        | Schema::LocalTimestampMillis
+        | Schema::LocalTimestampMicros
+        | Schema::LocalTimestampNanos
+        | Schema::Duration => true,
+        Schema::Array(array) => has_logical_type(&array.items),
+        Schema::Map(map) => has_logical_type(&map.types),
+        Schema::Union(union) => union.variants().iter().any(has_logical_type),
+        Schema::Record(record) => record
+            .fields
+            .iter()
+            .any(|field| has_logical_type(&field.schema)),
+        Schema::Null
+        | Schema::Boolean
+        | Schema::Int
+        | Schema::Long
+        | Schema::Float
+        | Schema::Double
+        | Schema::Bytes
+        | Schema::String
+        | Schema::Enum(_)
+        | Schema::Fixed(_)
+        | Schema::Ref { .. } => false,
+    }
+}
+
+fn replace_logical_types(schema: &Schema, durations: &mut usize) -> VeniceResult<Schema> {
+    Ok(match schema {
+        Schema::Decimal(decimal) => replace_logical_types(&decimal.inner, durations)?,
+        Schema::BigDecimal => Schema::Bytes,
+        Schema::Uuid => Schema::String,
+        Schema::Date | Schema::TimeMillis => Schema::Int,
+        Schema::TimeMicros
+        | Schema::TimestampMillis
+        | Schema::TimestampMicros
+        | Schema::TimestampNanos
+        | Schema::LocalTimestampMillis
+        | Schema::LocalTimestampMicros
+        | Schema::LocalTimestampNanos => Schema::Long,
+        Schema::Duration => {
+            *durations += 1;
+            let name = Name::new(&format!("venice_client_duration_{durations}"))
+                .map_err(|e| VeniceError::SchemaError(e.to_string()))?;
+            Schema::Fixed(FixedSchema {
+                name,
+                aliases: None,
+                doc: None,
+                size: 12,
+                default: None,
+                attributes: BTreeMap::new(),
+            })
+        }
+        Schema::Array(array) => Schema::Array(ArraySchema {
+            items: Box::new(replace_logical_types(&array.items, durations)?),
+            attributes: array.attributes.clone(),
+        }),
+        Schema::Map(map) => Schema::Map(MapSchema {
+            types: Box::new(replace_logical_types(&map.types, durations)?),
+            attributes: map.attributes.clone(),
+        }),
+        Schema::Union(union) => {
+            let branches = union
+                .variants()
+                .iter()
+                .map(|branch| replace_logical_types(branch, durations))
+                .collect::<VeniceResult<Vec<_>>>()?;
+            Schema::Union(UnionSchema::new(branches).map_err(|e| {
+                VeniceError::SchemaError(format!(
+                    "the union does not hold without its logical types: {e}"
+                ))
+            })?)
+        }
+        Schema::Record(record) => Schema::Record(RecordSchema {
+            name: record.name.clone(),
+            aliases: record.aliases.clone(),
+            doc: record.doc.clone(),
+            fields: record
+                .fields
+                .iter()
+                .map(|field| {
+                    Ok(RecordField {
+                        name: field.name.clone(),
+                        doc: field.doc.clone(),
+                        aliases: field.aliases.clone(),
+                        default: field.default.clone(),
+                        schema: replace_logical_types(&field.schema, durations)?,
+                        order: field.order.clone(),
+                        position: field.position,
+                        custom_attributes: field.custom_attributes.clone(),
+                    })
+                })
+                .collect::<VeniceResult<_>>()?,
+            lookup: record.lookup.clone(),
+            attributes: record.attributes.clone(),
+        }),
+        other => other.clone(),
+    })
 }
 
 const METADATA_RESPONSE_V2: &str = include_str!(concat!(
@@ -1106,6 +1278,28 @@ fn deserialize_compute_response_generic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Logical types are removed from the schema and not from its default values, where a
+    /// `logicalType` key is data.
+    #[test]
+    fn removing_logical_types_leaves_default_values_alone() {
+        let schema = parse_without_logical_types(
+            r#"{"type":"record","name":"r","fields":[
+                {"name":"at","type":{"type":"long","logicalType":"timestamp-millis"},"default":0},
+                {"name":"tags","type":{"type":"map","values":"string"},
+                 "default":{"logicalType":"kept"}}]}"#,
+        )
+        .expect("the schema parses");
+
+        let Schema::Record(record) = schema else {
+            panic!("expected a record, got {schema:?}");
+        };
+        assert_eq!(record.fields[0].schema, Schema::Long);
+        assert_eq!(
+            record.fields[1].default,
+            Some(serde_json::json!({"logicalType": "kept"}))
+        );
+    }
 
     #[test]
     fn test_load_multi_get_request_schema() {
