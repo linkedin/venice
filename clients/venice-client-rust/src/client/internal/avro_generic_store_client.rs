@@ -186,6 +186,10 @@ pub(crate) struct RoutingDecision {
     /// The Helix group it was drawn from, or `-1` when Helix routing is not in use. The sibling
     /// passes this to `get_helix_group_id`, which then steps to a different group.
     pub(crate) helix_group_id: i32,
+    /// The store version this attempt read, or `-1` if unknown. A sibling reads the same one.
+    pub(crate) current_version: i32,
+    /// The partition this attempt read, or `-1` if unknown. A sibling reads the same one.
+    pub(crate) partition_id: i32,
 }
 
 /// `result`, abandoning `guard` when it is an error.
@@ -223,10 +227,12 @@ impl SelectedRoute {
         }
     }
 
-    fn publish(&self, route: &str, helix_group_id: i32) {
+    fn publish(&self, route: &str, helix_group_id: i32, current_version: i32, partition_id: i32) {
         self.set(Some(RoutingDecision {
             route: route.to_string(),
             helix_group_id,
+            current_version,
+            partition_id,
         }));
     }
 
@@ -238,7 +244,18 @@ impl SelectedRoute {
 
     #[cfg(test)]
     pub(crate) fn publish_for_test(&self, route: &str) {
-        self.publish(route, -1);
+        self.publish(route, -1, -1, -1);
+    }
+
+    /// Publish a decision that read `current_version` and `partition_id`.
+    #[cfg(test)]
+    pub(crate) fn publish_decision_for_test(
+        &self,
+        route: &str,
+        current_version: i32,
+        partition_id: i32,
+    ) {
+        self.publish(route, -1, current_version, partition_id);
     }
 
     /// Wait until the sibling attempt has either selected a replica or determined it never will.
@@ -508,6 +525,13 @@ impl AvroGenericStoreClient {
             request_context
                 .base_mut()
                 .set_helix_group_id(decision.helix_group_id);
+            // **Java**: `GetRequestContext.createRetryRequestContext` copies `currentVersion` and
+            // `partitionId`, so a retry reads what its original read even across a version swap.
+            // `route_request` keeps a version and partition already set (`-1` means unset).
+            request_context
+                .base_mut()
+                .set_current_version(decision.current_version);
+            request_context.set_partition_id(decision.partition_id);
         }
 
         // Track start time for latency measurement
@@ -558,7 +582,12 @@ impl AvroGenericStoreClient {
         let current_version = request_context.base().get_current_version();
         let route = request_context.get_route().to_string();
         if let Some(slot) = attempt.publish_route {
-            slot.publish(&route, request_context.base().get_helix_group_id());
+            slot.publish(
+                &route,
+                request_context.base().get_helix_group_id(),
+                current_version,
+                request_context.get_partition_id(),
+            );
         }
 
         // 4. Compose URI for single get (also caches it on the context)

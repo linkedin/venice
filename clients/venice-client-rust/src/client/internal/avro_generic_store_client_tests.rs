@@ -2480,6 +2480,89 @@ async fn a_request_that_fails_before_dispatch_records_no_call() {
     }
 }
 
+/// Answers every GET with a value and records the request paths, in call order.
+#[derive(Default)]
+struct UrlRecordingTransportClient {
+    urls: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl TransportClient for UrlRecordingTransportClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        self.urls.lock().unwrap().push(request_path.to_string());
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: b"value".to_vec().into(),
+        })
+    }
+}
+
+/// A single-get retry reads the version and partition its original was routed to, as Java's
+/// `GetRequestContext.createRetryRequestContext` copies `currentVersion` and `partitionId`. A
+/// retry that starts after a version swap stays on the original's version, where the original's
+/// sibling replicas serve the key.
+#[tokio::test]
+async fn a_single_get_retry_reads_the_original_version_and_partition() {
+    let config = ClientConfig::for_test();
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(ValueTransportClient(vec![])),
+    ));
+    // The store now serves version 2, with a single partition. The original read partition 3 of
+    // version 1; the retry takes both from the decision rather than recomputing them.
+    metadata.set_ready_with_version(2);
+    metadata.insert_version_partitioner(1, 4, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.insert_version_partitioner(2, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    const ORIGINAL_PARTITION: i32 = 3;
+    let original = "http://v1-original:8080";
+    let sibling = "http://v1-sibling:8080";
+    let v2 = "http://v2-replica:8080";
+    metadata.insert_replicas_for_test(
+        1,
+        ORIGINAL_PARTITION,
+        vec![original.to_string(), sibling.to_string()],
+    );
+    metadata.insert_replicas_for_test(2, 0, vec![v2.to_string()]);
+    metadata.update_helix_group_info_for_test(HashMap::from([
+        (original.to_string(), 0),
+        (sibling.to_string(), 0),
+        (v2.to_string(), 0),
+    ]));
+    let transport = Arc::new(UrlRecordingTransportClient::default());
+    let client = AvroGenericStoreClient::new_with_transport(
+        metadata,
+        config,
+        Arc::clone(&transport) as Arc<dyn TransportClient>,
+    );
+
+    let decision = SelectedRoute::new();
+    decision.publish_decision_for_test(original, 1, ORIGINAL_PARTITION);
+    client
+        .get_speculative(
+            &VeniceKey::from_string("key".to_string()),
+            &CallContext::empty(),
+            SpeculativeAttempt {
+                exclude_route: Some(&decision),
+                ..Default::default()
+            },
+            &*raw_entity(),
+        )
+        .await
+        .expect("the retry reads the value");
+
+    let urls = transport.urls.lock().unwrap().clone();
+    assert_eq!(urls.len(), 1, "{urls:?}");
+    assert!(
+        urls[0].starts_with(&format!(
+            "{sibling}/storage/test_store_v1/{ORIGINAL_PARTITION}/"
+        )),
+        "the retry must read version 1, partition {ORIGINAL_PARTITION}, from the sibling: {}",
+        urls[0]
+    );
+}
+
 /// A single get whose value does not read fails, as a value that fails to deserialize does in
 /// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
 /// and the route, which answered, stays healthy.
