@@ -834,7 +834,7 @@ impl ClientRequestMetricsGuard {
         } else {
             "fail"
         };
-        let status_str = outcome.http_status.to_string();
+        let status_str = http_status_code_dimension(outcome.http_status);
         let status_category = http_status_code_category(outcome.http_status);
         let store_name = self.metrics.store_name.to_string();
         let cluster = self.metrics.cluster.value();
@@ -1022,6 +1022,71 @@ mod tests {
             );
             assert_eq!(times(dim, value), expected, "route.call_time {dim}={value}");
         }
+    }
+
+    /// Java's request metrics publish a status its `HttpResponseStatusEnum` does not name, such as
+    /// a server's 529, as that enum's `UNKNOWN` ("0"), with the category taken from the code.
+    #[test]
+    fn test_a_request_status_java_does_not_name_is_published_as_zero() {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let metrics = ClientMetrics::with_meter("request_other_store", meter);
+        for http_status in [529, 410] {
+            metrics
+                .start_request(RequestType::SingleGet, 1, None)
+                .complete(RequestOutcome {
+                    is_healthy: false,
+                    http_status,
+                    request_key_count: 1,
+                    response_key_count: 0,
+                });
+        }
+
+        let calls = |dim, value| {
+            crate::metrics::test_metrics::get_counter_value_with_dimension(
+                &reader,
+                METRIC_CALL_COUNT,
+                dim,
+                value,
+            )
+        };
+        let times = |dim, value| {
+            crate::metrics::test_metrics::get_histogram_count_with_dimension(
+                &reader,
+                METRIC_CALL_TIME,
+                dim,
+                value,
+            )
+        };
+        for (dim, value, expected) in [
+            (DIM_HTTP_STATUS_CODE, "0", 1),
+            (DIM_HTTP_STATUS_CODE, "529", 0),
+            (DIM_HTTP_STATUS_CODE, "410", 1),
+            (DIM_HTTP_STATUS_CODE_CATEGORY, "5xx", 1),
+            (DIM_HTTP_STATUS_CODE_CATEGORY, "4xx", 1),
+        ] {
+            assert_eq!(calls(dim, value), expected, "call_count {dim}={value}");
+            assert_eq!(times(dim, value), expected, "call_time {dim}={value}");
+        }
+    }
+
+    #[test]
+    fn test_http_status_code_dimension_names_javas_statuses() {
+        let named: Vec<u16> = (0..=999)
+            .filter(|&code| http_status_code_dimension(code) != "0")
+            .collect();
+        // Netty's `HttpResponseStatus` constants, which Java's `HttpResponseStatusEnum` lists.
+        let java: Vec<u16> = vec![
+            100, 101, 102, 200, 201, 202, 203, 204, 205, 206, 207, 300, 301, 302, 303, 304, 305,
+            307, 308, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414,
+            415, 416, 417, 421, 422, 423, 424, 425, 426, 428, 429, 431, 500, 501, 502, 503, 504,
+            505, 506, 507, 510, 511,
+        ];
+        assert_eq!(named, java);
+        assert_eq!(http_status_code_dimension(404), "404");
     }
 
     #[test]

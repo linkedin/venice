@@ -485,6 +485,33 @@ fn url_host(route_url: &str) -> &str {
     if host.is_empty() { route_url } else { host }
 }
 
+/// The `http.response.status_code` value Java's request metrics publish for `code`: the code
+/// itself when Java's `HttpResponseStatusEnum` names it, and that enum's `UNKNOWN`, `"0"`,
+/// otherwise, such as for a server's 529. The status category is still taken from the code.
+///
+/// **Java**: `BasicClientStats.emitRequestMetricsNonDavinciClient` publishes
+/// `transformIntToHttpResponseStatusEnum(httpStatus)` (BasicClientStats.java line 411), which
+/// falls back to `UNKNOWN` (HttpResponseStatusEnum.java lines 60-63 and 78-80) for any code
+/// outside Netty's `HttpResponseStatus` constants listed at lines 14-50.
+pub(crate) fn http_status_code_dimension(code: u16) -> String {
+    match code {
+        100..=102
+        | 200..=207
+        | 300..=305
+        | 307
+        | 308
+        | 400..=417
+        | 421..=426
+        | 428
+        | 429
+        | 431
+        | 500..=507
+        | 510
+        | 511 => code.to_string(),
+        _ => "0".to_string(),
+    }
+}
+
 /// Map an HTTP status code to its category bucket (`"1xx"` – `"5xx"`).
 ///
 /// Matches Java's `HttpResponseStatusCodeCategory`: codes outside 100–599 map
