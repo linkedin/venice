@@ -1948,39 +1948,64 @@ async fn test_batch_get_deserialization_failure_marks_route_failed() {
     );
 }
 
-/// A route that fails with a status of its own must report that status at app level, not the
-/// fallback. Java takes the app-level status from `partialResponseException`, so a 429 or a
-/// routing timeout's 410 survives to `CallCount`; flattening every failed fan-out to 500 would
-/// hide exactly the failures operators page on.
-#[tokio::test]
-async fn test_batch_get_route_failure_preserves_an_explicit_app_status() {
-    const STORE: &str = "batch_explicit_status_store";
-    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
-    let meter = {
-        use opentelemetry::metrics::MeterProvider;
-        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
-    };
-
+/// Build a batch-get client for `store_name` whose version 1 has two partitions but a replica for
+/// partition 0 only, so a request whose keys span both partitions has a partition with no route.
+fn make_batch_get_client_missing_a_partition(
+    store_name: &str,
+    transport: Arc<dyn TransportClient>,
+    meter: opentelemetry::metrics::Meter,
+) -> AvroGenericStoreClient {
     let mut config = ClientConfig::for_test();
-    config.store_name = STORE.to_string();
+    config.store_name = store_name.to_string();
     let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
         config.clone(),
         Arc::new(ValueTransportClient(vec![])),
     ));
     metadata.set_ready_with_version(1);
-    metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.insert_version_partitioner(1, 2, Arc::new(DefaultVenicePartitioner::new()));
     metadata.set_key_schema_for_test("\"string\"");
     metadata.insert_replicas_for_test(1, 0, vec!["http://host1:8080".to_string()]);
     metadata
         .update_helix_group_info_for_test(HashMap::from([("http://host1:8080".to_string(), 0)]));
     metadata.init_multi_get_schemas_for_test();
+    AvroGenericStoreClient::new_with_transport_and_meter(metadata, config, transport, meter)
+}
 
-    let client = AvroGenericStoreClient::new_with_transport_and_meter(
-        metadata,
-        config,
+/// Keys that the two-partition client above spreads over both partitions.
+fn keys_spanning_two_partitions() -> HashSet<VeniceKey<String>> {
+    (0..16)
+        .map(|i| VeniceKey::from_string(format!("key{i}")))
+        .collect()
+}
+
+/// The caller-facing `call_count` for one status code.
+fn app_calls(reader: &crate::metrics::test_metrics::TestMetricReader, status: &str) -> u64 {
+    crate::metrics::test_metrics::get_counter_value_with_dimension(
+        reader,
+        crate::metrics::METRIC_CALL_COUNT,
+        "http.response.status_code",
+        status,
+    )
+}
+
+/// A strict-mode batch get with a failed route reports 500 on the caller-facing metric, whatever
+/// the route's own status. Java fails the request with
+/// `new VeniceClientException("At least one route did not complete", cause)`, which is not a
+/// `VeniceClientHttpException`, so `BasicClientStats.getUnhealthyRequestHttpStatus` reports 500.
+#[tokio::test]
+async fn a_strict_batch_get_with_a_failed_route_reports_500() {
+    const STORE: &str = "batch_strict_status_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let client = make_batch_get_client_with_store_name_and_meter(
+        STORE,
         Arc::new(RateExceededPostTransportClient),
         meter,
-    );
+    )
+    .await;
 
     let keys: HashSet<VeniceKey<String>> = ["key1"]
         .iter()
@@ -1989,26 +2014,70 @@ async fn test_batch_get_route_failure_preserves_an_explicit_app_status() {
     let result = client.batch_get(keys, &test_context()).await;
     assert!(result.is_err(), "the route must fail for this to be a test");
 
-    let app_429 = crate::metrics::test_metrics::get_counter_value_with_dimension(
-        &reader,
-        "venice.fast_client.call_count",
-        "http.response.status_code",
-        "429",
-    );
     assert_eq!(
-        app_429, 1,
-        "the route's own status must survive to the caller-facing metric"
+        (app_calls(&reader, "500"), app_calls(&reader, "429")),
+        (1, 0)
+    );
+}
+
+/// A partial-mode request completes, and Java reports the status of its first failure,
+/// `partialResponseException`. A route's own status, here the server's 429, survives.
+#[tokio::test]
+async fn a_partial_batch_get_reports_the_status_of_its_failed_route() {
+    const STORE: &str = "batch_partial_status_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let client = make_batch_get_client_with_store_name_and_meter(
+        STORE,
+        Arc::new(RateExceededPostTransportClient),
+        meter,
+    )
+    .await;
+
+    let keys: HashSet<VeniceKey<String>> = ["key1"]
+        .iter()
+        .map(|s| VeniceKey::from_string(s.to_string()))
+        .collect();
+    let _ = client.stream_batch_get(keys, &test_context()).await;
+
+    assert_eq!(
+        (app_calls(&reader, "429"), app_calls(&reader, "500")),
+        (1, 0)
+    );
+}
+
+/// A partial-mode request whose only failure is a partition with no replica reports 502, the
+/// status of the `VeniceClientHttpException(errorMessage, SC_BAD_GATEWAY)` Java records as its
+/// `partialResponseException`.
+#[tokio::test]
+async fn a_partial_batch_get_with_a_partition_without_replicas_reports_502() {
+    const STORE: &str = "batch_partial_no_route_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let client = make_batch_get_client_missing_a_partition(
+        STORE,
+        Arc::new(BatchGetTransportClient::new(&[])),
+        meter,
     );
 
-    let app_500 = crate::metrics::test_metrics::get_counter_value_with_dimension(
-        &reader,
-        "venice.fast_client.call_count",
-        "http.response.status_code",
-        "500",
+    let response = client
+        .stream_batch_get(keys_spanning_two_partitions(), &test_context())
+        .await
+        .expect("partial mode completes");
+    assert!(
+        !response.is_full_response,
+        "a partition must have had no route for this to be a test"
     );
+
     assert_eq!(
-        app_500, 0,
-        "500 is only for a failure that carries no status of its own"
+        (app_calls(&reader, "502"), app_calls(&reader, "500")),
+        (1, 0)
     );
 }
 

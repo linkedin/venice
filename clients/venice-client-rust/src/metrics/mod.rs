@@ -260,6 +260,7 @@ pub(crate) const SC_NOT_FOUND: i32 = 404;
 pub(crate) const SC_GONE: i32 = 410;
 pub(crate) const SC_TOO_MANY_REQUESTS: i32 = 429;
 pub(crate) const SC_INTERNAL_SERVER_ERROR: i32 = 500;
+pub(crate) const SC_BAD_GATEWAY: i32 = 502;
 pub(crate) const SC_SERVICE_UNAVAILABLE: i32 = 503;
 
 /// Outcome of a client-level request, used to populate status dimensions.

@@ -19,7 +19,7 @@ use crate::error::{VeniceError, VeniceResult};
 use crate::meta::RequestBasedMetadata;
 use crate::metrics::{
     AbandonSignal, ClientMetrics, FanoutType, RejectionReason, RequestOutcome, RouteRequestOutcome,
-    SC_GONE, SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS,
+    SC_BAD_GATEWAY, SC_GONE, SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS,
     app_http_status_from_error, route_http_status_from_error, route_metric_name,
 };
 use crate::schema::deserialize_multi_get_response;
@@ -1783,6 +1783,14 @@ impl AvroGenericStoreClient {
             .clone();
         let has_unavailable_partitions = !partitions_with_no_routes.is_empty();
 
+        // Shared first-error capture for the completion check message.
+        // Java: requestContext.setPartialResponseExceptionIfNull(...)
+        // Java carries both of these on a single `partialResponseException`, so they are stored
+        // together: the message the caller is given and the status `CallCount` reports must
+        // describe the same failure, which selecting them separately would not guarantee.
+        // `OnceLock` gives that first-writer-wins capture without a lock on the fan-out path.
+        let shared_route_failure: Arc<OnceLock<RouteFailure>> = Arc::new(OnceLock::new());
+
         // Java: if (!partitionsWithNoRoutes.isEmpty()) { ... } (lines 399-415)
         if has_unavailable_partitions {
             let error_message = format!(
@@ -1792,7 +1800,15 @@ impl AvroGenericStoreClient {
                 partitions_with_no_routes
             );
             error!("{}", error_message);
-            request_context.set_partial_response_error_if_absent(error_message);
+            request_context.set_partial_response_error_if_absent(error_message.clone());
+            // **Java**: `new VeniceClientHttpException(errorMessage, SC_BAD_GATEWAY)` becomes the
+            // `partialResponseException`, so a partial-mode request whose only failure is this one
+            // reports 502. Java sets it right after dispatching the routes, before any route's
+            // response can arrive, so it is the first failure here too.
+            let _ = shared_route_failure.set(RouteFailure {
+                message: error_message,
+                app_status: SC_BAD_GATEWAY as u16,
+            });
             self.client_metrics
                 .record_request_rejection(request_type, RejectionReason::NoReplicasAvailable);
         }
@@ -1822,13 +1838,6 @@ impl AvroGenericStoreClient {
         let call_context = call_context.clone();
         let route_response_handler = Arc::new(route_response_handler);
         let response_timestamp_recorder = request_context.response_received_timestamp_recorder();
-        // Shared first-error capture for the completion check message.
-        // Java: requestContext.setPartialResponseExceptionIfNull(...)
-        // Java carries both of these on a single `partialResponseException`, so they are stored
-        // together: the message the caller is given and the status `CallCount` reports must
-        // describe the same route, which selecting them separately would not guarantee.
-        // `OnceLock` gives that first-writer-wins capture without a lock on the fan-out path.
-        let shared_route_failure: Arc<OnceLock<RouteFailure>> = Arc::new(OnceLock::new());
         // Cloned so the orchestrator task, which outlives this frame, can tell whether the
         // racing layer discarded this attempt before it records anything.
         let abandon_signal_for_task = abandon_signal.cloned();
@@ -2154,15 +2163,22 @@ impl AvroGenericStoreClient {
             let success_key_count =
                 success_key_counter.load(std::sync::atomic::Ordering::Relaxed) as u64;
             if any_route_failed {
-                // Java reports a multi-key request with any failed route as unhealthy and takes
-                // the status from `partialResponseException`, so a route that failed with an
-                // explicit code — a routing timeout's 410, a server's 529 — reports that code
-                // here. Only a failure carrying no status of its own falls back, and it falls
-                // back to Java's app-level 500 rather than the 503 the route metrics use.
-                let app_status = shared_route_failure
-                    .get()
-                    .map(|f| f.app_status)
-                    .unwrap_or(SC_INTERNAL_SERVER_ERROR as u16);
+                // **Java**: a strict-mode request fails with
+                // `new VeniceClientException("At least one route did not complete", cause)`,
+                // which is not a `VeniceClientHttpException`, so `BasicClientStats` reports 500
+                // whatever the route's status. A partial-mode request completes, and the stats
+                // layer reports its first failure, `partialResponseException`: a routing
+                // timeout's 410, a server's 429, a partition without a replica's 502. A failure
+                // that carries no status of its own takes Java's app-level 500, not the 503 the
+                // route metrics use.
+                let app_status = if request_context.is_partial_success_allowed() {
+                    shared_route_failure
+                        .get()
+                        .map(|f| f.app_status)
+                        .unwrap_or(SC_INTERNAL_SERVER_ERROR as u16)
+                } else {
+                    SC_INTERNAL_SERVER_ERROR as u16
+                };
                 metrics_guard.complete(RequestOutcome {
                     is_healthy: false,
                     http_status: app_status,
