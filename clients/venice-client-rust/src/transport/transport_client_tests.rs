@@ -119,7 +119,7 @@ async fn test_hyper_http_client_request_timeout_surfaces() {
     );
 }
 
-/// `collect_response_body` must surface a `BodyExt::collect` failure as
+/// `collect_response_body_with_limit` must surface a `BodyExt::collect` failure as
 /// [`VeniceError::TransportError`] with a "Failed to read response body"
 /// message. Covers the error-mapping closure on the body-collection path.
 ///
@@ -197,7 +197,7 @@ async fn test_hyper_http_client_body_collect_error_surfaces_as_transport_error()
     }
 }
 
-/// The transport caps each response body (`MAX_RESPONSE_SIZE`) while reading it, instead of
+/// The transport caps each response body (`max_response_size`) while reading it, instead of
 /// buffering an unbounded payload, as Java's R2 client does with its `http.maxResponseSize`.
 #[tokio::test]
 async fn test_collect_response_body_enforces_max_response_size() {
@@ -471,6 +471,38 @@ fn test_hyper_http_client_new_rejects_out_of_range_pool_sizes() {
     assert!(
         at_cap.is_ok(),
         "pool size equal to MAX_HYPER_CLIENT_POOL_SIZE should be accepted"
+    );
+}
+
+/// `max_response_size` caps the bodies the client reads, and zero, which would fail every
+/// response with a body, is rejected at construction.
+#[tokio::test]
+async fn test_hyper_http_client_applies_its_max_response_size() {
+    let port = spawn_test_server(200, b"four").await;
+    let client = HyperHttpClient::with_options(HttpClientOptions {
+        protocol: HttpProtocol::Http2,
+        max_response_size: 3,
+        ..HttpClientOptions::default()
+    })
+    .expect("client build failed");
+    match client
+        .get(&format!("http://127.0.0.1:{port}/limited"))
+        .await
+    {
+        Err(VeniceError::TransportError(e)) => assert!(
+            format!("{e}").contains("exceeded maxResponseSize"),
+            "expected the size limit, got {e}"
+        ),
+        other => panic!("expected the size limit to fail the request, got {other:?}"),
+    }
+
+    let options = HttpClientOptions {
+        max_response_size: 0,
+        ..HttpClientOptions::default()
+    };
+    assert!(
+        matches!(HyperHttpClient::with_options(options), Err(VeniceError::TransportError(ref e)) if e.to_string().contains("max_response_size")),
+        "a zero max_response_size must be rejected"
     );
 }
 

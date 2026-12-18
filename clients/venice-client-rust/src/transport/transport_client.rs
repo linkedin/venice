@@ -144,15 +144,14 @@ const H2_MAX_HEADER_LIST_SIZE: u32 = 8 * 1024;
 /// a Java-parity setting.
 const H2_MAX_FRAME_SIZE: u32 = 4 * 1024 * 1024;
 
-/// The most bytes one response body may hold. Each body is read into memory
-/// before it is decoded, so this bounds what a single response can allocate; a
-/// larger body fails its request with a transport error.
+/// Default for [`HttpClientOptions::max_response_size`], the most bytes one
+/// response body may hold.
 ///
 /// Java's fast client has no limit of its own: the R2 client the application
 /// passes in (`ClientConfig.setR2Client`) applies its `http.maxResponseSize`,
 /// which R2 defaults to 2 MiB. 32,000,000 bytes leaves room for large batch-get
 /// and compute responses.
-const MAX_RESPONSE_SIZE: usize = 32_000_000;
+pub const DEFAULT_MAX_RESPONSE_SIZE: usize = 32_000_000;
 
 /// Keep used h2 connections alive through sparse traffic gaps. Entries that
 /// adaptive least-loaded selection never touches do not establish a connection
@@ -410,6 +409,9 @@ pub struct HyperHttpClient {
     /// Whether the caller supplied a TLS configuration. Without one,
     /// `https://` requests fail before connecting (see [`Self::require_tls`]).
     tls_configured: bool,
+    /// The most bytes one response body may hold
+    /// ([`HttpClientOptions::max_response_size`]).
+    max_response_size: usize,
 }
 
 /// Options for [`HyperHttpClient::with_options`].
@@ -455,6 +457,14 @@ pub struct HttpClientOptions {
     /// connection per server; under [`HttpProtocol::Auto`] it covers the
     /// connections that end up on HTTP/1.1.
     pub http1_max_idle_connections_per_host: usize,
+    /// The most bytes one response body may hold. Each body is read into
+    /// memory before it is decoded, so this bounds what a single response can
+    /// allocate; a larger body fails its request with a transport error. Must
+    /// be greater than zero. Default [`DEFAULT_MAX_RESPONSE_SIZE`].
+    ///
+    /// Java takes this limit from the R2 client the application passes in, its
+    /// `http.maxResponseSize`.
+    pub max_response_size: usize,
     /// Middleware wrapping every pooled GET and POST service.
     pub middleware: Option<Arc<dyn HttpMiddleware>>,
 }
@@ -468,6 +478,7 @@ impl Default for HttpClientOptions {
             post_pool_size: DEFAULT_POST_CLIENT_POOL_SIZE,
             protocol: HttpProtocol::default(),
             http1_max_idle_connections_per_host: DEFAULT_HTTP1_MAX_IDLE_CONNECTIONS_PER_HOST,
+            max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             middleware: None,
         }
     }
@@ -481,6 +492,7 @@ impl std::fmt::Debug for HttpClientOptions {
             .field("get_pool_size", &self.get_pool_size)
             .field("post_pool_size", &self.post_pool_size)
             .field("protocol", &self.protocol)
+            .field("max_response_size", &self.max_response_size)
             .field(
                 "http1_max_idle_connections_per_host",
                 &self.http1_max_idle_connections_per_host,
@@ -604,6 +616,7 @@ impl HyperHttpClient {
             request_timeout: options.request_timeout,
             protocol,
             tls_configured,
+            max_response_size: options.max_response_size,
         }
     }
 
@@ -651,6 +664,12 @@ impl HyperHttpClient {
         if options.request_timeout.is_zero() {
             return Err(VeniceError::TransportError(anyhow::anyhow!(
                 "request_timeout must be greater than zero"
+            )));
+        }
+        // A zero limit would fail every response that has a body.
+        if options.max_response_size == 0 {
+            return Err(VeniceError::TransportError(anyhow::anyhow!(
+                "max_response_size must be greater than zero"
             )));
         }
         let tls_configured = options.tls_config.is_some();
@@ -807,14 +826,7 @@ async fn collect_response_body_with_limit(
     })
 }
 
-async fn collect_response_body(
-    response: hyper::Response<hyper::body::Incoming>,
-    request_path: &str,
-) -> VeniceResult<CollectedBody> {
-    collect_response_body_with_limit(response, request_path, MAX_RESPONSE_SIZE).await
-}
-
-/// Output of [`collect_response_body`] — parsed Venice metadata plus body bytes.
+/// Output of [`collect_response_body_with_limit`] — parsed Venice metadata plus body bytes.
 struct CollectedBody {
     schema_id: i32,
     compression_strategy: CompressionStrategy,
@@ -874,7 +886,9 @@ impl TransportClient for HyperHttpClient {
             let response = client.oneshot(request).await.map_err(|e| {
                 VeniceError::TransportError(anyhow::anyhow!("HTTP request failed: {}", e))
             })?;
-            let collected = collect_response_body(response, request_path).await?;
+            let collected =
+                collect_response_body_with_limit(response, request_path, self.max_response_size)
+                    .await?;
             Ok(TransportClientResponse::new(
                 collected.schema_id,
                 collected.compression_strategy,
@@ -933,7 +947,9 @@ impl TransportClient for HyperHttpClient {
             let response = client.oneshot(request).await.map_err(|e| {
                 VeniceError::TransportError(anyhow::anyhow!("HTTP POST request failed: {}", e))
             })?;
-            let collected = collect_response_body(response, request_path).await?;
+            let collected =
+                collect_response_body_with_limit(response, request_path, self.max_response_size)
+                    .await?;
             Ok(TransportClientResponse::new(
                 collected.schema_id,
                 collected.compression_strategy,

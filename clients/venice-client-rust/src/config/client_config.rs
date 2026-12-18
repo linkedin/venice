@@ -20,7 +20,7 @@ use std::sync::Arc;
 // `client_config`.
 pub use crate::transport::transport_client::{
     DEFAULT_GET_CLIENT_POOL_SIZE, DEFAULT_HTTP1_MAX_IDLE_CONNECTIONS_PER_HOST,
-    DEFAULT_POST_CLIENT_POOL_SIZE,
+    DEFAULT_MAX_RESPONSE_SIZE, DEFAULT_POST_CLIENT_POOL_SIZE,
 };
 
 /// Default D2 service name for cluster discovery.
@@ -308,6 +308,12 @@ pub struct ClientConfig {
     /// Used only when the builder constructs the HTTP client itself.
     pub http1_max_idle_connections_per_host: usize,
 
+    /// The most bytes one response body may hold in the builder's
+    /// [`HyperHttpClient`]. Default [`DEFAULT_MAX_RESPONSE_SIZE`].
+    ///
+    /// Used only when the builder constructs the HTTP client itself.
+    pub max_response_size: usize,
+
     // Metrics configuration
     /// How metric names and attribute keys are written. Default
     /// [`MetricNamingFormat::Snake`].
@@ -534,6 +540,7 @@ impl std::fmt::Debug for ClientConfig {
                 "http1_max_idle_connections_per_host",
                 &self.http1_max_idle_connections_per_host,
             )
+            .field("max_response_size", &self.max_response_size)
             .field("metric_naming_format", &self.metric_naming_format)
             .field("meter_name", &self.meter_name)
             .field("disable_route_metrics", &self.disable_route_metrics)
@@ -620,6 +627,7 @@ mod tests {
             config.http1_max_idle_connections_per_host,
             DEFAULT_HTTP1_MAX_IDLE_CONNECTIONS_PER_HOST
         );
+        assert_eq!(config.max_response_size, DEFAULT_MAX_RESPONSE_SIZE);
     }
 
     #[test]

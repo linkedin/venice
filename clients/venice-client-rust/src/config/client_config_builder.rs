@@ -11,9 +11,9 @@ use crate::config::client_config::{
     DEFAULT_HTTP1_MAX_IDLE_CONNECTIONS_PER_HOST,
     DEFAULT_LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_BATCH_GET,
     DEFAULT_LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_COMPUTE,
-    DEFAULT_LONG_TAIL_RETRY_BUDGET_ENFORCEMENT_WINDOW_MS, DEFAULT_POST_CLIENT_POOL_SIZE,
-    DEFAULT_REFRESH_INTERVAL_SECS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_RETRY_BUDGET_PERCENTAGE,
-    StoreMetadataFetchMode,
+    DEFAULT_LONG_TAIL_RETRY_BUDGET_ENFORCEMENT_WINDOW_MS, DEFAULT_MAX_RESPONSE_SIZE,
+    DEFAULT_POST_CLIENT_POOL_SIZE, DEFAULT_REFRESH_INTERVAL_SECS, DEFAULT_REQUEST_TIMEOUT,
+    DEFAULT_RETRY_BUDGET_PERCENTAGE, StoreMetadataFetchMode,
 };
 use crate::error::VeniceResult;
 use crate::meta::instance_health_monitor_config::InstanceHealthMonitorConfig;
@@ -123,6 +123,7 @@ pub struct ClientConfigBuilder {
     post_client_pool_size: Option<usize>,
     http_protocol: Option<HttpProtocol>,
     http1_max_idle_connections_per_host: Option<usize>,
+    max_response_size: Option<usize>,
 
     // Metrics configuration
     metric_naming_format: Option<MetricNamingFormat>,
@@ -315,8 +316,9 @@ impl ClientConfigBuilder {
     /// When set, [`tls_config`](Self::tls_config),
     /// [`http_middleware`](Self::http_middleware),
     /// [`http_protocol`](Self::http_protocol),
-    /// [`http1_max_idle_connections_per_host`](Self::http1_max_idle_connections_per_host)
-    /// and the pool sizes are not used.
+    /// [`request_timeout`](Self::request_timeout),
+    /// [`http1_max_idle_connections_per_host`](Self::http1_max_idle_connections_per_host),
+    /// [`max_response_size`](Self::max_response_size) and the pool sizes are not used.
     pub fn http_client(mut self, client: Arc<HyperHttpClient>) -> Self {
         self.http_client = Some(client);
         self
@@ -674,6 +676,19 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Set the most bytes one response body may hold in the builder's
+    /// [`HyperHttpClient`]; a larger body fails its request with a transport
+    /// error. Must be greater than zero. Defaults to
+    /// [`DEFAULT_MAX_RESPONSE_SIZE`]. Ignored if an `http_client` is supplied
+    /// explicitly.
+    ///
+    /// **Java**: the `http.maxResponseSize` of the R2 client passed to
+    /// `setR2Client`.
+    pub fn max_response_size(mut self, bytes: usize) -> Self {
+        self.max_response_size = Some(bytes);
+        self
+    }
+
     // Metrics configuration methods
 
     /// Set how metric names and attribute keys are written. Defaults to
@@ -997,6 +1012,7 @@ impl ClientConfigBuilder {
         let http1_max_idle_connections_per_host = self
             .http1_max_idle_connections_per_host
             .unwrap_or(DEFAULT_HTTP1_MAX_IDLE_CONNECTIONS_PER_HOST);
+        let max_response_size = self.max_response_size.unwrap_or(DEFAULT_MAX_RESPONSE_SIZE);
 
         // Resolve the shared HTTP client once — used for Venice storage calls, InstanceHealthMonitor
         // and exposed on ClientConfig for connection warmup, etc.
@@ -1010,6 +1026,7 @@ impl ClientConfigBuilder {
                     post_pool_size: post_client_pool_size,
                     protocol: http_protocol,
                     http1_max_idle_connections_per_host,
+                    max_response_size,
                     middleware: self.http_middleware.clone(),
                 })
                 .map_err(|e| {
@@ -1132,6 +1149,7 @@ impl ClientConfigBuilder {
             post_client_pool_size,
             http_protocol,
             http1_max_idle_connections_per_host,
+            max_response_size,
             metric_naming_format,
             meter_name,
             disable_route_metrics: self.disable_route_metrics.unwrap_or(true),
@@ -1198,6 +1216,7 @@ mod tests {
             .metadata_refresh_interval_secs(120)
             .long_tail_retry_enabled_for_single_get(false)
             .store_load_controller_max_rejection_ratio(0.8)
+            .max_response_size(1024)
             .build()
             .expect("Failed to build config");
 
@@ -1206,6 +1225,14 @@ mod tests {
         assert!(!config.long_tail_retry_enabled_for_single_get);
         assert!(config.har_clusters.is_empty());
         assert_eq!(config.store_load_controller_max_rejection_ratio, 0.8);
+        assert_eq!(config.max_response_size, 1024);
+
+        // The size reaches the HTTP client the builder makes, which rejects zero.
+        let result = ClientConfig::test_builder().max_response_size(0).build();
+        assert!(
+            matches!(result, Err(ConfigError::InvalidConfig(ref m)) if m.contains("max_response_size")),
+            "{result:?}"
+        );
     }
 
     /// An out-of-range ceiling is rejected when the store-level controller is enabled.
