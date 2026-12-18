@@ -615,7 +615,8 @@ async fn make_retriable_client_with_exhausted_budget(
         10_000,  // 10s enforcement window — background loop won't fire during test
         0.00001, // tiny budget
         &crate::metrics::MetricsSettings::default(),
-    );
+    )
+    .unwrap();
     mgr.record_request();
     // Advance time past the enforcement window so the background loop runs once
     // and creates the token bucket.
@@ -1434,7 +1435,8 @@ async fn test_batch_get_budget_exhausted_waits_for_original() {
         10_000,  // 10s enforcement window
         0.00001, // tiny budget
         &crate::metrics::MetricsSettings::default(),
-    );
+    )
+    .unwrap();
     mgr.record_request();
     tokio::time::sleep(Duration::from_millis(10_100)).await;
     assert!(mgr.retry_token_bucket().is_some());
@@ -2756,16 +2758,16 @@ fn test_parse_non_numeric_threshold_value() {
 // threshold-map construction.
 // -------------------------------------------------------------------------
 
-/// A config that would leave long-tail retry silently off is an error, as in Java, even when it
-/// never went through `ClientConfigBuilder::build`, which checks it too: the fields are public. A
-/// zero single-get threshold is an error only while single-get retry is on, as Java checks it.
+/// A retry setting Java rejects is an error, even when the config never went through
+/// `ClientConfigBuilder::build`, which checks it too: the fields are public. A zero single-get
+/// threshold is an error only while single-get retry is on, as Java checks it.
 ///
 /// **Java**: `ClientConfig.java:217-219` rejects a single-get threshold that is not positive, and
-/// `BatchGetConfigUtils.parseRetryThresholdForBatchGet` throws on an empty or malformed range when
-/// the constructor parses it (`RetriableAvroGenericStoreClient.java:111-112`,
-/// `BatchGetRetryThresholdResolver`).
+/// lines 288-290 a retry budget outside [0.0, 1.0]. `BatchGetConfigUtils.parseRetryThresholdForBatchGet`
+/// throws on an empty or malformed range when the constructor parses it
+/// (`RetriableAvroGenericStoreClient.java:111-112`, `BatchGetRetryThresholdResolver`).
 #[tokio::test]
-async fn test_new_rejects_a_config_that_would_switch_retry_off() {
+async fn test_new_rejects_invalid_retry_settings() {
     use crate::config::ClientConfig;
 
     let base = ClientConfig::builder()
@@ -2786,10 +2788,16 @@ async fn test_new_rejects_a_config_that_would_switch_retry_off() {
     malformed_compute_range.long_tail_range_based_retry_threshold_for_compute = "1-10".to_string();
     let mut zero_single_get_threshold = base.clone();
     zero_single_get_threshold.long_tail_retry_threshold_for_single_get = Duration::ZERO;
+    let mut budget_above_one = base.clone();
+    budget_above_one.retry_budget_percentage = 2.0;
+    let mut nan_budget = base.clone();
+    nan_budget.retry_budget_percentage = f64::NAN;
     for (case, config) in [
         ("empty batch-get range", &empty_batch_range),
         ("malformed compute range", &malformed_compute_range),
         ("zero single-get threshold", &zero_single_get_threshold),
+        ("retry budget above 1", &budget_above_one),
+        ("NaN retry budget", &nan_budget),
     ] {
         assert!(
             matches!(build(config), Err(VeniceError::ConfigError(_))),
@@ -3852,7 +3860,8 @@ async fn make_retriable_client_with_spent_multi_key_budget() -> RetriableAvroGen
         10_000,
         0.00001,
         &crate::metrics::MetricsSettings::default(),
-    );
+    )
+    .unwrap();
     mgr.record_request();
     tokio::time::sleep(Duration::from_millis(10_100)).await;
     assert!(mgr.retry_token_bucket().is_some());

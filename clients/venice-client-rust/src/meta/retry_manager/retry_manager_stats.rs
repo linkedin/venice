@@ -181,7 +181,8 @@ mod tests {
             50,
             0.1,
             &MetricsSettings::default(),
-        );
+        )
+        .unwrap();
         // Record requests then sleep past the enforcement window. With paused
         // time this is instant but gives the background task scheduler turns
         // to progress through its wake → upgrade → update cycle.

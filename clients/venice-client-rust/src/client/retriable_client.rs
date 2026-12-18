@@ -509,13 +509,13 @@ impl RetriableAvroGenericStoreClient {
     /// Java's `ClientFactory` (`ClientFactory.java:113-115`).
     ///
     /// # Errors
-    /// * [`VeniceError::ConfigError`] — a setting would leave long-tail retry silently off: a
-    ///   zero `long_tail_retry_threshold_for_single_get` while single-get retry is enabled, as
-    ///   Java's `ClientConfig` rejects it (`ClientConfig.java:217-219`), or an empty or malformed
-    ///   range for batch get (when it has no fixed threshold) or compute, which Java's
-    ///   `BatchGetConfigUtils.parseRetryThresholdForBatchGet` throws on when the constructor
-    ///   parses it. `ClientConfigBuilder::build` checks these too, but `ClientConfig`'s fields
-    ///   are public.
+    /// * [`VeniceError::ConfigError`] — a retry setting Java rejects: a zero
+    ///   `long_tail_retry_threshold_for_single_get` while single-get retry is enabled
+    ///   (`ClientConfig.java:217-219`), a `retry_budget_percentage` outside [0.0, 1.0]
+    ///   (`ClientConfig.java:288-290`), or an empty or malformed range for batch get (when it has
+    ///   no fixed threshold) or compute, which `BatchGetConfigUtils.parseRetryThresholdForBatchGet`
+    ///   throws on when Java's constructor parses it. `ClientConfig`'s fields are public, so a
+    ///   config can reach here without the builder's checks.
     ///
     /// **Java constructor**: `RetriableAvroGenericStoreClient(InternalAvroStoreClient, ClientConfig, TimeoutProcessor)`
     /// (`RetriableAvroGenericStoreClient.java` lines 64-113)
@@ -542,7 +542,7 @@ impl RetriableAvroGenericStoreClient {
             config.long_tail_retry_budget_enforcement_window_ms,
             config.retry_budget_percentage,
             &metrics_settings,
-        ));
+        )?);
         let multi_key_retry_manager = Some(RetryManager::new(
             config.store_name(),
             RequestType::MultiGet,
@@ -550,7 +550,7 @@ impl RetriableAvroGenericStoreClient {
             config.long_tail_retry_budget_enforcement_window_ms,
             config.retry_budget_percentage,
             &metrics_settings,
-        ));
+        )?);
 
         // --- Batch-get thresholds ---
         // Priority 1: flat threshold > 0 → use it, skip range-based parse.

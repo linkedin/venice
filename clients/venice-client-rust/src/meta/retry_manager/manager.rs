@@ -4,6 +4,7 @@
 
 use super::retry_manager_stats::RetryManagerStats;
 use crate::client::request_context::RequestType;
+use crate::error::{VeniceError, VeniceResult};
 use crate::meta::token_bucket::{Clock, SystemClock, TokenBucket};
 use crate::metrics::MetricsSettings;
 use log::warn;
@@ -82,8 +83,11 @@ impl RetryManager {
     /// - `enforcement_window_ms`: how often (ms) the token bucket is recalculated.
     /// - `retry_budget_percent_decimal`: fraction of request QPS allowed as retries (e.g. 0.1 = 10%).
     ///
-    /// If `enforcement_window_ms` or `retry_budget_percent_decimal` is <= 0, the retry budget
+    /// If `enforcement_window_ms` or `retry_budget_percent_decimal` is 0, the retry budget
     /// is disabled and all retries are allowed unconditionally.
+    ///
+    /// # Errors
+    /// * [`VeniceError::ConfigError`] — `retry_budget_percent_decimal` is not in [0.0, 1.0]
     ///
     /// **Java equivalent**: `RetryManager(MetricsRepository, String, String, RequestType, long, double, Clock, ScheduledExecutorService)`
     pub fn new(
@@ -93,7 +97,7 @@ impl RetryManager {
         enforcement_window_ms: u64,
         retry_budget_percent_decimal: f64,
         metrics_settings: &MetricsSettings,
-    ) -> Arc<Self> {
+    ) -> VeniceResult<Arc<Self>> {
         Self::with_clock(
             store_name,
             request_type,
@@ -119,7 +123,16 @@ impl RetryManager {
         retry_budget_percent_decimal: f64,
         clock: Arc<dyn Clock>,
         metrics_settings: &MetricsSettings,
-    ) -> Arc<Self> {
+    ) -> VeniceResult<Arc<Self>> {
+        // **Java**: `ClientConfig.java:288-290` throws on a budget outside [0.0, 1.0]. Its
+        // comparisons let NaN through, which then builds a token bucket that holds no token and
+        // makes the first update fail and switch the budget off; NaN is rejected here instead.
+        if !(0.0..=1.0).contains(&retry_budget_percent_decimal) {
+            return Err(VeniceError::ConfigError(format!(
+                "retry_budget_percentage must be in [0.0, 1.0], but got \
+                 {retry_budget_percent_decimal}"
+            )));
+        }
         let enabled = enforcement_window_ms > 0 && retry_budget_percent_decimal > 0.0;
 
         let retry_token_bucket: SharedTokenBucket = Arc::new(Mutex::new(None));
@@ -158,7 +171,7 @@ impl RetryManager {
             });
         }
 
-        manager
+        Ok(manager)
     }
 
     /// Create a `RetryManager` without starting the background update loop or stats.
@@ -364,8 +377,10 @@ impl RetryManager {
         }
         let new_retry_budget_qps =
             (new_qps as f64 * self.retry_budget_percent_decimal).ceil() as i64;
-        let refill_amount = new_retry_budget_qps * TOKEN_BUCKET_REFILL_INTERVAL_SECS as i64;
-        let capacity = TOKEN_BUCKET_CAPACITY_MULTIPLE * refill_amount;
+        let refill_amount =
+            new_retry_budget_qps.saturating_mul(TOKEN_BUCKET_REFILL_INTERVAL_SECS as i64);
+        // Saturates rather than overflowing for a request rate above a fifth of `i64::MAX`.
+        let capacity = TOKEN_BUCKET_CAPACITY_MULTIPLE.saturating_mul(refill_amount);
 
         let new_bucket = Arc::new(TokenBucket::with_clock(
             capacity,
@@ -673,6 +688,19 @@ mod tests {
         );
     }
 
+    /// A budget computed for a huge request rate saturates instead of overflowing the bucket
+    /// capacity, which is five times the refill amount.
+    #[tokio::test]
+    async fn test_a_huge_budget_saturates_the_bucket_capacity() {
+        let (_clock, dyn_clock) = mock_clock(0);
+        let mgr = RetryManager::new_for_test(1000, 1.0, dyn_clock);
+        mgr.update_token_bucket(i64::MAX);
+        assert_eq!(
+            mgr.retry_token_bucket().unwrap().stale_token_count(),
+            i64::MAX
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_new_starts_background_loop() {
         let mgr = RetryManager::new(
@@ -682,7 +710,8 @@ mod tests {
             50,
             0.1,
             &MetricsSettings::default(),
-        );
+        )
+        .unwrap();
         assert!(mgr.is_enabled());
         mgr.record_requests(1000);
         // Advance paused time past the enforcement window (50ms) so the

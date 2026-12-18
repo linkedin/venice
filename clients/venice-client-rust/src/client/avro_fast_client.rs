@@ -113,9 +113,8 @@ impl AvroFastClient {
     /// batch gets and compute alike, whichever flags are set.
     ///
     /// # Errors
-    /// * [`VeniceError::ConfigError`] — the retry settings in `config` would leave long-tail
-    ///   retry silently off, as Java's `ClientConfig` and `RetriableAvroGenericStoreClient`
-    ///   reject them: see [`RetriableAvroGenericStoreClient::new`]
+    /// * [`VeniceError::ConfigError`] — `config` holds a retry setting Java's `ClientConfig` or
+    ///   `RetriableAvroGenericStoreClient` rejects: see [`RetriableAvroGenericStoreClient::new`]
     ///
     /// **Java**: `ClientFactory.buildGenericStoreClient` (`ClientFactory.java:113-115`)
     pub fn from_store_client(
