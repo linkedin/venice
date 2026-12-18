@@ -188,3 +188,6 @@ for mutual TLS. Routers and servers announce `http://` URIs to D2, so for TLS th
 The client records the Java Fast Client's OpenTelemetry metrics, with the same names and dimensions, on the global
 OpenTelemetry meter provider. Names are snake case (`venice.fast_client.call_count`) by default; `metric_naming_format`
 switches them to camel or Pascal case.
+
+As in Java, the per-replica `route.*` metrics, a series for every server the client reads from, are off by default.
+`disable_route_metrics(false)` turns them on.

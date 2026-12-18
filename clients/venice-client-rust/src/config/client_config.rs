@@ -313,6 +313,12 @@ pub struct ClientConfig {
     /// records into, taken from the global meter provider. Default
     /// [`DEFAULT_METER_NAME`](crate::metrics::DEFAULT_METER_NAME).
     pub meter_name: String,
+
+    /// Whether the per-replica `route.*` metrics are off (see
+    /// `ClientConfigBuilder::disable_route_metrics`). Default `true`.
+    ///
+    /// **Java field**: `ClientConfig.disableRouteMetrics`
+    pub disable_route_metrics: bool,
 }
 
 impl ClientConfig {
@@ -525,6 +531,7 @@ impl std::fmt::Debug for ClientConfig {
             )
             .field("metric_naming_format", &self.metric_naming_format)
             .field("meter_name", &self.meter_name)
+            .field("disable_route_metrics", &self.disable_route_metrics)
             .field(
                 "service_transport_factory",
                 &self.service_transport_factory.is_some(),
@@ -597,6 +604,7 @@ mod tests {
         assert_eq!(config.metric_naming_format(), MetricNamingFormat::Snake);
         assert_eq!(config.meter_name(), crate::metrics::DEFAULT_METER_NAME);
         assert_eq!(config.metrics_settings(), MetricsSettings::default());
+        assert!(config.disable_route_metrics);
         assert_eq!(config.http_protocol, HttpProtocol::Auto);
         assert_eq!(config.http_client.protocol(), HttpProtocol::Auto);
         assert_eq!(

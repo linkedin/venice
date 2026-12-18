@@ -872,7 +872,16 @@ async fn make_batch_get_client_with_store_name_and_meter(
 ) -> AvroGenericStoreClient {
     let mut config = ClientConfig::for_test();
     config.store_name = store_name.to_string();
+    // The callers assert on the per-replica route metrics, which are off by default.
+    config.disable_route_metrics = false;
+    make_batch_get_client_with_config_and_meter(config, transport, meter).await
+}
 
+async fn make_batch_get_client_with_config_and_meter(
+    config: ClientConfig,
+    transport: Arc<dyn TransportClient>,
+    meter: opentelemetry::metrics::Meter,
+) -> AvroGenericStoreClient {
     let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
         config.clone(),
         Arc::new(ValueTransportClient(vec![])),
@@ -1519,6 +1528,7 @@ async fn test_a_served_529_raises_the_instances_rejection_ratio() {
         // Cap the ratio low so requests still reach the dispatch path after shedding engages;
         // at the 0.9 default almost everything is refused before a route metric is recorded.
         .load_controller_max_rejection_ratio(0.1)
+        .disable_route_metrics(false)
         .build()
         .expect("failed to build config");
     let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
@@ -1594,6 +1604,7 @@ async fn test_a_compute_footer_error_publishes_the_rejection_ratio() {
         .load_controller_rejection_ratio_update_interval_secs(1)
         // Cap the ratio low so the instance stays routable while still reporting a positive one.
         .load_controller_max_rejection_ratio(0.05)
+        .disable_route_metrics(false)
         .build()
         .expect("failed to build config");
 
@@ -1785,6 +1796,7 @@ async fn test_every_multi_key_route_outcome_publishes_the_rejection_ratio() {
             // Cap the ratio low so the instance stays routable: at the 0.9 default nearly every
             // attempt is refused before a route metric is recorded.
             .load_controller_max_rejection_ratio(0.05)
+            .disable_route_metrics(false)
             .build()
             .expect("failed to build config");
 
@@ -1980,6 +1992,56 @@ async fn a_single_get_whose_value_does_not_read_fails_the_request() {
         "200",
     );
     assert_eq!(route_200, 1);
+}
+
+/// The per-replica route metrics are off unless the caller turns them on, as in Java, while the
+/// caller-facing metrics are recorded either way.
+#[tokio::test]
+async fn route_metrics_are_recorded_only_when_turned_on() {
+    const STORE: &str = "route_metrics_switch_store";
+    for (disable_route_metrics, expected_route_calls) in [(None, 0), (Some(false), 1)] {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let mut builder = ClientConfig::test_builder().store_name(STORE);
+        if let Some(disable) = disable_route_metrics {
+            builder = builder.disable_route_metrics(disable);
+        }
+        let config = builder.build().expect("failed to build config");
+        let client = make_batch_get_client_with_config_and_meter(
+            config,
+            Arc::new(ValueTransportClient(b"value".to_vec())),
+            meter,
+        )
+        .await;
+
+        client
+            .get(
+                &VeniceKey::from_string("key".to_string()),
+                &CallContext::empty(),
+            )
+            .await
+            .expect("the read must succeed");
+
+        let count = |metric| {
+            crate::metrics::test_metrics::get_counter_value_with_dimension(
+                &reader,
+                metric,
+                crate::metrics::DIM_STORE_NAME,
+                STORE,
+            )
+        };
+        assert_eq!(
+            (
+                count(crate::metrics::METRIC_CALL_COUNT),
+                count(crate::metrics::METRIC_ROUTE_CALL_COUNT)
+            ),
+            (1, expected_route_calls),
+            "disable_route_metrics = {disable_route_metrics:?}"
+        );
+    }
 }
 
 /// A failed batch fan-out reports the caller-facing failure with Java's app-level fallback, not

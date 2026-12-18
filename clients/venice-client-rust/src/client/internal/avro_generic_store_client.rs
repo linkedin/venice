@@ -282,8 +282,7 @@ impl AvroGenericStoreClient {
         let config = config.into();
         let transport_client: Arc<dyn TransportClient> =
             Arc::clone(&config.http_client) as Arc<dyn TransportClient>;
-        let client_metrics =
-            ClientMetrics::with_settings(config.store_name(), &config.metrics_settings());
+        let client_metrics = Self::client_metrics_for(&config, config.metrics_settings().meter());
         Ok(Self {
             metadata,
             config,
@@ -303,8 +302,7 @@ impl AvroGenericStoreClient {
         transport_client: Arc<dyn TransportClient>,
     ) -> Self {
         let config = config.into();
-        let client_metrics =
-            ClientMetrics::with_settings(config.store_name(), &config.metrics_settings());
+        let client_metrics = Self::client_metrics_for(&config, config.metrics_settings().meter());
         Self {
             metadata,
             config,
@@ -324,17 +322,26 @@ impl AvroGenericStoreClient {
         meter: opentelemetry::metrics::Meter,
     ) -> Self {
         let config = config.into();
-        let client_metrics = ClientMetrics::with_meter_and_names(
-            config.store_name(),
-            meter,
-            config.metrics_settings().names(),
-        );
+        let client_metrics = Self::client_metrics_for(&config, meter);
         Self {
             metadata,
             config,
             transport_client,
             client_metrics,
         }
+    }
+
+    /// The client's metrics under `config`, recording into `meter`.
+    fn client_metrics_for(
+        config: &ClientConfig,
+        meter: opentelemetry::metrics::Meter,
+    ) -> ClientMetrics {
+        ClientMetrics::with_meter_and_names(
+            config.store_name(),
+            meter,
+            config.metrics_settings().names(),
+        )
+        .with_route_metrics(!config.disable_route_metrics)
     }
 
     /// Get a reference to the store metadata.
@@ -722,14 +729,13 @@ impl AvroGenericStoreClient {
         // 7. Record per-route metrics
         // **Java**: StatsAvroGenericStoreClient.recordPerRouteMetrics() (line 244)
         let health_monitor = self.metadata.get_instance_health_monitor();
-        let cluster_name = request_context
-            .base()
-            .get_server_cluster_name()
-            .unwrap_or("")
-            .to_string();
         self.client_metrics
-            .record_route_request(RouteRequestOutcome {
-                cluster_name,
+            .record_route_request(|| RouteRequestOutcome {
+                cluster_name: request_context
+                    .base()
+                    .get_server_cluster_name()
+                    .unwrap_or("")
+                    .to_string(),
                 route_name: extract_hostname(&route).to_string(),
                 request_type: RequestType::SingleGet,
                 http_status: route_http_status,
@@ -1953,7 +1959,7 @@ impl AvroGenericStoreClient {
                                 .fetch_add(success_key_count, std::sync::atomic::Ordering::Relaxed);
                             request_tracker.complete(SC_OK);
                             route_results.lock().await[route_index] = true;
-                            client_metrics.record_route_request(RouteRequestOutcome {
+                            client_metrics.record_route_request(|| RouteRequestOutcome {
                                 cluster_name,
                                 route_name: extract_hostname(&route_for_metrics).to_string(),
                                 request_type,
@@ -2003,7 +2009,7 @@ impl AvroGenericStoreClient {
                             // Java's `recordPerRouteMetrics` records a failed route the same way
                             // as a successful one, with the throwable's status and
                             // `VeniceResponseStatusCategory.FAIL`.
-                            client_metrics.record_route_request(RouteRequestOutcome {
+                            client_metrics.record_route_request(|| RouteRequestOutcome {
                                 cluster_name: cluster_name.clone(),
                                 route_name: extract_hostname(&route_for_metrics).to_string(),
                                 request_type,
@@ -2040,7 +2046,7 @@ impl AvroGenericStoreClient {
                             });
                             request_tracker.complete(status);
                             route_results.lock().await[route_index] = false;
-                            client_metrics.record_route_request(RouteRequestOutcome {
+                            client_metrics.record_route_request(|| RouteRequestOutcome {
                                 cluster_name: cluster_name.clone(),
                                 route_name: extract_hostname(&route_for_metrics).to_string(),
                                 request_type,

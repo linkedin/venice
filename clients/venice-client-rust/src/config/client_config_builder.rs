@@ -125,6 +125,7 @@ pub struct ClientConfigBuilder {
     // Metrics configuration
     metric_naming_format: Option<MetricNamingFormat>,
     meter_name: Option<String>,
+    disable_route_metrics: Option<bool>,
 }
 
 impl ClientConfigBuilder {
@@ -644,6 +645,16 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Whether to leave out the per-replica `route.*` metrics (call count, call time, pending
+    /// request count and rejection ratio, one series per server). They are off by default, as in
+    /// Java, since a series per replica grows with the cluster. Pass `false` to record them.
+    ///
+    /// **Java**: `setDisableRouteMetrics`, `true` by default
+    pub fn disable_route_metrics(mut self, disable: bool) -> Self {
+        self.disable_route_metrics = Some(disable);
+        self
+    }
+
     /// Build the ClientConfig
     ///
     /// This method validates all required fields and returns a Result with either
@@ -1016,6 +1027,7 @@ impl ClientConfigBuilder {
             http1_max_idle_connections_per_host,
             metric_naming_format: self.metric_naming_format.unwrap_or_default(),
             meter_name,
+            disable_route_metrics: self.disable_route_metrics.unwrap_or(true),
         })
     }
 }

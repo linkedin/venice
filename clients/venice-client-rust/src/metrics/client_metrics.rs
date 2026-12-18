@@ -32,6 +32,9 @@
 //! | `venice.fast_client.response.deserialization_time` | Histogram | `venice.store.name`, `venice.request.method` |
 //! | `venice.fast_client.response.batch_stream_progress_time` | Histogram | `venice.store.name`, `venice.request.method`, `venice.stream.progress` |
 //!
+//! The `route.*` metrics are recorded only when the client's configuration turns them on, which
+//! it does not by default (Java's `ClientConfig.disableRouteMetrics`).
+//!
 //! **Java reference**: `com.linkedin.venice.fastclient.StatsAvroGenericStoreClient`
 
 use super::streaming_response_tracker::{StreamProgress, StreamingResponseTracker};
@@ -114,6 +117,11 @@ pub(crate) struct ClientMetrics {
     store_name: Arc<str>,
     /// Metric names and attribute keys in the configured format.
     names: &'static MetricNames,
+    /// Whether the per-replica `route.*` metrics are recorded.
+    ///
+    /// **Java**: `StatsAvroGenericStoreClient.clusterRouteStats`, null when
+    /// `ClientConfig.isRouteMetricsDisabled()`
+    route_metrics_enabled: bool,
 }
 
 impl ClientMetrics {
@@ -126,6 +134,7 @@ impl ClientMetrics {
 
     /// Create a new `ClientMetrics` for the given store, recording into the
     /// global meter provider's meter and naming format from `settings`.
+    #[cfg(test)]
     pub(crate) fn with_settings(store_name: &str, settings: &MetricsSettings) -> Self {
         Self::with_meter_and_names(store_name, settings.meter(), settings.names())
     }
@@ -259,7 +268,14 @@ impl ClientMetrics {
             }),
             store_name: Arc::from(store_name),
             names,
+            route_metrics_enabled: true,
         }
+    }
+
+    /// These metrics, recording the per-replica `route.*` metrics only when `enabled`.
+    pub(crate) fn with_route_metrics(mut self, enabled: bool) -> Self {
+        self.route_metrics_enabled = enabled;
+        self
     }
 
     /// Start tracking a client-level request. Returns a guard whose `complete()`
@@ -635,7 +651,14 @@ impl ClientMetrics {
     /// eliminate the allocations — OTel's `KeyValue::new()` requires owned `String`
     /// values internally, so the copies happen regardless. The cost (a few small string
     /// allocations per route) is negligible relative to the HTTP round-trip latency.
-    pub(crate) fn record_route_request(&self, outcome: RouteRequestOutcome) {
+    ///
+    /// `outcome` is only called while route metrics are on, so a client that leaves them off
+    /// builds nothing per route.
+    pub(crate) fn record_route_request(&self, outcome: impl FnOnce() -> RouteRequestOutcome) {
+        if !self.route_metrics_enabled {
+            return;
+        }
+        let outcome = outcome();
         let store_name = self.store_name.to_string();
         let status_str = outcome.http_status.to_string();
         let status_category = http_status_code_category(outcome.http_status);
@@ -863,7 +886,7 @@ mod tests {
         };
         let metrics = ClientMetrics::with_meter("route_status_store", meter);
 
-        metrics.record_route_request(RouteRequestOutcome {
+        metrics.record_route_request(|| RouteRequestOutcome {
             cluster_name: "cluster".to_string(),
             route_name: extract_hostname("http://host1:8080").to_string(),
             request_type: RequestType::MultiGetStreaming,
@@ -1050,7 +1073,7 @@ mod tests {
     #[test]
     fn test_record_route_request_healthy() {
         let metrics = ClientMetrics::new("test_store");
-        metrics.record_route_request(RouteRequestOutcome {
+        metrics.record_route_request(|| RouteRequestOutcome {
             cluster_name: "cluster1".to_string(),
             route_name: "host1".to_string(),
             request_type: RequestType::SingleGet,
@@ -1065,7 +1088,7 @@ mod tests {
     #[test]
     fn test_record_route_request_unhealthy() {
         let metrics = ClientMetrics::new("test_store");
-        metrics.record_route_request(RouteRequestOutcome {
+        metrics.record_route_request(|| RouteRequestOutcome {
             cluster_name: "cluster1".to_string(),
             route_name: "host2".to_string(),
             request_type: RequestType::MultiGetStreaming,
@@ -1090,7 +1113,7 @@ mod tests {
         };
         let metrics = ClientMetrics::with_meter("route_ratio_store", meter);
 
-        metrics.record_route_request(RouteRequestOutcome {
+        metrics.record_route_request(|| RouteRequestOutcome {
             cluster_name: "cluster1".to_string(),
             route_name: "host1".to_string(),
             request_type: RequestType::SingleGet,
@@ -1149,6 +1172,27 @@ mod tests {
             total, 0.25,
             "the published value must be the instance's own ratio"
         );
+    }
+
+    /// With route metrics off nothing is recorded, and the outcome is not even built.
+    #[test]
+    fn test_route_metrics_turned_off_build_and_record_nothing() {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let metrics = ClientMetrics::with_meter("route_off_store", meter).with_route_metrics(false);
+
+        metrics.record_route_request(|| panic!("the outcome must not be built"));
+
+        let calls = crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            METRIC_ROUTE_CALL_COUNT,
+            DIM_STORE_NAME,
+            "route_off_store",
+        );
+        assert_eq!(calls, 0);
     }
 
     // -- record_fanout_size tests --

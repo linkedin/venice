@@ -67,7 +67,7 @@ pub fn record_every_instrument(
     client.record_retry_request_key_count(RequestType::MultiGet, 1);
     client.record_retry_response_key_count(RequestType::MultiGet, 1);
     client.record_retry_request_win(RequestType::SingleGet);
-    client.record_route_request(RouteRequestOutcome {
+    client.record_route_request(|| RouteRequestOutcome {
         cluster_name: "cluster".to_string(),
         route_name: "host".to_string(),
         request_type: RequestType::SingleGet,
