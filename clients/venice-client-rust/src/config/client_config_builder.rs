@@ -687,8 +687,9 @@ impl ClientConfigBuilder {
     }
 
     /// Set the name of the OpenTelemetry meter (instrumentation scope) the
-    /// client records into. Defaults to [`DEFAULT_METER_NAME`]. Must not be
-    /// empty.
+    /// client records into. Defaults to [`DEFAULT_METER_NAME`] in the
+    /// [`metric_naming_format`](Self::metric_naming_format), as Java names its
+    /// meter: `venice.fastClient` in camel case. Must not be empty.
     pub fn meter_name(mut self, name: impl Into<String>) -> Self {
         self.meter_name = Some(name.into());
         self
@@ -714,9 +715,11 @@ impl ClientConfigBuilder {
             .store_name
             .ok_or_else(|| ConfigError::MissingField("store_name".to_string()))?;
 
+        let metric_naming_format = self.metric_naming_format.unwrap_or_default();
+        // Java names its meter in the naming format (VeniceOpenTelemetryMetricsRepository.java:105).
         let meter_name = self
             .meter_name
-            .unwrap_or_else(|| DEFAULT_METER_NAME.to_string());
+            .unwrap_or_else(|| metric_naming_format.transform(DEFAULT_METER_NAME));
         if meter_name.is_empty() {
             return Err(ConfigError::InvalidConfig(
                 "meter_name must not be empty".to_string(),
@@ -1129,7 +1132,7 @@ impl ClientConfigBuilder {
             post_client_pool_size,
             http_protocol,
             http1_max_idle_connections_per_host,
-            metric_naming_format: self.metric_naming_format.unwrap_or_default(),
+            metric_naming_format,
             meter_name,
             disable_route_metrics: self.disable_route_metrics.unwrap_or(true),
         })
@@ -1167,6 +1170,20 @@ mod tests {
             .expect("Failed to build config");
         assert_eq!(config.metric_naming_format(), MetricNamingFormat::Pascal);
         assert_eq!(config.meter_name(), "my-meter");
+
+        // Without a meter name of its own, the meter is named in the naming format, as Java
+        // names it (VeniceOpenTelemetryMetricsRepository.java:105).
+        for (format, expected) in [
+            (MetricNamingFormat::Snake, "venice.fast_client"),
+            (MetricNamingFormat::Camel, "venice.fastClient"),
+            (MetricNamingFormat::Pascal, "Venice.FastClient"),
+        ] {
+            let config = ClientConfig::test_builder()
+                .metric_naming_format(format)
+                .build()
+                .expect("Failed to build config");
+            assert_eq!(config.meter_name(), expected, "{format:?}");
+        }
 
         let result = ClientConfig::test_builder().meter_name("").build();
         assert!(

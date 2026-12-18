@@ -12,7 +12,8 @@
 //!
 //! The client records into the global meter provider's meter named
 //! [`DEFAULT_METER_NAME`] (`venice.fast_client`, the name Java gives its fast
-//! client's meter), or the one set with
+//! client's meter) in the naming format, as Java renders it, or the one set
+//! with
 //! [`ClientConfigBuilder::meter_name`](crate::config::ClientConfigBuilder::meter_name).
 //! Times are in `MILLISECOND` and everything else in `NUMBER`, Java's unit
 //! strings.

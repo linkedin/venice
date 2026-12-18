@@ -315,7 +315,8 @@ pub struct ClientConfig {
 
     /// Name of the OpenTelemetry meter (instrumentation scope) the client
     /// records into, taken from the global meter provider. Default
-    /// [`DEFAULT_METER_NAME`](crate::metrics::DEFAULT_METER_NAME).
+    /// [`DEFAULT_METER_NAME`](crate::metrics::DEFAULT_METER_NAME) in the
+    /// naming format.
     pub meter_name: String,
 
     /// Whether the per-replica `route.*` metrics are off (see
