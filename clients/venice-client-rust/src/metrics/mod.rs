@@ -256,6 +256,27 @@ pub(crate) struct RouteRequestOutcome {
 
 /// Reason a request was rejected by the client.
 ///
+/// Which attempt of a multi-key request a fan-out size belongs to.
+///
+/// **Java equivalent**: `com.linkedin.venice.stats.dimensions.RequestFanoutType`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FanoutType {
+    /// The request as the caller sent it.
+    Original,
+    /// The long-tail retry of the keys the original had not answered.
+    Retry,
+}
+
+impl FanoutType {
+    /// **Java**: `RequestFanoutType.getDimensionValue()`, the lowercase constant name.
+    pub fn dimension_value(&self) -> &'static str {
+        match self {
+            FanoutType::Original => "original",
+            FanoutType::Retry => "retry",
+        }
+    }
+}
+
 /// **Java equivalent**: `com.linkedin.venice.stats.dimensions.RejectionReason`
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RejectionReason {
@@ -389,12 +410,16 @@ mod status_mapping_tests {
                 RejectionReason::NoReplicasAvailable.dimension_value(),
                 RequestRetryType::LongTailRetry.dimension_value(),
                 RequestRetryType::ErrorRetry.dimension_value(),
+                FanoutType::Original.dimension_value(),
+                FanoutType::Retry.dimension_value(),
             ],
             [
                 "throttled_by_load_controller",
                 "no_replicas_available",
                 "long_tail_retry",
                 "error_retry",
+                "original",
+                "retry",
             ]
         );
 

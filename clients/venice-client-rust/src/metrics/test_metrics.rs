@@ -136,6 +136,23 @@ pub(crate) fn get_histogram_sum_with_dimension(
         .sum()
 }
 
+/// Count and sum of the samples a `u64` histogram recorded with `dimension_key=dimension_value`.
+pub(crate) fn get_u64_histogram_with_dimension(
+    reader: &TestMetricReader,
+    metric_name: &str,
+    dimension_key: &str,
+    dimension_value: &str,
+) -> (u64, u64) {
+    collect_metrics(reader)
+        .iter()
+        .flat_map(|sm| sm.metrics.iter())
+        .filter(|m| m.name == metric_name)
+        .filter_map(|m| m.data.as_any().downcast_ref::<HistogramData<u64>>())
+        .flat_map(|data| data.data_points.iter())
+        .filter(|dp| has_dimension(&dp.attributes, dimension_key, dimension_value))
+        .fold((0, 0), |(count, sum), dp| (count + dp.count, sum + dp.sum))
+}
+
 /// The name and attributes of every data point the reader collects, whatever the instrument.
 pub(crate) fn data_point_attributes(
     reader: &TestMetricReader,

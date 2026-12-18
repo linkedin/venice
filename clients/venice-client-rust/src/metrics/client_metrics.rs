@@ -342,20 +342,25 @@ impl ClientMetrics {
         self.inner.request_rejection_ratio.record(ratio, &attrs);
     }
 
-    /// Record the fanout size for a multi-key request.
+    /// Record the number of replicas one attempt of a multi-key request was sent to.
     ///
-    /// **Java equivalent**: `FastClientStats.recordFanoutSize(int)` (line 229),
-    /// called from `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 215)
-    /// for `MultiKeyRequestContext` after request completion. Records with
-    /// `RequestFanoutType.ORIGINAL`; the `RETRY` variant is blocked on retry logic.
-    pub(crate) fn record_fanout_size(&self, request_type: RequestType, fanout_size: usize) {
+    /// **Java equivalent**: `FastClientStats.recordFanoutSize(int)` and
+    /// `recordRetryFanoutSize(int)`, called from `StatsAvroGenericStoreClient.recordRequestMetrics()`
+    /// for a `MultiKeyRequestContext`: the original request's fan-out always, and the retry's
+    /// when one was sent.
+    pub(crate) fn record_fanout_size(
+        &self,
+        request_type: RequestType,
+        fanout_type: FanoutType,
+        fanout_size: usize,
+    ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
             ),
-            KeyValue::new(self.names.dim_fanout_type, "original"),
+            KeyValue::new(self.names.dim_fanout_type, fanout_type.dimension_value()),
         ];
         self.inner
             .request_fanout_count
@@ -1200,14 +1205,14 @@ mod tests {
     #[test]
     fn test_record_fanout_size() {
         let metrics = ClientMetrics::new("test_store");
-        metrics.record_fanout_size(RequestType::MultiGet, 3);
-        metrics.record_fanout_size(RequestType::MultiGetStreaming, 10);
+        metrics.record_fanout_size(RequestType::MultiGet, FanoutType::Original, 3);
+        metrics.record_fanout_size(RequestType::MultiGetStreaming, FanoutType::Retry, 10);
     }
 
     #[test]
     fn test_record_fanout_size_zero() {
         let metrics = ClientMetrics::new("test_store");
-        metrics.record_fanout_size(RequestType::MultiGet, 0);
+        metrics.record_fanout_size(RequestType::MultiGet, FanoutType::Original, 0);
     }
 
     // -- record_request_serialization_time tests --

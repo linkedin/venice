@@ -18,8 +18,8 @@ use crate::config::ClientConfig;
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::RequestBasedMetadata;
 use crate::metrics::{
-    AbandonSignal, ClientMetrics, RejectionReason, RequestOutcome, RouteRequestOutcome, SC_GONE,
-    SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS,
+    AbandonSignal, ClientMetrics, FanoutType, RejectionReason, RequestOutcome, RouteRequestOutcome,
+    SC_GONE, SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS,
     app_http_status_from_error, extract_hostname, route_http_status_from_error,
 };
 use crate::schema::deserialize_multi_get_response;
@@ -1703,6 +1703,20 @@ impl AvroGenericStoreClient {
             .route_batch_request(&mut request_context, &key_serializer)
             .await?;
 
+        // **Java**: StatsAvroGenericStoreClient records the original request's fan-out
+        // (`recordFanoutSize`) and, when a retry was sent, the retry's (`recordRetryFanoutSize`),
+        // once each per request. Each attempt records its own here, whether or not the race later
+        // discards it, so the counts are Java's.
+        self.client_metrics.record_fanout_size(
+            request_type,
+            if request_context.base().is_retry_request() {
+                FanoutType::Retry
+            } else {
+                FanoutType::Original
+            },
+            request_context.get_fanout_size(),
+        );
+
         // Create retry context only if the caller signaled retry is configured
         // (by calling init_retry_context() before passing the context in).
         // This avoids the cost of copy_state_to_retry_context on non-retry paths.
@@ -2131,9 +2145,6 @@ impl AvroGenericStoreClient {
                     health_monitor.get_unhealthy_instance_count(),
                     health_monitor.get_overloaded_instance_count(),
                 );
-
-                // **Java**: clientStats.recordFanoutSize(multiKeyRequestContext.getFanoutSize());
-                client_metrics.record_fanout_size(request_type, request_context.get_fanout_size());
 
                 // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
                 client_metrics.record_request_serialization_time(

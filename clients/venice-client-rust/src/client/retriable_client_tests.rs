@@ -3139,6 +3139,64 @@ async fn test_abandoned_speculative_attempt_is_not_counted_as_a_failed_request()
     );
 }
 
+/// A batch get records the original request's fan-out and, once a retry is sent, the retry's,
+/// whichever attempt answers the caller, as Java's `recordFanoutSize` and `recordRetryFanoutSize`.
+#[tokio::test(start_paused = true)]
+async fn test_a_retried_batch_records_both_fan_outs() {
+    const STORE: &str = "retry_fanout_store";
+    for (retry_fires, expected_retry_samples) in [(true, 1), (false, 0)] {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+        let original_latency = if retry_fires {
+            LONG_TAIL_RETRY_THRESHOLD * 20 // slow, so the retry is sent and answers
+        } else {
+            Duration::from_micros(1)
+        };
+        let transport = Arc::new(BatchGetSequentialTransport::new(
+            original_latency,
+            false,
+            response.clone(),
+            Duration::from_micros(1),
+            false,
+            response,
+        ));
+        let client = make_batch_get_retriable_client_with_meter(
+            transport,
+            LONG_TAIL_RETRY_THRESHOLD,
+            STORE,
+            meter,
+        )
+        .await;
+
+        let keys = HashSet::from([VeniceKey::from_string("key_a".to_string())]);
+        client
+            .batch_get(keys, &test_context())
+            .await
+            .expect("the batch must be answered");
+        tokio::time::sleep(LONG_TAIL_RETRY_THRESHOLD * 30).await;
+        tokio::task::yield_now().await;
+
+        let fanout = |fanout_type| {
+            crate::metrics::test_metrics::get_u64_histogram_with_dimension(
+                &reader,
+                crate::metrics::METRIC_REQUEST_FANOUT_COUNT,
+                crate::metrics::DIM_FANOUT_TYPE,
+                fanout_type,
+            )
+        };
+        assert_eq!(fanout("original"), (1, 1), "retry fires: {retry_fires}");
+        assert_eq!(
+            fanout("retry"),
+            (expected_retry_samples, expected_retry_samples),
+            "retry fires: {retry_fires}"
+        );
+    }
+}
+
 /// Neither retry type reports a no-replica rejection, matching Java.
 ///
 /// Java's stats layer sits above the retry layer and reads `noAvailableReplica` from the original
