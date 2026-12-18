@@ -31,6 +31,7 @@ import com.linkedin.venice.exceptions.StoreDisabledException;
 import com.linkedin.venice.exceptions.StoreVersionNotFoundException;
 import com.linkedin.venice.exceptions.VeniceException;
 import com.linkedin.venice.kafka.protocol.ControlMessage;
+import com.linkedin.venice.kafka.protocol.Delete;
 import com.linkedin.venice.kafka.protocol.Put;
 import com.linkedin.venice.kafka.protocol.VersionSwap;
 import com.linkedin.venice.kafka.protocol.enums.ControlMessageType;
@@ -54,6 +55,7 @@ import com.linkedin.venice.pubsub.api.exceptions.PubSubTopicDoesNotExistExceptio
 import com.linkedin.venice.schema.SchemaReader;
 import com.linkedin.venice.serialization.AvroStoreDeserializerCache;
 import com.linkedin.venice.serialization.StoreDeserializerCache;
+import com.linkedin.venice.serialization.avro.AvroProtocolDefinition;
 import com.linkedin.venice.serialization.avro.AvroSpecificStoreDeserializerCache;
 import com.linkedin.venice.serializer.FastSerializerDeserializerFactory;
 import com.linkedin.venice.serializer.RecordDeserializer;
@@ -1275,6 +1277,10 @@ public class VeniceChangelogConsumerImpl<K, V> implements VeniceChangelogConsume
       }
     }
     if (messageType.equals(MessageType.DELETE)) {
+      Delete delete = (Delete) message.getValue().payloadUnion;
+      if (delete.schemaId == AvroProtocolDefinition.CHUNK.getCurrentProtocolVersion()) {
+        return Optional.empty();
+      }
       // Deletes have a previous and current value of null. So just fill it in!
       ChangeEvent<V> changeEvent = new ChangeEvent<>(null, null);
       pubSubChangeEventMessage = Optional.of(
