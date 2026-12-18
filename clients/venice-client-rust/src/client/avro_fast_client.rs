@@ -50,9 +50,12 @@ use crate::metrics::{RejectionReason, RequestOutcome, SC_TOO_MANY_REQUESTS};
 use crate::schema;
 use crate::transport::{CallContext, RequestExtension};
 use apache_avro::Schema;
+use apache_avro::schema::{Name, Namespace, ResolvedSchema};
 use apache_avro::types::Value as AvroValue;
 use serde::de::DeserializeOwned;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -250,8 +253,10 @@ impl AvroFastClient {
     /// The value is decoded against the writer schema the server reported, as in
     /// [`get`](Self::get), then resolved to `reader_schema` by the Avro schema resolution rules,
     /// so the reader schema may leave out writer fields, add fields that have defaults, and
-    /// promote types such as `int` to `long`. Unlike Java's resolver, it applies no aliases, so
-    /// a renamed field reads as missing, and it does not compare enum or fixed names.
+    /// promote types such as `int` to `long`. A conversion the rules do not allow, such as a
+    /// `long` read as an `int`, fails the read when the value needs it. Unlike Java's resolver,
+    /// it applies no aliases, so a renamed field reads as missing, and it does not compare enum
+    /// or fixed names.
     ///
     /// This is the counterpart of Java's specific-record client
     /// (`ClientConfig.setSpecificValueClass`), whose generated class supplies the reader schema.
@@ -313,8 +318,9 @@ impl AvroFastClient {
                         .await
                 }
                 None => {
+                    let names = reader_names(reader_schema);
                     let read = |entity: EntityResponse| {
-                        decode_entity_response_as(metadata, &entity, reader_schema)
+                        decode_entity_response_as(metadata, &entity, reader_schema, &names)
                     };
                     self.inner
                         .get_read(key, &CallContext::new(ctx), &read)
@@ -534,9 +540,13 @@ impl AvroFastClient {
         reader_schema: &Schema,
     ) -> ValueRead<EntityResponse, V> {
         let metadata = Arc::clone(self.inner.metadata());
+        let names: HashMap<Name, Schema> = reader_names(reader_schema)
+            .into_iter()
+            .map(|(name, schema)| (name, schema.clone()))
+            .collect();
         let reader_schema = reader_schema.clone();
         Arc::new(move |entity: EntityResponse| {
-            decode_entity_response_as(&metadata, &entity, &reader_schema)
+            decode_entity_response_as(&metadata, &entity, &reader_schema, &names)
         })
     }
 
@@ -972,32 +982,133 @@ pub(crate) async fn collect_response_map<K: VeniceKeyBound, V>(
 }
 
 /// [`decode_entity_response`], then resolution to `reader_schema` and deserialization into `V`.
-fn decode_entity_response_as<V: DeserializeOwned>(
+/// `names` holds the named types `reader_schema` defines (see [`reader_names`]).
+fn decode_entity_response_as<V: DeserializeOwned, S: Borrow<Schema> + Debug>(
     metadata: &RequestBasedMetadata,
     response: &EntityResponse,
     reader_schema: &Schema,
+    names: &HashMap<Name, S>,
 ) -> VeniceResult<V> {
     let value = decode_entity_response(metadata, response)?;
-    read_as(value, reader_schema, response.venice_avro_schema_id)
+    read_as(value, reader_schema, names, response.venice_avro_schema_id)
+}
+
+/// The named types `reader_schema` defines, for [`read_as`]. Empty when the schema's names do not
+/// resolve, in which case resolving a value to the schema fails and reports why.
+fn reader_names(reader_schema: &Schema) -> HashMap<Name, &Schema> {
+    ResolvedSchema::try_from(reader_schema)
+        .map(|resolved| resolved.get_names().clone())
+        .unwrap_or_default()
 }
 
 /// The half of [`decode_entity_response_as`] that does not need a client: resolve a value
 /// decoded against writer schema `schema_id` to `reader_schema`, then deserialize it into `V`.
-fn read_as<V: DeserializeOwned>(
+fn read_as<V: DeserializeOwned, S: Borrow<Schema> + Debug>(
     value: AvroValue,
     reader_schema: &Schema,
+    names: &HashMap<Name, S>,
     schema_id: i32,
 ) -> VeniceResult<V> {
-    let resolved = value.resolve(reader_schema).map_err(|e| {
+    let cannot_resolve = |e: &dyn std::fmt::Display| {
         VeniceError::SchemaError(format!(
             "value schema id {schema_id} cannot be resolved to the reader schema: {e}"
         ))
-    })?;
+    };
+    check_conversions(&value, reader_schema, names, &reader_schema.namespace(), "")
+        .map_err(|e| cannot_resolve(&e))?;
+    let resolved = value
+        .resolve(reader_schema)
+        .map_err(|e| cannot_resolve(&e))?;
     apache_avro::from_value(&resolved).map_err(|e| {
         VeniceError::DeserializationError(format!(
             "the value does not fit the requested type: {e} (value schema id {schema_id})"
         ))
     })
+}
+
+/// Rejects a conversion that `Value::resolve` in apache-avro 0.17 performs but Avro's resolution
+/// rules do not allow, so that a value cannot change on its way into the reader type. The resolver
+/// casts a `long` read as an `int` with `as i32`, so an out-of-range value wraps; it narrows a
+/// `double` read as a `float`; and it reads an array of bytes as `bytes`, a `fixed` or `bytes`
+/// as one another or as a `string`, a `string` as an enum and a map as a record. Avro allows only
+/// `int` to `long`, `float` or `double`, `long` to `float` or `double`, `float` to `double`, and
+/// `string` and `bytes` to each other.
+///
+/// The decoded value is walked the way the resolver walks it, so only data that takes a
+/// disallowed path fails, as in Java's resolving decoder, where an incompatible writer union
+/// branch or array item type fails only when the data holds one. A field the writer did not have
+/// is filled from the reader's default and not checked. Where the resolver picks a reader union
+/// branch that needs a disallowed conversion, such as `int` for a `long` while `double` follows,
+/// the read fails, where Java would pick the branch the value can be promoted to.
+///
+/// **Java**: `ResolvingDecoder` fails with `AvroTypeException` ("Found long, expecting int").
+fn check_conversions<S: Borrow<Schema> + Debug>(
+    value: &AvroValue,
+    reader: &Schema,
+    names: &HashMap<Name, S>,
+    namespace: &Namespace,
+    path: &str,
+) -> Result<(), String> {
+    let value = match (value, reader) {
+        (AvroValue::Union(_, inner), reader) if !matches!(reader, Schema::Union(_)) => &**inner,
+        _ => value,
+    };
+    let disallowed = |writer: &str, reader: &str| {
+        let at = if path.is_empty() { "the value" } else { path };
+        Err(format!("{at}: a {writer} cannot be read as {reader}"))
+    };
+    match (reader, value) {
+        (Schema::Ref { name }, _) => {
+            let name = name.fully_qualified_name(namespace);
+            match names.get(&name) {
+                Some(schema) => {
+                    check_conversions(value, schema.borrow(), names, &name.namespace, path)
+                }
+                // The resolver fails on it and says why.
+                None => Ok(()),
+            }
+        }
+        (Schema::Int, AvroValue::Long(_)) => disallowed("long", "an int"),
+        (Schema::Float, AvroValue::Double(_)) => disallowed("double", "a float"),
+        (Schema::Bytes, AvroValue::Array(_)) => disallowed("array", "bytes"),
+        (Schema::String, AvroValue::Fixed(..)) => disallowed("fixed", "a string"),
+        (Schema::Fixed(_), AvroValue::String(_)) => disallowed("string", "a fixed"),
+        (Schema::Fixed(_), AvroValue::Bytes(_)) => disallowed("bytes", "a fixed"),
+        (Schema::Enum(_), AvroValue::String(_)) => disallowed("string", "an enum"),
+        (Schema::Record(_), AvroValue::Map(_)) => disallowed("map", "a record"),
+        (Schema::Record(record), AvroValue::Record(fields)) => {
+            for field in &record.fields {
+                if let Some((_, field_value)) = fields.iter().find(|(name, _)| *name == field.name)
+                {
+                    let path = if path.is_empty() {
+                        field.name.clone()
+                    } else {
+                        format!("{path}.{}", field.name)
+                    };
+                    check_conversions(field_value, &field.schema, names, namespace, &path)?;
+                }
+            }
+            Ok(())
+        }
+        (Schema::Array(array), AvroValue::Array(items)) => items.iter().try_for_each(|item| {
+            check_conversions(item, &array.items, names, namespace, &format!("{path}[]"))
+        }),
+        (Schema::Map(map), AvroValue::Map(entries)) => entries.values().try_for_each(|entry| {
+            check_conversions(entry, &map.types, names, namespace, &format!("{path}{{}}"))
+        }),
+        (Schema::Union(union), _) => {
+            let value = match value {
+                AvroValue::Union(_, inner) => &**inner,
+                other => other,
+            };
+            // The branch the resolver picks. None fails the resolution anyway.
+            match union.find_schema_with_known_schemata(value, Some(names), namespace) {
+                Some((_, branch)) => check_conversions(value, branch, names, namespace, path),
+                None => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

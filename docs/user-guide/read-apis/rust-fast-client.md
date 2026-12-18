@@ -77,9 +77,10 @@ routers and servers behind load balancers. Other registries can be plugged in by
 `get_typed` and `batch_get_typed` read values into a type that implements serde's `Deserialize`, as Java's
 specific-record client reads them into a generated class. The caller passes a reader schema, and each value is resolved
 from the schema it was written with to that one by the Avro rules, so the reader schema can leave out fields, add fields
-that have defaults and widen types such as `int` to `long`. Unlike in Java, aliases are not applied, and enum and fixed
-names are not compared. A `bytes` field needs `#[serde(with = "serde_bytes")]`, since serde reads a plain `Vec<u8>` as
-an array. The crate re-exports `apache_avro`, so the schema needs no separate dependency:
+that have defaults and widen types such as `int` to `long`. A conversion the rules do not allow, such as a `long` read
+as an `int`, fails the read when a value needs it. Unlike in Java, aliases are not applied, and enum and fixed names are
+not compared. A `bytes` field needs `#[serde(with = "serde_bytes")]`, since serde reads a plain `Vec<u8>` as an array.
+The crate re-exports `apache_avro`, so the schema needs no separate dependency:
 
 ```rust
 #[derive(serde::Deserialize)]

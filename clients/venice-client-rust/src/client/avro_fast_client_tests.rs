@@ -138,8 +138,13 @@ fn a_value_is_resolved_to_the_reader_schema_before_it_is_deserialized() {
         &encoded_entity(vec![0xbe, 0xef], 42),
     )
     .expect("a well-formed value decodes");
-    let entity: EvolvedEntity = read_as(value.clone(), &evolved_entity_schema(), 1)
-        .expect("the evolved reader schema reads it");
+    let entity: EvolvedEntity = read_as(
+        value.clone(),
+        &evolved_entity_schema(),
+        &reader_names(&evolved_entity_schema()),
+        1,
+    )
+    .expect("the evolved reader schema reads it");
     assert_eq!(entity, evolved_entity(vec![0xbe, 0xef], 42));
 
     // A reader schema may also leave a writer field out.
@@ -151,8 +156,89 @@ fn a_value_is_resolved_to_the_reader_schema_before_it_is_deserialized() {
         r#"{"type":"record","name":"entity","fields":[{"name":"version","type":"int"}]}"#,
     )
     .expect("schema parses");
-    let entity: VersionOnly = read_as(value, &version_only, 1).expect("a narrower reader reads it");
+    let entity: VersionOnly = read_as(value, &version_only, &reader_names(&version_only), 1)
+        .expect("a narrower reader reads it");
     assert_eq!(entity, VersionOnly { version: 42 });
+}
+
+/// A reader schema can only take the conversions Avro allows. apache-avro's resolver would cast a
+/// `long` read as an `int` with `as i32`, turning 2,147,483,648 into -2,147,483,648, so the read
+/// fails instead, whatever the value, as it does in Java. A writer union branch that would need the
+/// conversion fails only when the data holds it.
+#[test]
+fn a_typed_read_rejects_conversions_avro_does_not_allow() {
+    let record = |field: &str, field_type: &str| {
+        Schema::parse_str(&format!(
+            r#"{{"type":"record","name":"r","fields":[{{"name":"{field}","type":{field_type}}}]}}"#
+        ))
+        .expect("schema parses")
+    };
+    let decode = |writer: &Schema, field: &str, value: AvroValue| {
+        let datum = AvroValue::Record(vec![(field.to_string(), value)]);
+        let bytes = apache_avro::to_avro_datum(writer, datum).expect("encodes");
+        decode_with_writer_schema(Some(Arc::new(writer.clone())), 1, &bytes).expect("decodes")
+    };
+    let rejected = |result: VeniceResult<()>, expected: &str| match result {
+        Err(VeniceError::SchemaError(message)) if message.contains(expected) => {}
+        other => panic!("expected a SchemaError naming {expected:?}, got {other:?}"),
+    };
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Count {
+        #[allow(dead_code)]
+        count: i32,
+    }
+    let (long_writer, int_reader) = (record("count", r#""long""#), record("count", r#""int""#));
+    for count in [2_147_483_648_i64, 5] {
+        let value = decode(&long_writer, "count", AvroValue::Long(count));
+        rejected(
+            read_as::<Count, _>(value, &int_reader, &reader_names(&int_reader), 1).map(|_| ()),
+            "count: a long cannot be read as an int",
+        );
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Ratio {
+        #[allow(dead_code)]
+        ratio: f32,
+    }
+    let (double_writer, float_reader) = (
+        record("ratio", r#""double""#),
+        record("ratio", r#""float""#),
+    );
+    let value = decode(&double_writer, "ratio", AvroValue::Double(0.1));
+    rejected(
+        read_as::<Ratio, _>(value, &float_reader, &reader_names(&float_reader), 1).map(|_| ()),
+        "ratio: a double cannot be read as a float",
+    );
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Maybe {
+        n: Option<i32>,
+    }
+    let (nullable_long, nullable_int) = (
+        record("n", r#"["null","long"]"#),
+        record("n", r#"["null","int"]"#),
+    );
+    let names = reader_names(&nullable_int);
+    let null = decode(
+        &nullable_long,
+        "n",
+        AvroValue::Union(0, Box::new(AvroValue::Null)),
+    );
+    assert_eq!(
+        read_as::<Maybe, _>(null, &nullable_int, &names, 1).expect("a null reads"),
+        Maybe { n: None }
+    );
+    let long = decode(
+        &nullable_long,
+        "n",
+        AvroValue::Union(1, Box::new(AvroValue::Long(7))),
+    );
+    rejected(
+        read_as::<Maybe, _>(long, &nullable_int, &names, 1).map(|_| ()),
+        "n: a long cannot be read as an int",
+    );
 }
 
 #[test]
@@ -191,7 +277,8 @@ fn enums_and_nullable_fields_deserialize_into_rust_enums_and_options() {
     let value = decode_with_writer_schema(Some(Arc::new(schema.clone())), 2, &bytes)
         .expect("a well-formed value decodes");
 
-    let profile: Profile = read_as(value, &schema, 2).expect("the value reads into Profile");
+    let profile: Profile =
+        read_as(value, &schema, &reader_names(&schema), 2).expect("the value reads into Profile");
     assert_eq!(
         profile,
         Profile {
@@ -214,8 +301,9 @@ fn a_reader_schema_the_writer_schema_cannot_resolve_to_is_a_schema_error() {
             decode_with_writer_schema(Some(entity_schema()), 4, &encoded_entity(vec![0x01], 1))
                 .expect("a well-formed value decodes");
         let reader_schema = Schema::parse_str(reader_schema).expect("schema parses");
-        let err = read_as::<EvolvedEntity>(value, &reader_schema, 4)
-            .expect_err("an incompatible reader schema must not read the value");
+        let err =
+            read_as::<EvolvedEntity, _>(value, &reader_schema, &reader_names(&reader_schema), 4)
+                .expect_err("an incompatible reader schema must not read the value");
         assert!(
             matches!(err, VeniceError::SchemaError(ref m) if m.contains("value schema id 4")),
             "expected a SchemaError naming the id, got {err:?}"
@@ -234,7 +322,7 @@ fn a_type_that_does_not_fit_the_reader_schema_is_a_deserialization_error() {
     }
     let value = decode_with_writer_schema(Some(entity_schema()), 5, &encoded_entity(vec![0x01], 1))
         .expect("a well-formed value decodes");
-    let err = read_as::<PlainBytes>(value, &entity_schema(), 5)
+    let err = read_as::<PlainBytes, _>(value, &entity_schema(), &reader_names(&entity_schema()), 5)
         .expect_err("a plain Vec<u8> cannot hold Avro bytes");
     assert!(
         matches!(err, VeniceError::DeserializationError(ref m) if m.contains("value schema id 5")),
