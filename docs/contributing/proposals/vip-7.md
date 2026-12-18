@@ -55,6 +55,7 @@ A non-JVM Fast Client is acceptable only if:
    - VSON stores and the Java client's switch to Helix-assisted routing for the clusters in `harClusters`. The client's
      config builder rejects both.
    - The Java client's latency-adaptive Helix group selection.
+   - The Java client's record cache, enabled with `setMaxCacheSizeInBytes`.
    - Any change to servers, routers or controllers.
 
 ## Project Justification
