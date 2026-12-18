@@ -3188,6 +3188,102 @@ async fn test_a_retried_batch_records_both_fan_outs() {
     }
 }
 
+/// A partial request that ends with keys neither attempt answered failed, so it records neither the
+/// retry's success key count nor a retry win, even though its retry answered a key.
+///
+/// **Java**: `StatsAvroGenericStoreClient.java:160` counts a request that completed with a partial
+/// response as an exception, and line 226 then skips `recordRetryRequestSuccessKeyCount` and
+/// `recordRetryRequestWin`.
+#[tokio::test(start_paused = true)]
+async fn test_a_partial_request_with_unanswered_keys_records_no_retry_win() {
+    use crate::partitioner::VenicePartitioner;
+    const STORE: &str = "partial_retry_win_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    // `a` is on partition 0, whose original route is slow and whose retry answers. `b` is on
+    // partition 1, which has no replica, so neither attempt can answer it.
+    let key_on = |partition: i32| {
+        (0..)
+            .map(|i| format!("key_{i}"))
+            .find(|key| {
+                let bytes = apache_avro::to_avro_datum(
+                    &apache_avro::Schema::String,
+                    apache_avro::types::Value::String(key.clone()),
+                )
+                .expect("encodes");
+                DefaultVenicePartitioner::new().get_partition_id(&bytes, 2) == partition
+            })
+            .map(VeniceKey::from_string)
+            .expect("some key is on the partition")
+    };
+    let (a, b) = (key_on(0), key_on(1));
+    let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
+    let transport = Arc::new(BatchGetSequentialTransport::new(
+        LONG_TAIL_RETRY_THRESHOLD * 20,
+        false,
+        response.clone(),
+        Duration::from_micros(1),
+        false,
+        response,
+    ));
+    let config = ClientConfig::builder()
+        .store_name(STORE)
+        .routing_request_default_timeout(Duration::from_secs(60))
+        .client_routing_strategy_type(HELIX_ASSISTED_FOR_KNOWN_REPLICA)
+        .build()
+        .expect("Failed to build test config");
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(1, 2, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    let replicas = vec![
+        "http://host1:8080".to_string(),
+        "http://host2:8080".to_string(),
+    ];
+    metadata.insert_replicas_for_test(1, 0, replicas.clone());
+    metadata.update_helix_group_info_for_test(replicas.into_iter().map(|r| (r, 0)).collect());
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport_and_meter(
+        metadata, config, transport, meter,
+    ));
+    delegate.metadata().init_multi_get_schemas_for_test();
+    let mut client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+    client.delegate = delegate;
+    client.long_tail_retry_threshold_for_batch_get = LONG_TAIL_RETRY_THRESHOLD;
+
+    let response = client
+        .stream_batch_get(HashSet::from([a.clone(), b]), &test_context())
+        .await
+        .expect("partial success keeps the key the retry answered");
+    assert!(response.value_map.contains_key(&a));
+    assert!(!response.is_full_response);
+
+    let count = |name| {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            name,
+            "venice.store.name",
+            STORE,
+        )
+    };
+    assert_eq!(count(crate::metrics::METRIC_RETRY_CALL_COUNT), 1);
+    assert_eq!(count(crate::metrics::METRIC_RETRY_REQUEST_WIN_COUNT), 0);
+    assert_eq!(
+        crate::metrics::test_metrics::get_u64_histogram_with_dimension(
+            &reader,
+            crate::metrics::METRIC_RETRY_RESPONSE_KEY_COUNT,
+            "venice.store.name",
+            STORE,
+        ),
+        (0, 0)
+    );
+}
+
 /// Neither retry type reports a no-replica rejection, matching Java.
 ///
 /// Java's stats layer sits above the retry layer and reads `noAvailableReplica` from the original

@@ -431,6 +431,22 @@ fn settle_multi_key_request<K, V>(
     Ok(result)
 }
 
+/// Whether a multi-key request with long-tail retry failed, for its retry metrics: it ended on an
+/// error, on a 429, or with keys neither attempt answered, which only a request allowing partial
+/// success returns.
+///
+/// **Java**: `StatsAvroGenericStoreClient.recordRequestMetrics` counts a request that completed
+/// with a partial response as an exception (line 160), and then records neither the retry's
+/// success key count nor a retry win (line 226).
+fn multi_key_request_failed<K, V>(
+    result: &VeniceResult<MultiKeyRetryResult<K, V>>,
+    total_key_count: usize,
+) -> bool {
+    result.as_ref().map_or(true, |r| {
+        r.rate_exceeded || r.answered.len() + r.non_existing.len() < total_key_count
+    })
+}
+
 /// Send a retried streaming request's outcome to its receiver: the keys answered, the keys the
 /// store does not have, then a [`VeniceError::RateExceeded`] item if a 429 left keys unanswered,
 /// as the stream without retry sends that item alongside the keys the other routes answered.
@@ -1491,10 +1507,7 @@ impl RetriableAvroGenericStoreClient {
             // is not a retry success, matching Java's `pendingKeysFuture.remove(key) != null`
             // guard around `numKeysCompleted`.
             result.as_ref().map_or(0, |r| r.retry_resolved_keys),
-            // A request that ended on a 429 counts as failed even when partial success kept its
-            // answered keys. **Java**: `isCompletedSuccessfullyWithPartialResponse` sets
-            // `exceptionReceived` in `StatsAvroGenericStoreClient.recordRequestMetrics`.
-            result.as_ref().map_or(true, |r| r.rate_exceeded) || initial_panic.is_err(),
+            multi_key_request_failed(&result, num_keys) || initial_panic.is_err(),
         );
 
         initial_panic?;
@@ -1805,6 +1818,7 @@ impl RetriableAvroGenericStoreClient {
         is_partial_success_allowed: bool,
         read: ValueRead<Vec<u8>, T>,
     ) -> VeniceResult<MultiKeyRetryResult<K, T>> {
+        let num_keys = keys.len();
         // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
         // (RetriableAvroGenericStoreClient.java line 391)
         if let Some(ref mgr) = self.multi_key_long_tail_retry_manager {
@@ -1963,10 +1977,7 @@ impl RetriableAvroGenericStoreClient {
             // is not a retry success, matching Java's `pendingKeysFuture.remove(key) != null`
             // guard around `numKeysCompleted`.
             result.as_ref().map_or(0, |r| r.retry_resolved_keys),
-            // A request that ended on a 429 counts as failed even when partial success kept its
-            // answered keys. **Java**: `isCompletedSuccessfullyWithPartialResponse` sets
-            // `exceptionReceived` in `StatsAvroGenericStoreClient.recordRequestMetrics`.
-            result.as_ref().map_or(true, |r| r.rate_exceeded) || initial_panic.is_err(),
+            multi_key_request_failed(&result, num_keys) || initial_panic.is_err(),
         );
 
         initial_panic?;
