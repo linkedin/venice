@@ -197,9 +197,8 @@ async fn test_hyper_http_client_body_collect_error_surfaces_as_transport_error()
     }
 }
 
-/// Java R2 caps Venice client responses at `http.maxResponseSize` (32,000,000
-/// bytes in shared config). The Rust transport should enforce the same limit
-/// while reading the response body instead of buffering an unbounded payload.
+/// The transport caps each response body (`MAX_RESPONSE_SIZE`) while reading it, instead of
+/// buffering an unbounded payload, as Java's R2 client does with its `http.maxResponseSize`.
 #[tokio::test]
 async fn test_collect_response_body_enforces_max_response_size() {
     let port = spawn_test_server(200, b"four").await;

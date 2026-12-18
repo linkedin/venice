@@ -144,9 +144,15 @@ const H2_MAX_HEADER_LIST_SIZE: u32 = 8 * 1024;
 /// a Java-parity setting.
 const H2_MAX_FRAME_SIZE: u32 = 4 * 1024 * 1024;
 
-/// Match the Venice Java client shared config
-/// `__venice_client_r2DefaultClient__.r2Client.transportClientProperties.http.maxResponseSize`.
-const JAVA_R2_MAX_RESPONSE_SIZE: usize = 32_000_000;
+/// The most bytes one response body may hold. Each body is read into memory
+/// before it is decoded, so this bounds what a single response can allocate; a
+/// larger body fails its request with a transport error.
+///
+/// Java's fast client has no limit of its own: the R2 client the application
+/// passes in (`ClientConfig.setR2Client`) applies its `http.maxResponseSize`,
+/// which R2 defaults to 2 MiB. 32,000,000 bytes leaves room for large batch-get
+/// and compute responses.
+const MAX_RESPONSE_SIZE: usize = 32_000_000;
 
 /// Keep used h2 connections alive through sparse traffic gaps. Entries that
 /// adaptive least-loaded selection never touches do not establish a connection
@@ -380,6 +386,9 @@ pub const MAX_HYPER_CLIENT_POOL_SIZE: usize = 32;
 ///
 /// Every request carries the per-call [`CallContext`] in its extensions and
 /// passes through the optional [`HttpMiddleware`].
+///
+/// Each response body is read into memory and may hold at most 32,000,000
+/// bytes; a larger one fails its request with [`VeniceError::TransportError`].
 pub struct HyperHttpClient {
     /// Pool of independent GET clients. Each entry has its own hyper
     /// connection pool and connection task; a request picks the
@@ -802,7 +811,7 @@ async fn collect_response_body(
     response: hyper::Response<hyper::body::Incoming>,
     request_path: &str,
 ) -> VeniceResult<CollectedBody> {
-    collect_response_body_with_limit(response, request_path, JAVA_R2_MAX_RESPONSE_SIZE).await
+    collect_response_body_with_limit(response, request_path, MAX_RESPONSE_SIZE).await
 }
 
 /// Output of [`collect_response_body`] — parsed Venice metadata plus body bytes.
