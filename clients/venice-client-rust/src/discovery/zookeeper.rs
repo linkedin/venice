@@ -64,6 +64,19 @@ impl ZkD2Config {
 /// hosts as soon as any of them changes. If ZooKeeper cannot be read, transports keep using the last hosts they saw; if the
 /// session expires, the factory opens a new one.
 ///
+/// # Runtimes
+///
+/// The factory runs its background work on its callers' Tokio runtimes:
+///
+/// - The ZooKeeper session's task runs on the runtime that opened the session: the one that
+///   called [`connect`](Self::connect), or, once the factory has replaced a session that ended or
+///   whose task stopped, the one of the read that replaced it. If that runtime stops, the session
+///   stops with it, and the factory opens a new one at its next read.
+/// - Each transport's watch task runs on the runtime that created the transport, until the
+///   transport is dropped. It reads the service again as soon as the session ends or its task
+///   stops. If the transport's own runtime stops first, the transport keeps its last hosts, so
+///   create transports on a runtime that outlives them.
+///
 /// ```no_run
 /// # async fn example() -> venice_client::VeniceResult<()> {
 /// use venice_client::discovery::{ZkD2Config, ZkD2ServiceTransportFactory};
@@ -94,6 +107,8 @@ struct Snapshot {
 /// The service-record watch, plus the cluster-record and host-list watches once the service
 /// record names a cluster.
 struct Watches {
+    /// The session the watches were set in.
+    session: zk::SessionId,
     service: zk::OneshotWatcher,
     cluster: Option<(zk::OneshotWatcher, zk::OneshotWatcher)>,
 }
@@ -107,6 +122,28 @@ impl Watches {
                 event = record.changed() => event,
                 event = hosts.changed() => event,
             },
+        }
+    }
+}
+
+/// Why a read of a service failed.
+enum ReadError {
+    /// A request failed in a way that means the session is gone (see [`session_gone`]): reading
+    /// again needs a new session.
+    SessionGone(VeniceError),
+    Failed(VeniceError),
+}
+
+impl From<VeniceError> for ReadError {
+    fn from(error: VeniceError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ReadError> for VeniceError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::SessionGone(error) | ReadError::Failed(error) => error,
         }
     }
 }
@@ -142,8 +179,7 @@ impl ZkD2ServiceTransportFactory {
         http_client: Arc<dyn TransportClient>,
     ) -> VeniceResult<Arc<ServiceTransportClient>> {
         validate_service_name(service_name)?;
-        let client = self.client().await?;
-        let snapshot = self.read(&client, service_name).await?;
+        let snapshot = self.read_service(service_name).await?;
         let Some(service) = &snapshot.service else {
             return Err(VeniceError::ServiceDiscovery(format!(
                 "service '{service_name}' is not registered under {}/services",
@@ -183,17 +219,33 @@ impl ZkD2ServiceTransportFactory {
         loop {
             match pending.take() {
                 Some(watches) => {
+                    let session = watches.session;
+                    // zookeeper-client panics in a watch whose session's task was dropped without
+                    // ending the session, as when the runtime running that task stops, so the
+                    // watches are awaited in a task of their own.
+                    let mut watch = tokio::task::JoinSet::new();
+                    watch.spawn(watches.changed());
                     tokio::select! {
-                        event = watches.changed() => {
-                            log::debug!("D2 service '{service_name}': {event:?}");
-                            if event.event_type == zk::EventType::Session {
-                                log::info!(
-                                    "ZooKeeper session {:?} while watching D2 service \
-                                     '{service_name}'",
-                                    event.session_state
-                                );
+                        joined = watch.join_next() => match joined {
+                            Some(Ok(event)) => {
+                                log::debug!("D2 service '{service_name}': {event:?}");
+                                if event.event_type == zk::EventType::Session {
+                                    log::info!(
+                                        "ZooKeeper session {:?} while watching D2 service \
+                                         '{service_name}'",
+                                        event.session_state
+                                    );
+                                }
                             }
-                        }
+                            _ => {
+                                log::warn!(
+                                    "ZooKeeper session {session} stopped while watching D2 \
+                                     service '{service_name}', as when the runtime that opened \
+                                     it stops; opening a new one"
+                                );
+                                self.discard(session).await;
+                            }
+                        },
                         // Safety net: re-read even if no watch fires, so a missed event cannot
                         // leave the hosts stale for longer than this.
                         _ = tokio::time::sleep(RESYNC_INTERVAL) => {}
@@ -204,10 +256,7 @@ impl ZkD2ServiceTransportFactory {
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
             }
-            let read = match self.client().await {
-                Ok(client) => self.read(&client, &service_name).await,
-                Err(e) => Err(e),
-            };
+            let read = self.read_service(&service_name).await;
             let Some(shared) = target.upgrade() else {
                 return;
             };
@@ -259,12 +308,42 @@ impl ZkD2ServiceTransportFactory {
         Ok(client)
     }
 
+    /// Forgets the session `id` if it still is the factory's, so that the next
+    /// [`client`](Self::client) call opens a new one.
+    async fn discard(&self, id: zk::SessionId) {
+        let mut session = self.inner.session.lock().await;
+        if session
+            .as_ref()
+            .is_some_and(|client| client.session_id() == id)
+        {
+            *session = None;
+        }
+    }
+
+    /// Reads the service through the factory's session, opening a new session and reading again
+    /// if a request shows that the session is gone.
+    async fn read_service(&self, service_name: &str) -> VeniceResult<Snapshot> {
+        let client = self.client().await?;
+        match self.read(&client, service_name).await {
+            Err(ReadError::SessionGone(error)) => {
+                log::info!(
+                    "ZooKeeper session {} is gone ({error}); opening a new one",
+                    client.session_id()
+                );
+                self.discard(client.session_id()).await;
+                let client = self.client().await?;
+                Ok(self.read(&client, service_name).await?)
+            }
+            read => Ok(read?),
+        }
+    }
+
     /// Reads the service record, its cluster's record and its cluster's host list, and sets
     /// watches on all three.
     ///
     /// A missing service record, cluster record or host list is not an error here: it yields no
     /// hosts and a watch that fires when the node is created.
-    async fn read(&self, client: &zk::Client, service_name: &str) -> VeniceResult<Snapshot> {
+    async fn read(&self, client: &zk::Client, service_name: &str) -> Result<Snapshot, ReadError> {
         for _ in 0..READ_ATTEMPTS {
             if let Some(snapshot) = self.try_read(client, service_name).await? {
                 return Ok(snapshot);
@@ -273,7 +352,8 @@ impl ZkD2ServiceTransportFactory {
         Err(VeniceError::ServiceDiscovery(format!(
             "D2 registry entries of service '{service_name}' kept appearing and disappearing \
              while being read"
-        )))
+        ))
+        .into())
     }
 
     /// One attempt of [`Self::read`]. Returns `None` when a node that was missing appeared before
@@ -282,7 +362,7 @@ impl ZkD2ServiceTransportFactory {
         &self,
         client: &zk::Client,
         service_name: &str,
-    ) -> VeniceResult<Option<Snapshot>> {
+    ) -> Result<Option<Snapshot>, ReadError> {
         let service_path = format!("{}/services/{service_name}", self.inner.base_path);
         let (bytes, service_watch) = match client.get_and_watch_data(&service_path).await {
             Ok((bytes, _, watch)) => (bytes, watch),
@@ -294,6 +374,7 @@ impl ZkD2ServiceTransportFactory {
                     cluster: None,
                     announced: 0,
                     watches: Watches {
+                        session: client.session_id(),
                         service: watch,
                         cluster: None,
                     },
@@ -344,6 +425,7 @@ impl ZkD2ServiceTransportFactory {
             service: Some(service),
             cluster,
             watches: Watches {
+                session: client.session_id(),
                 service: service_watch,
                 cluster: Some((cluster_watch, hosts_watch)),
             },
@@ -356,7 +438,7 @@ impl ZkD2ServiceTransportFactory {
 async fn watch_creation(
     client: &zk::Client,
     path: &str,
-) -> VeniceResult<Option<zk::OneshotWatcher>> {
+) -> Result<Option<zk::OneshotWatcher>, ReadError> {
     match client.check_and_watch_stat(path).await {
         Ok((None, watch)) => Ok(Some(watch)),
         Ok((Some(_), _)) => Ok(None),
@@ -388,8 +470,29 @@ fn normalize_base_path(base_path: &str) -> VeniceResult<String> {
     Ok(format!("/{trimmed}"))
 }
 
-fn zk_error(operation: &str, path: &str, error: zk::Error) -> VeniceError {
-    VeniceError::ServiceDiscovery(format!("ZooKeeper {operation} of {path} failed: {error}"))
+fn zk_error(operation: &str, path: &str, error: zk::Error) -> ReadError {
+    let gone = session_gone(&error);
+    let error =
+        VeniceError::ServiceDiscovery(format!("ZooKeeper {operation} of {path} failed: {error}"));
+    if gone {
+        ReadError::SessionGone(error)
+    } else {
+        ReadError::Failed(error)
+    }
+}
+
+/// Whether a request failed because the session is gone for good: it expired, failed
+/// authentication or was closed, or its task stopped, as when the runtime running it stops. A
+/// stopped task does not end the session, which keeps reporting its last state, so requests then
+/// fail with `UnexpectedError`.
+fn session_gone(error: &zk::Error) -> bool {
+    matches!(
+        error,
+        zk::Error::SessionExpired
+            | zk::Error::AuthFailed
+            | zk::Error::ClientClosed
+            | zk::Error::UnexpectedError(_)
+    )
 }
 
 impl fmt::Debug for ZkD2ServiceTransportFactory {
@@ -862,6 +965,53 @@ mod tests {
         let new_session = factory.client().await.unwrap();
         assert_ne!(new_session.session_id(), old_session.session_id());
         registry.remove().await;
+    }
+
+    /// The session's task runs on the runtime that opened it. Stopping that runtime drops the
+    /// task without ending the session; transports running on another runtime, and new ones,
+    /// keep working.
+    #[test]
+    fn session_whose_runtime_stopped_is_replaced() {
+        let Some(address) = zk_address() else { return };
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let main = runtime();
+        let registry = main.block_on(async {
+            let registry = Registry::new(&address).await;
+            registry.register_service("svc", "svc_d2_cluster").await;
+            registry
+                .announce("svc_d2_cluster", "http://127.0.0.1:17001", 1.0)
+                .await;
+            registry
+        });
+        let opener = runtime();
+        let factory = opener.block_on(registry.factory(&address));
+        // A factory without transports finds out only from its next request.
+        let idle = opener.block_on(registry.factory(&address));
+        let http = Arc::new(RecordingHttp::default());
+        let transport = main
+            .block_on(factory.create_transport("svc", http.clone()))
+            .unwrap();
+        drop(opener);
+
+        main.block_on(async {
+            registry
+                .announce("svc_d2_cluster", "http://127.0.0.1:17002", 1.0)
+                .await;
+            let both = [
+                host("http://127.0.0.1:17001", 1.0),
+                host("http://127.0.0.1:17002", 1.0),
+            ];
+            wait_for_hosts(&transport, &both).await;
+            let second = idle.create_transport("svc", http).await.unwrap();
+            assert_eq!(hosts(&second), both);
+            registry.remove().await;
+        });
     }
 
     #[tokio::test]
