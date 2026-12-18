@@ -107,7 +107,7 @@ cargo test --all-features
 ```
 
 Tests that need ZooKeeper run when `VENICE_TEST_ZOOKEEPER` names one. The end-to-end test needs a running cluster:
-`scripts/standalone-cluster.sh` builds one from this repository, pushes two test stores and writes the variables the
+`scripts/standalone-cluster.sh` builds one from this repository, pushes three test stores and writes the variables the
 test reads.
 
 ```text
