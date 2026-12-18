@@ -2229,6 +2229,135 @@ async fn instance_errors_are_counted_only_when_a_route_was_sent() {
     }
 }
 
+/// How many samples each of Java's four healthy-only timing metrics holds for `store`:
+/// serialization, submission to handling, decompression, deserialization.
+fn healthy_only_timing_counts(
+    reader: &crate::metrics::test_metrics::TestMetricReader,
+    store: &str,
+) -> [u64; 4] {
+    [
+        crate::metrics::METRIC_REQUEST_SERIALIZATION_TIME,
+        crate::metrics::METRIC_CALL_SUBMISSION_TO_HANDLING_TIME,
+        crate::metrics::METRIC_RESPONSE_DECOMPRESSION_TIME,
+        crate::metrics::METRIC_RESPONSE_DESERIALIZATION_TIME,
+    ]
+    .map(|metric| {
+        crate::metrics::test_metrics::get_histogram_count_with_dimension(
+            reader,
+            metric,
+            crate::metrics::DIM_STORE_NAME,
+            store,
+        )
+    })
+}
+
+/// A failed request records none of the serialization, submission-to-handling, decompression and
+/// deserialization times. Java records them in the healthy branch of
+/// `StatsAvroGenericStoreClient.recordRequestMetrics`, each only when positive, so a single get
+/// that waits out the routing timeout does not report a second of submission-to-handling time.
+#[tokio::test]
+async fn a_failed_request_records_no_healthy_only_timings() {
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+
+    const SINGLE_STORE: &str = "single_get_failed_timings_store";
+    let single = make_batch_get_client_with_store_name_and_meter(
+        SINGLE_STORE,
+        Arc::new(ErrorTransportClient),
+        meter.clone(),
+    )
+    .await;
+    let result = single
+        .get(
+            &VeniceKey::from_string("key".to_string()),
+            &CallContext::empty(),
+        )
+        .await;
+    assert!(result.is_err(), "the read must fail for this to be a test");
+    assert_eq!(
+        healthy_only_timing_counts(&reader, SINGLE_STORE),
+        [0, 0, 0, 0]
+    );
+
+    // The value is decompressed and the response deserialized before the read fails, so each
+    // timing is positive and only the outcome keeps it out.
+    const BATCH_STORE: &str = "batch_get_failed_timings_store";
+    let batch = make_batch_get_client_with_store_name_and_meter(
+        BATCH_STORE,
+        Arc::new(BatchGetTransportClient::new(&[(0, b"value".to_vec(), 1)])),
+        meter,
+    )
+    .await;
+    let keys: HashSet<VeniceKey<String>> = ["key1"]
+        .iter()
+        .map(|s| VeniceKey::from_string(s.to_string()))
+        .collect();
+    let unreadable: ValueRead<EntityResponse, Vec<u8>> = Arc::new(|_| {
+        Err(VeniceError::DeserializationError(
+            "unreadable value".to_string(),
+        ))
+    });
+    let result = batch
+        .batch_get_read(keys, &CallContext::empty(), unreadable)
+        .await;
+    assert!(result.is_err(), "the read must fail for this to be a test");
+    assert_eq!(
+        healthy_only_timing_counts(&reader, BATCH_STORE),
+        [0, 0, 0, 0]
+    );
+}
+
+/// A healthy request still records the serialization and submission-to-handling times.
+#[tokio::test]
+async fn a_healthy_request_records_its_timings() {
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+
+    const SINGLE_STORE: &str = "single_get_healthy_timings_store";
+    let single = make_batch_get_client_with_store_name_and_meter(
+        SINGLE_STORE,
+        Arc::new(ValueTransportClient(b"value".to_vec())),
+        meter.clone(),
+    )
+    .await;
+    single
+        .get(
+            &VeniceKey::from_string("key".to_string()),
+            &CallContext::empty(),
+        )
+        .await
+        .expect("the read succeeds");
+    let [serialization, submission, ..] = healthy_only_timing_counts(&reader, SINGLE_STORE);
+    assert_eq!((serialization, submission), (1, 1), "single get");
+
+    const BATCH_STORE: &str = "batch_get_healthy_timings_store";
+    let batch = make_batch_get_client_with_store_name_and_meter(
+        BATCH_STORE,
+        Arc::new(BatchGetTransportClient::new(&[(0, b"value".to_vec(), 1)])),
+        meter,
+    )
+    .await;
+    let keys: HashSet<VeniceKey<String>> = ["key1"]
+        .iter()
+        .map(|s| VeniceKey::from_string(s.to_string()))
+        .collect();
+    batch
+        .batch_get(keys, &test_context())
+        .await
+        .expect("the read succeeds");
+    assert_eq!(
+        healthy_only_timing_counts(&reader, BATCH_STORE),
+        [1, 1, 1, 1],
+        "batch get"
+    );
+}
+
 /// A single get whose value does not read fails, as a value that fails to deserialize does in
 /// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
 /// and the route, which answered, stays healthy.
@@ -3086,17 +3215,6 @@ async fn test_get_key_not_found_records_call_submission_to_handling_time() {
     let result = client.get(&key, &test_context()).await;
     assert!(result.unwrap().is_none());
     // No panic — metric recorded on the 404 path.
-}
-
-/// Single-get: transport error still records submission-to-handling time.
-#[tokio::test]
-async fn test_get_transport_error_records_call_submission_to_handling_time() {
-    let client = make_routable_client(4, Arc::new(ErrorTransportClient)).await;
-    let key = VeniceKey::from_string("any_key".to_string());
-
-    let result = client.get(&key, &test_context()).await;
-    assert!(result.is_err());
-    // No panic — metric still recorded (timing captures the transport error latency).
 }
 
 /// Batch-get: submission-to-handling time is recorded after complete().

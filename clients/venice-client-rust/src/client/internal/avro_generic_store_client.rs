@@ -780,10 +780,6 @@ impl AvroGenericStoreClient {
                     health_monitor.get_overloaded_instance_count(),
                 );
 
-            // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
-            self.client_metrics
-                .record_request_serialization_time(RequestType::SingleGet, serialization_time_ms);
-
             // **Rust-only**: Report the key transcoding time to the metadata extension.
             // transcode_time_ns is 0 without a key transcoder (timing skipped above).
             if transcode_time_ns > 0
@@ -795,22 +791,37 @@ impl AvroGenericStoreClient {
                 );
             }
 
-            // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
-            let submission_to_handling = request_context
-                .base()
-                .get_request_submission_to_response_handling_time();
-            if submission_to_handling > 0.0 {
-                self.client_metrics.record_call_submission_to_handling_time(
-                    RequestType::SingleGet,
-                    submission_to_handling,
-                );
-            }
+            // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics records these four in
+            // its healthy branch only, each only when positive. A failed request, a routing
+            // timeout included, records none of them.
+            if result.is_ok() {
+                // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
+                if serialization_time_ms > 0.0 {
+                    self.client_metrics.record_request_serialization_time(
+                        RequestType::SingleGet,
+                        serialization_time_ms,
+                    );
+                }
 
-            // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
-            let decompression_time = request_context.base().get_decompression_time();
-            if decompression_time > 0.0 {
-                self.client_metrics
-                    .record_response_decompression_time(RequestType::SingleGet, decompression_time);
+                // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
+                let submission_to_handling = request_context
+                    .base()
+                    .get_request_submission_to_response_handling_time();
+                if submission_to_handling > 0.0 {
+                    self.client_metrics.record_call_submission_to_handling_time(
+                        RequestType::SingleGet,
+                        submission_to_handling,
+                    );
+                }
+
+                // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
+                let decompression_time = request_context.base().get_decompression_time();
+                if decompression_time > 0.0 {
+                    self.client_metrics.record_response_decompression_time(
+                        RequestType::SingleGet,
+                        decompression_time,
+                    );
+                }
             }
         }
 
@@ -2230,12 +2241,6 @@ impl AvroGenericStoreClient {
                     );
                 }
 
-                // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
-                client_metrics.record_request_serialization_time(
-                    request_type,
-                    request_context.base().get_request_serialization_time(),
-                );
-
                 // **Rust-only**: Report the request's transcoding time to the metadata
                 // extension. A positive value means route_batch_request timed a key transcoder
                 // (the `time_transcode` guard) or a compute caller reported body transcoding.
@@ -2247,30 +2252,44 @@ impl AvroGenericStoreClient {
                         .on_request_transcoded(request_type, transcode_ns as f64 / 1_000_000.0);
                 }
 
-                // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
-                let submission_to_handling = request_context
-                    .base()
-                    .get_request_submission_to_response_handling_time();
-                if submission_to_handling > 0.0 {
-                    client_metrics.record_call_submission_to_handling_time(
-                        request_type,
-                        submission_to_handling,
-                    );
-                }
+                // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics records these four
+                // in its healthy branch only, each only when positive.
+                if !any_route_failed {
+                    // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
+                    let serialization_time =
+                        request_context.base().get_request_serialization_time();
+                    if serialization_time > 0.0 {
+                        client_metrics
+                            .record_request_serialization_time(request_type, serialization_time);
+                    }
 
-                // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
-                let decompression_time = request_context.base().get_decompression_time();
-                if decompression_time > 0.0 {
-                    client_metrics
-                        .record_response_decompression_time(request_type, decompression_time);
-                }
+                    // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
+                    let submission_to_handling = request_context
+                        .base()
+                        .get_request_submission_to_response_handling_time();
+                    if submission_to_handling > 0.0 {
+                        client_metrics.record_call_submission_to_handling_time(
+                            request_type,
+                            submission_to_handling,
+                        );
+                    }
 
-                // **Java**: clientStats.recordResponseDeserializationTime(requestContext.responseDeserializationTime);
-                let deserialization_time =
-                    request_context.base().get_response_deserialization_time();
-                if deserialization_time > 0.0 {
-                    client_metrics
-                        .record_response_deserialization_time(request_type, deserialization_time);
+                    // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
+                    let decompression_time = request_context.base().get_decompression_time();
+                    if decompression_time > 0.0 {
+                        client_metrics
+                            .record_response_decompression_time(request_type, decompression_time);
+                    }
+
+                    // **Java**: clientStats.recordResponseDeserializationTime(requestContext.responseDeserializationTime);
+                    let deserialization_time =
+                        request_context.base().get_response_deserialization_time();
+                    if deserialization_time > 0.0 {
+                        client_metrics.record_response_deserialization_time(
+                            request_type,
+                            deserialization_time,
+                        );
+                    }
                 }
             }
 
