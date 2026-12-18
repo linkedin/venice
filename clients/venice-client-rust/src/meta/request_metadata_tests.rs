@@ -904,17 +904,21 @@ fn test_metadata_response_record_deserialization() {
     assert_eq!(record.latest_super_set_value_schema_id, 3);
 }
 
+/// The builder rejects VSON stores and HAR clusters; a config changed after `build()` must not run
+/// without the feature it asked for either.
 #[tokio::test]
-async fn test_from_config_non_server_based_mode() {
-    use crate::config::client_config::StoreMetadataFetchMode;
-    let config = ClientConfig::test_builder()
-        .store_metadata_fetch_mode(StoreMetadataFetchMode::DaVinciBased)
-        .build()
-        .expect("Failed to build config");
-
-    let result = RequestBasedMetadata::from_config(config).await;
-    assert!(result.is_err());
-    assert!(matches!(result, Err(VeniceError::ConfigError(_))));
+async fn from_config_rejects_unsupported_settings_set_after_build() {
+    let mut vson = ClientConfig::for_test();
+    vson.vson_store = true;
+    let mut har = ClientConfig::for_test();
+    har.har_clusters.insert("venice-1".to_string());
+    for (config, setting) in [(vson, "vson_store"), (har, "har_clusters")] {
+        match RequestBasedMetadata::from_config(config).await {
+            Err(VeniceError::ConfigError(msg)) => assert!(msg.contains(setting), "{msg}"),
+            Err(other) => panic!("expected ConfigError, got {other:?}"),
+            Ok(_) => panic!("expected ConfigError, got a client"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -4109,4 +4113,18 @@ async fn test_route_batch_request_with_key_transcoder_records_transcode_time() {
         .unwrap();
 
     assert!(ctx.base().get_transcode_time_ns() > 0);
+}
+
+/// Java falls back to its 20-second default for a warmup timeout that is not positive; a zero one
+/// would end every warmup on its first poll.
+#[test]
+fn a_zero_warmup_timeout_means_the_default() {
+    assert_eq!(
+        effective_warmup_timeout(Duration::ZERO),
+        crate::config::client_config::DEFAULT_CONN_WARMUP_TIMEOUT
+    );
+    assert_eq!(
+        effective_warmup_timeout(Duration::from_secs(3)),
+        Duration::from_secs(3)
+    );
 }

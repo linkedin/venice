@@ -61,6 +61,16 @@ use tokio::task::JoinHandle;
 /// Java: `private static final AtomicLong REQUEST_ID_GENERATOR = new AtomicLong();` (line 35)
 static REQUEST_ID_GENERATOR: AtomicI64 = AtomicI64::new(0);
 
+/// The warmup timeout to use. Java falls back to its 20-second default for a timeout that is not
+/// positive (RequestBasedMetadata.java lines 184-186); a zero one would end every warmup at once.
+fn effective_warmup_timeout(configured: Duration) -> Duration {
+    if configured.is_zero() {
+        crate::config::client_config::DEFAULT_CONN_WARMUP_TIMEOUT
+    } else {
+        configured
+    }
+}
+
 /// Default batch get limit
 /// Java: `Store.DEFAULT_BATCH_GET_LIMIT = 500` (Store.java)
 const DEFAULT_BATCH_GET_LIMIT: i32 = 500;
@@ -332,17 +342,21 @@ impl RequestBasedMetadata {
     /// }
     /// ```
     pub async fn from_config(config: impl Into<crate::config::ClientConfig>) -> VeniceResult<Self> {
-        use crate::config::client_config::StoreMetadataFetchMode;
-
         let config = config.into();
 
-        // Check metadata fetch mode
-        // **Java**: Line 48
-        if config.store_metadata_fetch_mode != StoreMetadataFetchMode::ServerBased {
-            return Err(VeniceError::ConfigError(format!(
-                "Store metadata fetch mode {:?} is not supported. Only ServerBased mode is implemented.",
-                config.store_metadata_fetch_mode
-            )));
+        // The builder rejects both, but the fields are public, so a config changed after `build()`
+        // would otherwise run without the feature it asked for.
+        if config.vson_store {
+            return Err(VeniceError::ConfigError(
+                "vson_store is not supported".to_string(),
+            ));
+        }
+        if !config.har_clusters.is_empty() {
+            return Err(VeniceError::ConfigError(
+                "har_clusters is not supported: this client does not switch to HelixAssisted \
+                 routing for the clusters in it"
+                    .to_string(),
+            ));
         }
 
         // Validate required fields
@@ -1596,7 +1610,7 @@ impl RequestBasedMetadata {
             partition_count,
             &self.warmup_futures,
             &transport_client,
-            self.config.metadata_conn_warmup_timeout,
+            effective_warmup_timeout(self.config.metadata_conn_warmup_timeout),
             &|v, p| self.get_replicas(v, p),
         )
         .await

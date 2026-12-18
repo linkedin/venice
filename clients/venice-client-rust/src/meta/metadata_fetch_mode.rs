@@ -3,17 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Determines how store metadata is fetched
+/// Determines how store metadata is fetched. Java's only mode is `SERVER_BASED_METADATA`, and so is
+/// this client's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum StoreMetadataFetchMode {
-    /// Fetch metadata directly from Venice servers (default)
-    /// This mode queries Venice routers/servers for metadata via HTTP
+    /// Fetch metadata from the store's Venice servers over HTTP (the default)
     #[default]
     #[serde(rename = "SERVER_BASED_METADATA")]
     ServerBased,
-    // Future modes could include:
-    // - CLIENT_BASED_METADATA (client-side caching)
-    // - HYBRID_METADATA (combination of server and client)
 }
 
 impl StoreMetadataFetchMode {

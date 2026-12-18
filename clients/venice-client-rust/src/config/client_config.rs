@@ -70,14 +70,7 @@ pub const DEFAULT_LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_COMPUTE: &str =
 /// the caller (or any scatter-gather spawn) indefinitely.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Metadata fetch mode determines how store metadata is retrieved
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreMetadataFetchMode {
-    /// Fetch metadata from Venice server
-    ServerBased,
-    /// Fetch metadata from Da Vinci client
-    DaVinciBased,
-}
+pub use crate::meta::StoreMetadataFetchMode;
 
 /// Main configuration for Venice Fast Client
 ///
@@ -111,7 +104,8 @@ pub struct ClientConfig {
     /// Interval for refreshing store metadata
     pub metadata_refresh_interval: Duration,
 
-    /// Whether this is a VSON format store
+    /// Whether this is a VSON format store. VSON stores are not supported: the builder rejects
+    /// `true`, and so does the client when the field is set after `build()`.
     pub vson_store: bool,
 
     // Long-tail retry configuration
@@ -138,7 +132,8 @@ pub struct ClientConfig {
     pub long_tail_retry_budget_enforcement_window_ms: u64,
 
     /// Fraction of request QPS allowed as retries (e.g. 0.1 = 10%).
-    /// Must be in the range [0.0, 1.0]. Set to 0.0 to disable retry budgeting.
+    /// Must be finite and in the range [0.0, 1.0], which the builder checks. Set to 0.0 to disable
+    /// retry budgeting.
     ///
     /// **Java field**: `ClientConfig.retryBudgetPercentage` (default 0.1)
     pub retry_budget_percentage: f64,
@@ -218,13 +213,16 @@ pub struct ClientConfig {
     /// Enable connection warmup for metadata fetching
     pub is_metadata_conn_warmup_enabled: bool,
 
-    /// Timeout for connection warmup to complete
-    /// **Java field**: `private final long connWarmupTimeoutInSeconds` (RequestBasedMetadata.java line 81)
+    /// How long a metadata refresh waits for connection warmup. Zero means the 20-second default,
+    /// as Java treats a timeout that is not positive.
+    ///
+    /// **Java field**: `connWarmupTimeoutInSeconds` (RequestBasedMetadata.java lines 184-186)
     pub metadata_conn_warmup_timeout: Duration,
 
     // HAR (High Availability Routing) configuration
-    /// Set of HAR cluster names. The builder rejects a non-empty set, because this client does
-    /// not switch to `HelixAssisted` routing for them (see `ClientConfigBuilder::har_clusters`).
+    /// Set of HAR cluster names. The builder and the client reject a non-empty set, because this
+    /// client does not switch to `HelixAssisted` routing for them (see
+    /// `ClientConfigBuilder::har_clusters`).
     pub har_clusters: HashSet<String>,
 
     /// Partitioners for stores whose metadata names a class other than
@@ -274,12 +272,9 @@ pub struct ClientConfig {
     /// **Java**: `ClientConfig.getInstanceHealthMonitorConfig()`
     pub instance_health_monitor_config: InstanceHealthMonitorConfig,
 
-    /// Per-request HTTP timeout for both GET and POST.
-    ///
-    /// Applied by [`HyperHttpClient`] — equivalent to Java R2's
-    /// `http.requestTimeout`. Exposed on `ClientConfig` so the value is also
-    /// visible to the rest of the client; the actual enforcement lives in the
-    /// transport.
+    /// Per-request HTTP timeout for both GET and POST, used when the builder constructs the
+    /// [`HyperHttpClient`]. Like the pool settings, it records the builder input: a supplied
+    /// `http_client` keeps its own timeout, and changing this field after `build()` has no effect.
     pub request_timeout: Duration,
 
     /// Number of parallel hyper Clients backing single-get (HTTP GET) in the
@@ -627,18 +622,6 @@ mod tests {
     }
 
     #[test]
-    fn test_store_metadata_fetch_mode() {
-        assert_eq!(
-            StoreMetadataFetchMode::ServerBased,
-            StoreMetadataFetchMode::ServerBased
-        );
-        assert_ne!(
-            StoreMetadataFetchMode::ServerBased,
-            StoreMetadataFetchMode::DaVinciBased
-        );
-    }
-
-    #[test]
     fn test_config_with_all_settings() {
         let config = ClientConfig::test_builder()
             .cluster_discovery_d2_service("custom-discovery")
@@ -691,7 +674,7 @@ mod tests {
             .long_tail_retry_enabled_for_batch_get(false)
             .is_metadata_conn_warmup_enabled(true)
             .least_loaded_routing_strategy_for_helix_group_routing(false)
-            .store_metadata_fetch_mode(StoreMetadataFetchMode::DaVinciBased)
+            .store_metadata_fetch_mode(StoreMetadataFetchMode::ServerBased)
             .build()
             .expect("Failed to build config");
 
@@ -706,7 +689,7 @@ mod tests {
         assert!(!config.is_least_loaded_routing_strategy_for_helix_group_routing());
         assert_eq!(
             config.store_metadata_fetch_mode(),
-            StoreMetadataFetchMode::DaVinciBased
+            StoreMetadataFetchMode::ServerBased
         );
     }
 
@@ -717,28 +700,6 @@ mod tests {
         let debug_str = format!("{:?}", config);
         assert!(debug_str.contains("ClientConfig"));
         assert!(debug_str.contains("test_store"));
-    }
-
-    #[test]
-    fn test_store_metadata_fetch_mode_equality() {
-        let config1 = ClientConfig::test_builder()
-            .store_metadata_fetch_mode(StoreMetadataFetchMode::ServerBased)
-            .build()
-            .unwrap();
-
-        let config2 = ClientConfig::test_builder()
-            .store_metadata_fetch_mode(StoreMetadataFetchMode::DaVinciBased)
-            .build()
-            .unwrap();
-
-        assert_eq!(
-            config1.store_metadata_fetch_mode(),
-            StoreMetadataFetchMode::ServerBased
-        );
-        assert_ne!(
-            config1.store_metadata_fetch_mode(),
-            config2.store_metadata_fetch_mode()
-        );
     }
 
     #[test]

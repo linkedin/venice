@@ -167,6 +167,7 @@ impl ClientConfigBuilder {
     // Long-tail retry configuration methods
 
     /// Set the long-tail retry threshold for single get operations. Defaults to 1 ms, as in Java.
+    /// `build()` rejects zero while single-get retry is enabled, as Java does.
     pub fn long_tail_retry_threshold_for_single_get(mut self, threshold: Duration) -> Self {
         self.long_tail_retry_threshold_for_single_get = Some(threshold);
         self
@@ -236,6 +237,34 @@ impl ClientConfigBuilder {
     /// Enable or disable long-tail retry for compute operations
     pub fn long_tail_retry_enabled_for_compute(mut self, enabled: bool) -> Self {
         self.long_tail_retry_enabled_for_compute = Some(enabled);
+        self
+    }
+
+    /// Set the window over which the long-tail retry budget is recomputed from the request rate.
+    /// Defaults to 60 seconds, as in Java. Zero turns the budget off, so long-tail retries are not
+    /// limited.
+    ///
+    /// **Java method**: `setLongTailRetryBudgetEnforcementWindowInMs(long)`
+    pub fn long_tail_retry_budget_enforcement_window(mut self, window: Duration) -> Self {
+        self.long_tail_retry_budget_enforcement_window_ms =
+            Some(u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
+        self
+    }
+
+    /// Set the long-tail retry budget window in milliseconds. See
+    /// [`long_tail_retry_budget_enforcement_window`](Self::long_tail_retry_budget_enforcement_window).
+    pub fn long_tail_retry_budget_enforcement_window_millis(mut self, millis: u64) -> Self {
+        self.long_tail_retry_budget_enforcement_window_ms = Some(millis);
+        self
+    }
+
+    /// Set the long-tail retries allowed per window as a share of the requests, between 0.0 and
+    /// 1.0. Defaults to 0.1, as in Java. Zero turns the budget off, so long-tail retries are not
+    /// limited. `build()` rejects a value outside that range or not finite.
+    ///
+    /// **Java method**: `setRetryBudgetPercentage(double)`
+    pub fn retry_budget_percentage(mut self, percentage: f64) -> Self {
+        self.retry_budget_percentage = Some(percentage);
         self
     }
 
@@ -337,8 +366,10 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the timeout for connection warmup
-    /// **Java**: `connWarmupTimeoutInSeconds` (RequestBasedMetadata.java line 81)
+    /// Set how long a metadata refresh waits for connection warmup. Defaults to 20 seconds. Zero
+    /// also means the default, as Java treats a timeout that is not positive.
+    ///
+    /// **Java**: `connWarmupTimeoutInSeconds` (RequestBasedMetadata.java lines 184-186)
     pub fn metadata_conn_warmup_timeout(mut self, timeout: Duration) -> Self {
         self.metadata_conn_warmup_timeout = Some(timeout);
         self
@@ -485,7 +516,8 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the store load controller window size
+    /// Set the store load controller window size. Java takes whole seconds, so `build()` rejects a
+    /// fraction of a second while the controller is enabled.
     pub fn store_load_controller_window_size(mut self, window_size: Duration) -> Self {
         self.store_load_controller_window_size = Some(window_size);
         self
@@ -497,7 +529,8 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the store load controller rejection ratio update interval
+    /// Set the store load controller rejection ratio update interval. Java takes whole seconds, so
+    /// `build()` rejects a fraction of a second while the controller is enabled.
     pub fn store_load_controller_rejection_ratio_update_interval(
         mut self,
         interval: Duration,
@@ -588,14 +621,15 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the per-request HTTP timeout applied to all GET and POST calls
-    /// by the underlying [`HyperHttpClient`].
+    /// Set the per-request HTTP timeout applied to all GET and POST calls by the
+    /// [`HyperHttpClient`] the builder constructs. `build()` rejects zero. Ignored if an
+    /// `http_client` is supplied, which keeps its own timeout.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
     }
 
-    /// Set the per-request HTTP timeout in milliseconds.
+    /// Set the per-request HTTP timeout in milliseconds. See [`request_timeout`](Self::request_timeout).
     pub fn request_timeout_millis(mut self, millis: u64) -> Self {
         self.request_timeout = Some(Duration::from_millis(millis));
         self
@@ -777,6 +811,60 @@ impl ClientConfigBuilder {
                 return Err(ConfigError::InvalidConfig(format!(
                     "invalid {label} range-based retry threshold {spec:?}: {e}"
                 )));
+            }
+        }
+
+        // Java checks the budget share when the config is built (ClientConfig.java lines 288-290).
+        // A NaN passes Java's comparisons and silently turns the budget off; it is rejected here.
+        if let Some(percentage) = self.retry_budget_percentage
+            && !(percentage.is_finite() && (0.0..=1.0).contains(&percentage))
+        {
+            return Err(ConfigError::InvalidConfig(format!(
+                "retry_budget_percentage must be between 0.0 and 1.0, got {percentage}"
+            )));
+        }
+
+        // Java rejects a threshold that is not positive while single-get retry is enabled
+        // (ClientConfig.java lines 217-222). A zero threshold would retry every single get at once.
+        if self.long_tail_retry_enabled_for_single_get.unwrap_or(true)
+            && self
+                .long_tail_retry_threshold_for_single_get
+                .is_some_and(|d| d.is_zero())
+        {
+            return Err(ConfigError::InvalidConfig(
+                "long_tail_retry_threshold_for_single_get must be positive while single-get \
+                 long-tail retry is enabled"
+                    .to_string(),
+            ));
+        }
+
+        // Every request through the HTTP client the builder makes would time out at once.
+        if self.http_client.is_none() && self.request_timeout.is_some_and(|d| d.is_zero()) {
+            return Err(ConfigError::InvalidConfig(
+                "request_timeout must be positive".to_string(),
+            ));
+        }
+
+        // Java takes the store load controller's window and interval in whole seconds. A fraction
+        // would be dropped below, so a 500 ms interval would turn into zero.
+        if self.store_load_controller_enabled.unwrap_or(false) {
+            for (name, value) in [
+                (
+                    "store_load_controller_window_size",
+                    self.store_load_controller_window_size,
+                ),
+                (
+                    "store_load_controller_rejection_ratio_update_interval",
+                    self.store_load_controller_rejection_ratio_update_interval,
+                ),
+            ] {
+                if let Some(value) = value
+                    && value.subsec_nanos() != 0
+                {
+                    return Err(ConfigError::InvalidConfig(format!(
+                        "{name} must be a whole number of seconds, got {value:?}"
+                    )));
+                }
             }
         }
 
@@ -1245,21 +1333,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_store_metadata_fetch_mode() {
-        let config = ClientConfig::test_builder()
-            .store_metadata_fetch_mode(StoreMetadataFetchMode::DaVinciBased)
-            .build()
-            .expect("Failed to build config");
-
-        assert_eq!(
-            config.store_metadata_fetch_mode,
-            StoreMetadataFetchMode::DaVinciBased
-        );
-    }
-
-    /// VSON stores are not implemented, so enabling them fails the build instead of reporting a
-    /// feature that is not there.
     #[test]
     fn test_unsupported_settings_are_rejected() {
         let err = ClientConfig::test_builder()
@@ -1869,5 +1942,86 @@ mod partitioner_factory_tests {
             }
             other => panic!("expected InvalidConfig, got {other:?}"),
         }
+    }
+
+    /// Java's setters for the retry budget, and its check that the share is in [0.0, 1.0]
+    /// (ClientConfig.java lines 288-290). NaN passes Java's comparisons; it is rejected here.
+    #[test]
+    fn retry_budget_settings_are_set_and_checked() {
+        let config = ClientConfig::test_builder()
+            .long_tail_retry_budget_enforcement_window(Duration::from_secs(30))
+            .retry_budget_percentage(0.25)
+            .build()
+            .expect("valid budget");
+        assert_eq!(config.long_tail_retry_budget_enforcement_window_ms, 30_000);
+        assert_eq!(config.retry_budget_percentage, 0.25);
+        for percentage in [0.0, 1.0] {
+            ClientConfig::test_builder()
+                .retry_budget_percentage(percentage)
+                .build()
+                .expect("the bounds are valid");
+        }
+        for percentage in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+            let err = ClientConfig::test_builder()
+                .retry_budget_percentage(percentage)
+                .build()
+                .expect_err("outside [0.0, 1.0]");
+            assert!(
+                matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("retry_budget_percentage")),
+                "{percentage}: {err:?}"
+            );
+        }
+    }
+
+    /// Java rejects a single-get threshold that is not positive while single-get retry is on
+    /// (ClientConfig.java lines 217-222).
+    #[test]
+    fn zero_single_get_retry_threshold_is_rejected_while_retry_is_on() {
+        let err = ClientConfig::test_builder()
+            .long_tail_retry_threshold_for_single_get(Duration::ZERO)
+            .build()
+            .expect_err("a zero threshold retries every get at once");
+        assert!(
+            matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("long_tail_retry_threshold_for_single_get")),
+            "{err:?}"
+        );
+        ClientConfig::test_builder()
+            .long_tail_retry_enabled_for_single_get(false)
+            .long_tail_retry_threshold_for_single_get(Duration::ZERO)
+            .build()
+            .expect("the threshold is not checked while single-get retry is off, as in Java");
+    }
+
+    #[test]
+    fn zero_request_timeout_and_fractional_load_controller_seconds_are_rejected() {
+        let err = ClientConfig::test_builder()
+            .request_timeout(Duration::ZERO)
+            .build()
+            .expect_err("every request would time out at once");
+        assert!(
+            matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("request_timeout")),
+            "{err:?}"
+        );
+
+        // Java takes the store load controller's window and interval in whole seconds.
+        for (window, interval) in [
+            (Duration::from_millis(1500), Duration::from_secs(1)),
+            (Duration::from_secs(30), Duration::from_millis(500)),
+        ] {
+            let err = ClientConfig::test_builder()
+                .store_load_controller_enabled(true)
+                .store_load_controller_window_size(window)
+                .store_load_controller_rejection_ratio_update_interval(interval)
+                .build()
+                .expect_err("a fraction of a second");
+            assert!(
+                matches!(err, ConfigError::InvalidConfig(ref m) if m.contains("whole number of seconds")),
+                "{window:?} {interval:?}: {err:?}"
+            );
+        }
+        ClientConfig::test_builder()
+            .store_load_controller_window_size(Duration::from_millis(1500))
+            .build()
+            .expect("not checked while the controller is off, as Java builds none then");
     }
 }
