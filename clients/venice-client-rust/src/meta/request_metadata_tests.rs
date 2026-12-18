@@ -1097,6 +1097,47 @@ impl TransportClient for MockVersionPropertiesClient {
 /// A version with no partitions can't be routed, and one with a compression strategy this client
 /// does not know can't be read. Java fails the refresh on the latter (RequestBasedMetadata.java
 /// lines 528-529). Both fail it here, before anything about the version is recorded.
+/// Answers metadata requests after `delay`, as a slow server would.
+struct MockSlowMetadataClient {
+    inner: MockMetadataHttpClient,
+    delay: Duration,
+}
+
+#[async_trait]
+impl TransportClient for MockSlowMetadataClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/metadata/") {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.get(request_path).await
+    }
+}
+
+/// Java dates the cache from when the refresh began (RequestBasedMetadata.java line 500), so the
+/// staleness gauge counts the refresh's own time, warmup included.
+#[tokio::test]
+async fn staleness_counts_from_when_the_refresh_began() {
+    let delay = Duration::from_millis(200);
+    let client: Arc<dyn TransportClient> = Arc::new(MockSlowMetadataClient {
+        inner: MockMetadataHttpClient {
+            return_discovery: true,
+        },
+        delay,
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        client.clone(),
+    );
+    metadata.set_metadata_transport_client(client);
+    metadata.discover_d2_service().await.unwrap();
+    metadata.update_cache(false).await.unwrap();
+    let staleness = metadata.get_cluster_metrics().staleness_ms_for_test();
+    assert!(
+        staleness >= delay.as_millis() as i64,
+        "staleness right after a {delay:?} refresh was {staleness}ms"
+    );
+}
+
 #[tokio::test]
 async fn a_version_with_no_partitions_or_an_unknown_compression_fails_the_refresh() {
     for (partition_count, compression_strategy, expected) in [

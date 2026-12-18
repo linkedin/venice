@@ -95,7 +95,7 @@ pub fn record_every_instrument(
     );
     cluster.record_version_update_failure();
     cluster.record_current_version(1);
-    cluster.update_cache_timestamp();
+    cluster.update_cache_timestamp(tokio::time::Instant::now());
     cluster.record_instance_error_counts(1, 1, 1);
 
     let helix = helix_group_stats::HelixGroupStats::with_meter_and_names(

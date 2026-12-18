@@ -1696,6 +1696,9 @@ impl RequestBasedMetadata {
     pub(crate) async fn update_cache(&self, on_demand_refresh: bool) -> VeniceResult<StoreChanges> {
         // Synchronized update - only one update at a time
         let _lock = self.update_cache_mutex.lock().await;
+        // Java: long currentTimeMs = System.currentTimeMillis(); (line 500). The staleness gauge
+        // counts from when the refresh began, so a refresh's own time is part of it.
+        let refresh_started = tokio::time::Instant::now();
 
         // 1. Fetch metadata from server
         // Java: fetchMetadata().get() (line 504)
@@ -2020,7 +2023,7 @@ impl RequestBasedMetadata {
 
         // **Java**: clientStats.updateCacheTimestamp(currentTimeMs); (line 691)
         // Update after all metadata updates succeed.
-        self.cluster_metrics.update_cache_timestamp();
+        self.cluster_metrics.update_cache_timestamp(refresh_started);
 
         // Java queues the store-config callback last, so its listeners see the committed cache.
         let snapshot = self.build_store_config_snapshot();

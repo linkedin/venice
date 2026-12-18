@@ -213,15 +213,29 @@ impl ClusterMetrics {
             .store(i64::from(version), Ordering::Release);
     }
 
-    /// Update the metadata cache timestamp.
+    /// Update the metadata cache timestamp to `refresh_started`, when the refresh that just
+    /// succeeded began.
     ///
-    /// **Java equivalent**: `FastClientStats.updateCacheTimestamp(long)` (line 225-226),
-    /// called from `RequestBasedMetadata.updateCache()` (line 524) after all metadata
-    /// updates succeed. The `ObservableGauge` callback registered in `new()` computes
-    /// `now - cache_timestamp_ms` on each OTel scrape, matching Java's `AsyncGauge`.
-    pub fn update_cache_timestamp(&self) {
+    /// **Java equivalent**: `FastClientStats.updateCacheTimestamp(long)` (line 367), called from
+    /// `RequestBasedMetadata.updateCache()` (line 691) after all metadata updates succeed, with
+    /// the time it read when the refresh began (line 500). The `ObservableGauge` callback
+    /// registered in `new()` computes `now - cache_timestamp_ms` on each OTel scrape, matching
+    /// Java's `AsyncGauge`.
+    pub fn update_cache_timestamp(&self, refresh_started: Instant) {
+        let since_origin = refresh_started.saturating_duration_since(self.origin);
         self.last_refresh_ms
-            .store(self.origin.elapsed().as_millis() as i64, Ordering::Release);
+            .store(since_origin.as_millis() as i64, Ordering::Release);
+    }
+
+    /// What the staleness gauge would report now.
+    #[cfg(test)]
+    pub(crate) fn staleness_ms_for_test(&self) -> i64 {
+        let last = self.last_refresh_ms.load(Ordering::Acquire);
+        if last < 0 {
+            0
+        } else {
+            self.origin.elapsed().as_millis() as i64 - last
+        }
     }
 
     /// Record instance error counts (blocked, unhealthy, overloaded).
@@ -326,7 +340,7 @@ mod tests {
             -1,
             "no successful refresh has occurred yet"
         );
-        metrics.update_cache_timestamp();
+        metrics.update_cache_timestamp(Instant::now());
         let elapsed = metrics.last_refresh_ms.load(Ordering::Acquire);
         assert!(
             (0..60_000).contains(&elapsed),
