@@ -328,7 +328,7 @@ fn a_result_decodes_into_the_types_its_logical_types_are_stored_as() {
     bytes.extend(0..16u8);
     bytes.push(0x00);
 
-    let result = ResultSchema::parse(json)
+    let result = ResultSchema::parse(Arc::new(value_schema.to_owned()), json)
         .expect("the result schema parses")
         .decode(&bytes)
         .expect("the result decodes");

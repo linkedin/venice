@@ -70,7 +70,8 @@ logical types are not converted: a `timestamp-millis` field reads as a `Long` an
 returns the keys that were found with their values.
 
 When serializing a map as a composite key, the client rejects any integer that does not fit its declared Avro `int`
-field, including nested fields, rather than truncating it and reading a different key.
+field, including nested fields, rather than truncating it and reading a different key. Avro map entries inside a key are
+written in the same order as Java map entries with `String` keys, regardless of the order the caller supplied them.
 
 Without ZooKeeper, `discovery::StaticServiceTransportFactory` takes a fixed list of hosts per service, for example
 routers and servers behind load balancers. Other registries can be plugged in by implementing
@@ -113,6 +114,52 @@ reject for read quota, as a single `RateExceeded` item along with the keys the o
 `stream_batch_get_typed` fails only when the request fails as a whole, for example when the store-level load controller
 sheds it.
 
+#### Keeping Partial Results at a Deadline
+
+Put the deadline around receiving, not around the future that collects the entire response. Use
+`stream_batch_get_entities_with_receiver`, `stream_batch_get_typed_with_receiver`, or `streaming_execute_with_receiver`
+for compute. A `Some(value)` is a hit, `None` in an item is a confirmed miss, and any key without an item is still
+unanswered. The two collections survive when the deadline fires:
+
+```rust
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use venice_client::VeniceError;
+use venice_client::transport::NoContext;
+
+let mut stream = client.stream_batch_get_entities_with_receiver(keys, &NoContext).await?;
+let deadline = tokio::time::sleep(Duration::from_millis(50));
+tokio::pin!(deadline);
+let mut found = HashMap::new();
+let mut missing = HashSet::new();
+
+loop {
+    let item = tokio::select! {
+        biased;
+        _ = &mut deadline => break,
+        item = stream.rx.recv() => item,
+    };
+    match item {
+        Some(Ok((key, Some(value)))) => { found.insert(key, value); }
+        Some(Ok((key, None))) => { missing.insert(key); }
+        Some(Err(error)) => return Err(error),
+        None => {
+            tokio::select! {
+                biased;
+                _ = &mut deadline => {}
+                status = &mut stream.task => {
+                    status.map_err(|e| VeniceError::ClientException(e.to_string()))?;
+                }
+            }
+            break;
+        }
+    }
+}
+```
+
+After the deadline, use the collections without waiting for the producer task. Dropping the receiver does not cancel
+HTTP work already in flight.
+
 ### Decoding Values Yourself
 
 The entity reads, `get_entity`, `batch_get_entities` and their streaming counterparts, return each value's bytes with
@@ -149,6 +196,11 @@ length differs from the stored one, `ComputeResult::get` returns the server's er
 either attempt answers it, and `streaming_execute` collects them with the keys the store does not have. Both allow
 partial success as the streaming batch gets do, so a route whose server reports an error in its response leaves its keys
 out.
+
+When a caller needs the schemas for a particular request, call `prepare()` on the builder. The prepared request exposes
+`source_value_schema()` and `result_schema()` as Avro JSON and `value_schema_id()` as the source schema ID. Its
+`execute`, `streaming_execute` and `streaming_execute_with_receiver` use those same schemas even if the client's
+metadata refreshes between preparation and execution.
 
 The store needs read compute enabled, for example with the admin tool's `--update-store` and
 `--read-computation-enabled true`.
@@ -215,7 +267,8 @@ for mutual TLS. Routers and servers announce `http://` URIs to D2, so for TLS th
 `https://` by other means, under services that list `https` in `prioritizedSchemes`, or listed with
 `StaticServiceTransportFactory`. Without a TLS configuration, ZooKeeper discovery passes over the `https` scheme, as D2
 does when SSL is not enabled: of a service that lists `https` and then `http`, the client uses the `http` hosts, and a
-service that lists only `https` has no hosts for it.
+metadata service with only usable `https` hosts makes `start()` return a configuration error. A service that genuinely
+has no usable hosts remains retryable.
 
 Reads go to the servers' HTTP API through the client's `HyperHttpClient`, and so do the client's other requests to the
 replicas: heartbeats, connection warmup and dictionary fetches. The built-in HTTP transport omits the path and query
@@ -225,6 +278,10 @@ add headers or record traces. Neither replaces HTTP: the client has no gRPC tran
 provides, and takes no other transport for them, as a caller-supplied R2 client does in Java. A
 `ServiceTransportFactory` supplies the transports for cluster discovery and the store's metadata, and can replace those
 entirely.
+
+Built-in D2 failover tries another host for the current request when a host cannot be reached. Unlike Java D2's
+`degraderV3`, it does not lower a registered host's share of future first attempts based on its errors or latency. Use a
+`ServiceTransportFactory` with health-aware selection if discovery and metadata traffic need that behavior.
 
 The client's background work runs on tasks it spawns on the Tokio runtime that `start()` runs on, where Java takes a
 `metadataRefreshExecutor`: the metadata refresh, every `metadata_refresh_interval` (60 seconds by default), the replica
@@ -249,11 +306,13 @@ stream hands its items over a channel that the caller reads on its own task, so 
 
 ## Metrics
 
-The client records the Java Fast Client's OpenTelemetry metrics on the global OpenTelemetry meter provider, with Java's
-names, units, dimensions and dimension values. Names are snake case (`venice.fast_client.call_count`) by default;
-`metric_naming_format` switches them to camel or Pascal case. As in Java, times are in `MILLISECOND` and everything else
-is in `NUMBER`, the meter is named `venice.fast_client`, in the same case as the metrics, unless `meter_name` sets
-another name, and `venice.cluster.name` is `unknown_cluster` until the client discovers the store's cluster.
+The client records the Java Fast Client's OpenTelemetry metrics with Java's names, units, dimensions and dimension
+values. It uses the global meter provider by default. Set `meter_provider` on the builder to use separate readers or
+exporters for a client. `meter_name` only sets the instrumentation scope. Names are snake case
+(`venice.fast_client.call_count`) by default; `metric_naming_format` switches them to camel or Pascal case. As in Java,
+times are in `MILLISECOND` and everything else is in `NUMBER`, the meter is named `venice.fast_client`, in the same case
+as the metrics, unless `meter_name` sets another name, and `venice.cluster.name` is `unknown_cluster` until the client
+discovers the store's cluster.
 
 As in Java, the per-replica `route.*` metrics, a series for every server the client reads from, are off by default.
 `disable_route_metrics(false)` turns them on.

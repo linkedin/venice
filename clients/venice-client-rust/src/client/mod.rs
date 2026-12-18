@@ -23,7 +23,7 @@ pub mod retriable_client;
 pub mod types;
 
 pub use avro_fast_client::AvroFastClient;
-pub use compute_request::ComputeRequestBuilder;
+pub use compute_request::{ComputeRequestBuilder, PreparedComputeRequest};
 #[doc(hidden)]
 pub use compute_result::COMPUTATION_ERROR_MAP_FIELD;
 pub use compute_result::{ComputeResult, ComputeValue};

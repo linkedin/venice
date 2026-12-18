@@ -211,17 +211,7 @@ impl<'a> ComputeRequestBuilder<'a> {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<HashMap<K, ComputeResult>> {
-        let prepared = self.prepare()?;
-        self.client
-            .compute_read(
-                keys,
-                prepared.request,
-                prepared.value_schema_id,
-                0,
-                ctx,
-                prepared.result_schema.read(),
-            )
-            .await
+        self.prepare()?.execute(keys, ctx).await
     }
 
     /// Run the request for `keys`, delivering each key's result on the receiver as its route
@@ -244,16 +234,8 @@ impl<'a> ComputeRequestBuilder<'a> {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<StreamingHandle<K, ComputeResult>> {
-        let prepared = self.prepare()?;
-        self.client
-            .stream_compute_read(
-                keys,
-                prepared.request,
-                prepared.value_schema_id,
-                0,
-                ctx,
-                prepared.result_schema.read(),
-            )
+        self.prepare()?
+            .streaming_execute_with_receiver(keys, ctx)
             .await
     }
 
@@ -269,21 +251,19 @@ impl<'a> ComputeRequestBuilder<'a> {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<ResponseMap<K, ComputeResult>> {
-        let prepared = self.prepare()?;
-        self.client
-            .collect_compute_read(
-                keys,
-                prepared.request,
-                prepared.value_schema_id,
-                0,
-                ctx,
-                prepared.result_schema.read(),
-            )
-            .await
+        self.prepare()?.streaming_execute(keys, ctx).await
     }
 
-    /// Check the request against the store's latest value schema and encode it.
-    fn prepare(&self) -> VeniceResult<PreparedRequest> {
+    /// Validate and encode a request against the current value schema, without sending it.
+    ///
+    /// Use the returned request when the caller needs its source and result schemas. A
+    /// subsequent metadata refresh does not change those schemas or the encoded request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the client is not ready or the request does not fit the store's
+    /// current value schema.
+    pub fn prepare(&self) -> VeniceResult<PreparedComputeRequest<'a>> {
         // Java builds the request from the schema its metadata holds, so a client that has not
         // started fails here as any read does.
         self.client.store_client().verify_metadata_initialized()?;
@@ -300,12 +280,15 @@ impl<'a> ComputeRequestBuilder<'a> {
                 .collect(),
         };
         let result_schema = self.client.compute_result_schemas().get_or_build(key, || {
-            let value_schema = metadata
-                .get_value_schema_str(value_schema_id)
-                .ok_or_else(|| {
-                    VeniceError::SchemaError(format!("Invalid value schema ID: {value_schema_id}"))
-                })?;
-            let value_schema = ValueSchema::parse(&value_schema)?;
+            let source_schema =
+                metadata
+                    .get_value_schema_str(value_schema_id)
+                    .ok_or_else(|| {
+                        VeniceError::SchemaError(format!(
+                            "Invalid value schema ID: {value_schema_id}"
+                        ))
+                    })?;
+            let value_schema = ValueSchema::parse(&source_schema)?;
             let json = build_result_schema(
                 self.client.store_name(),
                 &value_schema,
@@ -314,7 +297,7 @@ impl<'a> ComputeRequestBuilder<'a> {
                 &operations,
             )?
             .to_string();
-            ResultSchema::parse(json).map_err(|e| {
+            ResultSchema::parse(source_schema, json).map_err(|e| {
                 VeniceError::SchemaError(format!(
                     "the compute result schema does not parse: {e} (value schema id \
                      {value_schema_id})"
@@ -322,7 +305,8 @@ impl<'a> ComputeRequestBuilder<'a> {
             })
         })?;
         let request = encode_request(&operations, &result_schema.json)?;
-        Ok(PreparedRequest {
+        Ok(PreparedComputeRequest {
+            client: self.client,
             value_schema_id,
             result_schema,
             request,
@@ -400,12 +384,90 @@ fn in_request_order(operations: &[Operation]) -> Vec<&Operation> {
     operations
 }
 
-/// A request ready to send, with the schema its results decode against.
-struct PreparedRequest {
+/// A read compute request ready to send, with the schemas used to prepare it.
+///
+/// Created by [`ComputeRequestBuilder::prepare`]. The schemas belong to the request, not
+/// to each result, and remain the same even if the client's metadata refreshes.
+#[must_use = "a prepared compute request does nothing until it is executed"]
+pub struct PreparedComputeRequest<'a> {
+    client: &'a AvroFastClient,
     value_schema_id: i32,
     result_schema: Arc<ResultSchema>,
     /// The encoded `ComputeRequestV3`.
     request: Vec<u8>,
+}
+
+impl PreparedComputeRequest<'_> {
+    /// The ID of the value schema the request was built against.
+    pub fn value_schema_id(&self) -> i32 {
+        self.value_schema_id
+    }
+
+    /// The Avro JSON of the source value schema used to prepare the request.
+    pub fn source_value_schema(&self) -> &str {
+        &self.result_schema.source_json
+    }
+
+    /// The Avro JSON of the result schema sent to the server.
+    pub fn result_schema(&self) -> &str {
+        &self.result_schema.json
+    }
+
+    /// Send the prepared request, with the strict result handling of
+    /// [`ComputeRequestBuilder::execute`].
+    pub async fn execute<K: VeniceKeyBound>(
+        self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<HashMap<K, ComputeResult>> {
+        self.client
+            .compute_read(
+                keys,
+                self.request,
+                self.value_schema_id,
+                0,
+                ctx,
+                self.result_schema.read(),
+            )
+            .await
+    }
+
+    /// Send the prepared request, with the streaming result handling of
+    /// [`ComputeRequestBuilder::streaming_execute_with_receiver`].
+    pub async fn streaming_execute_with_receiver<K: VeniceKeyBound>(
+        self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<StreamingHandle<K, ComputeResult>> {
+        self.client
+            .stream_compute_read(
+                keys,
+                self.request,
+                self.value_schema_id,
+                0,
+                ctx,
+                self.result_schema.read(),
+            )
+            .await
+    }
+
+    /// Send and collect the prepared request, as in [`ComputeRequestBuilder::streaming_execute`].
+    pub async fn streaming_execute<K: VeniceKeyBound>(
+        self,
+        keys: HashSet<K>,
+        ctx: &impl RequestExtension,
+    ) -> VeniceResult<ResponseMap<K, ComputeResult>> {
+        self.client
+            .collect_compute_read(
+                keys,
+                self.request,
+                self.value_schema_id,
+                0,
+                ctx,
+                self.result_schema.read(),
+            )
+            .await
+    }
 }
 
 /// A compute result schema, parsed, and as the JSON text the request carries.
@@ -413,6 +475,7 @@ struct PreparedRequest {
 pub(crate) struct ResultSchema {
     /// What results are decoded with: the schema without its logical types.
     schema: Schema,
+    source_json: Arc<String>,
     json: String,
 }
 
@@ -423,9 +486,13 @@ impl ResultSchema {
     ///
     /// **Java**: `DispatchingAvroGenericStoreClient.getComputeResultRecordDeserializer`, which
     /// decodes with fast-avro's generic deserializer, as values are.
-    fn parse(json: String) -> Result<Self, String> {
+    fn parse(source_json: Arc<String>, json: String) -> Result<Self, String> {
         let schema = schema::parse_without_logical_types(&json)?;
-        Ok(Self { schema, json })
+        Ok(Self {
+            schema,
+            source_json,
+            json,
+        })
     }
 
     /// A read that decodes each result inside its route.

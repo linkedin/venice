@@ -9,7 +9,7 @@
 //! Rust and a Java client configured with the same format emit the same names.
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use opentelemetry::global;
 use opentelemetry::metrics::{Meter, MeterProvider};
@@ -204,22 +204,27 @@ impl MetricNames {
     }
 }
 
+/// Creates the configured scope's meter while retaining its provider for the client.
+pub(crate) type MeterFactory = Arc<dyn Fn(Cow<'static, str>) -> Meter + Send + Sync>;
+
 /// Where a client's metrics go: the naming format of its instruments and
 /// attribute keys, and the meter (instrumentation scope) it records into.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MetricsSettings {
     format: MetricNamingFormat,
     meter_name: Cow<'static, str>,
+    meter_factory: Option<MeterFactory>,
 }
 
 impl MetricsSettings {
     pub(crate) fn new(
         format: MetricNamingFormat,
         meter_name: impl Into<Cow<'static, str>>,
+        meter_factory: Option<MeterFactory>,
     ) -> Self {
         Self {
             format,
             meter_name: meter_name.into(),
+            meter_factory,
         }
     }
 
@@ -228,9 +233,12 @@ impl MetricsSettings {
         MetricNames::for_format(self.format)
     }
 
-    /// This client's meter from the global meter provider.
+    /// This client's meter, from its own provider if set, or from the global provider.
     pub(crate) fn meter(&self) -> Meter {
-        self.meter_from(&global::meter_provider())
+        match &self.meter_factory {
+            Some(factory) => factory(self.meter_name.clone()),
+            None => self.meter_from(&global::meter_provider()),
+        }
     }
 
     /// This client's meter from `provider`.
@@ -241,7 +249,7 @@ impl MetricsSettings {
 
 impl Default for MetricsSettings {
     fn default() -> Self {
-        Self::new(MetricNamingFormat::Snake, DEFAULT_METER_NAME)
+        Self::new(MetricNamingFormat::Snake, DEFAULT_METER_NAME, None)
     }
 }
 

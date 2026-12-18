@@ -424,6 +424,46 @@ fn config_with_retry_flags(single_get: bool, batch_get: bool, compute: bool) -> 
 }
 
 #[tokio::test]
+async fn clients_with_the_same_meter_name_can_record_to_different_providers() {
+    use crate::metrics::test_metrics::{get_counter_value_with_dimension, setup_test_metrics};
+    use crate::metrics::{DIM_HTTP_STATUS_CODE, METRIC_CALL_COUNT};
+
+    let (reader_a, provider_a) = setup_test_metrics();
+    let (reader_b, provider_b) = setup_test_metrics();
+    let build = |provider| {
+        let config = ClientConfig::test_builder()
+            .meter_name("shared-scope")
+            .meter_provider(provider)
+            .build()
+            .unwrap();
+        make_client(config, CountingTransport::new(Duration::ZERO, None))
+    };
+    let client_a = build(provider_a);
+    let client_b = build(provider_b);
+    let key = VeniceKey::from_string("missing".to_string());
+    let count = |reader| {
+        get_counter_value_with_dimension(reader, METRIC_CALL_COUNT, DIM_HTTP_STATUS_CODE, "404")
+    };
+
+    assert!(
+        client_a
+            .get_entity(&key, &NoContext)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!((count(&reader_a), count(&reader_b)), (1, 0));
+    assert!(
+        client_b
+            .get_entity(&key, &NoContext)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!((count(&reader_a), count(&reader_b)), (1, 1));
+}
+
+#[tokio::test]
 async fn get_returns_the_decoded_value() {
     let transport = CountingTransport::new(Duration::ZERO, Some(encoded_entity(vec![0xbe], 42)));
     let client = make_client(ClientConfig::for_test(), transport);
@@ -2215,6 +2255,10 @@ async fn compute_builds_the_result_schema_once_per_value_schema() {
         .await
         .expect("computes");
     assert_eq!(client.compute_result_schemas().len(), 1);
+    let prepared = request.prepare().unwrap();
+    assert_eq!(prepared.value_schema_id(), 2);
+    assert_eq!(prepared.source_value_schema(), MEMBER_SCHEMA);
+    let result_schema = prepared.result_schema().to_owned();
 
     // Schema 3 drops `tags`.
     client.metadata().insert_value_schema_str_for_test(
@@ -2222,6 +2266,15 @@ async fn compute_builds_the_result_schema_once_per_value_schema() {
         r#"{"type":"record","name":"Member","namespace":"com.example","fields":[
             {"name":"name","type":"string"}]}"#
             .to_string(),
+    );
+    assert_eq!(prepared.source_value_schema(), MEMBER_SCHEMA);
+    assert_eq!(prepared.result_schema(), result_schema);
+    let results = prepared.execute(keys(), &NoContext).await.unwrap();
+    assert_eq!(
+        results[&VeniceKey::from_string("k1".to_string())]
+            .get_int("tag_count")
+            .unwrap(),
+        2
     );
     let err = request
         .execute(keys(), &NoContext)
@@ -2238,7 +2291,7 @@ async fn compute_builds_the_result_schema_once_per_value_schema() {
         .await
         .expect("computes");
     assert_eq!(client.compute_result_schemas().len(), 2);
-    assert_eq!(transport.value_schema_ids(), vec!["2", "2", "2", "3"]);
+    assert_eq!(transport.value_schema_ids(), vec!["2", "2", "2", "2", "3"]);
 }
 
 /// A streaming compute the store-level load controller sheds arrives as one `RateExceeded` item,

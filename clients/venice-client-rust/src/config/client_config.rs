@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::config::client_config_builder::ClientConfigBuilder;
 use crate::meta::instance_health_monitor_config::InstanceHealthMonitorConfig;
 use crate::meta::{ClientRoutingStrategyType, MetadataExtensionFactory};
-use crate::metrics::{MetricNamingFormat, MetricsSettings};
+use crate::metrics::{MeterFactory, MetricNamingFormat, MetricsSettings};
 use crate::partitioner::VenicePartitionerFactory;
 use crate::transport::{
     ExecutionContextProvider, HttpMiddleware, HttpProtocol, HyperHttpClient,
@@ -331,6 +331,8 @@ pub struct ClientConfig {
     /// naming format.
     pub meter_name: String,
 
+    pub(crate) meter_factory: Option<MeterFactory>,
+
     /// Whether the per-replica `route.*` metrics are off (see
     /// `ClientConfigBuilder::disable_route_metrics`). Default `true`.
     ///
@@ -403,7 +405,11 @@ impl ClientConfig {
 
     /// The metric naming format and meter of this configuration.
     pub(crate) fn metrics_settings(&self) -> MetricsSettings {
-        MetricsSettings::new(self.metric_naming_format, self.meter_name.clone())
+        MetricsSettings::new(
+            self.metric_naming_format,
+            self.meter_name.clone(),
+            self.meter_factory.clone(),
+        )
     }
 
     /// Return a [`ClientConfigBuilder`] with a hardcoded store name.
@@ -549,6 +555,7 @@ impl std::fmt::Debug for ClientConfig {
             .field("max_response_size", &self.max_response_size)
             .field("metric_naming_format", &self.metric_naming_format)
             .field("meter_name", &self.meter_name)
+            .field("has_meter_provider", &self.meter_factory.is_some())
             .field("disable_route_metrics", &self.disable_route_metrics)
             .field(
                 "service_transport_factory",
@@ -625,7 +632,7 @@ mod tests {
         );
         assert_eq!(config.metric_naming_format(), MetricNamingFormat::Snake);
         assert_eq!(config.meter_name(), crate::metrics::DEFAULT_METER_NAME);
-        assert_eq!(config.metrics_settings(), MetricsSettings::default());
+        assert!(config.meter_factory.is_none());
         assert!(config.disable_route_metrics);
         assert_eq!(config.http_protocol, HttpProtocol::Auto);
         assert_eq!(config.http_client.protocol(), HttpProtocol::Auto);

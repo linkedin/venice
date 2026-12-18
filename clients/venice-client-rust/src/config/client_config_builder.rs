@@ -18,7 +18,7 @@ use crate::config::client_config::{
 use crate::error::VeniceResult;
 use crate::meta::instance_health_monitor_config::InstanceHealthMonitorConfig;
 use crate::meta::{ClientRoutingStrategyType, MetadataExtensionFactory};
-use crate::metrics::{DEFAULT_METER_NAME, MetricNamingFormat};
+use crate::metrics::{DEFAULT_METER_NAME, MeterFactory, MetricNamingFormat};
 use crate::partitioner::{
     DEFAULT_PARTITIONER_CLASS, VenicePartitioner, VenicePartitionerFactory, VeniceProperties,
 };
@@ -128,6 +128,7 @@ pub struct ClientConfigBuilder {
     // Metrics configuration
     metric_naming_format: Option<MetricNamingFormat>,
     meter_name: Option<String>,
+    meter_factory: Option<MeterFactory>,
     disable_route_metrics: Option<bool>,
 }
 
@@ -717,6 +718,18 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Record this client's metrics through `provider` rather than the global OpenTelemetry
+    /// provider. The client still uses the configured [`meter_name`](Self::meter_name).
+    ///
+    /// **Java**: `ClientConfigBuilder.setMetricsRepository`.
+    pub fn meter_provider(
+        mut self,
+        provider: impl opentelemetry::metrics::MeterProvider + Send + Sync + 'static,
+    ) -> Self {
+        self.meter_factory = Some(Arc::new(move |name| provider.meter(name)));
+        self
+    }
+
     /// Whether to leave out the per-replica `route.*` metrics (call count, call time, pending
     /// request count and rejection ratio, one series per server). They are off by default, as in
     /// Java, since a series per replica grows with the cluster. Pass `false` to record them.
@@ -1154,6 +1167,7 @@ impl ClientConfigBuilder {
             max_response_size,
             metric_naming_format,
             meter_name,
+            meter_factory: self.meter_factory,
             disable_route_metrics: self.disable_route_metrics.unwrap_or(true),
         })
     }

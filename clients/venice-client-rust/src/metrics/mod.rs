@@ -10,7 +10,9 @@
 //! (default [`MetricNamingFormat::Snake`]); see [`MetricNamingFormat`] for the
 //! other formats. Attribute values are not transformed.
 //!
-//! The client records into the global meter provider's meter named
+//! The client uses the global meter provider by default, or the one set with
+//! [`ClientConfigBuilder::meter_provider`](crate::config::ClientConfigBuilder::meter_provider).
+//! It records into a meter named
 //! [`DEFAULT_METER_NAME`] (`venice.fast_client`, the name Java gives its fast
 //! client's meter) in the naming format, as Java renders it, or the one set
 //! with
@@ -169,7 +171,7 @@ pub(crate) use client_metrics::RequestTimings;
 pub(crate) use client_metrics::take_call_submission_records_for_test;
 pub(crate) use cluster_metrics::ClusterMetrics;
 pub use naming::{DEFAULT_METER_NAME, MetricNamingFormat};
-pub(crate) use naming::{MetricNames, MetricsSettings};
+pub(crate) use naming::{MeterFactory, MetricNames, MetricsSettings};
 pub(crate) use streaming_response_tracker::StreamingResponseTracker;
 
 use crate::client::request_context::RequestType;
