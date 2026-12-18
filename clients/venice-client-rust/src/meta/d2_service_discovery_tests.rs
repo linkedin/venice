@@ -250,34 +250,79 @@ fn test_with_retry_config() {
 
 #[test]
 fn test_is_store_not_found_error() {
-    // Test NoStoreException
-    assert!(D2ServiceDiscovery::is_store_not_found_error(
-        &VeniceError::NoStoreException("test".to_string())
-    ));
+    for not_found in [
+        VeniceError::KeyNotFound,
+        VeniceError::HttpStatus {
+            status: 404,
+            request_path: "/discover_cluster/test_store".to_string(),
+        },
+        VeniceError::NoStoreException("test".to_string()),
+    ] {
+        assert!(
+            D2ServiceDiscovery::is_store_not_found_error(&not_found),
+            "{not_found:?}"
+        );
+    }
+    // Other failures are retried, whatever their text says.
+    for other in [
+        VeniceError::HttpStatus {
+            status: 500,
+            request_path: "http://router-404:1404/discover_cluster/test_store".to_string(),
+        },
+        VeniceError::ClientException("Store not found".to_string()),
+        VeniceError::ClientException("Store does not exist".to_string()),
+        VeniceError::Timeout,
+    ] {
+        assert!(
+            !D2ServiceDiscovery::is_store_not_found_error(&other),
+            "{other:?}"
+        );
+    }
+}
 
-    // Test error message contains "404"
-    assert!(D2ServiceDiscovery::is_store_not_found_error(
-        &VeniceError::ClientException("HTTP 404 error".to_string())
-    ));
+/// Fails the first attempt with `first_error`, then finds the store.
+struct MockFirstErrorClient {
+    first_error: std::sync::Mutex<Option<VeniceError>>,
+}
 
-    // Test error message contains "not found"
-    assert!(D2ServiceDiscovery::is_store_not_found_error(
-        &VeniceError::ClientException("Store not found".to_string())
-    ));
+#[async_trait]
+impl TransportClient for MockFirstErrorClient {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if let Some(error) = self.first_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            serde_json::to_vec(&create_success_response()).unwrap(),
+        ))
+    }
+}
 
-    // Test error message contains "does not exist"
-    assert!(D2ServiceDiscovery::is_store_not_found_error(
-        &VeniceError::ClientException("Store does not exist".to_string())
-    ));
+/// Java treats only the router's 404 as a missing store (D2ServiceDiscovery.java lines 62-71) and
+/// retries any other failure, here a 500 from a router whose name contains "404".
+#[tokio::test]
+async fn only_a_404_stops_discovery_as_a_missing_store() {
+    let discovery = D2ServiceDiscovery::with_retry_config(5, Duration::from_millis(1));
+    let transient = VeniceError::HttpStatus {
+        status: 500,
+        request_path: "http://router-404:1404/discover_cluster/test_store".to_string(),
+    };
+    let client = Arc::new(MockFirstErrorClient {
+        first_error: std::sync::Mutex::new(Some(transient)),
+    });
+    discovery
+        .find(client, "test_store")
+        .await
+        .expect("a 500 is retried");
 
-    // Test other errors return false
-    assert!(!D2ServiceDiscovery::is_store_not_found_error(
-        &VeniceError::Timeout
-    ));
-
-    assert!(!D2ServiceDiscovery::is_store_not_found_error(
-        &VeniceError::ClientException("Other error".to_string())
-    ));
+    let client = Arc::new(MockFirstErrorClient {
+        first_error: std::sync::Mutex::new(Some(VeniceError::KeyNotFound)),
+    });
+    match discovery.find(client, "missing_store").await {
+        Err(VeniceError::NoStoreException(msg)) => assert!(msg.contains("missing_store"), "{msg}"),
+        other => panic!("expected NoStoreException, got {other:?}"),
+    }
 }
 
 struct MockErrorNoTypeClient;

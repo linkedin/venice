@@ -294,16 +294,20 @@ impl D2ServiceDiscovery {
         )))
     }
 
-    /// Check if an error indicates store not found (404)
+    /// Whether an error means the store does not exist: the router answered 404, which the
+    /// transport returns as `KeyNotFound`, or a transport reported a missing store. Any other
+    /// failure is retried, whatever its message says, since an error's text includes the request
+    /// URL.
     ///
-    /// **Java**: Implicit check `if (response == null)` which happens when Router returns 404
+    /// **Java**: `if (response == null)`, a null response being the router's 404
     /// (D2ServiceDiscovery.java lines 62-71)
     fn is_store_not_found_error(error: &VeniceError) -> bool {
-        // Check for HTTP 404 or NoStoreException
-        matches!(error, VeniceError::NoStoreException(_))
-            || error.to_string().contains("404")
-            || error.to_string().contains("not found")
-            || error.to_string().contains("does not exist")
+        matches!(
+            error,
+            VeniceError::KeyNotFound
+                | VeniceError::HttpStatus { status: 404, .. }
+                | VeniceError::NoStoreException(_)
+        )
     }
 }
 
