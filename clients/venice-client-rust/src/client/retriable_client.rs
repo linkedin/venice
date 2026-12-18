@@ -374,8 +374,12 @@ enum RetryType {
 }
 
 struct MultiKeyRetryResult<K, V> {
+    /// Keys found, with their values, kept for a caller that collects the whole result.
     answered: HashMap<K, V>,
+    /// Keys the store does not have, kept for a caller that collects the whole result.
     non_existing: HashSet<K>,
+    /// Keys already sent to a streaming caller as they settled, which are in neither map.
+    streamed: usize,
     original_drained: bool,
     /// Whether a retry was actually dispatched. `original_drained == false` alone does not
     /// imply the retry answered the caller: the original can answer every key between the
@@ -396,6 +400,96 @@ struct MultiKeyRetryResult<K, V> {
     rate_exceeded: bool,
 }
 
+impl<K, V> MultiKeyRetryResult<K, V> {
+    /// The race's outcome, with no retry dispatched, for the keys `settled` holds.
+    fn settled_by(settled: SettledKeys<'_, K, V>) -> Self {
+        Self {
+            answered: settled.answered,
+            non_existing: settled.non_existing,
+            streamed: settled.streamed.len(),
+            original_drained: false,
+            retry_dispatched: false,
+            retry_abandoned: false,
+            retry_resolved_keys: 0,
+            rate_exceeded: false,
+        }
+    }
+
+    /// How many keys either attempt settled, kept or already streamed.
+    fn settled(&self) -> usize {
+        self.answered.len() + self.non_existing.len() + self.streamed
+    }
+}
+
+/// The caller's end of a streaming request.
+type ResultSender<K, V> = tokio::sync::mpsc::Sender<VeniceResult<(K, Option<V>)>>;
+
+/// Where a retry attempt hands each answer to the race as it arrives: a value found, or `None`
+/// for a key the store does not have.
+type RetryAnswers<K, V> = tokio::sync::mpsc::UnboundedSender<(K, Option<V>)>;
+
+/// The keys a multi-key retry race has settled, each by the first answer either attempt gave for
+/// it. A caller that collects the whole result gets the answers kept here; a streaming caller is
+/// sent each one as it settles.
+///
+/// **Java**: `deliverRecord` removes the key from `pendingKeysFuture` and completes its future,
+/// which hands the record to the caller's `onRecordReceived` at once; a later answer for the same
+/// key finds it removed and is dropped (`RetriableAvroGenericStoreClient.java` lines 392-393,
+/// 531-543).
+struct SettledKeys<'a, K, V> {
+    answered: HashMap<K, V>,
+    non_existing: HashSet<K>,
+    /// Keys sent to the streaming caller, whose answers are not kept.
+    streamed: HashSet<K>,
+    stream: Option<&'a ResultSender<K, V>>,
+}
+
+impl<'a, K: VeniceKeyBound, V> SettledKeys<'a, K, V> {
+    fn new(stream: Option<&'a ResultSender<K, V>>) -> Self {
+        Self {
+            answered: HashMap::new(),
+            non_existing: HashSet::new(),
+            streamed: HashSet::new(),
+            stream,
+        }
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        self.answered.contains_key(key)
+            || self.non_existing.contains(key)
+            || self.streamed.contains(key)
+    }
+
+    fn len(&self) -> usize {
+        self.answered.len() + self.non_existing.len() + self.streamed.len()
+    }
+
+    /// Settle `key` with `answer` unless an earlier answer already settled it, and say whether
+    /// this one did.
+    async fn settle(&mut self, key: K, answer: Option<V>) -> bool {
+        if self.contains(&key) {
+            return false;
+        }
+        match self.stream {
+            Some(stream) => {
+                self.streamed.insert(key.clone());
+                // A caller that stopped reading does not stop the race: the request runs on as
+                // if it were still read (see `run_to_completion`).
+                let _ = stream.send(Ok((key, answer))).await;
+            }
+            None => match answer {
+                Some(value) => {
+                    self.answered.insert(key, value);
+                }
+                None => {
+                    self.non_existing.insert(key);
+                }
+            },
+        }
+        true
+    }
+}
+
 /// How a multi-key request with long-tail retry ends once no attempt is still answering for it:
 /// `result` holds the keys settled, and `error` the first failure either attempt reported.
 fn settle_multi_key_request<K, V>(
@@ -405,7 +499,7 @@ fn settle_multi_key_request<K, V>(
     error: Option<VeniceError>,
     is_partial_success_allowed: bool,
 ) -> VeniceResult<MultiKeyRetryResult<K, V>> {
-    let settled = result.answered.len() + result.non_existing.len();
+    let settled = result.settled();
     // A 429 that the retry outran is not the caller's outcome: Java completes normally once
     // no keys are pending, whichever attempt supplied them. When keys do remain, the quota
     // rejection outranks any aggregate error captured alongside it, so this is checked before
@@ -450,14 +544,15 @@ fn multi_key_request_failed<K, V>(
     result: &VeniceResult<MultiKeyRetryResult<K, V>>,
     total_key_count: usize,
 ) -> bool {
-    result.as_ref().map_or(true, |r| {
-        r.rate_exceeded || r.answered.len() + r.non_existing.len() < total_key_count
-    })
+    result
+        .as_ref()
+        .map_or(true, |r| r.rate_exceeded || r.settled() < total_key_count)
 }
 
-/// Send a retried streaming request's outcome to its receiver: the keys answered, the keys the
-/// store does not have, then a [`VeniceError::RateExceeded`] item if a 429 left keys unanswered,
-/// as the stream without retry sends that item alongside the keys the other routes answered.
+/// Send what is left of a retried streaming request's outcome to its receiver, which the race has
+/// already sent each settled key: any keys kept rather than sent, then a
+/// [`VeniceError::RateExceeded`] item if a 429 left keys unanswered, as the stream without retry
+/// sends that item alongside the keys the other routes answered, or the request's error.
 async fn send_multi_key_retry_result<K, V>(
     tx: &tokio::sync::mpsc::Sender<VeniceResult<(K, Option<V>)>>,
     result: VeniceResult<MultiKeyRetryResult<K, V>>,
@@ -521,6 +616,42 @@ async fn run_to_completion<R: Send + 'static>(
             "{operation} task died: {e}"
         )))
     })
+}
+
+/// Hand a retry attempt's answers to the race as they arrive, and say how the attempt ended: with
+/// its first error when it answered no key at all, otherwise fine.
+///
+/// A route failure later in the retry's fan-out cannot take back keys it already answered, so its
+/// error is reported only when the retry answered nothing; a key neither attempt settled is still
+/// caught by the race's completion check. **Java**: the retry's callback completes each record into
+/// the original request as it arrives (`RetriableAvroGenericStoreClient.java` line 536), whatever
+/// the retry's other routes do afterwards.
+async fn forward_retry_answers<K, V>(
+    mut rx: tokio::sync::mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
+    answers: RetryAnswers<K, V>,
+) -> VeniceResult<()> {
+    let mut answered_any = false;
+    let mut first_error: Option<VeniceError> = None;
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok(answer) => {
+                answered_any = true;
+                // The race stops listening once every key is settled. The attempt still runs to
+                // its end, so its routes' trackers see it through.
+                let _ = answers.send(answer);
+            }
+            Err(e) => {
+                // Keep draining rather than abandoning the fan-out: this attempt's other routes
+                // may still deliver keys, and Java's `onRecordReceived` completes them regardless
+                // of a saved exception. First error wins, matching `savedException.compareAndSet`.
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) if !answered_any => Err(e),
+        _ => Ok(()),
+    }
 }
 
 impl RetriableAvroGenericStoreClient {
@@ -950,7 +1081,11 @@ impl RetriableAvroGenericStoreClient {
     ///
     /// The caller provides:
     /// - `original_rx`: a receiver from the original streaming request
-    /// - `retry_fn`: an async function that retries the given pending keys
+    /// - `retry_fn`: an async function that retries the given pending keys, handing each answer
+    ///   to the race as it arrives
+    /// - `stream`: for a streaming caller, its end of the stream, which is sent each key's first
+    ///   answer from either attempt as soon as it arrives. Without it the answers are kept and
+    ///   returned when the race ends.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.retryStreamingMultiKeyRequest`
     /// (`RetriableAvroGenericStoreClient.java` lines 306-418)
@@ -962,42 +1097,43 @@ impl RetriableAvroGenericStoreClient {
     /// | `retry_manager.record_requests(n)`         | `multiKeyLongTailRetryManager.recordRequests(n)` (391)  |
     /// | `pendingKeysFuture` → `pending_keys`       | `VeniceConcurrentHashMap<K, CF> pendingKeysFuture` (325)|
     /// | `tokio::select! { rx.recv(), sleep() }`    | `timeoutProcessor.schedule(retryTask, threshold)` (369) |
-    /// | `answered.insert(key, value)`              | `pendingKeysFuture.remove(key); removed.complete()` (430-432) |
+    /// | `settled.settle(key, answer)`              | `pendingKeysFuture.remove(key); removed.complete(value)` (533-536) |
     /// | `saw_rate_exceeded` flag                   | `isExceptionCausedByTooManyRequests(savedException)` (337) |
-    /// | `pending_keys = all - answered`            | `pendingKeysFuture.keySet()` (345)                      |
+    /// | `pending_keys = all - settled`             | `pendingKeysFuture.keySet()` (345)                      |
     /// | `is_retry_allowed_n(pending.len())`        | `multiKeyLongTailRetryManager.isRetryAllowed(size)` (344) |
-    /// | `retry_fn(pending_keys)`                   | `streamingRequestExecutor.trigger(retryCtx, ...)` (352) |
-    /// | `answered.entry(k).or_insert(v)` (merge)   | `pendingKeysFuture.remove(key)` first-wins (430)       |
+    /// | `retry_fn(pending_keys, retry_answers)`    | `streamingRequestExecutor.trigger(retryCtx, ...)` (352) |
+    /// | `settle` drops a key's later answer        | `pendingKeysFuture.remove(key)` returns null (533)      |
     /// | 429 → skip retry                           | `finalRequestCompletionFuture.completeExceptionally` (340) |
     /// | drain `rx` after retry fires               | original callback continues populating pending map      |
-    /// | `retry_handle.await` merge                  | `getStreamingCallback` for retry populates same map (355) |
+    /// | `retry_answers_rx.recv()` in the select    | `getStreamingCallback` for the retry delivers into the same map (419) |
     ///
     /// ## Differences from Java
     ///
     /// - Java fires original + schedules retry concurrently via callbacks; Rust uses
     ///   `tokio::select!` to race the streaming receiver against a sleep timer.
     /// - Java tracks pending keys in a `VeniceConcurrentHashMap` shared between original
-    ///   and retry callbacks; Rust computes pending keys as `all_keys - answered` when
+    ///   and retry callbacks; Rust computes pending keys as `all_keys - settled` when
     ///   the timer fires, since we have sequential access to the receiver.
     /// - Java's `getStreamingCallback` (lines 420-475) handles `onRecordReceived` and
     ///   `onCompletion`; Rust handles these inline in the `rx.recv()` loop.
+    #[allow(clippy::too_many_arguments)]
     async fn retry_streaming_multi_key_request<K, V, RetryFut>(
         &self,
         all_keys: HashSet<K>,
         threshold: Duration,
         mut rx: tokio::sync::mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
-        retry_fn: impl FnOnce(HashSet<K>) -> RetryFut,
+        retry_fn: impl FnOnce(HashSet<K>, RetryAnswers<K, V>) -> RetryFut,
         retry_abandon_signal: &AbandonSignal,
         is_partial_success_allowed: bool,
+        stream: Option<&ResultSender<K, V>>,
     ) -> VeniceResult<MultiKeyRetryResult<K, V>>
     where
         K: VeniceKeyBound,
         V: Send + 'static,
-        RetryFut: Future<Output = VeniceResult<(HashMap<K, V>, HashSet<K>)>> + Send + 'static,
+        RetryFut: Future<Output = VeniceResult<()>> + Send + 'static,
     {
         let total_key_count = all_keys.len();
-        let mut answered: HashMap<K, V> = HashMap::new();
-        let mut non_existing: HashSet<K> = HashSet::new();
+        let mut settled = SettledKeys::new(stream);
         let mut saw_rate_exceeded = false;
         let mut original_error: Option<VeniceError> = None;
 
@@ -1021,10 +1157,9 @@ impl RetriableAvroGenericStoreClient {
                 item = rx.recv() => {
                     match item {
                         // **Java**: `onRecordReceived(key, value)` → `pendingKeysFuture.remove(key); removed.complete(value)`
-                        // (lines 428-434)
-                        Some(Ok((key, Some(value)))) => { answered.insert(key, value); }
-                        // **Java**: `onRecordReceived(key, null)` — key exists but no value
-                        Some(Ok((key, None))) => { non_existing.insert(key); }
+                        // (lines 428-434). An answer of `None` means the store does not have the
+                        // key.
+                        Some(Ok((key, answer))) => { settled.settle(key, answer).await; }
                         // **Java**: `isExceptionCausedByTooManyRequests(throwable)` check in
                         // `onCompletion` (line 460), saves to `savedException` (line 459)
                         Some(Err(VeniceError::RateExceeded)) => { saw_rate_exceeded = true; }
@@ -1051,10 +1186,7 @@ impl RetriableAvroGenericStoreClient {
         // schedules the retry for the threshold regardless of when the original finished, and
         // runs it whenever keys remain, so wait out the remaining threshold rather than giving up
         // on keys a second attempt could still answer.
-        if !timer_fired
-            && answered.len() + non_existing.len() < total_key_count
-            && !saw_rate_exceeded
-        {
+        if !timer_fired && settled.len() < total_key_count && !saw_rate_exceeded {
             timer.as_mut().await;
             timer_fired = true;
         }
@@ -1069,13 +1201,9 @@ impl RetriableAvroGenericStoreClient {
             if saw_rate_exceeded {
                 if is_partial_success_allowed {
                     return Ok(MultiKeyRetryResult {
-                        answered,
-                        non_existing,
                         original_drained: true,
-                        retry_dispatched: false,
-                        retry_abandoned: false,
-                        retry_resolved_keys: 0,
                         rate_exceeded: true,
+                        ..MultiKeyRetryResult::settled_by(settled)
                     });
                 }
                 return Err(VeniceError::RateExceeded);
@@ -1086,13 +1214,8 @@ impl RetriableAvroGenericStoreClient {
             // request. **Java**: `deliverRecord` completes `finalRequestCompletionFuture` once no
             // key is pending, so the route's later `onCompletion(exception)` finds it done.
             return Ok(MultiKeyRetryResult {
-                answered,
-                non_existing,
                 original_drained: true,
-                retry_dispatched: false,
-                retry_abandoned: false,
-                retry_resolved_keys: 0,
-                rate_exceeded: false,
+                ..MultiKeyRetryResult::settled_by(settled)
             });
         }
 
@@ -1102,13 +1225,8 @@ impl RetriableAvroGenericStoreClient {
         // buffered before deciding what is still pending.
         loop {
             match rx.try_recv() {
-                Ok(Ok((key, Some(value)))) => {
-                    answered.entry(key).or_insert(value);
-                }
-                Ok(Ok((key, None))) => {
-                    if !answered.contains_key(&key) {
-                        non_existing.insert(key);
-                    }
+                Ok(Ok((key, answer))) => {
+                    settled.settle(key, answer).await;
                 }
                 Ok(Err(VeniceError::RateExceeded)) => {
                     saw_rate_exceeded = true;
@@ -1129,22 +1247,14 @@ impl RetriableAvroGenericStoreClient {
         // (line 345)
         let pending_keys: HashSet<K> = all_keys
             .into_iter()
-            .filter(|k| !answered.contains_key(k) && !non_existing.contains(k))
+            .filter(|k| !settled.contains(k))
             .collect();
 
         // **Java**: `if (!pendingKeysFuture.isEmpty()) { ... } else { LOGGER.debug("no incomplete keys") }`
         // (lines 335, 362-366)
         if pending_keys.is_empty() {
             debug!("All keys answered before retry threshold, no retry needed");
-            return Ok(MultiKeyRetryResult {
-                answered,
-                non_existing,
-                original_drained: false,
-                retry_dispatched: false,
-                retry_abandoned: false,
-                retry_resolved_keys: 0,
-                rate_exceeded: false,
-            });
+            return Ok(MultiKeyRetryResult::settled_by(settled));
         }
 
         // 429 check: if any route returned rate-exceeded, skip retry entirely.
@@ -1166,13 +1276,8 @@ impl RetriableAvroGenericStoreClient {
             // streaming callback has already received them when the 429 completes the request.
             if is_partial_success_allowed {
                 return Ok(MultiKeyRetryResult {
-                    answered,
-                    non_existing,
-                    original_drained: false,
-                    retry_dispatched: false,
-                    retry_abandoned: false,
-                    retry_resolved_keys: 0,
                     rate_exceeded: true,
+                    ..MultiKeyRetryResult::settled_by(settled)
                 });
             }
             return Err(VeniceError::RateExceeded);
@@ -1200,8 +1305,7 @@ impl RetriableAvroGenericStoreClient {
             debug!("Multi-key retry budget exhausted, waiting for original");
             Self::drain_receiver(
                 &mut rx,
-                &mut answered,
-                &mut non_existing,
+                &mut settled,
                 &mut original_error,
                 &mut saw_rate_exceeded,
             )
@@ -1209,13 +1313,8 @@ impl RetriableAvroGenericStoreClient {
             // The original alone settles the request, as both attempts do when a retry runs.
             return settle_multi_key_request(
                 MultiKeyRetryResult {
-                    answered,
-                    non_existing,
                     original_drained: true,
-                    retry_dispatched: false,
-                    retry_abandoned: false,
-                    retry_resolved_keys: 0,
-                    rate_exceeded: false,
+                    ..MultiKeyRetryResult::settled_by(settled)
                 },
                 total_key_count,
                 saw_rate_exceeded,
@@ -1235,34 +1334,29 @@ impl RetriableAvroGenericStoreClient {
             "Long-tail threshold exceeded, retrying {} pending keys",
             pending_keys.len()
         );
-        let retry_handle = tokio::spawn(retry_fn(pending_keys));
+        // The retry hands over each answer as it arrives, so a key it answers settles at once,
+        // whatever its other routes are still doing. **Java**: the retry's callback completes
+        // each record into `pendingKeysFuture` as it arrives (line 536).
+        let (retry_answers, mut retry_answers_rx) = tokio::sync::mpsc::unbounded_channel();
+        let retry_handle = tokio::spawn(retry_fn(pending_keys, retry_answers));
         let mut retry_guard = AbortOnDrop::new(retry_handle.abort_handle());
         tokio::pin!(retry_handle);
         let mut original_drained = false;
+        let mut retry_answering = true;
         let mut retry_finished = false;
         let mut retry_resolved_keys: u64 = 0;
         let mut retry_error: Option<VeniceError> = None;
 
-        while answered.len() + non_existing.len() < total_key_count
-            && (!original_drained || !retry_finished)
-        {
+        while settled.len() < total_key_count && (!original_drained || !retry_finished) {
             tokio::select! {
                 item = rx.recv(), if !original_drained => {
                     match item {
-                        Some(Ok((key, Some(value)))) => {
-                            // First answer wins, across both collections: Java resolves a key by
-                            // removing it from `pendingKeysFuture`, so whichever attempt gets
-                            // there first settles it and the other is dropped. Counting a key in
-                            // both would let the completion check reach the total while another
-                            // key is still outstanding.
-                            if !non_existing.contains(&key) {
-                                answered.entry(key).or_insert(value);
-                            }
-                        }
-                        Some(Ok((key, None))) => {
-                            if !answered.contains_key(&key) {
-                                non_existing.insert(key);
-                            }
+                        // First answer wins, across both attempts: Java resolves a key by removing
+                        // it from `pendingKeysFuture`, so whichever attempt gets there first
+                        // settles it and the other is dropped. Counting a key twice would let the
+                        // completion check reach the total while another key is still outstanding.
+                        Some(Ok((key, answer))) => {
+                            settled.settle(key, answer).await;
                         }
                         Some(Err(VeniceError::RateExceeded)) => {
                             // Java cancels the retry only while it is still scheduled
@@ -1282,27 +1376,25 @@ impl RetriableAvroGenericStoreClient {
                         }
                     }
                 }
-                retry_result = &mut retry_handle, if !retry_finished => {
-                    retry_finished = true;
-                    match retry_result {
-                        Ok(Ok((retry_map, retry_non_existing))) => {
-                            for (key, value) in retry_map {
-                                if !non_existing.contains(&key)
-                                    && !answered.contains_key(&key)
-                                {
-                                    answered.insert(key, value);
-                                    retry_resolved_keys += 1;
-                                }
-                            }
-                            // A key the retry confirms absent is resolved just as much as one it
-                            // returns a value for. Dropping it leaves the key pending, which a
-                            // non-partial batch-get reports as a route that never completed.
-                            for key in retry_non_existing {
-                                if !answered.contains_key(&key) && non_existing.insert(key) {
-                                    retry_resolved_keys += 1;
-                                }
+                answer = retry_answers_rx.recv(), if retry_answering => {
+                    match answer {
+                        // A key the retry confirms absent is resolved just as much as one it
+                        // returns a value for. Dropping it leaves the key pending, which a
+                        // non-partial batch-get reports as a route that never completed.
+                        Some((key, answer)) => {
+                            if settled.settle(key, answer).await {
+                                retry_resolved_keys += 1;
                             }
                         }
+                        None => {
+                            retry_answering = false;
+                        }
+                    }
+                }
+                retry_result = &mut retry_handle, if !retry_answering && !retry_finished => {
+                    retry_finished = true;
+                    match retry_result {
+                        Ok(Ok(())) => {}
                         Ok(Err(e)) => {
                             retry_error = Some(e);
                         }
@@ -1314,7 +1406,12 @@ impl RetriableAvroGenericStoreClient {
             }
         }
 
-        let retry_abandoned = !retry_finished;
+        // One attempt records the request. An attempt that has finished may already have recorded
+        // it, so the other one is the discarded side. While both are still running, the retry
+        // records it if it settled any key, so the caller does not wait on the original's slow
+        // routes for keys the retry already answered; otherwise the original, which then answered
+        // every key, records it.
+        let retry_abandoned = !retry_finished && (retry_resolved_keys == 0 || original_drained);
         if retry_abandoned {
             retry_abandon_signal.mark();
         }
@@ -1322,13 +1419,11 @@ impl RetriableAvroGenericStoreClient {
         retry_guard.disarm();
         settle_multi_key_request(
             MultiKeyRetryResult {
-                answered,
-                non_existing,
                 original_drained,
                 retry_dispatched: true,
                 retry_abandoned,
                 retry_resolved_keys,
-                rate_exceeded: false,
+                ..MultiKeyRetryResult::settled_by(settled)
             },
             total_key_count,
             saw_rate_exceeded,
@@ -1352,6 +1447,7 @@ impl RetriableAvroGenericStoreClient {
         call_context: &CallContext,
         is_partial_success_allowed: bool,
         read: ValueRead<EntityResponse, T>,
+        stream: Option<&ResultSender<K, T>>,
     ) -> VeniceResult<MultiKeyRetryResult<K, T>> {
         debug!(
             "Retriable batch-get: num_keys={}, threshold={:?}, retry_manager={}",
@@ -1363,13 +1459,8 @@ impl RetriableAvroGenericStoreClient {
         // Empty keys: delegate directly, skip retry overhead.
         if keys.is_empty() {
             return Ok(MultiKeyRetryResult {
-                answered: HashMap::new(),
-                non_existing: HashSet::new(),
                 original_drained: true,
-                retry_dispatched: false,
-                retry_abandoned: false,
-                retry_resolved_keys: 0,
-                rate_exceeded: false,
+                ..MultiKeyRetryResult::settled_by(SettledKeys::new(None))
             });
         }
 
@@ -1431,7 +1522,7 @@ impl RetriableAvroGenericStoreClient {
                 keys,
                 threshold,
                 rx,
-                move |pending_keys| {
+                move |pending_keys, answers| {
                     let delegate = delegate;
                     let li = li;
                     let retry_metadata = retry_metadata;
@@ -1442,7 +1533,7 @@ impl RetriableAvroGenericStoreClient {
                         retry_metadata.set_retry_request_triggered();
                         // **Java**: `retryRequestContext.numKeysInRequest`
                         retry_key_count.store(num_pending as u64, Ordering::Relaxed);
-                        let (mut rx, task, _) = delegate
+                        let (rx, task, _) = delegate
                             .stream_batch_get_internal(
                                 pending_keys,
                                 retry_ctx,
@@ -1453,50 +1544,17 @@ impl RetriableAvroGenericStoreClient {
                             )
                             .await?;
                         let _retry_orchestrator_guard = AbortOnDrop::new(task.abort_handle());
-                        let mut results = HashMap::new();
-                        let mut retry_non_existing = HashSet::new();
-
-                        let mut loop_error: Option<VeniceError> = None;
-
-                        while let Some(item) = rx.recv().await {
-                            match item {
-                                Ok((key, maybe_response)) => match maybe_response {
-                                    Some(response) => {
-                                        results.insert(key, response);
-                                    }
-                                    None => {
-                                        retry_non_existing.insert(key);
-                                    }
-                                },
-                                Err(e) => {
-                                    // Keep draining rather than abandoning the fan-out: this
-                                    // attempt's other routes may still deliver keys, and Java's
-                                    // `onRecordReceived` completes them regardless of a saved
-                                    // exception. First error wins, matching
-                                    // `savedException.compareAndSet`.
-                                    loop_error.get_or_insert(e);
-                                }
-                            }
-                        }
-
+                        let outcome = forward_retry_answers(rx, answers).await;
                         AvroGenericStoreClient::surface_orchestrator_panic(
                             task.await,
                             "batch_get_with_retry retry",
                         )?;
-                        // Java's retry callback completes each key into the original request as
-                        // the record arrives, so a route failure later in the drain cannot take
-                        // back keys already answered. Discarding the error is safe because a key
-                        // neither attempt settled is still caught by the completion check.
-                        match loop_error {
-                            Some(e) if results.is_empty() && retry_non_existing.is_empty() => {
-                                Err(e)
-                            }
-                            _ => Ok((results, retry_non_existing)),
-                        }
+                        outcome
                     }
                 },
                 &retry_abandon_signal,
                 is_partial_success_allowed,
+                stream,
             )
             .await;
 
@@ -1576,7 +1634,7 @@ impl RetriableAvroGenericStoreClient {
                 let result = run_to_completion(
                     async move {
                         retry_client
-                            .batch_get_with_retry(keys, threshold, &call_context, false, read)
+                            .batch_get_with_retry(keys, threshold, &call_context, false, read, None)
                             .await
                     },
                     "batch_get_with_retry",
@@ -1608,7 +1666,7 @@ impl RetriableAvroGenericStoreClient {
         let result = run_to_completion(
             async move {
                 retry_client
-                    .batch_get_with_retry(keys, threshold, &call_context, true, raw_entity())
+                    .batch_get_with_retry(keys, threshold, &call_context, true, raw_entity(), None)
                     .await
             },
             "batch_get_with_retry",
@@ -1630,17 +1688,18 @@ impl RetriableAvroGenericStoreClient {
     /// Streaming batch-get with long-tail retry, returning a receiver for per-key results.
     ///
     /// When retry is configured, this method returns a channel immediately and runs
-    /// `batch_get_with_retry` in the returned producer task. Results are still
-    /// materialized from both original and retry before being re-emitted, but receiver
-    /// creation never waits for the retry flow to complete.
+    /// `batch_get_with_retry` in the returned producer task. Each key arrives on the receiver as
+    /// soon as either attempt answers it: the original's keys as its routes complete, and after
+    /// the threshold the retry's as its routes complete. A key both attempts answer arrives once,
+    /// with the first answer. The receiver closes once every key is settled, or once both attempts
+    /// are done.
     ///
-    /// This is consistent with Java's behavior: Java's `retryStreamingMultiKeyRequest`
-    /// fires `onRecordReceived` as keys complete from either original or retry, but
-    /// each route returns all its keys in bulk. During the retry window, the caller
-    /// doesn't receive keys incrementally either — they arrive in bursts per-route.
+    /// **Java**: `retryStreamingMultiKeyRequest` hands each record to the caller's
+    /// `onRecordReceived` the moment either attempt removes its key from `pendingKeysFuture`
+    /// (`RetriableAvroGenericStoreClient.java` lines 392-393, 531-543).
     ///
     /// When retry is NOT configured, delegates directly to the underlying
-    /// `stream_batch_get_with_receiver` which provides true per-route streaming.
+    /// `stream_batch_get_with_receiver`, which streams each route's keys as the route completes.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
     /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
@@ -1680,7 +1739,7 @@ impl RetriableAvroGenericStoreClient {
         let call_context = call_context.clone();
         let task = tokio::spawn(async move {
             let result = retry_client
-                .batch_get_with_retry(keys, threshold, &call_context, true, read)
+                .batch_get_with_retry(keys, threshold, &call_context, true, read, Some(&tx))
                 .await;
             send_multi_key_retry_result(&tx, result).await;
         });
@@ -1762,6 +1821,7 @@ impl RetriableAvroGenericStoreClient {
                         &call_context,
                         false,
                         read,
+                        None,
                     )
                     .await
             },
@@ -1776,8 +1836,9 @@ impl RetriableAvroGenericStoreClient {
     /// so a key neither attempt settles is left out.
     ///
     /// As for [`stream_batch_get_with_receiver`](Self::stream_batch_get_with_receiver), the
-    /// receiver is returned at once and the retry flow runs in its producer task. Without a
-    /// retry threshold the request goes straight to the underlying streaming compute.
+    /// receiver is returned at once, the retry flow runs in its producer task, and each key
+    /// arrives as soon as either attempt answers it. Without a retry threshold the request goes
+    /// straight to the underlying streaming compute.
     #[doc(hidden)]
     pub async fn stream_compute_with_receiver<K: VeniceKeyBound>(
         &self,
@@ -1840,6 +1901,7 @@ impl RetriableAvroGenericStoreClient {
                     &call_context,
                     true,
                     read,
+                    Some(&tx),
                 )
                 .await;
             send_multi_key_retry_result(&tx, result).await;
@@ -1864,6 +1926,7 @@ impl RetriableAvroGenericStoreClient {
         call_context: &CallContext,
         is_partial_success_allowed: bool,
         read: ValueRead<Vec<u8>, T>,
+        stream: Option<&ResultSender<K, T>>,
     ) -> VeniceResult<MultiKeyRetryResult<K, T>> {
         let num_keys = keys.len();
         // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
@@ -1949,7 +2012,7 @@ impl RetriableAvroGenericStoreClient {
                 keys,
                 threshold,
                 rx,
-                move |pending_keys| {
+                move |pending_keys, answers| {
                     let delegate = retry_delegate;
                     let li = retry_li;
                     let compute_retry_metadata = compute_retry_metadata;
@@ -1976,24 +2039,17 @@ impl RetriableAvroGenericStoreClient {
                                 read,
                             )
                             .await?;
-                        let (results, non_existing, drain_error) =
-                            AvroGenericStoreClient::drain_compute_receiver_partial(rx).await;
+                        let outcome = forward_retry_answers(rx, answers).await;
                         AvroGenericStoreClient::surface_orchestrator_panic(
                             task.await,
                             "compute_with_retry retry",
                         )?;
-                        // Java's retry callback completes each key as the record arrives, so a
-                        // route failure later in the drain cannot take back keys already answered.
-                        // Discarding the error is safe because a key neither attempt settled is
-                        // still caught by the completion check.
-                        match drain_error {
-                            Some(e) if results.is_empty() && non_existing.is_empty() => Err(e),
-                            _ => Ok((results, non_existing)),
-                        }
+                        outcome
                     }
                 },
                 &retry_abandon_signal,
                 is_partial_success_allowed,
+                stream,
             )
             .await;
 
@@ -2031,8 +2087,8 @@ impl RetriableAvroGenericStoreClient {
         result
     }
 
-    /// Drain remaining items from a streaming receiver, collecting found values,
-    /// non-existing keys, and the last error encountered.
+    /// Drain remaining items from a streaming receiver, settling each key it answers and keeping
+    /// the first error.
     ///
     /// **Java equivalent**: The original `getStreamingCallback.onRecordReceived` continues
     /// to populate `pendingKeysFuture` concurrently; errors are captured via
@@ -2040,8 +2096,7 @@ impl RetriableAvroGenericStoreClient {
     /// (`RetriableAvroGenericStoreClient.java` lines 428-438)
     async fn drain_receiver<K, V>(
         rx: &mut tokio::sync::mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
-        answered: &mut HashMap<K, V>,
-        non_existing: &mut HashSet<K>,
+        settled: &mut SettledKeys<'_, K, V>,
         original_error: &mut Option<VeniceError>,
         saw_rate_exceeded: &mut bool,
     ) where
@@ -2049,11 +2104,8 @@ impl RetriableAvroGenericStoreClient {
     {
         while let Some(item) = rx.recv().await {
             match item {
-                Ok((key, Some(value))) => {
-                    answered.entry(key).or_insert(value);
-                }
-                Ok((key, None)) => {
-                    non_existing.insert(key);
+                Ok((key, answer)) => {
+                    settled.settle(key, answer).await;
                 }
                 Err(VeniceError::RateExceeded) => {
                     *saw_rate_exceeded = true;

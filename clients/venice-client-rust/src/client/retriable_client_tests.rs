@@ -1,5 +1,5 @@
 use super::*;
-use crate::client::types::VeniceKey;
+use crate::client::types::{StreamingReceiver, VeniceKey};
 use crate::compression::CompressionStrategy;
 use crate::meta::instance_health_monitor_config::DEFAULT_ROUTING_TIMED_OUT_REQUEST_COUNTER_RESET_DELAY_MS;
 use crate::meta::{ClientRoutingStrategyType, RequestBasedMetadata};
@@ -3407,6 +3407,312 @@ async fn test_a_dropped_compute_runs_on_and_is_recorded_once() {
     }
 }
 
+/// Answers each POST after the delay set for its host, with a one-key response whose value names
+/// the host: a multi-get response, or a compute response when `compute` is set.
+struct HostDelayTransport {
+    delays: HashMap<&'static str, Duration>,
+    compute: bool,
+}
+
+#[async_trait]
+impl TransportClient for HostDelayTransport {
+    async fn get(&self, _request_path: &str) -> VeniceResult<TransportClientResponse> {
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: vec![].into(),
+        })
+    }
+
+    async fn post(
+        &self,
+        request_path: &str,
+        _headers: std::collections::HashMap<String, String>,
+        _body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        let (host, delay) = self
+            .delays
+            .iter()
+            .find(|(host, _)| request_path.starts_with(**host))
+            .expect("a host with a delay");
+        tokio::time::sleep(*delay).await;
+        let value = host.as_bytes().to_vec();
+        let body = if self.compute {
+            encode_compute_response(&[(0, value)])
+        } else {
+            encode_multi_get_response(&[(0, value, 1)])
+        };
+        Ok(TransportClientResponse {
+            schema_id: 1,
+            compression_strategy: CompressionStrategy::NoOp,
+            body: body.into(),
+        })
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        _ctx: &CallContext,
+        headers: std::collections::HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post(request_path, headers, body).await
+    }
+}
+
+/// A client over three partitions whose replicas answer after the delays `HostDelayTransport`
+/// sets per host, with long-tail retry at [`LONG_TAIL_RETRY_THRESHOLD`] for batch get and compute,
+/// and a key on each partition.
+///
+/// `a` is on a partition whose only replica answers before the threshold. `b` and `c` are on
+/// partitions whose original replicas are slow, so the retry asks again: its replica for `b`
+/// answers at twice the threshold and its replica for `c` at six times.
+async fn make_three_partition_retry_client(
+    compute: bool,
+    meter: opentelemetry::metrics::Meter,
+) -> (RetriableAvroGenericStoreClient, [VeniceKey<String>; 3]) {
+    use crate::partitioner::VenicePartitioner;
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    let key_on = |partition: i32| {
+        (0..)
+            .map(|i| format!("key_{i}"))
+            .find(|key| {
+                let bytes = apache_avro::to_avro_datum(
+                    &apache_avro::Schema::String,
+                    apache_avro::types::Value::String(key.clone()),
+                )
+                .expect("encodes");
+                DefaultVenicePartitioner::new().get_partition_id(&bytes, 3) == partition
+            })
+            .map(VeniceKey::from_string)
+            .expect("some key is on the partition")
+    };
+    let transport = Arc::new(HostDelayTransport {
+        delays: HashMap::from([
+            ("http://host1:8080", T / 2),
+            ("http://host2:8080", T * 20),
+            ("http://host3:8080", T),
+            ("http://host4:8080", T * 20),
+            ("http://host5:8080", T * 5),
+        ]),
+        compute,
+    });
+    let config = ClientConfig::builder()
+        .store_name("three_partition_retry_store")
+        .routing_request_default_timeout(Duration::from_secs(60))
+        .client_routing_strategy_type(HELIX_ASSISTED_FOR_KNOWN_REPLICA)
+        .build()
+        .expect("Failed to build test config");
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(1, 3, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    let host = |n: u8| format!("http://host{n}:8080");
+    metadata.insert_replicas_for_test(1, 0, vec![host(1)]);
+    metadata.insert_replicas_for_test(1, 1, vec![host(2), host(3)]);
+    metadata.insert_replicas_for_test(1, 2, vec![host(4), host(5)]);
+    metadata.update_helix_group_info_for_test((1..=5).map(|n| (host(n), 0)).collect());
+    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport_and_meter(
+        metadata, config, transport, meter,
+    ));
+    delegate.metadata().init_multi_get_schemas_for_test();
+    let mut client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+    client.delegate = delegate;
+    client.long_tail_retry_threshold_for_batch_get = T;
+    client.compute_retry_threshold_map =
+        Some(RangeBasedRetryThreshold::parse(&format!("1-:{}", T.as_millis())).unwrap());
+    (client, [key_on(0), key_on(1), key_on(2)])
+}
+
+/// A streaming caller gets each key's first answer as soon as either attempt has it: the
+/// original's before the threshold, and the retry's while the retry's other routes are still out.
+/// The stream closes when the last key settles, without waiting for the original's slow routes.
+///
+/// **Java**: `deliverRecord` hands each record to the caller's `onRecordReceived` the moment it
+/// removes the key from `pendingKeysFuture`, whichever attempt it came from, and completes the
+/// request once no key is pending (`RetriableAvroGenericStoreClient.java` lines 392-393, 531-543).
+#[tokio::test(start_paused = true)]
+async fn test_a_retried_stream_delivers_each_first_answer_as_it_arrives() {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    for compute in [false, true] {
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            crate::metrics::test_metrics::setup_test_metrics()
+                .1
+                .meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let (client, [a, b, c]) = make_three_partition_retry_client(compute, meter).await;
+        let keys = HashSet::from([a.clone(), b.clone(), c.clone()]);
+        let start = tokio::time::Instant::now();
+        let (mut rx, task): (StreamingReceiver<VeniceKey<String>, Vec<u8>>, _) = if compute {
+            let StreamingHandle { rx, task } = client
+                .stream_compute_with_receiver(keys, vec![], 1, 0, &test_context())
+                .await
+                .unwrap();
+            (rx, task)
+        } else {
+            let StreamingHandle { mut rx, task } = client
+                .stream_batch_get_with_receiver(keys, &test_context())
+                .await
+                .unwrap();
+            let (tx, values) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                while let Some(item) = rx.recv().await {
+                    let _ = tx
+                        .send(item.map(|(k, v)| (k, v.map(|e| e.avro_value.to_vec()))))
+                        .await;
+                }
+            });
+            (values, task)
+        };
+
+        let mut arrivals = Vec::new();
+        while let Some(item) = rx.recv().await {
+            let (key, value) = item.expect("every key is answered");
+            let value = String::from_utf8(value.expect("every key is found")).unwrap();
+            arrivals.push((key, value, start.elapsed()));
+        }
+        assert_eq!(start.elapsed(), T * 6, "compute: {compute}");
+        task.await.unwrap();
+
+        assert_eq!(
+            arrivals,
+            vec![
+                (a.clone(), "http://host1:8080".to_string(), T / 2),
+                (b.clone(), "http://host3:8080".to_string(), T * 2),
+                (c.clone(), "http://host5:8080".to_string(), T * 6),
+            ],
+            "compute: {compute}"
+        );
+    }
+}
+
+/// A collected request answered partly by each attempt returns when its last key settles, without
+/// waiting for the original's slow routes, whichever attempt answered last.
+///
+/// **Java**: the request completes once no key is pending (`RetriableAvroGenericStoreClient.java`
+/// lines 539-542), and nothing joins the original.
+#[tokio::test(start_paused = true)]
+async fn test_a_retried_request_returns_when_its_last_key_settles() {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    for compute in [false, true] {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let (client, [a, b, c]) = make_three_partition_retry_client(compute, meter).await;
+        let keys = HashSet::from([a.clone(), b.clone(), c.clone()]);
+        let start = tokio::time::Instant::now();
+        let values: HashMap<VeniceKey<String>, Vec<u8>> = if compute {
+            client
+                .compute(keys, vec![], 1, 0, &test_context())
+                .await
+                .unwrap()
+        } else {
+            client
+                .batch_get(keys, &test_context())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, e)| (k, e.avro_value.to_vec()))
+                .collect()
+        };
+        assert_eq!(start.elapsed(), T * 6, "compute: {compute}");
+        assert_eq!(
+            values,
+            HashMap::from([
+                (a.clone(), b"http://host1:8080".to_vec()),
+                (b.clone(), b"http://host3:8080".to_vec()),
+                (c.clone(), b"http://host5:8080".to_vec()),
+            ]),
+            "compute: {compute}"
+        );
+
+        // Both attempts run to their end; the request is recorded once.
+        tokio::time::sleep(T * 40).await;
+        tokio::task::yield_now().await;
+        let calls = |status| {
+            crate::metrics::test_metrics::get_counter_value_with_dimension(
+                &reader,
+                "venice.fast_client.call_count",
+                crate::metrics::DIM_HTTP_STATUS_CODE,
+                status,
+            )
+        };
+        assert_eq!((calls("200"), calls("500")), (1, 0), "compute: {compute}");
+    }
+}
+
+/// The race sends a streaming caller each key's first answer the moment it settles, from either
+/// attempt, and drops a later answer for the same key: each key arrives once, and the race keeps
+/// none of them.
+#[tokio::test(start_paused = true)]
+async fn test_the_race_streams_each_first_answer_once() {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+    let [a, b, c] = ["a", "b", "c"].map(|k| VeniceKey::from_string(k.to_string()));
+    let all_keys = HashSet::from([a.clone(), b.clone(), c.clone()]);
+
+    // The original answers `a` before the threshold.
+    let (original, rx) = tokio::sync::mpsc::channel(4);
+    original.send(Ok((a.clone(), Some(1u32)))).await.unwrap();
+    // The retry answers `b` at once and `c` two thresholds later. In between the original
+    // answers `b` too, and that answer is dropped.
+    let (b_retry, c_retry, b_again) = (b.clone(), c.clone(), b.clone());
+    let retry = move |_pending, answers: RetryAnswers<VeniceKey<String>, u32>| async move {
+        answers.send((b_retry, Some(20))).unwrap();
+        tokio::time::sleep(T).await;
+        original.send(Ok((b_again, Some(2)))).await.unwrap();
+        tokio::time::sleep(T).await;
+        answers.send((c_retry, Some(30))).unwrap();
+        Ok(())
+    };
+    let (stream, mut caller) = tokio::sync::mpsc::channel(4);
+    let start = tokio::time::Instant::now();
+    let race = tokio::spawn(async move {
+        client
+            .retry_streaming_multi_key_request(
+                all_keys,
+                T,
+                rx,
+                retry,
+                &AbandonSignal::new(),
+                true,
+                Some(&stream),
+            )
+            .await
+    });
+
+    let mut arrivals = Vec::new();
+    while let Some(item) = caller.recv().await {
+        let (key, value) = item.unwrap();
+        arrivals.push((key, value, start.elapsed()));
+    }
+    let result = race.await.unwrap().unwrap();
+
+    assert_eq!(
+        arrivals,
+        vec![
+            (a, Some(1), Duration::ZERO),
+            (b, Some(20), T),
+            (c, Some(30), T * 3),
+        ]
+    );
+    assert_eq!(
+        (
+            result.answered.len(),
+            result.non_existing.len(),
+            result.streamed
+        ),
+        (0, 0, 3)
+    );
+    assert_eq!(result.retry_resolved_keys, 2);
+}
+
 /// Neither retry type reports a no-replica rejection, matching Java.
 ///
 /// Java's stats layer sits above the retry layer and reads `noAvailableReplica` from the original
@@ -3676,6 +3982,33 @@ async fn test_batch_get_propagates_error_when_no_attempt_completes() {
     );
 }
 
+/// A retry attempt as the race runs it.
+type RetryAttempt = std::pin::Pin<Box<dyn Future<Output = VeniceResult<()>> + Send>>;
+
+/// A retry for the race that answers all at once when it finishes: `retry` returns the keys it
+/// found and the keys the store does not have, or its error.
+fn retry_at_end<K, V, Fut>(
+    retry: impl FnOnce(HashSet<K>) -> Fut + Send + 'static,
+) -> impl FnOnce(HashSet<K>, RetryAnswers<K, V>) -> RetryAttempt
+where
+    K: VeniceKeyBound,
+    V: Send + 'static,
+    Fut: Future<Output = VeniceResult<(HashMap<K, V>, HashSet<K>)>> + Send + 'static,
+{
+    move |pending, answers| {
+        Box::pin(async move {
+            let (found, missing) = retry(pending).await?;
+            for (key, value) in found {
+                let _ = answers.send((key, Some(value)));
+            }
+            for key in missing {
+                let _ = answers.send((key, None));
+            }
+            Ok(())
+        })
+    }
+}
+
 /// A key the retry confirms does not exist is resolved, exactly like one it returns a value for.
 /// Dropping it would leave the key pending forever, which a non-partial `batch_get` reports as a
 /// route that never completed even though every key was in fact answered.
@@ -3703,12 +4036,13 @@ async fn test_retry_confirmed_non_existing_key_resolves_the_request() {
             all_keys,
             LONG_TAIL_RETRY_THRESHOLD,
             rx,
-            move |pending| async move {
+            retry_at_end(move |pending| async move {
                 assert!(pending.contains(&absent_for_retry));
                 Ok((HashMap::new(), pending))
-            },
+            }),
             &abandon,
             true,
+            None,
         ),
     )
     .await
@@ -3749,14 +4083,15 @@ async fn test_retry_still_in_flight_is_reported_as_the_discarded_attempt() {
             all_keys,
             LONG_TAIL_RETRY_THRESHOLD,
             rx,
-            move |_pending| async move {
+            retry_at_end(move |_pending| async move {
                 // The original supplies the last key while this retry is still running.
                 tx_for_retry.send(Ok((b_for_retry, Some(2u32)))).await.ok();
                 std::future::pending::<()>().await;
                 unreachable!()
-            },
+            }),
             &abandon,
             true,
+            None,
         ),
     )
     .await
@@ -3831,12 +4166,13 @@ async fn test_original_failing_before_the_threshold_still_retries() {
             all_keys,
             LONG_TAIL_RETRY_THRESHOLD,
             rx,
-            move |pending| async move {
+            retry_at_end(move |pending| async move {
                 assert!(pending.contains(&key_for_retry));
                 Ok((HashMap::from([(key_for_retry, 7u32)]), HashSet::new()))
-            },
+            }),
             &abandon,
             true,
+            None,
         )
         .await
         .expect("the retry answered the key the failed route left pending");
@@ -3870,11 +4206,12 @@ async fn test_an_error_after_every_key_is_answered_does_not_fail_the_request() {
                 all_keys,
                 LONG_TAIL_RETRY_THRESHOLD,
                 rx,
-                |_pending: HashSet<VeniceKey<String>>| async move {
+                retry_at_end(|_pending: HashSet<VeniceKey<String>>| async move {
                     panic!("no key is pending, so nothing is retried")
-                },
+                }),
                 &abandon,
                 partial,
+                None,
             )
             .await
             .unwrap_or_else(|e| panic!("partial={partial}: every key was answered, got {e:?}"));
@@ -3904,19 +4241,19 @@ async fn test_a_partial_request_keeps_the_keys_answered_before_a_429() {
             let sender = keep_sender_open.then_some(tx);
 
             let abandon = AbandonSignal::new();
-            let result =
-                client
-                    .retry_streaming_multi_key_request(
-                        all_keys,
-                        LONG_TAIL_RETRY_THRESHOLD,
-                        rx,
-                        |_pending: HashSet<VeniceKey<String>>| async move {
-                            panic!("a 429 is not retried")
-                        },
-                        &abandon,
-                        partial,
-                    )
-                    .await;
+            let result = client
+                .retry_streaming_multi_key_request(
+                    all_keys,
+                    LONG_TAIL_RETRY_THRESHOLD,
+                    rx,
+                    retry_at_end(|_pending: HashSet<VeniceKey<String>>| async move {
+                        panic!("a 429 is not retried")
+                    }),
+                    &abandon,
+                    partial,
+                    None,
+                )
+                .await;
             drop(sender);
 
             let case = format!("partial={partial}, open={keep_sender_open}");
@@ -3955,15 +4292,16 @@ async fn test_a_429_after_the_retry_keeps_the_keys_answered_so_far() {
                 all_keys,
                 LONG_TAIL_RETRY_THRESHOLD,
                 rx,
-                move |_pending: HashSet<VeniceKey<String>>| async move {
+                retry_at_end(move |_pending: HashSet<VeniceKey<String>>| async move {
                     // The original's other route is rejected while the retry is in flight, and
                     // the retry finds nothing for the key.
                     tx.send(Err(VeniceError::RateExceeded)).await.unwrap();
                     drop(tx);
                     Ok((HashMap::new(), HashSet::new()))
-                },
+                }),
                 &abandon,
                 partial,
+                None,
             )
             .await;
 
@@ -4028,12 +4366,13 @@ async fn test_a_partial_route_failure_is_retried_without_a_budget_token() {
             all_keys,
             LONG_TAIL_RETRY_THRESHOLD,
             rx,
-            move |pending: HashSet<VeniceKey<String>>| async move {
+            retry_at_end(move |pending: HashSet<VeniceKey<String>>| async move {
                 assert_eq!(pending, HashSet::from([retried.clone()]));
                 Ok((HashMap::from([(retried, 2u32)]), HashSet::new()))
-            },
+            }),
             &abandon,
             true,
+            None,
         )
         .await
         .expect("the retry answers the failed route's key");
@@ -4074,11 +4413,12 @@ async fn test_without_retry_budget_a_partial_request_keeps_its_answered_keys() {
                     all_keys,
                     LONG_TAIL_RETRY_THRESHOLD,
                     rx,
-                    |_pending: HashSet<VeniceKey<String>>| async move {
+                    retry_at_end(|_pending: HashSet<VeniceKey<String>>| async move {
                         panic!("the budget allows no retry")
-                    },
+                    }),
                     &abandon,
                     partial,
+                    None,
                 )
                 .await;
 
@@ -4117,6 +4457,7 @@ async fn test_a_retried_stream_sends_the_answered_keys_before_the_429() {
         Ok(MultiKeyRetryResult {
             answered: HashMap::from([(a.clone(), 1u32)]),
             non_existing: HashSet::from([b.clone()]),
+            streamed: 0,
             original_drained: true,
             retry_dispatched: false,
             retry_abandoned: false,
@@ -4163,15 +4504,16 @@ async fn test_retry_does_not_claim_keys_the_original_already_answered() {
             all_keys,
             LONG_TAIL_RETRY_THRESHOLD,
             rx,
-            move |_pending| async move {
+            retry_at_end(move |_pending| async move {
                 // The retry returns both keys, but only `b` was still outstanding.
                 Ok((
                     HashMap::from([(a_retry, 10u32), (b_retry, 20u32)]),
                     HashSet::new(),
                 ))
-            },
+            }),
             &abandon,
             true,
+            None,
         )
         .await
         .expect("both keys resolved");
@@ -4330,13 +4672,15 @@ async fn test_non_partial_batch_get_errors_when_only_some_keys_resolve() {
             all_keys,
             LONG_TAIL_RETRY_THRESHOLD,
             rx,
-            |_pending| async move {
+            retry_at_end(|_pending| async move {
                 Err(VeniceError::TransportError(anyhow::anyhow!(
                     "retry route also down"
                 )))
-            },
+            }),
             &abandon,
-            false, // partial success disallowed, as `batch_get` requires
+            // Partial success disallowed, as `batch_get` requires.
+            false,
+            None,
         )
         .await;
 
@@ -4375,11 +4719,12 @@ async fn test_rate_exceeded_wins_over_the_generic_route_error() {
             all_keys,
             LONG_TAIL_RETRY_THRESHOLD,
             rx,
-            |pending: HashSet<VeniceKey<String>>| async move {
+            retry_at_end(|pending: HashSet<VeniceKey<String>>| async move {
                 Ok((HashMap::<VeniceKey<String>, u32>::new(), pending))
-            },
+            }),
             &abandon,
             false,
+            None,
         )
         .await;
 
