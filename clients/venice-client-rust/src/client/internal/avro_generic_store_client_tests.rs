@@ -1552,15 +1552,21 @@ async fn test_batch_get_route_preserves_server_overload_status() {
         .collect();
     let _ = client.batch_get(keys, &test_context()).await;
 
-    let overloaded = crate::metrics::test_metrics::get_counter_value_with_dimension(
-        &reader,
-        "venice.fast_client.route.call_count",
-        "http.response.status_code",
-        "529",
-    );
+    // Java's route metrics publish a status their switch does not name, 529 included, as
+    // `recordOtherErrorRequest`'s "0". What matters here is that the 529 is not flattened into the
+    // 503 a connection failure reports; the load controller's side is checked below.
+    let route_calls = |status| {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            "venice.fast_client.route.call_count",
+            "http.response.status_code",
+            status,
+        )
+    };
     assert_eq!(
-        overloaded, 1,
-        "the server's 529 must survive to the route metric instead of being flattened"
+        (route_calls("0"), route_calls("503")),
+        (1, 0),
+        "the server's 529 must not be flattened into a 503 on the route metric"
     );
 }
 

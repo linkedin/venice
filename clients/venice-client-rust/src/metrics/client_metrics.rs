@@ -694,8 +694,22 @@ impl ClientMetrics {
         }
         let outcome = outcome();
         let store_name = self.store_name.to_string();
-        let status_str = outcome.http_status.to_string();
-        let status_category = http_status_code_category(outcome.http_status);
+        // **Java**: `StatsAvroGenericStoreClient.recordPerRouteMetrics` publishes a route under its
+        // own status only for the statuses its switch names; any other one goes to
+        // `RouteStats.recordOtherErrorRequest`, which publishes `HttpResponseStatusEnum.UNKNOWN`
+        // ("0") and the "unknown" category on both `route.call_count` and `route.call_time`.
+        let (status_str, status_category) = match outcome.http_status as i32 {
+            SC_OK
+            | SC_NOT_FOUND
+            | SC_TOO_MANY_REQUESTS
+            | SC_INTERNAL_SERVER_ERROR
+            | SC_GONE
+            | SC_SERVICE_UNAVAILABLE => (
+                outcome.http_status.to_string(),
+                http_status_code_category(outcome.http_status),
+            ),
+            _ => ("0".to_string(), "unknown"),
+        };
         let response_category = if outcome.is_healthy {
             "success"
         } else {
@@ -971,6 +985,64 @@ mod tests {
             unavailable, 0,
             "a route that timed out must not be reported as merely unavailable"
         );
+    }
+
+    /// Java publishes a route under its own status only for the statuses
+    /// `StatsAvroGenericStoreClient.recordPerRouteMetrics` names (200, 404, 429, 500, 410 and 503).
+    /// Any other status goes to `RouteStats.recordOtherErrorRequest`, which publishes
+    /// `HttpResponseStatusEnum.UNKNOWN` ("0") with the "unknown" category, on both route metrics.
+    #[test]
+    fn test_a_route_status_java_does_not_name_is_published_as_unknown() {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let metrics = ClientMetrics::with_meter("route_other_store", meter);
+        for http_status in [529, 502, 500] {
+            metrics.record_route_request(|| RouteRequestOutcome {
+                cluster_name: "cluster".to_string(),
+                route_name: "host1".to_string(),
+                request_type: RequestType::MultiGetStreaming,
+                http_status,
+                is_healthy: false,
+                latency_ms: 5.0,
+                pending_request_count: 1,
+                rejection_ratio: 0.0,
+            });
+        }
+
+        let calls = |dim, value| {
+            crate::metrics::test_metrics::get_counter_value_with_dimension(
+                &reader,
+                METRIC_ROUTE_CALL_COUNT,
+                dim,
+                value,
+            )
+        };
+        let times = |dim, value| {
+            crate::metrics::test_metrics::get_histogram_count_with_dimension(
+                &reader,
+                METRIC_ROUTE_CALL_TIME,
+                dim,
+                value,
+            )
+        };
+        for (dim, value, expected) in [
+            (DIM_HTTP_STATUS_CODE, "0", 2),
+            (DIM_HTTP_STATUS_CODE, "529", 0),
+            (DIM_HTTP_STATUS_CODE, "502", 0),
+            (DIM_HTTP_STATUS_CODE_CATEGORY, "unknown", 2),
+            (DIM_HTTP_STATUS_CODE, "500", 1),
+            (DIM_HTTP_STATUS_CODE_CATEGORY, "5xx", 1),
+        ] {
+            assert_eq!(
+                calls(dim, value),
+                expected,
+                "route.call_count {dim}={value}"
+            );
+            assert_eq!(times(dim, value), expected, "route.call_time {dim}={value}");
+        }
     }
 
     #[test]
