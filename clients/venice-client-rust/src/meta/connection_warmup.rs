@@ -36,8 +36,9 @@ pub struct WarmupEntry {
 /// (RequestBasedMetadata.java lines 341-461)
 ///
 /// For each partition in `[0, partition_count)`, collects all replicas via `get_replicas_fn`,
-/// then sends a health-check GET (`{replica}/health`) through `transport_client` for each
-/// replica that hasn't already been warmed up or that failed in a previous attempt.
+/// then calls [`TransportClient::warm_up`] on `transport_client` for each replica that hasn't
+/// already been warmed up or that failed in a previous attempt. Java sends a health-check GET
+/// (`{replica}/health`), which is what `warm_up` does by default.
 ///
 /// The `warmup_futures` map tracks per-replica warmup state across calls so that:
 /// - Replicas no longer in the latest metadata are cancelled.
@@ -141,7 +142,7 @@ pub async fn warmup_connection_to_instances(
         );
     }
 
-    // Java lines 409-429: Spawn parallel health-check GETs via r2TransportClient
+    // Java lines 409-429: warm the replicas in parallel
     let success_count = Arc::new(AtomicU32::new(0));
     let failure_count = Arc::new(AtomicU32::new(0));
     // Every task holds a sender until it ends, finished or aborted by a later refresh, so the
@@ -149,8 +150,8 @@ pub async fn warmup_connection_to_instances(
     let (task_running, mut all_tasks_ended) = tokio::sync::mpsc::channel::<()>(1);
 
     for replica in &new_replicas {
-        // Java line 412: url = replica + "/" + QueryAction.HEALTH.toString().toLowerCase()
-        let url = format!("{}/health", replica);
+        // Java lines 412-415 send `GET {replica}/health` through the R2 client; `warm_up` does
+        // that and opens the connections the transport reads the replica with.
         let client = Arc::clone(transport_client);
         let log_prefix_clone = log_prefix.clone();
         let replica_clone = replica.clone();
@@ -162,7 +163,7 @@ pub async fn warmup_connection_to_instances(
 
         let handle = tokio::spawn(async move {
             let _running = running;
-            match tokio::time::timeout(warmup_timeout, client.get(&url)).await {
+            match tokio::time::timeout(warmup_timeout, client.warm_up(&replica_clone)).await {
                 Ok(Ok(_)) => {
                     succeeded_clone.store(true, Ordering::Relaxed);
                     success_counter.fetch_add(1, Ordering::Relaxed);

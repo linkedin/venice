@@ -428,3 +428,45 @@ async fn test_http1_idle_connections_are_capped_per_pool_entry() {
         drop(client);
     }
 }
+
+// ========== Connection warmup ==========
+
+/// `warm_up` opens, for each replica, the connection of the first GET entry and of the first POST
+/// entry, the ones reads use whenever no entry is busy. Replicas warmed at once all get theirs, and
+/// the first single get and batch get to each replica then open no new connection.
+#[tokio::test]
+async fn test_warm_up_opens_the_connections_sparse_reads_use() {
+    for (speaks, protocol) in [
+        (Speaks::H2c, HttpProtocol::Http2),
+        (Speaks::Http1, HttpProtocol::Http1),
+    ] {
+        let mut servers = Vec::new();
+        for _ in 0..4 {
+            servers.push(spawn_server(speaks, Duration::ZERO).await);
+        }
+        let client = Arc::new(client(protocol, None));
+        // All at once, as connection warmup sends them.
+        let warmups: Vec<_> = servers
+            .iter()
+            .map(|server| {
+                let (client, replica) = (Arc::clone(&client), server.url("http", ""));
+                tokio::spawn(async move { client.warm_up(&replica).await })
+            })
+            .collect();
+        for warmup in warmups {
+            warmup.await.unwrap().unwrap();
+        }
+        let open: Vec<usize> = servers.iter().map(TestServer::open).collect();
+        assert_eq!(
+            open,
+            vec![2; 4],
+            "{protocol:?}: a GET and a POST connection each"
+        );
+
+        for server in &servers {
+            get_and_post(&client, server, "http").await.unwrap();
+        }
+        let open: Vec<usize> = servers.iter().map(TestServer::open).collect();
+        assert_eq!(open, vec![2; 4], "{protocol:?}: the reads reused them");
+    }
+}

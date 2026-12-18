@@ -315,6 +315,26 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// Acquire `entry` itself, counting the request in flight on it.
+fn acquire_client<C: Clone>(entry: &PoolEntry<C>) -> (C, InFlightGuard<'_>) {
+    entry.in_flight.fetch_add(1, Ordering::Relaxed);
+    (
+        entry.client.clone(),
+        InFlightGuard {
+            counter: &entry.in_flight,
+        },
+    )
+}
+
+/// Which entry of a pool a request goes through.
+#[derive(Clone, Copy, Debug)]
+enum PoolEntryChoice {
+    /// The entry with the fewest requests in flight, as for every read.
+    LeastLoaded,
+    /// The first entry, which reads use whenever no entry is busy.
+    First,
+}
+
 /// Default number of parallel hyper Clients backing single-get (HTTP GET). Each
 /// hyper-util `Client` multiplexes all of its requests onto a single h2
 /// connection per host, with one tokio task driving that connection. Under
@@ -386,8 +406,13 @@ pub const MAX_HYPER_CLIENT_POOL_SIZE: usize = 32;
 /// Every request carries the per-call [`CallContext`] in its extensions and
 /// passes through the optional [`HttpMiddleware`].
 ///
-/// Each response body is read into memory and may hold at most 32,000,000
-/// bytes; a larger one fails its request with [`VeniceError::TransportError`].
+/// Each response body is read into memory and may hold at most
+/// [`HttpClientOptions::max_response_size`] bytes, 32,000,000 by default; a
+/// larger one fails its request with [`VeniceError::TransportError`].
+///
+/// [`warm_up`](TransportClient::warm_up) opens a replica's connections in the
+/// first GET and POST pool entries, the ones reads use whenever no entry is
+/// busy.
 pub struct HyperHttpClient {
     /// Pool of independent GET clients. Each entry has its own hyper
     /// connection pool and connection task; a request picks the
@@ -620,18 +645,23 @@ impl HyperHttpClient {
         }
     }
 
-    /// Pick the least-loaded GET client, returning a clone (a boxed-service
-    /// clone over hyper's shared pool — cheap) plus the already-acquired
-    /// in-flight guard.
+    /// Pick a GET client, returning a clone (a boxed-service clone over hyper's
+    /// shared pool — cheap) plus the already-acquired in-flight guard.
     #[inline]
-    fn next_get_client(&self) -> (GetService, InFlightGuard<'_>) {
-        acquire_least_loaded_client(&self.get_clients)
+    fn next_get_client(&self, choice: PoolEntryChoice) -> (GetService, InFlightGuard<'_>) {
+        match choice {
+            PoolEntryChoice::LeastLoaded => acquire_least_loaded_client(&self.get_clients),
+            PoolEntryChoice::First => acquire_client(&self.get_clients[0]),
+        }
     }
 
-    /// Pick the least-loaded POST client. Same shape as [`Self::next_get_client`].
+    /// Pick a POST client. Same shape as [`Self::next_get_client`].
     #[inline]
-    fn next_post_client(&self) -> (PostService, InFlightGuard<'_>) {
-        acquire_least_loaded_client(&self.post_clients)
+    fn next_post_client(&self, choice: PoolEntryChoice) -> (PostService, InFlightGuard<'_>) {
+        match choice {
+            PoolEntryChoice::LeastLoaded => acquire_least_loaded_client(&self.post_clients),
+            PoolEntryChoice::First => acquire_client(&self.post_clients[0]),
+        }
     }
 
     /// Create a `HyperHttpClient` from `options`.
@@ -644,8 +674,9 @@ impl HyperHttpClient {
     /// Returns [`VeniceError::TransportError`] if either pool size is outside
     /// `1..=`[`MAX_HYPER_CLIENT_POOL_SIZE`] (an empty pool would make client
     /// selection impossible; an oversized pool is almost always a config typo),
-    /// `http1_max_idle_connections_per_host` is 0, or `request_timeout` is
-    /// zero (every request would fail at once with [`VeniceError::Timeout`]).
+    /// `http1_max_idle_connections_per_host` is 0, `request_timeout` is zero
+    /// (every request would fail at once with [`VeniceError::Timeout`]), or
+    /// `max_response_size` is zero (every response with a body would fail).
     pub fn with_options(options: HttpClientOptions) -> VeniceResult<Self> {
         let (get_pool_size, post_pool_size) = (options.get_pool_size, options.post_pool_size);
         let allowed = 1..=MAX_HYPER_CLIENT_POOL_SIZE;
@@ -861,6 +892,73 @@ impl TransportClient for HyperHttpClient {
         request_path: &str,
         ctx: &CallContext,
     ) -> VeniceResult<TransportClientResponse> {
+        self.send_get(request_path, ctx, PoolEntryChoice::LeastLoaded)
+            .await
+    }
+
+    async fn post(
+        &self,
+        request_path: &str,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.post_with_context(request_path, &CallContext::empty(), headers, body)
+            .await
+    }
+
+    async fn post_with_context(
+        &self,
+        request_path: &str,
+        ctx: &CallContext,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> VeniceResult<TransportClientResponse> {
+        self.send_post(
+            request_path,
+            ctx,
+            headers,
+            body,
+            PoolEntryChoice::LeastLoaded,
+        )
+        .await
+    }
+
+    /// Sends `GET {replica}/health` and `POST {replica}/health` through the first entry of the
+    /// GET pool and of the POST pool, the entries reads use whenever no entry is busy, so the
+    /// first single get and the first batch get to the replica find a connection open. Servers
+    /// answer a health check sent with either method. Sent through [`get`](Self::get), the health
+    /// checks of the replicas warmed at once would spread over the GET pool and leave the POST
+    /// pool cold.
+    async fn warm_up(&self, replica: &str) -> VeniceResult<()> {
+        let url = format!("{replica}/health");
+        let context = CallContext::empty();
+        let (get, post) = tokio::join!(
+            self.send_get(&url, &context, PoolEntryChoice::First),
+            self.send_post(
+                &url,
+                &context,
+                HashMap::new(),
+                Vec::new(),
+                PoolEntryChoice::First
+            ),
+        );
+        get?;
+        post?;
+        Ok(())
+    }
+
+    fn supports_https(&self) -> bool {
+        self.tls_configured
+    }
+}
+
+impl HyperHttpClient {
+    async fn send_get(
+        &self,
+        request_path: &str,
+        ctx: &CallContext,
+        choice: PoolEntryChoice,
+    ) -> VeniceResult<TransportClientResponse> {
         let uri = request_path.parse::<hyper::Uri>().map_err(|e| {
             VeniceError::TransportError(anyhow::anyhow!("Invalid URL '{}': {}", request_path, e))
         })?;
@@ -876,10 +974,10 @@ impl TransportClient for HyperHttpClient {
             })?;
         ctx.apply_to(&mut request);
 
-        // Pick and acquire the least-loaded entry in the parallel client pool.
-        // The in-flight guard is held across the timeout below so a timed-out
-        // request still releases its slot.
-        let (client, _in_flight_guard) = self.next_get_client();
+        // Pick and acquire an entry in the parallel client pool. The in-flight
+        // guard is held across the timeout below so a timed-out request still
+        // releases its slot.
+        let (client, _in_flight_guard) = self.next_get_client(choice);
 
         let fut = async {
             // oneshot() succeeds for all HTTP status codes (200, 400, 403, 404, 503, etc.)
@@ -900,22 +998,13 @@ impl TransportClient for HyperHttpClient {
             .map_err(|_| VeniceError::Timeout)?
     }
 
-    async fn post(
-        &self,
-        request_path: &str,
-        headers: HashMap<String, String>,
-        body: Vec<u8>,
-    ) -> VeniceResult<TransportClientResponse> {
-        self.post_with_context(request_path, &CallContext::empty(), headers, body)
-            .await
-    }
-
-    async fn post_with_context(
+    async fn send_post(
         &self,
         request_path: &str,
         ctx: &CallContext,
         headers: HashMap<String, String>,
         body: Vec<u8>,
+        choice: PoolEntryChoice,
     ) -> VeniceResult<TransportClientResponse> {
         let uri = request_path.parse::<hyper::Uri>().map_err(|e| {
             VeniceError::TransportError(anyhow::anyhow!("Invalid URL '{}': {}", request_path, e))
@@ -938,9 +1027,8 @@ impl TransportClient for HyperHttpClient {
         })?;
         ctx.apply_to(&mut request);
 
-        // Pick the least-loaded entry in the parallel client pool. See
-        // `get_with_context`.
-        let (client, _in_flight_guard) = self.next_post_client();
+        // Pick an entry in the parallel client pool. See `send_get`.
+        let (client, _in_flight_guard) = self.next_post_client(choice);
 
         let fut = async {
             // oneshot() succeeds for all HTTP status codes (200, 400, 403, 404, 503, etc.)
@@ -959,10 +1047,6 @@ impl TransportClient for HyperHttpClient {
         tokio::time::timeout(self.request_timeout, fut)
             .await
             .map_err(|_| VeniceError::Timeout)?
-    }
-
-    fn supports_https(&self) -> bool {
-        self.tls_configured
     }
 }
 

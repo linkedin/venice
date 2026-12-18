@@ -204,6 +204,19 @@ pub trait TransportClient: Send + Sync {
         )))
     }
 
+    /// Open the connections this transport reads `replica` with, before the first read.
+    ///
+    /// Connection warmup calls this for each replica of the store's current version and counts
+    /// an error as a failed warmup, which it tries again at the next metadata refresh. The
+    /// default sends `GET {replica}/health` through [`get`](Self::get).
+    ///
+    /// **Java**: `RequestBasedMetadata.warmupConnectionToInstances` sends that health check
+    /// through its R2 client (RequestBasedMetadata.java lines 412-415), whose HTTP/2 connection
+    /// to the replica then carries its GET and POST reads.
+    async fn warm_up(&self, replica: &str) -> VeniceResult<()> {
+        self.get(&format!("{replica}/health")).await.map(|_| ())
+    }
+
     /// Whether this transport can send requests to `https://` URLs.
     ///
     /// Service discovery leaves out `https` hosts for a transport that cannot, as rest.li's D2
