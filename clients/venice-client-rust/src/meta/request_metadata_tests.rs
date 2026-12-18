@@ -1312,7 +1312,7 @@ async fn test_close_clears_caches() {
     // Verify caches are cleared
     assert!(metadata.ready_to_serve_instances_map.is_empty());
     assert!(metadata.version_partition_count_map.is_empty());
-    assert!(metadata.helix_group_info.is_empty());
+    assert!(metadata.version_compression_strategy_map.is_empty());
 }
 
 #[tokio::test]
@@ -2675,6 +2675,69 @@ impl TransportClient for MockZstdDictMetadataHttpClient {
             ))
         }
     }
+}
+
+/// Serves the ZstdWithDict metadata with version 1 as the current and only active version on the
+/// first call, and version 2 after that.
+struct MockZstdVersionSwitchClient {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl TransportClient for MockZstdVersionSwitchClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        let response = MockZstdDictMetadataHttpClient.get(request_path).await?;
+        if !request_path.contains("/metadata/") {
+            return Ok(response);
+        }
+        let version = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            1
+        } else {
+            2
+        };
+        let mut record: MetadataResponseRecord = serde_json::from_slice(&response.body).unwrap();
+        record.version_properties.as_mut().unwrap().current_version = version;
+        record.versions = vec![version];
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            serde_json::to_vec(&record).unwrap(),
+        ))
+    }
+}
+
+/// Java evicts a retired version's compression strategy (RequestBasedMetadata.java line 634) and
+/// frees compressors in close() (line 924). Here a retired version's compressor is freed with its
+/// dictionary, and close() frees the rest.
+#[tokio::test]
+async fn retired_versions_lose_their_compression_entries_and_compressors() {
+    let client: Arc<dyn TransportClient> = Arc::new(MockZstdVersionSwitchClient {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        client.clone(),
+    );
+    metadata.set_metadata_transport_client(Arc::clone(&client));
+    metadata.set_replica_transport(client);
+    metadata.discover_d2_service().await.unwrap();
+
+    metadata.update_cache(false).await.unwrap();
+    metadata
+        .get_compressor(CompressionStrategy::ZstdWithDict, 1)
+        .unwrap();
+    assert!(metadata.get_version_specific_compressor(1).is_some());
+
+    metadata.update_cache(false).await.unwrap();
+    assert_eq!(metadata.current_version.load(Ordering::Acquire), 2);
+    assert!(!metadata.version_compression_strategy_map.contains_key(&1));
+    assert!(metadata.get_version_specific_compressor(1).is_none());
+
+    metadata
+        .get_compressor(CompressionStrategy::ZstdWithDict, 2)
+        .unwrap();
+    metadata.close().await;
+    assert!(metadata.get_version_specific_compressor(2).is_none());
 }
 
 #[tokio::test]

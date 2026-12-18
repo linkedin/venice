@@ -243,9 +243,6 @@ pub struct RequestBasedMetadata {
     /// **Java equivalent**: `CompressorFactory compressorFactory` (AbstractStoreMetadata.java)
     compressor_factory: Arc<CompressorFactory>,
 
-    /// **Java**: `private final Map<String, Integer> helixGroupInfo` (line 102)
-    helix_group_info: Arc<DashMap<String, i32>>,
-
     /// Retry counter for version switching failures
     /// Used for better logging when partition resources aren't ready
     version_switch_retry_count: Arc<AtomicI32>,
@@ -485,7 +482,6 @@ impl RequestBasedMetadata {
             metadata_response_schemas: Arc::new(DashMap::new()),
             version_compression_strategy_map: Arc::new(DashMap::new()),
             compressor_factory: Arc::new(CompressorFactory::new()),
-            helix_group_info: Arc::new(DashMap::new()),
             version_switch_retry_count: Arc::new(AtomicI32::new(0)),
             warmup_futures: Arc::new(DashMap::new()),
             refresh_task: Arc::new(RwLock::new(None)),
@@ -1193,14 +1189,14 @@ impl RequestBasedMetadata {
         // Java: AbstractStoreMetadata.close() closes the monitor it owns.
         self.instance_health_monitor.stop_heartbeat();
 
-        // Clear caches
+        // Clear caches. Java closes its compressor factory (RequestBasedMetadata.java line 924).
+        self.remove_compressors(|_| true);
         self.ready_to_serve_instances_map.clear();
         self.version_partitioner_map.clear();
         self.version_partition_count_map.clear();
         self.version_zstd_dictionary_map.clear();
         self.version_compression_strategy_map.clear();
         self.version_storage_mode_map.clear();
-        self.helix_group_info.clear();
     }
 
     /// Get compressor for a given version and compression strategy
@@ -1236,7 +1232,7 @@ impl RequestBasedMetadata {
         // (AbstractStoreMetadata.java lines 134-159)
         match strategy {
             CompressionStrategy::ZstdWithDict => {
-                let resource_name = format!("{}_v{}", self.store_name, version);
+                let resource_name = self.compressor_resource_name(version);
 
                 // Dictionary must already be present (fetched during metadata refresh).
                 // **Java**: versionZstdDictionaryMap.get(version) (line 143)
@@ -1429,9 +1425,33 @@ impl RequestBasedMetadata {
         &self,
         version: i32,
     ) -> Option<Arc<dyn VeniceCompressor>> {
-        let resource_name = format!("{}_v{}", self.store_name, version);
         self.compressor_factory
-            .get_version_specific_compressor(&resource_name)
+            .get_version_specific_compressor(&self.compressor_resource_name(version))
+    }
+
+    /// The name a version's compressor is cached under in `compressor_factory`.
+    fn compressor_resource_name(&self, version: i32) -> String {
+        format!("{}_v{}", self.store_name, version)
+    }
+
+    /// Free the cached compressors of the versions `retired` accepts. Each ZSTD compressor holds
+    /// a level-22 dictionary.
+    fn remove_compressors(&self, retired: impl Fn(i32) -> bool) {
+        let versions: std::collections::HashSet<i32> = self
+            .version_compression_strategy_map
+            .iter()
+            .map(|entry| *entry.key())
+            .chain(
+                self.version_zstd_dictionary_map
+                    .iter()
+                    .map(|entry| *entry.key()),
+            )
+            .filter(|&version| retired(version))
+            .collect();
+        for version in versions {
+            self.compressor_factory
+                .remove_version_specific_compressor(&self.compressor_resource_name(version));
+        }
     }
 
     /// Wait for metadata to become ready
@@ -1831,16 +1851,8 @@ impl RequestBasedMetadata {
         // 8. Update helix group info
         // Java: lines 449-452
         if let Some(helix_info) = response.helix_group_info {
-            // Convert DashMap to HashMap for routing strategy
-            let mut instance_to_group_map = HashMap::new();
-            for (instance, group_id) in helix_info {
-                self.helix_group_info.insert(instance.clone(), group_id);
-                instance_to_group_map.insert(instance, group_id);
-            }
-            // Update routing strategy with new helix group info
             // Java: routingStrategy.updateHelixGroupInfo(helixGroupInfo) (implied in AbstractStoreMetadata)
-            self.routing_strategy
-                .update_helix_group_info(instance_to_group_map);
+            self.routing_strategy.update_helix_group_info(helix_info);
         }
 
         // 9. Update latest superset value schema ID
@@ -1875,6 +1887,12 @@ impl RequestBasedMetadata {
         // Java: lines 478-483
         let active_versions: std::collections::HashSet<i32> =
             response.versions.into_iter().collect();
+        // Java evicts versionCompressionStrategyMap too (line 634). It keeps retired versions'
+        // compressors until close(); they are freed here, with the dictionaries they were built
+        // from.
+        self.remove_compressors(|version| !active_versions.contains(&version));
+        self.version_compression_strategy_map
+            .retain(|&version, _| active_versions.contains(&version));
         self.ready_to_serve_instances_map
             .retain(|key, _| active_versions.contains(&Self::get_version_from_key(key)));
         self.version_partitioner_map
@@ -2662,7 +2680,6 @@ impl RequestBasedMetadata {
             metadata_response_schemas: Arc::clone(&self.metadata_response_schemas),
             version_compression_strategy_map: Arc::clone(&self.version_compression_strategy_map),
             compressor_factory: Arc::clone(&self.compressor_factory),
-            helix_group_info: Arc::clone(&self.helix_group_info),
             version_switch_retry_count: Arc::clone(&self.version_switch_retry_count),
             cluster_metrics: self.cluster_metrics.clone(),
             warmup_futures: Arc::clone(&self.warmup_futures),
