@@ -2776,6 +2776,69 @@ async fn test_route_batch_request_sets_version_and_ids() {
     assert!(ctx.base().get_helix_group_id() >= 0);
 }
 
+/// With Helix-assisted routing a request is served from the group it was assigned, which is also the
+/// group its latency is recorded under and the group a retry avoids. Java passes that group to the
+/// strategy as is (`AbstractStoreMetadata.getReplica`).
+#[tokio::test]
+async fn reads_are_served_from_the_helix_group_they_were_assigned() {
+    use crate::partitioner::DefaultVenicePartitioner;
+
+    for least_loaded in [false, true] {
+        let config = ClientConfig::test_builder()
+            .client_routing_strategy_type(crate::meta::ClientRoutingStrategyType::HelixAssisted)
+            .least_loaded_routing_strategy_for_helix_group_routing(least_loaded)
+            .build()
+            .expect("Failed to build config");
+        let metadata =
+            RequestBasedMetadata::set_cluster_discovery_client(config, Arc::new(MockHttpClient));
+        metadata.set_ready_with_version(1);
+        metadata.insert_version_partitioner(1, 4, Arc::new(DefaultVenicePartitioner::new()));
+        metadata.set_key_schema_for_test("\"string\"");
+        let mut group_of = std::collections::HashMap::new();
+        for partition in 0..4 {
+            let replicas: Vec<String> = (0..3)
+                .map(|group| format!("http://g{group}-p{partition}:8080"))
+                .collect();
+            for (group, replica) in replicas.iter().enumerate() {
+                group_of.insert(replica.clone(), group as i32);
+            }
+            metadata.insert_replicas_for_test(1, partition, replicas);
+        }
+        metadata.update_helix_group_info_for_test(group_of.clone());
+        let serializer = crate::client::KeySerializer::Schema(Arc::new(
+            Schema::parse_str("\"string\"").unwrap(),
+        ));
+
+        for attempt in 0..6 {
+            let mut single: GetRequestContext<VeniceKey<String>> = GetRequestContext::new();
+            single.set_serialized_key(format!("key-{attempt}").into_bytes());
+            metadata.route_request(&mut single).await.unwrap();
+            assert_eq!(
+                group_of[single.get_route()],
+                single.base().get_helix_group_id(),
+                "single get, least_loaded={least_loaded}"
+            );
+
+            let keys: std::collections::HashSet<VeniceKey<String>> = (0..20)
+                .map(|i| VeniceKey::from_string(format!("key-{attempt}-{i}")))
+                .collect();
+            let mut batch = MultiKeyRequestContext::<VeniceKey<String>>::new(keys.len(), false);
+            batch.set_keys(keys);
+            metadata
+                .route_batch_request(&mut batch, &serializer)
+                .await
+                .unwrap();
+            let group = batch.base().get_helix_group_id();
+            for route in batch.get_routes() {
+                assert_eq!(
+                    group_of[route], group,
+                    "batch get, least_loaded={least_loaded}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_route_batch_request_multiple_partitions() {
     // With 4 partitions, different keys should fan out to different routes

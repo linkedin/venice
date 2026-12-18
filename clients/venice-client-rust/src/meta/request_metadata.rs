@@ -736,11 +736,13 @@ impl RequestBasedMetadata {
         // Java: return routingStrategy.getReplicas(requestId, groupId, filteredReplicas);
         // (AbstractStoreMetadata.java line 107)
 
-        // Get helix group ID for the request if not specified
-        // Java: int groupId = routingStrategy.getHelixGroupId(requestId, groupIdForOriginalRequest);
+        // Java passes the group the caller already chose to the strategy as is. Only a caller that has
+        // not chosen one gets a group picked here.
         let routing_strategy = &self.routing_strategy;
-        let effective_group_id =
-            routing_strategy.get_helix_group_id(request_id as i64, group_id.unwrap_or(-1));
+        let effective_group_id = match group_id {
+            Some(group_id) => group_id,
+            None => routing_strategy.get_helix_group_id(request_id as i64, -1),
+        };
 
         let selected_replica = routing_strategy.get_replicas(
             request_id as i64,
