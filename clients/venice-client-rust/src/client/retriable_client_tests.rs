@@ -2029,12 +2029,14 @@ async fn test_constructor_multi_key_manager_created_when_compute_enabled() {
     assert!(client.multi_key_long_tail_retry_manager.is_some());
 }
 
-/// Multi-key retry manager is NOT created when both batch_get and compute retry disabled.
+/// The constructor builds both retry managers and both ranges whatever the flags say: the flags
+/// only decide whether the retry client is built, and it then retries every operation.
 ///
-/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 80-89
+/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 88-112
 #[tokio::test]
-async fn test_constructor_multi_key_manager_not_created_when_both_disabled() {
+async fn test_constructor_builds_every_retry_whatever_the_flags() {
     let config = ClientConfig::test_builder()
+        .long_tail_retry_enabled_for_single_get(false)
         .long_tail_retry_enabled_for_batch_get(false)
         .long_tail_retry_enabled_for_compute(false)
         .build()
@@ -2048,7 +2050,10 @@ async fn test_constructor_multi_key_manager_not_created_when_both_disabled() {
         Arc::new(FixedTransport(vec![])),
     ));
     let client = RetriableAvroGenericStoreClient::new(delegate, &config);
-    assert!(client.multi_key_long_tail_retry_manager.is_none());
+    assert!(client.single_key_long_tail_retry_manager.is_some());
+    assert!(client.multi_key_long_tail_retry_manager.is_some());
+    assert!(client.batch_get_retry_threshold_map.is_some());
+    assert!(client.compute_retry_threshold_map.is_some());
 }
 
 /// Flat threshold takes priority over range-based for batch-get.
@@ -2213,16 +2218,6 @@ async fn test_batch_get_threshold_precedence_with_an_advertised_policy() {
         retry_client_with_advertised_policy(explicit, advertised).get_batch_get_retry_threshold(5),
         Some(Duration::from_millis(8))
     );
-
-    let disabled = ClientConfig::test_builder()
-        .long_tail_retry_enabled_for_batch_get(false)
-        .build()
-        .unwrap();
-    assert_eq!(
-        retry_client_with_advertised_policy(disabled, advertised).get_batch_get_retry_threshold(5),
-        None,
-        "an advertised policy does not turn retry on"
-    );
 }
 
 /// Compute takes the cluster's thresholds the same way, unless its range was set explicitly.
@@ -2248,34 +2243,6 @@ async fn test_compute_threshold_precedence_with_an_advertised_policy() {
         retry_client_with_advertised_policy(explicit, "1-:70").get_compute_retry_threshold(5),
         Some(Duration::from_millis(9))
     );
-
-    let disabled = ClientConfig::test_builder().build().unwrap();
-    assert_eq!(
-        retry_client_with_advertised_policy(disabled, "1-:70").get_compute_retry_threshold(5),
-        None
-    );
-}
-
-/// Compute retry disabled → threshold map is None.
-///
-/// **Java**: `RetriableAvroGenericStoreClient` constructor lines 322-337
-#[tokio::test]
-async fn test_constructor_compute_disabled_no_threshold() {
-    let config = ClientConfig::test_builder()
-        .long_tail_retry_enabled_for_compute(false)
-        .build()
-        .unwrap();
-    let delegate = Arc::new(AvroGenericStoreClient::new_with_transport(
-        Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
-            config.clone(),
-            Arc::new(FixedTransport(vec![])),
-        )),
-        config.clone(),
-        Arc::new(FixedTransport(vec![])),
-    ));
-    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
-    assert!(client.compute_retry_threshold_map.is_none());
-    assert!(client.get_compute_retry_threshold(5).is_none());
 }
 
 // -------------------------------------------------------------------------

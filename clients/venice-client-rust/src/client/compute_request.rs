@@ -193,10 +193,10 @@ impl<'a> ComputeRequestBuilder<'a> {
     /// Run the request for `keys` and return the result of each key the store has.
     ///
     /// Partial success is NOT allowed: if any route fails, the call fails. Uses the retry client
-    /// when compute long-tail retry is enabled.
+    /// when long-tail retry is enabled.
     ///
     /// Each result is decoded inside the route that fetched it, as in Java: a result that does not
-    /// decode fails its route, and its keys are retried when compute long-tail retry is enabled.
+    /// decode fails its route, and its keys are retried when long-tail retry is enabled.
     ///
     /// # Errors
     /// * [`VeniceError::SchemaError`] — the request does not fit the store's latest value schema
@@ -235,7 +235,7 @@ impl<'a> ComputeRequestBuilder<'a> {
     ///
     /// Results are decoded inside their route, as in Java: a result that does not decode fails its
     /// route like any other route failure. The results decoded before it still arrive, and with
-    /// compute long-tail retry enabled the route's other keys are asked for again.
+    /// long-tail retry enabled the route's other keys are asked for again.
     ///
     /// **Java equivalent**: `ComputeRequestBuilder.streamingExecute(Set<K>, StreamingCallback)`
     pub async fn streaming_execute_with_receiver<K: VeniceKeyBound>(

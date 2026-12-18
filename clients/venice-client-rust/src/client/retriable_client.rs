@@ -305,8 +305,8 @@ pub struct RetriableAvroGenericStoreClient {
     /// (`RetriableAvroGenericStoreClient.java` line 55)
     long_tail_retry_threshold_for_single_get: Duration,
 
-    /// Token-bucket retry manager for single-key long-tail retries.
-    /// `None` if long-tail retry is disabled.
+    /// Token-bucket retry manager for single-key long-tail retries. [`new`](Self::new) always
+    /// creates one; `None` leaves the retries unbudgeted.
     ///
     /// **Java field**: `singleKeyLongTailRetryManager`
     /// (`RetriableAvroGenericStoreClient.java` line 59)
@@ -321,23 +321,22 @@ pub struct RetriableAvroGenericStoreClient {
     long_tail_retry_threshold_for_batch_get: Duration,
 
     /// Parsed range-based thresholds for batch-get (priority 2).
-    /// Used when `long_tail_retry_threshold_for_batch_get` is zero.
-    /// `None` if batch-get retry is disabled.
+    /// Used when `long_tail_retry_threshold_for_batch_get` is zero, and `None` when it is not.
     ///
     /// **Java field**: `batchGetLongTailRetryThresholdMap`
     /// (`RetriableAvroGenericStoreClient.java` line 61)
     batch_get_retry_threshold_map: Option<RangeBasedRetryThreshold>,
 
     /// Token-bucket retry manager for multi-key long-tail retries.
-    /// Shared between batch-get and compute operations.
-    /// `None` if multi-key retry is disabled.
+    /// Shared between batch-get and compute operations. [`new`](Self::new) always creates one;
+    /// `None` leaves the retries unbudgeted.
     ///
     /// **Java field**: `multiKeyLongTailRetryManager`
     /// (`RetriableAvroGenericStoreClient.java` line 60)
     multi_key_long_tail_retry_manager: Option<Arc<RetryManager>>,
 
-    /// Parsed range-based thresholds for compute.
-    /// `None` if compute retry is disabled.
+    /// Parsed range-based thresholds for compute. [`new`](Self::new) always parses them, as Java
+    /// does whatever the compute flag says.
     ///
     /// **Java field**: `computeLongTailRetryThresholdMap`
     /// (`RetriableAvroGenericStoreClient.java` line 62)
@@ -495,51 +494,43 @@ impl Drop for AbortOnDrop {
 impl RetriableAvroGenericStoreClient {
     /// Create a new `RetriableAvroGenericStoreClient`.
     ///
+    /// The client retries single gets, batch gets and compute alike: the per-operation
+    /// long-tail retry flags in `config` only decide whether
+    /// [`AvroFastClient`](crate::client::AvroFastClient) builds this client, as they decide in
+    /// Java's `ClientFactory` (`ClientFactory.java:113-115`).
+    ///
     /// **Java constructor**: `RetriableAvroGenericStoreClient(InternalAvroStoreClient, ClientConfig, TimeoutProcessor)`
     /// (`RetriableAvroGenericStoreClient.java` lines 64-113)
     pub fn new(delegate: Arc<AvroGenericStoreClient>, config: &ClientConfig) -> Self {
-        // --- Single-key retry manager ---
-        // **Java**: lines 69-78
+        // --- Retry managers ---
+        // **Java**: lines 88-104 — both created whatever the flags say.
         let metrics_settings = config.metrics_settings();
-        let single_key_retry_manager = if config.long_tail_retry_enabled_for_single_get {
-            Some(RetryManager::new(
-                config.store_name(),
-                RequestType::SingleGet,
-                RequestRetryType::LongTailRetry,
-                config.long_tail_retry_budget_enforcement_window_ms,
-                config.retry_budget_percentage,
-                &metrics_settings,
-            ))
-        } else {
-            None
-        };
-
-        // --- Multi-key retry manager ---
-        // **Java**: lines 80-89 — always created with RequestType.MULTI_GET
-        let multi_key_retry_manager = if config.long_tail_retry_enabled_for_batch_get
-            || config.long_tail_retry_enabled_for_compute
-        {
-            Some(RetryManager::new(
-                config.store_name(),
-                RequestType::MultiGet,
-                RequestRetryType::LongTailRetry,
-                config.long_tail_retry_budget_enforcement_window_ms,
-                config.retry_budget_percentage,
-                &metrics_settings,
-            ))
-        } else {
-            None
-        };
+        let single_key_retry_manager = Some(RetryManager::new(
+            config.store_name(),
+            RequestType::SingleGet,
+            RequestRetryType::LongTailRetry,
+            config.long_tail_retry_budget_enforcement_window_ms,
+            config.retry_budget_percentage,
+            &metrics_settings,
+        ));
+        let multi_key_retry_manager = Some(RetryManager::new(
+            config.store_name(),
+            RequestType::MultiGet,
+            RequestRetryType::LongTailRetry,
+            config.long_tail_retry_budget_enforcement_window_ms,
+            config.retry_budget_percentage,
+            &metrics_settings,
+        ));
 
         // --- Batch-get thresholds ---
         // Priority 1: flat threshold > 0 → use it, skip range-based parse.
         // Priority 2: parse range-based config string.
-        // **Java**: lines 91-106
+        // **Java**: `BatchGetRetryThresholdResolver` constructor
         let batch_get_retry_threshold_map =
             if config.long_tail_retry_threshold_for_batch_get > Duration::ZERO {
                 // Flat threshold set — range-based map left empty (Java: new TreeMap<>())
                 None
-            } else if config.long_tail_retry_enabled_for_batch_get {
+            } else {
                 match RangeBasedRetryThreshold::parse(
                     &config.long_tail_range_based_retry_threshold_for_batch_get,
                 ) {
@@ -553,28 +544,23 @@ impl RetriableAvroGenericStoreClient {
                         None
                     }
                 }
-            } else {
-                None
             };
 
         // --- Compute thresholds ---
-        // **Java**: lines 108-112 — always range-based, no flat threshold option
-        let compute_retry_threshold_map = if config.long_tail_retry_enabled_for_compute {
-            match RangeBasedRetryThreshold::parse(
-                &config.long_tail_range_based_retry_threshold_for_compute,
-            ) {
-                Ok(t) if !t.is_empty() => Some(t),
-                Ok(_) => None,
-                Err(e) => {
-                    warn!(
-                        "Failed to parse compute range-based retry threshold: {e}. \
-                         Compute retry will be disabled."
-                    );
-                    None
-                }
+        // **Java**: lines 111-112 — always range-based, no flat threshold option, and parsed
+        // whatever the compute flag says.
+        let compute_retry_threshold_map = match RangeBasedRetryThreshold::parse(
+            &config.long_tail_range_based_retry_threshold_for_compute,
+        ) {
+            Ok(t) if !t.is_empty() => Some(t),
+            Ok(_) => None,
+            Err(e) => {
+                warn!(
+                    "Failed to parse compute range-based retry threshold: {e}. \
+                     Compute retry will be disabled."
+                );
+                None
             }
-        } else {
-            None
         };
 
         Self {
@@ -599,7 +585,7 @@ impl RetriableAvroGenericStoreClient {
     /// Priority 2: the thresholds the store's cluster advertises, unless the local range was
     /// set explicitly.
     /// Priority 3: range-based lookup from `batch_get_retry_threshold_map`.
-    /// Returns `None` if batch-get retry is disabled.
+    /// Returns `None`, so that the batch is not retried, only for a client built without a range.
     ///
     /// **Java method**: `BatchGetRetryThresholdResolver.getThresholdInMicroSeconds(int)`
     fn get_batch_get_retry_threshold(&self, num_keys: usize) -> Option<Duration> {
@@ -615,7 +601,7 @@ impl RetriableAvroGenericStoreClient {
     ///
     /// No flat threshold option for compute: the cluster's advertised thresholds apply unless
     /// the local range was set explicitly, and the local range otherwise.
-    /// Returns `None` if compute retry is disabled.
+    /// Returns `None`, so that the request is not retried, only for a client built without a range.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.getLongTailRetryThresholdForComputeInMicroSeconds(int)`
     fn get_compute_retry_threshold(&self, num_keys: usize) -> Option<Duration> {

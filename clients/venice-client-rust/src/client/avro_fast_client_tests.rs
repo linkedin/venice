@@ -1029,9 +1029,9 @@ async fn a_value_the_collected_stream_cannot_read_leaves_its_route_out() {
 // ---------------------------------------------------------------------------
 // Retry selection
 //
-// **Java**: ClientFactory.java lines 71-80 wraps the dispatching client with
-// `RetriableAvroGenericStoreClient` when any long-tail retry flag is enabled;
-// each operation then uses it only when its own flag is set.
+// **Java**: `ClientFactory.java:113-115` wraps the dispatching client with
+// `RetriableAvroGenericStoreClient` when any long-tail retry flag is enabled, and its `get`,
+// `streamingBatchGet` and `compute` check no flag, so every read then goes through it.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1052,30 +1052,43 @@ async fn the_retry_client_exists_when_any_retry_flag_is_enabled() {
             single_get || batch_get || compute,
             "flags single_get={single_get} batch_get={batch_get} compute={compute}"
         );
-        assert_eq!(client.retry_for_single_get().is_some(), single_get);
-        assert_eq!(client.retry_for_batch_get().is_some(), batch_get);
-        assert_eq!(client.retry_for_compute().is_some(), compute);
     }
 }
 
-/// A slow original read triggers a long-tail retry only when single-get retry
-/// is enabled; with only batch-get retry enabled the retry client exists but
-/// single-get bypasses it.
+/// Once any retry flag builds the retry client, every read goes through it: a slow single get
+/// makes a long-tail retry with only batch-get retry on, and a compute result that does not decode
+/// is asked for again with only single-get retry on.
 #[tokio::test(start_paused = true)]
-async fn single_get_uses_the_retry_client_only_when_its_flag_is_set() {
+async fn every_read_retries_when_any_retry_flag_is_set() {
     let slow_original = Duration::from_millis(50);
     let key = VeniceKey::from_string("k".to_string());
-
-    let retried = CountingTransport::new(slow_original, Some(encoded_entity(vec![], 1)));
-    let client = make_client(config_with_retry_flags(true, false, false), retried.clone());
+    let transport = CountingTransport::new(slow_original, Some(encoded_entity(vec![], 1)));
+    let client = make_client(
+        config_with_retry_flags(false, true, false),
+        transport.clone(),
+    );
     assert!(client.get_entity(&key, &NoContext).await.unwrap().is_some());
-    assert_eq!(retried.calls(), 2, "the long-tail retry was sent");
+    assert_eq!(transport.calls(), 2, "the long-tail retry was sent");
 
-    let direct = CountingTransport::new(slow_original, Some(encoded_entity(vec![], 1)));
-    let client = make_client(config_with_retry_flags(false, true, false), direct.clone());
-    assert!(client.retry_client.is_some());
-    assert!(client.get_entity(&key, &NoContext).await.unwrap().is_some());
-    assert_eq!(direct.calls(), 1, "single-get went straight to the store");
+    let transport = Arc::new(ComputeTransport {
+        k4_unreadable_once: true,
+        ..ComputeTransport::default()
+    });
+    let client = make_client(
+        config_with_retry_flags(true, false, false),
+        transport.clone(),
+    );
+    client
+        .metadata()
+        .insert_value_schema_str_for_test(2, MEMBER_SCHEMA.to_string());
+    let results = client
+        .compute()
+        .project(["name"])
+        .execute(string_keys(&["k1", "k4"]), &NoContext)
+        .await
+        .expect("the retry decodes every result");
+    assert_eq!(results.len(), 2);
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 2);
 }
 
 // ---------------------------------------------------------------------------

@@ -3,9 +3,9 @@
 //!
 //! [`AvroFastClient`] is the single entry point for reading a Venice store with
 //! Avro values. It builds the store metadata and the dispatching client from a
-//! [`ClientConfig`], wraps them with [`RetriableAvroGenericStoreClient`] when
-//! any long-tail retry flag is enabled, and routes each operation through the
-//! retry client only when that operation's flag is set. When the store-level load
+//! [`ClientConfig`], and wraps them with [`RetriableAvroGenericStoreClient`] when
+//! any long-tail retry flag is enabled, which then retries single gets, batch gets
+//! and compute alike, as Java's does. When the store-level load
 //! controller is enabled, every read passes through it first, so a read it sheds fails with
 //! [`VeniceError::RateExceeded`] without reaching a server or the retry client.
 //!
@@ -72,18 +72,14 @@ use tokio::sync::mpsc;
 pub struct AvroFastClient {
     /// The underlying dispatching client.
     inner: Arc<AvroGenericStoreClient>,
-    /// Retry wrapper — present when any long-tail retry flag is enabled.
+    /// Retry wrapper — present when any long-tail retry flag is enabled. Every read goes through
+    /// it: the per-operation flags only decide whether it exists.
     ///
     /// **Java**: `RetriableAvroGenericStoreClient` wraps the dispatching client
     /// when `isLongTailRetryEnabledForSingleGet || isLongTailRetryEnabledForBatchGet
-    /// || isLongTailRetryEnabledForCompute` (ClientFactory.java lines 71-72).
-    /// Per-operation gating happens inside the retry client (threshold is zero
-    /// for disabled ops, no retry manager created).
+    /// || isLongTailRetryEnabledForCompute` (`ClientFactory.java:113-115`), and its `get`,
+    /// `streamingBatchGet` and `compute` check no flag.
     retry_client: Option<RetriableAvroGenericStoreClient>,
-    /// Per-operation retry flags from config.
-    long_tail_retry_enabled_for_single_get: bool,
-    long_tail_retry_enabled_for_batch_get: bool,
-    long_tail_retry_enabled_for_compute: bool,
     /// Store-level load shedding — present when `store_load_controller_enabled` is set.
     ///
     /// **Java**: `LoadControlledAvroGenericStoreClient` wraps the retry client when
@@ -113,9 +109,10 @@ impl AvroFastClient {
     }
 
     /// Wrap an existing dispatching client, adding the retry client when any
-    /// long-tail retry flag in `config` is enabled.
+    /// long-tail retry flag in `config` is enabled. The retry client then retries single gets,
+    /// batch gets and compute alike, whichever flags are set.
     ///
-    /// **Java**: ClientFactory.java lines 71-80
+    /// **Java**: `ClientFactory.buildGenericStoreClient` (`ClientFactory.java:113-115`)
     pub fn from_store_client(inner: Arc<AvroGenericStoreClient>, config: &ClientConfig) -> Self {
         let retry_client = if config.long_tail_retry_enabled_for_single_get
             || config.long_tail_retry_enabled_for_batch_get
@@ -135,40 +132,10 @@ impl AvroFastClient {
         Self {
             inner,
             retry_client,
-            long_tail_retry_enabled_for_single_get: config.long_tail_retry_enabled_for_single_get,
-            long_tail_retry_enabled_for_batch_get: config.long_tail_retry_enabled_for_batch_get,
-            long_tail_retry_enabled_for_compute: config.long_tail_retry_enabled_for_compute,
             store_load_controller: StoreLoadController::from_config(config).map(Arc::new),
             compute_result_schemas: ResultSchemaCache::default(),
             projection_field_validation_enabled: config.projection_field_validation_enabled,
             generic_read,
-        }
-    }
-
-    /// Returns the retry client if single-get retry is enabled.
-    fn retry_for_single_get(&self) -> Option<&RetriableAvroGenericStoreClient> {
-        if self.long_tail_retry_enabled_for_single_get {
-            self.retry_client.as_ref()
-        } else {
-            None
-        }
-    }
-
-    /// Returns the retry client if batch-get retry is enabled.
-    fn retry_for_batch_get(&self) -> Option<&RetriableAvroGenericStoreClient> {
-        if self.long_tail_retry_enabled_for_batch_get {
-            self.retry_client.as_ref()
-        } else {
-            None
-        }
-    }
-
-    /// Returns the retry client if compute retry is enabled.
-    fn retry_for_compute(&self) -> Option<&RetriableAvroGenericStoreClient> {
-        if self.long_tail_retry_enabled_for_compute {
-            self.retry_client.as_ref()
-        } else {
-            None
         }
     }
 
@@ -260,8 +227,8 @@ impl AvroFastClient {
     /// success is NOT allowed: if any route fails, the call fails.
     ///
     /// Each value is decoded inside the route that fetched it, as in Java: a value that does not
-    /// decode fails its route. With batch-get long-tail retry enabled, the route's unanswered keys
-    /// are retried when the threshold fires; otherwise the call fails.
+    /// decode fails its route. With long-tail retry enabled, the route's unanswered keys are
+    /// retried when the threshold fires; otherwise the call fails.
     #[tracing::instrument(skip(self, keys, ctx), fields(store_name = %self.inner.get_store_name(), num_keys = keys.len(), operation = "batch_get"))]
     pub async fn batch_get<K: VeniceKeyBound>(
         &self,
@@ -335,7 +302,7 @@ impl AvroFastClient {
     ) -> VeniceResult<Option<V>> {
         let metadata = self.inner.metadata();
         self.load_controlled(RequestType::SingleGet, 1, async {
-            match self.retry_for_single_get() {
+            match self.retry_client.as_ref() {
                 // The retry layer runs each attempt on its own task, so the read owns its schema.
                 Some(retry) => {
                     retry
@@ -362,8 +329,8 @@ impl AvroFastClient {
     /// success is NOT allowed: if any route fails, the call fails.
     ///
     /// As in [`batch_get`](Self::batch_get), each value is read inside its route, so a value that
-    /// cannot be read into `V` fails its route, and its keys are retried when batch-get long-tail
-    /// retry is enabled.
+    /// cannot be read into `V` fails its route, and its keys are retried when long-tail retry is
+    /// enabled.
     #[tracing::instrument(skip(self, keys, reader_schema, ctx), fields(store_name = %self.inner.get_store_name(), num_keys = keys.len(), operation = "batch_get_typed"))]
     pub async fn batch_get_typed<K: VeniceKeyBound, V: DeserializeOwned + Send + 'static>(
         &self,
@@ -386,7 +353,7 @@ impl AvroFastClient {
     ///
     /// Values are read inside their route, as in Java: a value that cannot be read into `V` fails
     /// its route like any other route failure. The values read before it still arrive, and with
-    /// batch-get long-tail retry enabled the route's other keys are asked for again.
+    /// long-tail retry enabled the route's other keys are asked for again.
     pub async fn stream_batch_get_typed_with_receiver<K, V>(
         &self,
         keys: HashSet<K>,
@@ -429,8 +396,8 @@ impl AvroFastClient {
     }
 
     /// Single-key get returning the raw [`EntityResponse`] (undecoded Avro
-    /// bytes plus the writer schema id). Uses the retry client when single-get
-    /// long-tail retry is enabled.
+    /// bytes plus the writer schema id). Uses the retry client when long-tail retry
+    /// is enabled.
     ///
     /// The entity methods are where a decoder of your own plugs in, the counterpart of Java's
     /// `ClientConfig.setValueDeserializerFactory`. They go through the same routing, long-tail
@@ -506,7 +473,7 @@ impl AvroFastClient {
     }
 
     /// A single get whose value `read` turns into `T` inside the request, through the retry
-    /// client when single-get long-tail retry is enabled.
+    /// client when long-tail retry is enabled.
     async fn read_one<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         key: &K,
@@ -514,7 +481,7 @@ impl AvroFastClient {
         read: ValueRead<EntityResponse, T>,
     ) -> VeniceResult<Option<T>> {
         self.load_controlled(RequestType::SingleGet, 1, async {
-            match self.retry_for_single_get() {
+            match self.retry_client.as_ref() {
                 Some(retry) => retry.get_read(key, ctx, read).await,
                 None => {
                     self.inner
@@ -527,7 +494,7 @@ impl AvroFastClient {
     }
 
     /// Batch get returning raw [`EntityResponse`]s. Partial success is NOT
-    /// allowed. Uses the retry client when batch-get long-tail retry is enabled.
+    /// allowed. Uses the retry client when long-tail retry is enabled.
     pub async fn batch_get_entities<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,
@@ -537,7 +504,7 @@ impl AvroFastClient {
     }
 
     /// A batch get whose values `read` turns into `T` inside their routes, through the retry
-    /// client when batch-get long-tail retry is enabled.
+    /// client when long-tail retry is enabled.
     async fn read_many<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         keys: HashSet<K>,
@@ -546,7 +513,7 @@ impl AvroFastClient {
     ) -> VeniceResult<HashMap<K, T>> {
         let key_count = keys.len();
         self.load_controlled(RequestType::MultiGetStreaming, key_count, async move {
-            match self.retry_for_batch_get() {
+            match self.retry_client.as_ref() {
                 Some(retry) => retry.batch_get_read(keys, ctx, read).await,
                 None => {
                     self.inner
@@ -577,8 +544,8 @@ impl AvroFastClient {
 
     /// Streaming batch get collecting raw [`EntityResponse`]s into a
     /// [`VeniceResponseMap`]. Partial success IS allowed: keys a failed route did not answer are
-    /// missing, and `is_full_response` is false. Uses the retry client when batch-get long-tail
-    /// retry is enabled.
+    /// missing, and `is_full_response` is false. Uses the retry client when long-tail retry is
+    /// enabled.
     pub async fn stream_batch_get_entities<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,
@@ -586,7 +553,7 @@ impl AvroFastClient {
     ) -> VeniceResult<VeniceResponseMap<K>> {
         let key_count = keys.len();
         self.load_controlled(RequestType::MultiGetStreaming, key_count, async move {
-            match self.retry_for_batch_get() {
+            match self.retry_client.as_ref() {
                 Some(retry) => retry.stream_batch_get(keys, ctx).await,
                 None => self.inner.stream_batch_get(keys, ctx).await,
             }
@@ -596,7 +563,7 @@ impl AvroFastClient {
 
     /// Streaming batch get returning a receiver of raw [`EntityResponse`]s as
     /// routes complete. Partial success IS allowed. Uses the retry client when
-    /// batch-get long-tail retry is enabled.
+    /// long-tail retry is enabled.
     ///
     /// A failed route does not always send an error item. A route the servers reject for read
     /// quota, or a read the store-level load controller sheds, arrives as a single
@@ -625,7 +592,7 @@ impl AvroFastClient {
         ctx: &impl RequestExtension,
         read: ValueRead<EntityResponse, T>,
     ) -> VeniceResult<StreamingHandle<K, T>> {
-        match self.retry_for_batch_get() {
+        match self.retry_client.as_ref() {
             Some(retry) => {
                 retry
                     .stream_batch_get_with_receiver_read(keys, ctx, read)
@@ -663,7 +630,7 @@ impl AvroFastClient {
     /// caller spent transcoding the request body (pass 0 if none); it is
     /// reported through
     /// [`MetadataExtension::on_request_transcoded`](crate::meta::MetadataExtension::on_request_transcoded).
-    /// Uses the retry client when compute long-tail retry is enabled.
+    /// Uses the retry client when long-tail retry is enabled.
     ///
     /// [`compute`](Self::compute) builds the request and decodes the results.
     /// See [`AvroGenericStoreClient::compute`].
@@ -701,7 +668,7 @@ impl AvroFastClient {
         // (`HyperHttpClient` enforces `request_timeout` on each POST).
         let key_count = keys.len();
         self.load_controlled(RequestType::ComputeStreaming, key_count, async move {
-            match self.retry_for_compute() {
+            match self.retry_client.as_ref() {
                 Some(retry) => {
                     retry
                         .compute_read(
@@ -770,7 +737,7 @@ impl AvroFastClient {
     ) -> VeniceResult<StreamingHandle<K, T>> {
         let key_count = keys.len();
         self.load_controlled_stream(RequestType::ComputeStreaming, key_count, async move {
-            match self.retry_for_compute() {
+            match self.retry_client.as_ref() {
                 Some(retry) => {
                     retry
                         .stream_compute_with_receiver_read(
