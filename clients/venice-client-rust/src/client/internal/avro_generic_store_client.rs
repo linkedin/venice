@@ -619,8 +619,10 @@ impl AvroGenericStoreClient {
             .get_route_request_map_mut()
             .insert(route.clone(), Box::pin(std::future::ready(0)));
 
-        // Start route-level timer right before transport call (not at request start)
-        // so it measures transport latency only, matching Java's per-route future timing.
+        // The route's own timer, started at its send, so `route.call_time` is this route's
+        // latency. Java does not time a route this way: `recordPerRouteMetrics` measures every
+        // route from the request's first send to when its callback runs after the request
+        // completes, so Java's route times are close to the request's latency.
         let route_start = Instant::now();
 
         // **Java**: CompletableFuture<TransportClientResponse> transportFuture = transportClient.get(url);

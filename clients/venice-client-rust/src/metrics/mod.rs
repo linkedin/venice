@@ -302,7 +302,9 @@ pub(crate) struct RouteRequestOutcome {
     pub http_status: u16,
     /// Whether the route request was healthy (200/404 = true, errors = false).
     pub is_healthy: bool,
-    /// Latency in milliseconds from request sent to response received.
+    /// Latency in milliseconds from this route's request being sent to its response. Java's
+    /// `recordPerRouteMetrics` instead measures from the request's first send to when the route's
+    /// callback runs after the whole request completes.
     pub latency_ms: f64,
     /// Number of pending requests to this instance at completion time.
     pub pending_request_count: u32,
