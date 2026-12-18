@@ -56,6 +56,11 @@ A non-JVM Fast Client is acceptable only if:
      config builder rejects both.
    - The Java client's latency-adaptive Helix group selection.
    - The Java client's record cache, enabled with `setMaxCacheSizeInBytes`.
+   - The Java client's `computeAggregation()` (`countGroupByValue` and `countGroupByBucket`, which it computes on the
+     client from compute results) and `decompressAndDeserialize`.
+   - A streaming batch get of decoded Avro values. Streaming batch gets yield undecoded entities or application types.
+   - A metadata refresh executor shared across clients, which the Java client takes with `setMetadataRefreshExecutor`.
+     Each Rust client refreshes its metadata in one Tokio task on the caller's runtime.
    - Reads over gRPC, which the Java client offers with `setUseGrpc`, and read transports other than HTTP, such as the
      caller-supplied R2 client Java takes.
    - Any change to servers, routers or controllers.
