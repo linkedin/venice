@@ -634,10 +634,10 @@ impl RetriableAvroGenericStoreClient {
     /// wins. If the original request fails with a non-429 error before the long-tail
     /// threshold, an immediate error-retry is triggered.
     ///
-    /// The caller-provided `request_context` is updated with retry state:
-    /// - `retryContext.longTailRetryRequestTriggered` if the long-tail timer fired
-    /// - `retryContext.errorRetryRequestTriggered` if an error retry was triggered
-    /// - `retryContext.retryWin` if the retry response won over the original
+    /// The retry state is not handed back to the caller: unlike Java's
+    /// `get(GetRequestContext, K)`, this method builds its own request context. Whether a retry
+    /// ran, and whether it won, is recorded in the retry metrics
+    /// (`venice.fast_client.retry.call_count`, `venice.fast_client.retry.request.win_count`).
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.get(GetRequestContext, K)`
     pub async fn get<K: VeniceKeyBound>(
