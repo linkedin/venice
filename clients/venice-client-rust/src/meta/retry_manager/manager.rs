@@ -9,7 +9,7 @@ use crate::meta::token_bucket::{Clock, SystemClock, TokenBucket};
 use crate::metrics::MetricsSettings;
 use log::warn;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Shared handle to the current token bucket, accessible by both
 /// `RetryManager` and `RetryManagerStats` observable gauge callbacks.
@@ -48,6 +48,8 @@ impl RequestRetryType {
 /// Call [`record_request()`](RetryManager::record_request) on every user-facing request
 /// and [`is_retry_allowed()`](RetryManager::is_retry_allowed) before issuing a retry.
 /// A background tokio task periodically recalculates the token bucket based on observed QPS.
+/// The first recorded request starts it, so building a manager needs no Tokio runtime, and
+/// [`close()`](RetryManager::close) stops it.
 ///
 /// **Java equivalent**: `com.linkedin.venice.meta.RetryManager`
 pub(crate) struct RetryManager {
@@ -66,6 +68,20 @@ pub(crate) struct RetryManager {
     update_state: Mutex<UpdateState>,
     /// Clock used for elapsed-time calculations during token bucket updates.
     clock: Arc<dyn Clock>,
+    /// This manager, for the refill loop to hold without keeping the manager alive.
+    weak_self: Weak<Self>,
+    /// Whether the refill loop has been started or the manager closed, so a request checks
+    /// `refill_loop` only once.
+    refill_loop_settled: AtomicBool,
+    /// The refill loop, started by the first recorded request and aborted by `close`.
+    refill_loop: Mutex<RefillLoop>,
+}
+
+/// Where a manager's refill loop stands.
+enum RefillLoop {
+    NotStarted,
+    Running(tokio::task::AbortHandle),
+    Closed,
 }
 
 /// State used during periodic token bucket updates (single-writer via the background task).
@@ -136,42 +152,54 @@ impl RetryManager {
         let enabled = enforcement_window_ms > 0 && retry_budget_percent_decimal > 0.0;
 
         let retry_token_bucket: SharedTokenBucket = Arc::new(Mutex::new(None));
+        let stats = if enabled {
+            Some(RetryManagerStats::new(
+                store_name,
+                request_type,
+                retry_type,
+                Arc::clone(&retry_token_bucket),
+                metrics_settings,
+            ))
+        } else {
+            None
+        };
+        // The refill loop is not started here: Java schedules it on the retry client's executor
+        // in the constructor, but this constructor runs inside the synchronous
+        // `AvroFastClient::from_store_client`, which may have no Tokio runtime to spawn on. The
+        // first recorded request starts it instead (`start_refill_loop`).
+        Ok(Self::build(
+            enforcement_window_ms,
+            retry_budget_percent_decimal,
+            retry_token_bucket,
+            stats,
+            clock,
+        ))
+    }
 
-        let manager = Arc::new(Self {
-            retry_token_bucket: Arc::clone(&retry_token_bucket),
+    fn build(
+        enforcement_window_ms: u64,
+        retry_budget_percent_decimal: f64,
+        retry_token_bucket: SharedTokenBucket,
+        stats: Option<RetryManagerStats>,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
+        let enabled = enforcement_window_ms > 0 && retry_budget_percent_decimal > 0.0;
+        Arc::new_cyclic(|weak_self| Self {
+            retry_token_bucket,
             retry_budget_enabled: AtomicBool::new(enabled),
             request_count: AtomicI64::new(0),
             enforcement_window_ms,
             retry_budget_percent_decimal,
-            stats: if enabled {
-                Some(RetryManagerStats::new(
-                    store_name,
-                    request_type,
-                    retry_type,
-                    Arc::clone(&retry_token_bucket),
-                    metrics_settings,
-                ))
-            } else {
-                None
-            },
+            stats,
             update_state: Mutex::new(UpdateState {
                 last_update_time_ms: clock.millis(),
                 previous_qps: 0,
             }),
             clock,
-        });
-
-        // Schedule the periodic token bucket update using a weak reference so the
-        // background task does not prevent the RetryManager from being dropped.
-        // When all strong references are gone the Weak::upgrade() fails and the task exits.
-        if enabled {
-            let weak = Arc::downgrade(&manager);
-            tokio::spawn(async move {
-                Self::update_loop(weak).await;
-            });
-        }
-
-        Ok(manager)
+            weak_self: weak_self.clone(),
+            refill_loop_settled: AtomicBool::new(false),
+            refill_loop: Mutex::new(RefillLoop::NotStarted),
+        })
     }
 
     /// Create a `RetryManager` without starting the background update loop or stats.
@@ -182,20 +210,15 @@ impl RetryManager {
         retry_budget_percent_decimal: f64,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
-        let enabled = enforcement_window_ms > 0 && retry_budget_percent_decimal > 0.0;
-        Arc::new(Self {
-            retry_token_bucket: Arc::new(Mutex::new(None)),
-            retry_budget_enabled: AtomicBool::new(enabled),
-            request_count: AtomicI64::new(0),
+        let manager = Self::build(
             enforcement_window_ms,
             retry_budget_percent_decimal,
-            stats: None,
-            update_state: Mutex::new(UpdateState {
-                last_update_time_ms: clock.millis(),
-                previous_qps: 0,
-            }),
+            Arc::new(Mutex::new(None)),
+            None,
             clock,
-        })
+        );
+        manager.refill_loop_settled.store(true, Ordering::Release);
+        manager
     }
 
     /// Like `new_for_test` but includes `RetryManagerStats` for OTel smoke testing.
@@ -211,29 +234,24 @@ impl RetryManager {
     ) -> Arc<Self> {
         let enabled = enforcement_window_ms > 0 && retry_budget_percent_decimal > 0.0;
         let retry_token_bucket: SharedTokenBucket = Arc::new(Mutex::new(None));
-        Arc::new(Self {
-            retry_token_bucket: Arc::clone(&retry_token_bucket),
-            retry_budget_enabled: AtomicBool::new(enabled),
-            request_count: AtomicI64::new(0),
+        let stats = enabled.then(|| {
+            RetryManagerStats::new(
+                store_name,
+                request_type,
+                retry_type,
+                Arc::clone(&retry_token_bucket),
+                &MetricsSettings::default(),
+            )
+        });
+        let manager = Self::build(
             enforcement_window_ms,
             retry_budget_percent_decimal,
-            stats: if enabled {
-                Some(RetryManagerStats::new(
-                    store_name,
-                    request_type,
-                    retry_type,
-                    Arc::clone(&retry_token_bucket),
-                    &MetricsSettings::default(),
-                ))
-            } else {
-                None
-            },
-            update_state: Mutex::new(UpdateState {
-                last_update_time_ms: clock.millis(),
-                previous_qps: 0,
-            }),
+            retry_token_bucket,
+            stats,
             clock,
-        })
+        );
+        manager.refill_loop_settled.store(true, Ordering::Release);
+        manager
     }
 
     /// Record a single user-facing request. Call this on every request so the retry
@@ -242,6 +260,7 @@ impl RetryManager {
     /// **Java equivalent**: `RetryManager.recordRequest()`
     pub fn record_request(&self) {
         if self.retry_budget_enabled.load(Ordering::Relaxed) {
+            self.start_refill_loop();
             self.request_count.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -251,8 +270,47 @@ impl RetryManager {
     /// **Java equivalent**: `RetryManager.recordRequests(int)`
     pub fn record_requests(&self, count: i64) {
         if self.retry_budget_enabled.load(Ordering::Relaxed) {
+            self.start_refill_loop();
             self.request_count.fetch_add(count, Ordering::Relaxed);
         }
+    }
+
+    /// Start the refill loop on the current Tokio runtime, unless it is running, the manager is
+    /// closed, or there is no runtime. The first window starts now, so the first update measures
+    /// the request rate over a whole window, as Java's first update does from construction.
+    fn start_refill_loop(&self) {
+        if self.refill_loop_settled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut refill_loop = self.refill_loop.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*refill_loop, RefillLoop::NotStarted) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_update_time_ms = self.clock.millis();
+        // The loop holds a weak reference, so it does not keep the manager alive: it ends when
+        // the manager is dropped, or when `close` aborts it.
+        let task = runtime.spawn(Self::update_loop(self.weak_self.clone()));
+        *refill_loop = RefillLoop::Running(task.abort_handle());
+        self.refill_loop_settled.store(true, Ordering::Release);
+    }
+
+    /// Stop the refill loop for good. The token bucket stays as the last update left it.
+    ///
+    /// **Java**: `RetriableAvroGenericStoreClient.close()` shuts down the executor the update runs
+    /// on (`RetriableAvroGenericStoreClient.java:358-359`).
+    pub fn close(&self) {
+        let mut refill_loop = self.refill_loop.lock().unwrap_or_else(|e| e.into_inner());
+        if let RefillLoop::Running(task) = &*refill_loop {
+            task.abort();
+        }
+        *refill_loop = RefillLoop::Closed;
+        self.refill_loop_settled.store(true, Ordering::Release);
     }
 
     /// Check whether a retry (consuming 1 token) is allowed.
@@ -572,7 +630,7 @@ mod tests {
     ///
     /// Uses mock clock + manual `update_retry_token_bucket()` for deterministic,
     /// fast execution (no real sleeps). The background loop is tested separately
-    /// in `test_new_starts_background_loop`.
+    /// in `test_the_first_request_starts_the_refill_loop`.
     ///
     /// Note: We cannot validate OTel metric values in Rust without an in-memory
     /// exporter, so this test verifies the stats object can be created and called
@@ -701,8 +759,25 @@ mod tests {
         );
     }
 
+    /// The refill loop starts with the first request, not in the constructor, so a manager built
+    /// outside a Tokio runtime, as the synchronous `AvroFastClient::from_store_client` can build
+    /// one, does not panic.
+    #[test]
+    fn test_a_manager_built_outside_a_runtime_does_not_panic() {
+        let mgr = RetryManager::new(
+            "store",
+            RequestType::SingleGet,
+            RequestRetryType::LongTailRetry,
+            50,
+            0.1,
+            &MetricsSettings::default(),
+        )
+        .unwrap();
+        assert!(mgr.is_enabled());
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn test_new_starts_background_loop() {
+    async fn test_the_first_request_starts_the_refill_loop() {
         let mgr = RetryManager::new(
             "store",
             RequestType::SingleGet,

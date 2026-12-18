@@ -1055,6 +1055,36 @@ async fn the_retry_client_exists_when_any_retry_flag_is_enabled() {
     }
 }
 
+/// Closing the client stops the retry budgets' refill loops, as Java's `close` shuts down the
+/// executor they run on (`RetriableAvroGenericStoreClient.java:358-359`).
+#[tokio::test(start_paused = true)]
+async fn closing_the_client_stops_the_retry_budget_refill() {
+    let client = make_client(
+        ClientConfig::for_test(),
+        CountingTransport::new(Duration::ZERO, Some(encoded_entity(vec![], 1))),
+    );
+    client
+        .get_entity(&VeniceKey::from_string("k".to_string()), &NoContext)
+        .await
+        .expect("read succeeds");
+    client.close().await.expect("closes");
+    tokio::time::sleep(Duration::from_millis(
+        2 * crate::config::client_config::DEFAULT_LONG_TAIL_RETRY_BUDGET_ENFORCEMENT_WINDOW_MS,
+    ))
+    .await;
+    let retry_client = client
+        .retry_client
+        .as_ref()
+        .expect("retry is on by default");
+    assert!(
+        retry_client
+            .retry_token_buckets_for_test()
+            .iter()
+            .all(Option::is_none),
+        "no refill ran after close"
+    );
+}
+
 /// Once any retry flag builds the retry client, every read goes through it: a slow single get
 /// makes a long-tail retry with only batch-get retry on, and a compute result that does not decode
 /// is asked for again with only single-get retry on.

@@ -2032,6 +2032,37 @@ impl RetriableAvroGenericStoreClient {
         }
     }
 
+    /// Stop the retry budgets' refill loops. Retries go on being allowed or refused by the
+    /// budget as it stood.
+    ///
+    /// **Java**: `RetriableAvroGenericStoreClient.close()` shuts down the executor the retry
+    /// managers refill on (`RetriableAvroGenericStoreClient.java:358-359`).
+    pub fn close(&self) {
+        for mgr in [
+            &self.single_key_long_tail_retry_manager,
+            &self.multi_key_long_tail_retry_manager,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            mgr.close();
+        }
+    }
+
+    /// The token bucket of each retry budget, single-key first.
+    #[cfg(test)]
+    pub(crate) fn retry_token_buckets_for_test(
+        &self,
+    ) -> Vec<Option<Arc<crate::meta::token_bucket::TokenBucket>>> {
+        [
+            &self.single_key_long_tail_retry_manager,
+            &self.multi_key_long_tail_retry_manager,
+        ]
+        .into_iter()
+        .map(|mgr| mgr.as_ref().and_then(|mgr| mgr.retry_token_bucket()))
+        .collect()
+    }
+
     /// Get a reference to the underlying delegate client.
     pub fn delegate(&self) -> &AvroGenericStoreClient {
         &self.delegate

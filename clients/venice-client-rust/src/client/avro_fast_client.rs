@@ -158,6 +158,9 @@ impl AvroFastClient {
     /// Close the client and stop background tasks.
     #[tracing::instrument(skip(self), fields(store_name = %self.inner.get_store_name(), operation = "close"))]
     pub async fn close(&self) -> VeniceResult<()> {
+        if let Some(retry_client) = &self.retry_client {
+            retry_client.close();
+        }
         self.inner.close().await
     }
 
