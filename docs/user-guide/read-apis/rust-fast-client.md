@@ -234,17 +234,25 @@ stream hands its items over a channel that the caller reads on its own task, so 
 ## Metrics
 
 The client records the Java Fast Client's OpenTelemetry metrics on the global OpenTelemetry meter provider, with Java's
-names, dimensions and dimension values. Names are snake case (`venice.fast_client.call_count`) by default;
-`metric_naming_format` switches them to camel or Pascal case. As in Java, `venice.cluster.name` is `unknown_cluster`
-until the client discovers the store's cluster.
+names, units, dimensions and dimension values. Names are snake case (`venice.fast_client.call_count`) by default;
+`metric_naming_format` switches them to camel or Pascal case. As in Java, times are in `MILLISECOND` and everything else
+is in `NUMBER`, the meter is named `venice.fast_client`, in the same case as the metrics, unless `meter_name` sets
+another name, and `venice.cluster.name` is `unknown_cluster` until the client discovers the store's cluster.
 
 As in Java, the per-replica `route.*` metrics, a series for every server the client reads from, are off by default.
 `disable_route_metrics(false)` turns them on.
 
-The output differs from Java's in three ways:
+The output differs from Java's in four ways:
 
 - `venice.fast_client.transport_time`, the time a request spends in the HTTP transport, has no Java counterpart.
-- A status code Java's `HttpResponseStatusEnum` does not list, such as a server's 529, is published as its number, where
-  Java publishes `0`.
+- `route.call_time` times each route from its own request to its response. Java times every route of a read from the
+  read's first request until the read completes, so its route times are close to the read's latency.
+- Java's `request.timeout.*` metrics, which Java records when the application's wait for a read times out, are not
+  recorded.
 - The request metrics are recorded below the retry layer. When a request's first attempt fails and a retry then answers
   it, both attempts are recorded, where Java records the request once.
+
+The client sets no histogram aggregation. On a meter provider without views, the SDK's default buckets (0, 5, 10, 25 ms
+and up) put every read faster than 5 ms in one bucket. Java aggregates its latency and key-count histograms as base-2
+exponential histograms (scale 5, at most 370 buckets) and its other histograms as minimum, maximum, count and sum only.
+The `venice_client::metrics` module documentation lists both groups and shows the views that do the same.

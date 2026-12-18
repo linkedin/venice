@@ -98,7 +98,9 @@ the builder makes.
 The client records OpenTelemetry metrics through the global meter provider. Names follow the Java client:
 `venice.fast_client.*` in snake_case by default, or camelCase or PascalCase with
 `ClientConfigBuilder::metric_naming_format` (`config::MetricNamingFormat`). As in Java, the per-replica `route.*`
-metrics are off by default; `ClientConfigBuilder::disable_route_metrics(false)` turns them on.
+metrics are off by default; `ClientConfigBuilder::disable_route_metrics(false)` turns them on. Units (`MILLISECOND`,
+`NUMBER`) and the meter name (`venice.fast_client`) follow Java too. The `metrics` module documentation lists every
+metric and the histogram views to configure.
 
 ## Development
 
