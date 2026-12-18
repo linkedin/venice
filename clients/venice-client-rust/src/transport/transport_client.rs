@@ -828,10 +828,10 @@ fn default_tls_config() -> VeniceResult<rustls::ClientConfig> {
 /// `HyperHttpClient`.
 async fn collect_response_body_with_limit(
     response: hyper::Response<hyper::body::Incoming>,
-    request_path: &str,
+    request_target: &str,
     max_response_body_size: usize,
 ) -> VeniceResult<CollectedBody> {
-    check_http_status(response.status(), request_path)?;
+    check_http_status(response.status(), request_target)?;
     let (schema_id, compression_strategy) = parse_venice_headers(response.headers())?;
 
     let body_bytes = Limited::new(response.into_body(), max_response_body_size)
@@ -841,7 +841,7 @@ async fn collect_response_body_with_limit(
             if e.downcast_ref::<LengthLimitError>().is_some() {
                 VeniceError::TransportError(anyhow::anyhow!(
                     "Response body for {} exceeded maxResponseSize {} bytes",
-                    request_path,
+                    request_target,
                     max_response_body_size
                 ))
             } else {
@@ -959,11 +959,15 @@ impl HyperHttpClient {
         ctx: &CallContext,
         choice: PoolEntryChoice,
     ) -> VeniceResult<TransportClientResponse> {
-        let uri = request_path.parse::<hyper::Uri>().map_err(|e| {
-            VeniceError::TransportError(anyhow::anyhow!("Invalid URL '{}': {}", request_path, e))
-        })?;
+        let uri = request_path
+            .parse::<hyper::Uri>()
+            .map_err(|e| VeniceError::TransportError(anyhow::anyhow!("Invalid GET URL: {e}")))?;
         self.require_tls(&uri)?;
-        log::debug!("GET request uri: {}", uri);
+
+        // Storage GET paths contain the encoded key; keep only the replica in diagnostics.
+        let authority = uri.authority().cloned();
+        let replica = authority.as_ref().map_or("unknown replica", |a| a.as_str());
+        log::debug!("GET request to {replica}");
 
         let mut request = Request::builder()
             .method(hyper::Method::GET)
@@ -985,8 +989,7 @@ impl HyperHttpClient {
                 VeniceError::TransportError(anyhow::anyhow!("HTTP request failed: {}", e))
             })?;
             let collected =
-                collect_response_body_with_limit(response, request_path, self.max_response_size)
-                    .await?;
+                collect_response_body_with_limit(response, replica, self.max_response_size).await?;
             Ok(TransportClientResponse::new(
                 collected.schema_id,
                 collected.compression_strategy,

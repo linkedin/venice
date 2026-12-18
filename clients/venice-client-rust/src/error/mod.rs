@@ -138,6 +138,8 @@ pub enum VeniceError {
     /// health monitor and the load controllers key off the exact code, so it must survive to
     /// them rather than being flattened into [`VeniceError::TransportError`].
     ///
+    /// The built-in HTTP transport identifies a GET by its replica, not its full URI.
+    ///
     /// Java: `TransportClientCallback.completeFuture` preserves the raw status.
     #[error("HTTP {status} from '{request_path}'")]
     HttpStatus { status: u16, request_path: String },

@@ -89,14 +89,20 @@ async fn test_hyper_http_client_not_found_404() {
 }
 
 #[tokio::test]
-async fn test_hyper_http_client_server_error_500() {
+async fn test_hyper_http_client_server_error_500_reports_only_replica() {
     let port = spawn_test_server(500, b"internal server error").await;
     let client = HyperHttpClient::new_insecure();
-    let result = client.get(&format!("http://127.0.0.1:{port}/error")).await;
-    assert!(matches!(
-        result,
-        Err(VeniceError::HttpStatus { status: 500, .. })
-    ));
+    let replica = format!("127.0.0.1:{port}");
+    let error = client
+        .get(&format!(
+            "http://{replica}/storage/test_v1/0/dGVzdA==?f=b64"
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, VeniceError::HttpStatus { status: 500, request_path } if request_path == &replica),
+        "expected the status and replica without the request path"
+    );
 }
 
 /// Per-request timeout surfaces as `VeniceError::Timeout`. The test server
