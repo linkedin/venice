@@ -203,6 +203,17 @@ pub trait TransportClient: Send + Sync {
             request_path
         )))
     }
+
+    /// Whether this transport can send requests to `https://` URLs.
+    ///
+    /// Service discovery leaves out `https` hosts for a transport that cannot, as rest.li's D2
+    /// leaves out the `https` scheme when SSL is not enabled (`isSSLEnabled`, which Venice's
+    /// `D2ClientFactory` sets when it has an SSL factory). The default is `true`;
+    /// [`HyperHttpClient`](crate::transport::HyperHttpClient) answers whether it has a TLS
+    /// configuration.
+    fn supports_https(&self) -> bool {
+        true
+    }
 }
 
 /// Creates the transport used to reach a named service.

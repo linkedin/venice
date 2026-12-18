@@ -926,6 +926,10 @@ impl TransportClient for HyperHttpClient {
             .await
             .map_err(|_| VeniceError::Timeout)?
     }
+
+    fn supports_https(&self) -> bool {
+        self.tls_configured
+    }
 }
 
 #[cfg(test)]
