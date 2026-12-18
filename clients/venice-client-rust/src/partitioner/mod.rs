@@ -91,7 +91,8 @@ pub trait VenicePartitioner: Send + Sync {
     /// # Arguments
     ///
     /// * `key_bytes` - The key that will be mapped to a partition
-    /// * `num_partitions` - The total number of partitions available
+    /// * `num_partitions` - The total number of partitions available. It must be positive:
+    ///   [`DefaultVenicePartitioner`] panics otherwise.
     ///
     /// # Returns
     ///

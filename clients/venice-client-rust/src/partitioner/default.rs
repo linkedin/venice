@@ -79,6 +79,15 @@ fn compute_partition(key_bytes: &[u8], num_partitions: i32) -> i32 {
 /// assert_eq!(partition, partition2);
 /// ```
 ///
+/// # Panics
+///
+/// [`get_partition_id`](VenicePartitioner::get_partition_id) and
+/// [`get_partition_id_with_offset`](VenicePartitioner::get_partition_id_with_offset) panic when
+/// `num_partitions` is zero or negative, since no partition id lies in `[0, num_partitions)`.
+/// Java's `DefaultVenicePartitioner` throws `ArithmeticException` for zero
+/// (DefaultVenicePartitioner.java:70) and, unlike this one, returns an id below the absolute
+/// value of a negative count.
+///
 /// # Java Implementation Reference
 ///
 /// Based on: `com.linkedin.venice.partitioner.DefaultVenicePartitioner`
