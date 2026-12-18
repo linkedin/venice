@@ -133,31 +133,33 @@ fn test_least_loaded_with_blocked() {
     }
 }
 
+/// Java shuffles the replicas before sorting by load, so ties are broken at random. A deterministic
+/// order would send every client's first reads, and every read with the same request id, to the
+/// same replica.
 #[test]
-fn test_equal_load_distributes_via_request_id() {
+fn equally_loaded_replicas_are_picked_at_random() {
     let monitor = Arc::new(MockHealthMonitor::new());
+    // INSTANCE1 and INSTANCE3 tie at zero pending requests and are not next to each other.
+    monitor.set_pending_count(INSTANCE2, 1);
     let strategy = LeastLoadedRoutingStrategy::new(monitor);
-
     let replicas = vec![
         INSTANCE1.to_string(),
         INSTANCE2.to_string(),
         INSTANCE3.to_string(),
     ];
 
-    // With equal loads (all 0), different request_ids should rotate selection
-    let mut seen = HashSet::new();
-    for i in 0..3 {
-        if let Some(result) = strategy.get_replicas(i, 0, &replicas) {
-            seen.insert(result);
+    let draws = 4000;
+    let mut first = 0;
+    for i in 0..draws {
+        // Same request id every time.
+        match strategy.get_replicas(7, 0, &replicas).as_deref() {
+            Some(INSTANCE1) => first += 1,
+            Some(INSTANCE3) => {}
+            other => panic!("draw {i} picked {other:?}"),
         }
     }
-    // With 3 replicas and request_ids 0,1,2, rotation should hit all 3
-    assert_eq!(
-        seen.len(),
-        3,
-        "Expected all 3 replicas, but saw: {:?}",
-        seen
-    );
+    let share = first as f64 / draws as f64;
+    assert!((0.4..0.6).contains(&share), "INSTANCE1 share {share}");
 }
 
 #[test]

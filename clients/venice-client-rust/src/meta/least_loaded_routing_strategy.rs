@@ -13,18 +13,17 @@
 //!
 //! ## Differences from Java
 //!
-//! - Java uses `Collections.shuffle()` (random) for even distribution; Rust uses
-//!   `rotate_left(request_id % len)` for deterministic distribution without an external
-//!   `rand` dependency. Combined with stable sort, this achieves round-robin tie-breaking.
-//! - Java filters after shuffle; Rust filters before rotation (equivalent outcome).
+//! - Java filters after the shuffle; Rust filters before it (equivalent outcome).
 //! - `update_helix_group_info`, `get_helix_group_id`, `track_request` are inherited as
 //!   no-ops from `AbstractClientRoutingStrategy` in Java; explicitly no-op here.
 
 use crate::client::request_context::RequestContext;
 use crate::meta::helix_group_routing_strategy::ClientRoutingStrategy;
 use crate::meta::instance_health_monitor::HealthMonitor;
+use crate::meta::load_controller::{next_random, next_rng_seed};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 /// Least-loaded client routing strategy.
 ///
@@ -36,12 +35,14 @@ use std::sync::Arc;
 ///
 /// # Behavior (Java lines 10-17)
 ///
-/// 1. If all replicas have equal load, distributes via request_id-based rotation.
+/// 1. Picks uniformly at random among equally loaded replicas, as Java's shuffle does.
 /// 2. Skips any blocked instance (unhealthy or overloaded).
 /// 3. Sorts available replicas by pending request count and selects the least loaded.
 pub struct LeastLoadedRoutingStrategy {
     /// Java: `instanceHealthMonitor` field (LeastLoadedClientRoutingStrategy.java:20)
     instance_health_monitor: Arc<dyn HealthMonitor>,
+    /// SplitMix64 state for the shuffle that breaks ties between equally loaded replicas.
+    rng: AtomicU64,
 }
 
 impl LeastLoadedRoutingStrategy {
@@ -49,13 +50,19 @@ impl LeastLoadedRoutingStrategy {
     pub fn new(instance_health_monitor: Arc<dyn HealthMonitor>) -> Self {
         Self {
             instance_health_monitor,
+            rng: AtomicU64::new(next_rng_seed()),
         }
     }
 }
 
 impl ClientRoutingStrategy for LeastLoadedRoutingStrategy {
     /// Java: `getReplicas` (LeastLoadedClientRoutingStrategy.java:27-54)
-    fn get_replicas(&self, request_id: i64, _group_id: i32, replicas: &[String]) -> Option<String> {
+    fn get_replicas(
+        &self,
+        _request_id: i64,
+        _group_id: i32,
+        replicas: &[String],
+    ) -> Option<String> {
         // Java line 28-30: if (replicas.isEmpty()) return null
         if replicas.is_empty() {
             return None;
@@ -73,11 +80,12 @@ impl ClientRoutingStrategy for LeastLoadedRoutingStrategy {
             return None;
         }
 
-        // Java line 38: Collections.shuffle(availReplicas)
-        // Deterministic rotation by request_id instead of random shuffle;
-        // stable sort preserves the rotated order for equal pending counts
-        let offset = (request_id as usize) % avail_replicas.len();
-        avail_replicas.rotate_left(offset);
+        // Java line 38: Collections.shuffle(availReplicas). The stable sort below keeps the shuffled
+        // order among equally loaded replicas, so each of them is equally likely to be picked.
+        for i in (1..avail_replicas.len()).rev() {
+            let j = ((next_random(&self.rng) * (i + 1) as f64) as usize).min(i);
+            avail_replicas.swap(i, j);
+        }
 
         // Java line 53: availReplicas.sort(Comparator.comparingInt(instanceHealthMonitor::getPendingRequestCounter))
         avail_replicas.sort_by_key(|r| self.instance_health_monitor.get_pending_request_counter(r));
