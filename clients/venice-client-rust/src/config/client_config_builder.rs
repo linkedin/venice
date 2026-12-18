@@ -195,13 +195,18 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Enable or disable long-tail retry for single get operations. Enabled by default, as in Java.
+    /// Enable or disable long-tail retry. Enabled by default, as in Java. As in Java, any one of
+    /// the three `long_tail_retry_enabled_for_*` flags adds the retry layer, which then retries
+    /// single gets, batch gets and compute alike; this one also requires a positive single-get
+    /// threshold.
     pub fn long_tail_retry_enabled_for_single_get(mut self, enabled: bool) -> Self {
         self.long_tail_retry_enabled_for_single_get = Some(enabled);
         self
     }
 
-    /// Enable or disable long-tail retry for batch get operations. Enabled by default, as in Java.
+    /// Enable or disable long-tail retry. Enabled by default, as in Java. As in Java, any one of
+    /// the three `long_tail_retry_enabled_for_*` flags adds the retry layer, which then retries
+    /// single gets, batch gets and compute alike.
     pub fn long_tail_retry_enabled_for_batch_get(mut self, enabled: bool) -> Self {
         self.long_tail_retry_enabled_for_batch_get = Some(enabled);
         self
@@ -235,7 +240,9 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Enable or disable long-tail retry for compute operations
+    /// Enable or disable long-tail retry. Disabled by default, as in Java. As in Java, any one of
+    /// the three `long_tail_retry_enabled_for_*` flags adds the retry layer, which then retries
+    /// single gets, batch gets and compute alike.
     pub fn long_tail_retry_enabled_for_compute(mut self, enabled: bool) -> Self {
         self.long_tail_retry_enabled_for_compute = Some(enabled);
         self

@@ -115,13 +115,17 @@ pub struct ClientConfig {
     /// Threshold for triggering long-tail retry on batch get operations
     pub long_tail_retry_threshold_for_batch_get: Duration,
 
-    /// Enable long-tail retry for single get operations
+    /// Enable long-tail retry. As in Java, any one of the three `long_tail_retry_enabled_for_*`
+    /// flags adds the retry layer, which then retries single gets, batch gets and compute alike.
+    /// This one also requires a positive `long_tail_retry_threshold_for_single_get`.
     pub long_tail_retry_enabled_for_single_get: bool,
 
-    /// Enable long-tail retry for batch get operations
+    /// Enable long-tail retry. As in Java, any one of the three `long_tail_retry_enabled_for_*`
+    /// flags adds the retry layer, which then retries single gets, batch gets and compute alike.
     pub long_tail_retry_enabled_for_batch_get: bool,
 
-    /// Enable long-tail retry for compute operations
+    /// Enable long-tail retry. As in Java, any one of the three `long_tail_retry_enabled_for_*`
+    /// flags adds the retry layer, which then retries single gets, batch gets and compute alike.
     pub long_tail_retry_enabled_for_compute: bool,
 
     /// Enforcement window (ms) for the long-tail retry budget token bucket.
@@ -141,13 +145,15 @@ pub struct ClientConfig {
     /// Range-based long-tail retry thresholds for batch-get operations, used while
     /// `long_tail_retry_threshold_for_batch_get` is zero, its default.
     /// Format: `"1-10:20,11-50:50,51-200:80,201-:1000"` (key-count range → threshold ms).
+    /// An empty or malformed value then fails client construction, as in Java.
     ///
     /// **Java field**: `ClientConfig.longTailRangeBasedRetryThresholdForBatchGetInMilliSeconds`
     /// (`ClientConfig.java` line 457)
     pub long_tail_range_based_retry_threshold_for_batch_get: String,
 
     /// Range-based long-tail retry thresholds for compute operations.
-    /// Format: same as batch-get. Empty string means disabled.
+    /// Format: same as batch-get. An empty or malformed value fails client construction, as in
+    /// Java.
     ///
     /// **Java field**: `ClientConfig.longTailRangeBasedRetryThresholdForComputeInMilliSeconds`
     /// (`ClientConfig.java` line 459)
