@@ -396,6 +396,33 @@ fn test_get_replicas_normal_operation() {
     assert_eq!(selected, Some(INSTANCE3.to_string()));
 }
 
+/// Java indexes the groups with `(i + groupId) % groupCnt` in int arithmetic, so a negative group
+/// gives a negative index and `groupIds.get` throws, failing the read. With one group every index
+/// is 0, and the read is served.
+#[test]
+fn test_get_replicas_with_negative_group_id() {
+    let health_monitor = make_health_monitor();
+    let strategy =
+        HelixGroupRoutingStrategy::new(Arc::new(health_monitor), "test_store".to_string());
+    let mut mapping = HashMap::new();
+    mapping.insert(INSTANCE1.to_string(), 0);
+    mapping.insert(INSTANCE2.to_string(), 1);
+    strategy.update_helix_group_info(mapping);
+
+    let both = vec![INSTANCE1.to_string(), INSTANCE2.to_string()];
+    assert_eq!(strategy.get_replicas(0, -1, &both), None);
+    let group_0_only = vec![INSTANCE1.to_string()];
+    assert_eq!(strategy.get_replicas(0, -1, &group_0_only), None);
+
+    let mut one_group = HashMap::new();
+    one_group.insert(INSTANCE1.to_string(), 0);
+    strategy.update_helix_group_info(one_group);
+    assert_eq!(
+        strategy.get_replicas(0, -1, &group_0_only),
+        Some(INSTANCE1.to_string())
+    );
+}
+
 /// Test: Latency tracking callback registration (Rust-specific).
 ///
 /// Verifies that the completion callback mechanism works for latency tracking.

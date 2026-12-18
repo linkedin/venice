@@ -282,7 +282,14 @@ impl ClientRoutingStrategy for HelixGroupRoutingStrategy {
         let instance_to_group_mapping = &info.instance_to_helix_group_id_map;
 
         for i in 0..group_count {
-            let tmp_group_id = group_ids[(i + group_id as usize) % group_count];
+            // Java: `groupIds.get((i + groupId) % groupCnt)`, in int arithmetic. A negative group
+            // gives a negative index there (except with one group), and `get` throws, failing the
+            // read; return no replica at that point instead.
+            let index = (i as i32).wrapping_add(group_id) % group_count as i32;
+            if index < 0 {
+                return None;
+            }
+            let tmp_group_id = group_ids[index as usize];
 
             for replica in replicas {
                 if let Some(&replica_group_id) = instance_to_group_mapping.get(replica)
