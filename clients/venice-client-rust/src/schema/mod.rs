@@ -343,14 +343,16 @@ pub fn serialize_key<K: Serialize>(schema: &Schema, key: &K) -> VeniceResult<Vec
         }
         other => other,
     };
-    encode_key_datum(schema, value).map_err(|e| {
-        VeniceError::SerializationError(format!("Failed to serialize key to Avro binary: {}", e))
-    })
+    encode_key_datum(schema, value)
 }
 
-fn encode_key_datum(schema: &Schema, value: AvroValue) -> Result<Vec<u8>, apache_avro::Error> {
+fn key_encoding_error(error: impl std::fmt::Display) -> VeniceError {
+    VeniceError::SerializationError(format!("Failed to serialize key to Avro binary: {error}"))
+}
+
+fn encode_key_datum(schema: &Schema, value: AvroValue) -> VeniceResult<Vec<u8>> {
     let order_maps = contains_avro_map(&value);
-    let bytes = to_avro_datum(schema, value)?;
+    let bytes = to_avro_datum(schema, value).map_err(key_encoding_error)?;
     if !order_maps {
         return Ok(bytes);
     }
@@ -358,7 +360,7 @@ fn encode_key_datum(schema: &Schema, value: AvroValue) -> Result<Vec<u8>, apache
     // Rewrite the encoder's output rather than resolving values again. Re-encoding a
     // non-map field could change its bytes (for example, the case of a UUID string).
     let mut input = Cursor::new(bytes.as_slice());
-    let resolved = ResolvedSchema::try_from(schema)?;
+    let resolved = ResolvedSchema::try_from(schema).map_err(key_encoding_error)?;
     let mut ordered = Vec::with_capacity(bytes.len());
     order_key_maps(
         &mut input,
@@ -368,7 +370,7 @@ fn encode_key_datum(schema: &Schema, value: AvroValue) -> Result<Vec<u8>, apache
         &schema.namespace(),
     )?;
     if input.position() != bytes.len() as u64 {
-        return Err(apache_avro::Error::Validation);
+        return Err(key_encoding_error("trailing bytes in the encoded key"));
     }
     Ok(ordered)
 }
@@ -389,7 +391,7 @@ fn order_key_maps(
     schema: &Schema,
     names: &NamesRef<'_>,
     namespace: &Namespace,
-) -> Result<(), apache_avro::Error> {
+) -> VeniceResult<()> {
     use avro_binary::{write_bytes, write_long};
 
     match schema {
@@ -397,7 +399,7 @@ fn order_key_maps(
             let name = name.fully_qualified_name(namespace);
             let schema = names
                 .get(&name)
-                .ok_or_else(|| apache_avro::Error::SchemaResolutionError(name.clone()))?;
+                .ok_or_else(|| key_encoding_error(format_args!("unknown Avro type {name:?}")))?;
             order_key_maps(input, bytes, schema, names, &name.namespace)?;
         }
         Schema::Record(record) => {
@@ -408,12 +410,13 @@ fn order_key_maps(
         }
         Schema::Union(union) => {
             let index = read_key_long(input)?;
-            let branch_index =
-                usize::try_from(index).map_err(|_| apache_avro::Error::FindUnionVariant)?;
+            let invalid_index =
+                || key_encoding_error(format_args!("invalid Avro union index {index}"));
+            let branch_index = usize::try_from(index).map_err(|_| invalid_index())?;
             let branch = union
                 .variants()
                 .get(branch_index)
-                .ok_or(apache_avro::Error::FindUnionVariant)?;
+                .ok_or_else(invalid_index)?;
             write_long(bytes, index);
             order_key_maps(input, bytes, branch, names, namespace)?;
         }
@@ -429,8 +432,10 @@ fn order_key_maps(
             let mut entries = Vec::new();
             let mut values = Vec::new();
             for _ in 0..count {
-                let AvroValue::String(key) = from_avro_datum(&Schema::String, input, None)? else {
-                    return Err(apache_avro::Error::Validation);
+                let AvroValue::String(key) =
+                    from_avro_datum(&Schema::String, input, None).map_err(key_encoding_error)?
+                else {
+                    return Err(key_encoding_error("expected a string map key"));
                 };
                 let start = values.len();
                 order_key_maps(input, &mut values, &map.types, names, namespace)?;
@@ -446,7 +451,7 @@ fn order_key_maps(
         }
         _ => {
             let start = input.position() as usize;
-            from_avro_datum(schema, input, None)?;
+            from_avro_datum(schema, input, None).map_err(key_encoding_error)?;
             let end = input.position() as usize;
             bytes.extend_from_slice(&input.get_ref()[start..end]);
         }
@@ -454,22 +459,21 @@ fn order_key_maps(
     Ok(())
 }
 
-fn read_key_long(input: &mut Cursor<&[u8]>) -> Result<i64, apache_avro::Error> {
-    match from_avro_datum(&Schema::Long, input, None)? {
+fn read_key_long(input: &mut Cursor<&[u8]>) -> VeniceResult<i64> {
+    match from_avro_datum(&Schema::Long, input, None).map_err(key_encoding_error)? {
         AvroValue::Long(value) => Ok(value),
-        _ => Err(apache_avro::Error::Validation),
+        _ => Err(key_encoding_error("expected an Avro long")),
     }
 }
 
 // apache-avro's datum encoder writes one positive block followed by zero, or
 // just zero when the array or map is empty.
-fn read_key_collection_size(
-    input: &mut Cursor<&[u8]>,
-    output: &mut Vec<u8>,
-) -> Result<i64, apache_avro::Error> {
+fn read_key_collection_size(input: &mut Cursor<&[u8]>, output: &mut Vec<u8>) -> VeniceResult<i64> {
     let count = read_key_long(input)?;
     if count < 0 {
-        return Err(apache_avro::Error::Validation);
+        return Err(key_encoding_error(
+            "expected a nonnegative Avro block count",
+        ));
     }
     avro_binary::write_long(output, count);
     Ok(count)
@@ -479,10 +483,12 @@ fn finish_key_collection(
     input: &mut Cursor<&[u8]>,
     output: &mut Vec<u8>,
     count: i64,
-) -> Result<(), apache_avro::Error> {
+) -> VeniceResult<()> {
     if count > 0 {
         if read_key_long(input)? != 0 {
-            return Err(apache_avro::Error::Validation);
+            return Err(key_encoding_error(
+                "expected the end of the Avro collection",
+            ));
         }
         avro_binary::write_long(output, 0);
     }
