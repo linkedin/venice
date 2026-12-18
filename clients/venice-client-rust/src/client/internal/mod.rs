@@ -20,7 +20,7 @@ use apache_avro::{Schema, to_avro_datum, types::Value as AvroValue};
 /// framing) — matching Venice's wire format.
 ///
 /// **Java method**: `private byte[] serializeMultiGetRequest(List<KeyInfo<K>> keyList)`
-/// (`DispatchingAvroGenericStoreClient.java` lines 721–734)
+/// (`DispatchingAvroGenericStoreClient.java` lines 964-977)
 ///
 /// The caller is expected to hold the parsed schema (via
 /// [`crate::schema::load_multi_get_request_schema`]) and pass it in — mirroring

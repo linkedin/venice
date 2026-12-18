@@ -39,7 +39,7 @@ pub struct VersionProperties {
 
 /// Metadata response record from server
 /// **Java equivalent**: `com.linkedin.venice.metadata.response.MetadataResponseRecord`
-/// (RequestBasedMetadata.java line 26)
+/// (RequestBasedMetadata.java line 33)
 /// Schema: `/venice/internal/venice-common/src/main/resources/avro/MetadataResponseRecord/v{2..6}/MetadataResponseRecord.avsc`
 /// Fields added after v2 carry serde defaults, so an older server still deserializes.
 #[derive(Debug, Deserialize, Serialize)]

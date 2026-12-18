@@ -50,7 +50,7 @@ impl SchemaEntry {
 /// Schema data container
 ///
 /// **Java equivalent**: `com.linkedin.venice.schema.SchemaData`
-/// (RequestBasedMetadata.java line 96, line 442)
+/// (RequestBasedMetadata.java line 118, line 442)
 #[derive(Debug, Clone)]
 pub(crate) struct SchemaData {
     #[allow(dead_code)]

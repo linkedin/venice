@@ -87,7 +87,7 @@ impl ClientRoutingStrategy for LeastLoadedRoutingStrategy {
             avail_replicas.swap(i, j);
         }
 
-        // Java line 53: availReplicas.sort(Comparator.comparingInt(instanceHealthMonitor::getPendingRequestCounter))
+        // Java line 54: availReplicas.sort(Comparator.comparingInt(instanceHealthMonitor::getPendingRequestCounter))
         avail_replicas.sort_by_key(|r| self.instance_health_monitor.get_pending_request_counter(r));
 
         // Java line 54: return availReplicas.get(0)

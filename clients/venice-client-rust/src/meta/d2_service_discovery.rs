@@ -43,7 +43,7 @@ const NO_RETRY_MAX_ATTEMPTS: usize = 1;
 /// the cluster discovery service's `/discover_cluster` endpoint.
 ///
 /// **Java equivalent**: `com.linkedin.venice.client.store.D2ServiceDiscovery`
-/// (D2ServiceDiscovery.java lines 24-103)
+/// (D2ServiceDiscovery.java lines 28-103)
 ///
 /// # Example
 ///

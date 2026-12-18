@@ -34,7 +34,7 @@ pub use crate::compression::CompressionStrategy;
 #[derive(Debug, Clone)]
 pub struct TransportClientResponse {
     /// Schema ID for deserializing the response body
-    /// **Java field**: `private int schemaId` (line 13)
+    /// **Java field**: `private int schemaId` (line 12)
     pub schema_id: i32,
 
     /// Compression strategy used for the response

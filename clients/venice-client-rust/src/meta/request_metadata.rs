@@ -59,7 +59,7 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
 /// Request ID generator for routing
-/// Java: `private static final AtomicLong REQUEST_ID_GENERATOR = new AtomicLong();` (line 35)
+/// Java: `private static final AtomicLong REQUEST_ID_GENERATOR = new AtomicLong();` (AbstractStoreMetadata.java line 41)
 static REQUEST_ID_GENERATOR: AtomicI64 = AtomicI64::new(0);
 
 /// A future that returns a panic in the future it wraps as `Err`, so a refresh that panics fails
@@ -96,17 +96,17 @@ const DEFAULT_BATCH_GET_LIMIT: i32 = 500;
 /// Java: `QueryAction.DICTIONARY.toString().toLowerCase()` → `"dictionary"`
 pub(crate) const TYPE_DICTIONARY: &str = "dictionary";
 
-/// Java: `INITIAL_METADATA_FETCH_REFRESH_INTERVAL_IN_SECONDS = 5` (line 77)
+/// Java: `INITIAL_METADATA_FETCH_REFRESH_INTERVAL_IN_SECONDS = 5` (line 92)
 const INITIAL_METADATA_FETCH_REFRESH_INTERVAL_SECS: u64 = 5;
 
-/// Java: `ZSTD_DICT_FETCH_TIMEOUT_IN_SECONDS = 10` (line 75)
+/// Java: `ZSTD_DICT_FETCH_TIMEOUT_IN_SECONDS = 10` (line 88)
 const ZSTD_DICT_FETCH_TIMEOUT_SECS: u64 = 10;
 
 /// Most replicas one dictionary fetch tries.
 /// Java: `MAX_DICTIONARY_FETCH_ATTEMPTS = 3`
 const MAX_DICTIONARY_FETCH_ATTEMPTS: usize = 3;
 
-/// Java: `VERSION_PARTITION_SEPARATOR = "_"` (line 72)
+/// Java: `VERSION_PARTITION_SEPARATOR = "_"` (line 85)
 const VERSION_PARTITION_SEPARATOR: &str = "_";
 
 /// The store whose value schemas are the `MetadataResponseRecord` versions. Routers serve them like
@@ -158,17 +158,17 @@ pub struct RequestBasedMetadata {
     pub(crate) store_name: String,
 
     // HTTP client for cluster D2 service discovery, dropped by `close()`.
-    // **Java**: `d2TransportClient` (lines 104-105, 142)
+    // **Java**: `d2TransportClient` (lines 131-132, 142)
     cluster_discovery_client: Arc<std::sync::RwLock<Option<Arc<dyn TransportClient>>>>,
 
     // Atomic fields for lock-free reads
-    /// **Java**: `private final AtomicInteger currentVersion` (line 94)
+    /// **Java**: `private final AtomicInteger currentVersion` (line 116)
     pub(crate) current_version: Arc<AtomicI32>,
 
-    /// **Java**: `private final AtomicInteger latestSuperSetValueSchemaId` (line 95)
+    /// **Java**: `private final AtomicInteger latestSuperSetValueSchemaId` (line 117)
     latest_super_set_value_schema_id: Arc<AtomicI32>,
 
-    /// **Java**: `private final AtomicInteger batchGetLimit` (line 110)
+    /// **Java**: `private final AtomicInteger batchGetLimit` (line 139)
     batch_get_limit: Arc<AtomicI32>,
 
     /// The store's external storage read mode as the last metadata response sent it, decoded when
@@ -187,7 +187,7 @@ pub struct RequestBasedMetadata {
     /// Listeners told about version switches and store configuration changes.
     listeners: Arc<StoreListeners>,
 
-    /// **Java**: `private volatile boolean isReady` (line 113)
+    /// **Java**: `private volatile boolean isReady` (line 156)
     is_ready: Arc<AtomicBool>,
 
     /// Set by `close()`. A closed instance starts no refresh loop, and a `start()` that is
@@ -218,7 +218,7 @@ pub struct RequestBasedMetadata {
     invalid_retry_policy_warned: Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
 
     // Concurrent caches matching Java's VeniceConcurrentHashMap
-    /// **Java**: `private final AtomicReference<SchemaData> schemas` (line 96)
+    /// **Java**: `private final AtomicReference<SchemaData> schemas` (line 118)
     ///
     /// Published via atomic Arc swap. Refresh builds a new immutable
     /// `SchemaData` snapshot (cloned + mutated) and swaps it in; readers
@@ -227,16 +227,16 @@ pub struct RequestBasedMetadata {
     /// `update_cache_mutex`, so no RCU loop is needed.
     schemas: Arc<ArcSwap<SchemaData>>,
 
-    /// **Java**: `private final Map<String, List<String>> readyToServeInstancesMap` (line 97)
+    /// **Java**: `private final Map<String, List<String>> readyToServeInstancesMap` (line 119)
     pub(crate) ready_to_serve_instances_map: Arc<DashMap<String, Vec<String>>>,
 
-    /// **Java**: `private final Map<Integer, VenicePartitioner> versionPartitionerMap` (line 99)
+    /// **Java**: `private final Map<Integer, VenicePartitioner> versionPartitionerMap` (line 121)
     version_partitioner_map: Arc<DashMap<i32, Arc<dyn crate::partitioner::VenicePartitioner>>>,
 
-    /// **Java**: `private final Map<Integer, Integer> versionPartitionCountMap` (line 100)
+    /// **Java**: `private final Map<Integer, Integer> versionPartitionCountMap` (line 122)
     pub(crate) version_partition_count_map: Arc<DashMap<i32, i32>>,
 
-    /// **Java**: `private final Map<Integer, ByteBuffer> versionZstdDictionaryMap` (line 101)
+    /// **Java**: `private final Map<Integer, ByteBuffer> versionZstdDictionaryMap` (line 123)
     version_zstd_dictionary_map: Arc<DashMap<i32, Vec<u8>>>,
 
     /// Transport for requests to the store's replicas, which take absolute URLs: the client's
@@ -264,14 +264,14 @@ pub struct RequestBasedMetadata {
     version_switch_retry_count: Arc<AtomicI32>,
 
     /// Cluster-level OTel metrics (version updates, metadata staleness).
-    /// **Java equivalent**: `ClusterStats clusterStats` (RequestBasedMetadata.java line 108)
+    /// **Java equivalent**: `ClusterStats clusterStats` (RequestBasedMetadata.java line 136)
     cluster_metrics: crate::metrics::ClusterMetrics,
 
     /// Active warmup entries for connection warmup tracking and cleanup
     warmup_futures: Arc<DashMap<String, crate::meta::connection_warmup::WarmupEntry>>,
 
     // Refresh task management
-    /// **Java**: `private ScheduledExecutorService scheduler` (line 83)
+    /// **Java**: `private ScheduledExecutorService scheduler` (line 98)
     refresh_task: Arc<RwLock<Option<JoinHandle<()>>>>,
 
     /// Sync handle onto the same task as `refresh_task`.
@@ -282,23 +282,23 @@ pub struct RequestBasedMetadata {
     /// blocking the thread it runs on.
     refresh_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
 
-    /// **Java**: Notify equivalent to `CountDownLatch isReadyLatch` (line 114)
+    /// **Java**: Notify equivalent to `CountDownLatch isReadyLatch` (line 157)
     ready_notify: Arc<Notify>,
 
     /// **Java**: updateCache synchronization
     update_cache_mutex: Arc<Mutex<()>>,
 
     /// Refresh interval in seconds
-    /// **Java**: `private long refreshIntervalInSeconds` (line 79)
+    /// **Java**: `private long refreshIntervalInSeconds` (line 94)
     refresh_interval_secs: Arc<AtomicU64>,
 
     /// Routing strategy for replica selection
-    /// **Java**: `protected volatile AbstractClientRoutingStrategy routingStrategy` (line 37)
+    /// **Java**: `protected volatile AbstractClientRoutingStrategy routingStrategy` (line 44)
     /// Initialized in constructor via `getRoutingStrategy(clientRoutingStrategyType)`.
     routing_strategy: Arc<dyn ClientRoutingStrategy>,
 
     /// Instance health monitor for tracking replica health
-    /// **Java**: `private final InstanceHealthMonitor instanceHealthMonitor` (line 36)
+    /// **Java**: `private final InstanceHealthMonitor instanceHealthMonitor` (line 43)
     instance_health_monitor: Arc<InstanceHealthMonitor>,
 
     /// Transport for metadata and dictionary fetches, targeting the discovered server service.
@@ -333,7 +333,7 @@ impl RequestBasedMetadata {
     /// This follows the Java factory pattern from `ClientFactory.constructStoreMetadataReader()`
     ///
     /// **Java equivalent**: `ClientFactory.constructStoreMetadataReader(ClientConfig clientConfig)`
-    /// (ClientFactory.java lines 47-56)
+    /// (ClientFactory.java lines 77-86)
     ///
     /// # Arguments
     /// * `config` - Client configuration containing store name, D2 client, and other settings
@@ -411,7 +411,8 @@ impl RequestBasedMetadata {
             })?;
 
         // Create the transport for cluster discovery
-        // **Java**: new D2TransportClient(clusterDiscoveryD2Service, d2Client) (line 52)
+        // **Java**: new D2TransportClient(clusterDiscoveryD2ServiceName, d2TransportClient.getD2Client())
+        // (RequestBasedMetadata.java line 196)
         let cluster_discovery_client = service_transport_factory
             .create(
                 &config.cluster_discovery_d2_service,
@@ -444,11 +445,11 @@ impl RequestBasedMetadata {
         ));
 
         // Initialize routing strategy based on config
-        // **Java**: this.storeName = clientConfig.getStoreName(); (line 43)
-        // **Java**: ClientRoutingStrategyType clientRoutingStrategyType = clientConfig.getClientRoutingStrategyType(); (line 44)
+        // **Java**: this.storeName = clientConfig.getStoreName(); (AbstractStoreMetadata.java line 65)
+        // **Java**: ClientRoutingStrategyType clientRoutingStrategyType = clientConfig.getClientRoutingStrategyType(); (line 67)
         // **Java**: LOGGER.info("Chose the following routing strategy: {} for store: {}", clientRoutingStrategyType, storeName);
 
-        // **Java**: this.routingStrategy = getRoutingStrategy(clientRoutingStrategyType); (line 46)
+        // **Java**: this.routingStrategy = getRoutingStrategy(clientRoutingStrategyType); (line 54)
         // Note: In Java, getRoutingStrategy(clientRoutingStrategyType) accesses this.clientConfig and this.storeName
         // In Rust, we pass them explicitly since we're calling during construction before self exists
         let routing_strategy = Self::get_routing_strategy(
@@ -519,7 +520,7 @@ impl RequestBasedMetadata {
     /// Create a routing strategy for the specified type.
     ///
     /// **Java method**: `private AbstractClientRoutingStrategy getRoutingStrategy(ClientRoutingStrategyType clientRoutingStrategyType)`
-    /// (AbstractStoreMetadata.java lines 49-63)
+    /// (AbstractStoreMetadata.java lines 101-132)
     ///
     /// This method accesses `self.config` and `self.store_name` directly, matching Java's access to
     /// `this.clientConfig` and `this.storeName` (via `getStoreName()`).
@@ -541,7 +542,7 @@ impl RequestBasedMetadata {
 
         match client_routing_strategy_type {
             ClientRoutingStrategyType::HelixAssisted => {
-                // Java case HELIX_ASSISTED: (line 51)
+                // Java case HELIX_ASSISTED: (line 103)
                 if config.is_least_loaded_routing_strategy_for_helix_group_routing() {
                     // Java: new HelixLeastLoadedGroupRoutingStrategy(instanceHealthMonitor, metricsRepository, getStoreName())
                     Arc::new(HelixLeastLoadedGroupRoutingStrategy::with_metrics_settings(
@@ -559,7 +560,7 @@ impl RequestBasedMetadata {
                 }
             }
             ClientRoutingStrategyType::LeastLoaded => {
-                // Java case LEAST_LOADED: (line 59)
+                // Java case LEAST_LOADED: (AbstractStoreMetadata.java line 127)
                 // Java: return new LeastLoadedClientRoutingStrategy(this.instanceHealthMonitor);
                 Arc::new(LeastLoadedRoutingStrategy::new(instance_health_monitor))
                     as Arc<dyn ClientRoutingStrategy>
@@ -570,7 +571,7 @@ impl RequestBasedMetadata {
     /// Get the instance health monitor.
     ///
     /// **Java method**: `protected InstanceHealthMonitor getInstanceHealthMonitor()`
-    /// (AbstractStoreMetadata.java lines 120-122)
+    /// (AbstractStoreMetadata.java lines 189-191)
     ///
     /// # Returns
     ///
@@ -594,7 +595,7 @@ impl RequestBasedMetadata {
     /// Get the cluster name
     ///
     /// **Java method**: `public String getClusterName()`
-    /// (RequestBasedMetadata.java lines 154-156)
+    /// (RequestBasedMetadata.java lines 224-226)
     ///
     /// Lock-free: loads the current snapshot via atomic Arc swap.
     /// The store's cluster as a metric dimension, following each discovery.
@@ -609,7 +610,7 @@ impl RequestBasedMetadata {
     /// Get current store version
     ///
     /// **Java method**: `public int getCurrentStoreVersion()`
-    /// (RequestBasedMetadata.java lines 159-164)
+    /// (RequestBasedMetadata.java lines 226-231)
     ///
     /// Throws error if metadata is not ready yet.
     pub fn get_current_store_version(&self) -> VeniceResult<i32> {
@@ -732,11 +733,11 @@ impl RequestBasedMetadata {
         excluded_instances: &std::collections::HashSet<String>,
     ) -> VeniceResult<String> {
         // Java: List<String> replicas = getReplicas(version, partitionId);
-        // (AbstractStoreMetadata.java line 93)
+        // (AbstractStoreMetadata.java line 162)
         let replicas = self.get_replicas(version, partition_id);
 
         // Java: Filter out excluded instances
-        // (AbstractStoreMetadata.java lines 96-105)
+        // (AbstractStoreMetadata.java lines 165-174)
         let filtered_replicas: Vec<String> = if excluded_instances.is_empty() {
             replicas
         } else {
@@ -754,7 +755,7 @@ impl RequestBasedMetadata {
         }
 
         // Java: return routingStrategy.getReplicas(requestId, groupId, filteredReplicas);
-        // (AbstractStoreMetadata.java line 107)
+        // (AbstractStoreMetadata.java line 176)
 
         // Java passes the group the caller already chose to the strategy as is. Only a caller that has
         // not chosen one gets a group picked here.
@@ -788,7 +789,7 @@ impl RequestBasedMetadata {
     /// helix group ID, partition ID, and replica route.
     ///
     /// **Java method**: `public <K> void routeRequest(RequestContext requestContext, RecordSerializer<K> keySerializer)`
-    /// (AbstractStoreMetadata.java lines 166-220)
+    /// (AbstractStoreMetadata.java lines 239-327)
     ///
     /// # Arguments
     /// * `request_context` - Mutable reference to GetRequestContext to populate with routing info
@@ -821,7 +822,7 @@ impl RequestBasedMetadata {
         request_context: &mut GetRequestContext<K>,
     ) -> VeniceResult<()> {
         // 1. Set server cluster name
-        // Java: requestContext.setServerClusterName(getClusterName()); (line 167)
+        // Java: requestContext.setServerClusterName(getClusterName()); (line 240)
         let cluster_name = (**self.server_cluster_name.load()).clone();
         request_context
             .base_mut()
@@ -831,7 +832,7 @@ impl RequestBasedMetadata {
         // not stored in request context in Rust implementation
 
         // 3. Determine current version
-        // Java: int currentVersion = requestContext.getCurrentVersion(); if (currentVersion <= 0) { currentVersion = getCurrentStoreVersion(); } (lines 170-177)
+        // Java: int currentVersion = requestContext.getCurrentVersion(); if (currentVersion <= 0) { currentVersion = getCurrentStoreVersion(); } (lines 243-250)
         let mut current_version = request_context.base().get_current_version();
         if current_version <= 0 {
             // For retry request, the current version field should be setup by the caller already
@@ -842,28 +843,30 @@ impl RequestBasedMetadata {
         }
 
         // 4. Generate and set request ID
-        // Java: requestContext.setRequestId(REQUEST_ID_GENERATOR.getAndIncrement()); (line 178)
+        // Java: requestContext.setRequestId(REQUEST_ID_GENERATOR.getAndIncrement()); (line 251)
         let request_id = REQUEST_ID_GENERATOR.fetch_add(1, Ordering::Relaxed);
         request_context.base_mut().set_request_id(request_id);
 
         // 5. Determine helix group ID using routing strategy
-        // Java: int groupId = routingStrategy.getHelixGroupId(requestContext.getRequestId(), requestContext.getHelixGroupId()); (line 179)
+        // Java: int groupId = routingStrategy.getHelixGroupId(requestContext.getRequestId(),
+        // requestContext.getHelixGroupId(), requestContext.getRoutingKeyCount()); (lines 252-255). The key
+        // count is for latency-adaptive group selection, which this client does not support.
         let routing_strategy = &self.routing_strategy;
         let group_id = routing_strategy
             .get_helix_group_id(request_id, request_context.base().get_helix_group_id());
         request_context.base_mut().set_helix_group_id(group_id);
 
         // 6. Track request for metrics and load balancing
-        // Java: routingStrategy.trackRequest(requestContext); (line 217)
+        // Java: routingStrategy.trackRequest(requestContext); (line 260)
         routing_strategy.track_request(request_context.base());
 
         // 7. Handle SINGLE_GET request type
-        // Java: if (requestType.equals(RequestType.SINGLE_GET)) { ... } (line 186)
+        // Java: if (requestType.equals(RequestType.SINGLE_GET)) { ... } (line 263)
 
         // Serialize the key if not already done.
         // Java: byte[] serializedKey = getRequestContext.getSerializedKey();
         //       if (serializedKey == null) {
-        //           serializedKey = keySerializer.serialize(getRequestContext.getKey()); (lines 189-193)
+        //           serializedKey = keySerializer.serialize(getRequestContext.getKey()); (lines 265-269)
         //           getRequestContext.setSerializedKey(serializedKey);
         //       }
         if request_context.get_serialized_key().is_empty() {
@@ -882,7 +885,7 @@ impl RequestBasedMetadata {
         let serialized_key = request_context.get_serialized_key();
 
         // 8. Get partition ID
-        // Java: int partitionId = getRequestContext.getPartitionId(); if (partitionId < 0) { ... } (lines 197-205)
+        // Java: int partitionId = getRequestContext.getPartitionId(); if (partitionId < 0) { ... } (lines 266-274)
         let mut partition_id = request_context.get_partition_id();
         if partition_id < 0 {
             partition_id = self.get_partition_id(current_version, serialized_key)?;
@@ -896,7 +899,7 @@ impl RequestBasedMetadata {
         }
 
         // 9. Get replica using getReplica with routing strategy
-        // Java: String route = getReplica(requestContext.getRequestId(), groupId, currentVersion, partitionId, getRequestContext.getRouteRequestMap().keySet()); (lines 207-212)
+        // Java: String route = getReplica(requestContext.getRequestId(), groupId, currentVersion, partitionId, getRequestContext.getRouteRequestMap().keySet()); (lines 282-287)
         let excluded_instances: std::collections::HashSet<String> = request_context
             .base()
             .get_route_request_map()
@@ -912,11 +915,11 @@ impl RequestBasedMetadata {
             &excluded_instances,
         ) {
             Ok(route) => {
-                // Java: getRequestContext.setRoute(route); (line 216)
+                // Java: getRequestContext.setRoute(route); (line 291)
                 request_context.set_route(route);
             }
             Err(_) => {
-                // Java: if (route == null) { getRequestContext.addNonAvailableReplicaPartition(partitionId); } (lines 213-214)
+                // Java: if (route == null) { getRequestContext.addNonAvailableReplicaPartition(partitionId); } (lines 289-290)
                 request_context
                     .base_mut()
                     .add_non_available_replica_partition(partition_id);
@@ -946,14 +949,14 @@ impl RequestBasedMetadata {
     ///
     /// **Java method**: `void routeRequest(RequestContext, RecordSerializer<K>)` —
     /// `MULTI_GET_STREAMING` branch
-    /// (`AbstractStoreMetadata.java` lines 219–248)
+    /// (`AbstractStoreMetadata.java` lines 288-317)
     pub async fn route_batch_request<K: crate::client::VeniceKeyBound>(
         &self,
         request_context: &mut MultiKeyRequestContext<K>,
         key_serializer: &crate::client::KeySerializer<'_>,
     ) -> VeniceResult<()> {
         // 1. Set server cluster name
-        // Java: requestContext.setServerClusterName(getClusterName()); (line 167)
+        // Java: requestContext.setServerClusterName(getClusterName()); (line 240)
         let cluster_name = (**self.server_cluster_name.load()).clone();
         request_context
             .base_mut()
@@ -961,7 +964,7 @@ impl RequestBasedMetadata {
 
         // 2. Determine current version
         // Java: int currentVersion = requestContext.getCurrentVersion();
-        //       if (currentVersion <= 0) { currentVersion = getCurrentStoreVersion(); } (lines 170-177)
+        //       if (currentVersion <= 0) { currentVersion = getCurrentStoreVersion(); } (lines 243-250)
         let mut current_version = request_context.base().get_current_version();
         if current_version <= 0 {
             current_version = self.get_current_store_version()?;
@@ -971,29 +974,29 @@ impl RequestBasedMetadata {
         }
 
         // 3. Generate and set request ID
-        // Java: requestContext.setRequestId(REQUEST_ID_GENERATOR.getAndIncrement()); (line 178)
+        // Java: requestContext.setRequestId(REQUEST_ID_GENERATOR.getAndIncrement()); (line 251)
         let request_id = REQUEST_ID_GENERATOR.fetch_add(1, Ordering::Relaxed);
         request_context.base_mut().set_request_id(request_id);
 
         // 4. Determine helix group ID
-        // Java: int groupId = routingStrategy.getHelixGroupId(...); (line 179)
+        // Java: int groupId = routingStrategy.getHelixGroupId(...); (lines 252-255)
         let routing_strategy = &self.routing_strategy;
         let group_id = routing_strategy
             .get_helix_group_id(request_id, request_context.base().get_helix_group_id());
         request_context.base_mut().set_helix_group_id(group_id);
 
         // 5. Track request for metrics and load balancing
-        // Java: routingStrategy.trackRequest(requestContext); (line 184)
+        // Java: routingStrategy.trackRequest(requestContext); (line 260)
         routing_strategy.track_request(request_context.base());
 
         // 6. Route each key: partition → route, group by route
-        // Java: Map<Integer, String> partitionRouteMap = new HashMap<>(); (line 223)
+        // Java: Map<Integer, String> partitionRouteMap = new HashMap<>(); (line 299)
         // Cache partition → route so keys on the same partition reuse the
         // same route without a replica lookup.  `Arc<str>` avoids cloning the
         // full String on every cache hit — only the ref-count is bumped.
         let mut partition_route_map: HashMap<i32, Arc<str>> = HashMap::new();
 
-        // Java: Set<K> keys = multiKeyRequestContext.getKeys(); (line 221)
+        // Java: Set<K> keys = multiKeyRequestContext.getKeys(); (line 297)
         // Take keys out to avoid borrow conflict with add_key, then restore
         // them after the loop so that get_keys() still returns the original
         // key set (matching Java's reference-based iteration which leaves the
@@ -1006,7 +1009,7 @@ impl RequestBasedMetadata {
         let time_transcode = matches!(key_serializer, crate::client::KeySerializer::Transcoder(_));
 
         for key in keys {
-            // Java: byte[] keyBytes = keySerializer.serialize(key); (line 226)
+            // Java: byte[] keyBytes = keySerializer.serialize(key); (line 302)
             let transcode_start = if time_transcode {
                 Some(tokio::time::Instant::now())
             } else {
@@ -1025,7 +1028,7 @@ impl RequestBasedMetadata {
             //           (ignored) -> getReplica(...,
             //               multiKeyRequestContext.getRoutesForPartitionMapping()
             //                   .getOrDefault(partitionId, Collections.emptySet())));
-            //       (lines 230-238)
+            //       (lines 306-314)
             let route = if let Some(cached_route) = partition_route_map.get(&partition_id) {
                 Some(Arc::clone(cached_route))
             } else {
@@ -1053,12 +1056,12 @@ impl RequestBasedMetadata {
             match route {
                 Some(route) => {
                     // Java: multiKeyRequestContext.addKey(route, key, keyBytes, partitionId);
-                    //       (line 245)
+                    //       (line 321)
                     request_context.add_key(route.to_string(), key, key_bytes, partition_id);
                 }
                 None => {
                     // Java: multiKeyRequestContext.addNonAvailableReplicaPartition(partitionId);
-                    //       (line 242)
+                    //       (line 318)
                     request_context
                         .base_mut()
                         .add_non_available_replica_partition(partition_id);
@@ -1071,7 +1074,7 @@ impl RequestBasedMetadata {
 
         // 7. Set fanout size
         // Java: multiKeyRequestContext.setFanoutSize(multiKeyRequestContext.getRoutes().size());
-        //       (line 247)
+        //       (line 323)
         let fanout = request_context.get_routes().count();
         request_context.set_fanout_size(fanout);
 
@@ -1086,7 +1089,7 @@ impl RequestBasedMetadata {
     /// the request is treated as a 503 (Service Unavailable).
     ///
     /// **Java method**: `protected CompletableFuture<Integer> trackHealthBasedOnRequestToInstance(
-    ///     String instanceName)` (AbstractStoreMetadata.java lines 111-117)
+    ///     String instanceName)` (AbstractStoreMetadata.java lines 180-186)
     ///
     /// # Arguments
     ///
@@ -1109,7 +1112,7 @@ impl RequestBasedMetadata {
     /// This method returns all replicas for diagnostics/routing purposes.
     ///
     /// **Java method**: `public List<String> getReplicas(int version, int partitionId)`
-    /// (RequestBasedMetadata.java lines 176-179)
+    /// (RequestBasedMetadata.java lines 243-246)
     pub fn get_replicas(&self, version: i32, partition_id: i32) -> Vec<String> {
         let key = Self::get_version_partition_map_key(version, partition_id);
         self.ready_to_serve_instances_map
@@ -1121,7 +1124,7 @@ impl RequestBasedMetadata {
     /// Start metadata fetching and periodic refresh
     ///
     /// **Java method**: `public void start()`
-    /// (RequestBasedMetadata.java lines 196-219)
+    /// (RequestBasedMetadata.java lines 266-289)
     ///
     /// This combines:
     /// 1. Service discovery (discoverD2Service)
@@ -1242,10 +1245,10 @@ impl RequestBasedMetadata {
     ///     CompressionStrategy compressionStrategy, int version,
     ///     CompressorFactory compressorFactory,
     ///     Map<Integer, ByteBuffer> versionZstdDictionaryMap)`
-    /// (AbstractStoreMetadata.java lines 134-159)
+    /// (AbstractStoreMetadata.java lines 207-232)
     ///
     /// Also: `public VeniceCompressor getCompressor(CompressionStrategy compressionStrategy, int version)`
-    /// (RequestBasedMetadata.java lines 724-726)
+    /// (RequestBasedMetadata.java lines 1098-1100)
     ///
     /// This method handles different compression strategies:
     /// - NO_OP: No compression
@@ -1266,13 +1269,13 @@ impl RequestBasedMetadata {
         version: i32,
     ) -> VeniceResult<Arc<dyn VeniceCompressor>> {
         // **Java**: AbstractStoreMetadata.getCompressor(strategy, version, compressorFactory, versionZstdDictionaryMap)
-        // (AbstractStoreMetadata.java lines 134-159)
+        // (AbstractStoreMetadata.java lines 207-232)
         match strategy {
             CompressionStrategy::ZstdWithDict => {
                 let resource_name = self.compressor_resource_name(version);
 
                 // Dictionary must already be present (fetched during metadata refresh).
-                // **Java**: versionZstdDictionaryMap.get(version) (line 143)
+                // **Java**: versionZstdDictionaryMap.get(version) (line 216)
                 let dict = self
                     .version_zstd_dictionary_map
                     .get(&version)
@@ -1287,7 +1290,7 @@ impl RequestBasedMetadata {
                 // create_version_specific_compressor_if_not_exist uses DashMap::entry()
                 // internally, so it atomically returns the cached compressor or creates
                 // a new one — no separate get-then-create needed.
-                // **Java**: compressorFactory.createVersionSpecificCompressorIfNotExist(...) (line 151-155)
+                // **Java**: compressorFactory.createVersionSpecificCompressorIfNotExist(...) (line 224-228)
                 self.compressor_factory
                     .create_version_specific_compressor_if_not_exist(
                         strategy,
@@ -1295,7 +1298,7 @@ impl RequestBasedMetadata {
                         dict.value(),
                     )
             }
-            // **Java**: compressorFactory.getCompressor(compressionStrategy) (line 157)
+            // **Java**: compressorFactory.getCompressor(compressionStrategy) (line 230)
             _ => self.compressor_factory.get_compressor(strategy),
         }
     }
@@ -1303,7 +1306,7 @@ impl RequestBasedMetadata {
     /// Get key schema
     ///
     /// **Java method**: `public Schema getKeySchema()`
-    /// (RequestBasedMetadata.java lines 729-731)
+    /// (RequestBasedMetadata.java lines 1114-1116)
     ///
     /// Lock-free: loads the current snapshot via atomic Arc swap.
     pub fn get_key_schema(&self) -> Option<Arc<Schema>> {
@@ -1313,7 +1316,7 @@ impl RequestBasedMetadata {
     /// Get value schema for a specific ID
     ///
     /// **Java method**: `public Schema getValueSchema(int id)`
-    /// (RequestBasedMetadata.java lines 734-736)
+    /// (RequestBasedMetadata.java lines 1119-1121)
     ///
     /// Lock-free: loads the current snapshot via atomic Arc swap.
     pub fn get_value_schema(&self, id: i32) -> Option<Arc<Schema>> {
@@ -1342,7 +1345,7 @@ impl RequestBasedMetadata {
     /// Get latest value schema
     ///
     /// **Java method**: `public Schema getLatestValueSchema()`
-    /// (RequestBasedMetadata.java lines 745-747)
+    /// (RequestBasedMetadata.java lines 1130-1132)
     pub fn get_latest_value_schema(&self) -> Option<Arc<Schema>> {
         let latest_id = self.get_latest_value_schema_id();
         self.get_value_schema(latest_id)
@@ -1355,7 +1358,7 @@ impl RequestBasedMetadata {
     /// value schemas have been loaded.
     ///
     /// **Java method**: `public Integer getLatestValueSchemaId()`
-    /// (RequestBasedMetadata.java lines 750-756)
+    /// (RequestBasedMetadata.java lines 1130-1136)
     ///
     /// Lock-free: atomic load, plus (fallback only) a snapshot load.
     pub fn get_latest_value_schema_id(&self) -> i32 {
@@ -1373,7 +1376,7 @@ impl RequestBasedMetadata {
     /// Get update schema (not supported)
     ///
     /// **Java method**: `public Schema getUpdateSchema(int valueSchemaId)`
-    /// (RequestBasedMetadata.java lines 759-762)
+    /// (RequestBasedMetadata.java lines 1144-1147)
     /// Throws VeniceUnsupportedOperationException in Java
     pub fn get_update_schema(&self, _value_schema_id: i32) -> VeniceResult<Schema> {
         Err(VeniceError::ClientException(
@@ -1384,7 +1387,7 @@ impl RequestBasedMetadata {
     /// Get latest update schema (not supported)
     ///
     /// **Java method**: `public DerivedSchemaEntry getLatestUpdateSchema()`
-    /// (RequestBasedMetadata.java lines 765-768)
+    /// (RequestBasedMetadata.java lines 1150-1153)
     /// Throws VeniceUnsupportedOperationException in Java
     pub fn get_latest_update_schema(&self) -> VeniceResult<()> {
         Err(VeniceError::ClientException(
@@ -1395,7 +1398,7 @@ impl RequestBasedMetadata {
     /// Check if metadata is ready
     ///
     /// **Java method**: `public boolean isReady()`
-    /// (RequestBasedMetadata.java lines 771-773)
+    /// (RequestBasedMetadata.java lines 1156-1158)
     pub fn is_ready(&self) -> bool {
         self.is_ready.load(Ordering::Acquire)
     }
@@ -1403,10 +1406,10 @@ impl RequestBasedMetadata {
     /// Get batch get limit for the current version
     ///
     /// **Java method**: `protected int getBatchGetLimit()`
-    /// (AbstractStoreMetadata.java lines 125-127)
+    /// (AbstractStoreMetadata.java lines 194-196)
     ///
     /// Also: `public int getBatchGetLimit()`
-    /// (RequestBasedMetadata.java lines 776-778)
+    /// (RequestBasedMetadata.java lines 1161-1163)
     ///
     /// Returns the maximum number of keys allowed in a batch get request.
     ///
@@ -1498,7 +1501,7 @@ impl RequestBasedMetadata {
     /// This is a convenience method that waits asynchronously until the initial
     /// metadata fetch completes. Equivalent to Java's `isReadyLatch.await()`.
     ///
-    /// **Java equivalent**: `isReadyLatch.await()` (RequestBasedMetadata.java line 211)
+    /// **Java equivalent**: `isReadyLatch.await()` (RequestBasedMetadata.java line 281)
     ///
     /// Also returns, without the metadata being ready, once the metadata is closed.
     pub async fn wait_until_ready(&self) {
@@ -1547,17 +1550,16 @@ impl RequestBasedMetadata {
     /// - Rust uses the `log` facade for logging (via the `log` crate)
     async fn discover_d2_service(&self) -> VeniceResult<()> {
         // Use D2ServiceDiscovery to find the server D2 service
-        // **Java**: String serverD2ServiceName = d2ServiceDiscovery.find(d2TransportClient, storeName, true).getServerD2Service();
-        // (RequestBasedMetadata.java line 230)
+        // **Java**: D2ServiceDiscoveryResponse discoveryResponse = d2ServiceDiscovery.find(d2TransportClient,
+        // storeName, true); (RequestBasedMetadata.java line 313)
         let discovery = D2ServiceDiscovery::new();
         let discovery_response = discovery
             .find(self.cluster_discovery_client()?, &self.store_name)
             .await?;
 
         // Extract and validate server D2 service name
-        // **Java**: String serverD2ServiceName = ...getServerD2Service();
-        // **Java**: serverClusterName.set(serverD2ServiceName);
-        // (RequestBasedMetadata.java lines 230-232)
+        // **Java**: String serverD2ServiceName = discoveryResponse.getServerD2Service();
+        // (RequestBasedMetadata.java line 314)
         let server_d2_service_name =
             discovery_response.get_server_d2_service().ok_or_else(|| {
                 VeniceError::ServiceDiscovery(format!(
@@ -1659,7 +1661,7 @@ impl RequestBasedMetadata {
     ) -> VeniceResult<()> {
         // Reuse the HTTP client from config (shared with InstanceHealthMonitor)
         // instead of creating a separate one. Java: r2TransportClient.get(url).get()
-        // (RequestBasedMetadata.java line 330)
+        // (RequestBasedMetadata.java line 415)
         let transport_client: Arc<dyn TransportClient> =
             Arc::clone(&self.config.http_client) as Arc<dyn TransportClient>;
 
@@ -1696,13 +1698,13 @@ impl RequestBasedMetadata {
         let _lock = self.update_cache_mutex.lock().await;
 
         // 1. Fetch metadata from server
-        // Java: fetchMetadata().get() (line 389)
+        // Java: fetchMetadata().get() (line 504)
         let transport_response = match self.fetch_metadata().await {
             Ok(resp) => resp,
             Err(e) => {
                 if !on_demand_refresh {
                     // Retry with service rediscovery on failure.
-                    // Java: lines 531-536
+                    // Java: lines 707-720
                     //
                     // Drop the mutex guard BEFORE the recursive call.  Holding it
                     // across the recursive `update_cache(true)` would cause a
@@ -1711,7 +1713,7 @@ impl RequestBasedMetadata {
                     self.discover_d2_service().await?;
                     return Box::pin(self.update_cache(true)).await;
                 } else {
-                    // **Java**: clusterStats.recordVersionUpdateFailure(); (line 539)
+                    // **Java**: clusterStats.recordVersionUpdateFailure(); (line 723)
                     self.cluster_metrics.record_version_update_failure();
                     return Err(e);
                 }
@@ -1719,7 +1721,7 @@ impl RequestBasedMetadata {
         };
 
         // 1b. Deserialize metadata response
-        // Java: lines 390-398
+        // Java: lines 504-511
         // - Get schema ID from transport response
         // - Deserialize body (Use the Avro schema to deserialization)
         let response = self
@@ -1762,7 +1764,7 @@ impl RequestBasedMetadata {
         })?;
 
         // 3. Update batch get limit
-        // Java: batchGetLimit.set(metadataResponse.getBatchGetLimit()) (line 398)
+        // Java: batchGetLimit.set(metadataResponse.getBatchGetLimit()) (line 516)
         self.batch_get_limit
             .store(response.batch_get_limit, Ordering::Release);
         // Java: externalStorageReadModeRaw = metadataResponse.getExternalStorageReadMode()
@@ -1780,12 +1782,12 @@ impl RequestBasedMetadata {
         );
 
         // 5. Update partition count map
-        // Java: versionPartitionCountMap.put(fetchedCurrentVersion, partitionCount) (line 415)
+        // Java: versionPartitionCountMap.put(fetchedCurrentVersion, partitionCount) (line 527)
         self.version_partition_count_map
             .insert(fetched_current_version, partition_count);
 
         // 5a. Update partitioner map
-        // Java: versionPartitionerMap.put(fetchedCurrentVersion, partitioner) (lines 408-414)
+        // Java: versionPartitionerMap.put(fetchedCurrentVersion, partitioner) (lines 520-526)
         // Create partitioner based on class name and params
         let partitioner = self.create_partitioner(
             &version_properties.partitioner_class,
@@ -1829,7 +1831,7 @@ impl RequestBasedMetadata {
         }
 
         // 7. Update schemas
-        // Java: lines 570-582. The snapshot is built from this response alone, so a schema the
+        // Java: lines 570-583. The snapshot is built from this response alone, so a schema the
         // servers stop advertising leaves it, and it is published only once every advertised
         // schema has parsed; a schema that does not parse fails the refresh and keeps the
         // previous snapshot, as Java's SchemaEntry constructor throws.
@@ -1888,14 +1890,14 @@ impl RequestBasedMetadata {
         // — no per-store cache needed here.
 
         // 8. Update helix group info
-        // Java: lines 449-452
+        // Java: lines 585-590
         if let Some(helix_info) = response.helix_group_info {
             // Java: routingStrategy.updateHelixGroupInfo(helixGroupInfo) (implied in AbstractStoreMetadata)
             self.routing_strategy.update_helix_group_info(helix_info);
         }
 
         // 9. Update latest superset value schema ID
-        // Java: latestSuperSetValueSchemaId.set(...) (line 456)
+        // Java: latestSuperSetValueSchemaId.set(...) (line 592)
         self.latest_super_set_value_schema_id
             .store(response.latest_super_set_value_schema_id, Ordering::Release);
 
@@ -1958,7 +1960,7 @@ impl RequestBasedMetadata {
         let mut changes = StoreChanges::default();
 
         // 12. Check whether to switch to fetched version
-        // Java: whetherToSwitchToFetchedCurrentVersion(...) (lines 484-490)
+        // Java: whetherToSwitchToFetchedCurrentVersion(...) (lines 649-655)
         let routing_info_map: HashMap<i32, Vec<String>> = response
             .routing_info
             .unwrap_or_default()
@@ -1977,7 +1979,7 @@ impl RequestBasedMetadata {
             let previous_version = self
                 .current_version
                 .swap(fetched_current_version, Ordering::AcqRel);
-            // **Java**: clusterStats.updateCurrentVersion(fetchedCurrentVersion); (line 499)
+            // **Java**: clusterStats.updateCurrentVersion(fetchedCurrentVersion); (line 665)
             self.cluster_metrics
                 .record_current_version(fetched_current_version);
             // Reset retry counter on successful switch
@@ -2149,7 +2151,7 @@ impl RequestBasedMetadata {
     /// Check if partition resources are ready for a version
     ///
     /// **Java method**: `public static boolean isPartitionResourcesReady(...)`
-    /// (RequestBasedMetadata.java lines 588-622)
+    /// (RequestBasedMetadata.java lines 789-823)
     pub fn is_partition_resources_ready(
         _version: i32,
         partition_count: i32,
@@ -2350,7 +2352,7 @@ impl RequestBasedMetadata {
     async fn fetch_metadata(&self) -> VeniceResult<TransportClientResponse> {
         // Get the metadata transport client created during discover_d2_service()
         // **Java**: d2TransportClient.get("metadata/" + storeName)
-        // (RequestBasedMetadata.java lines 684-698)
+        // (RequestBasedMetadata.java lines 923-939)
         let transport_client = self.get_metadata_client()?;
 
         let path = format!("/metadata/{}", self.store_name);
@@ -2401,7 +2403,7 @@ impl RequestBasedMetadata {
     /// can be retrieved with [`Self::get_compression_dictionary`].
     ///
     /// **Java equivalent**: `dictionaryFetchFuture.get(ZSTD_DICT_FETCH_TIMEOUT_IN_SECONDS, TimeUnit.SECONDS)`
-    /// (RequestBasedMetadata.java lines 459-468)
+    /// (RequestBasedMetadata.java lines 594-620)
     pub async fn fetch_compression_dictionary_with_timeout(
         &self,
         version: i32,
@@ -2637,7 +2639,7 @@ impl RequestBasedMetadata {
 
     /// Start background refresh loop
     ///
-    /// **Java**: Scheduled via `scheduler.schedule(this::refresh, ...)` (line 644)
+    /// **Java**: Scheduled via `scheduler.schedule(this::refresh, ...)` (RequestBasedMetadata.java line 873)
     ///
     /// Starts at most one loop: a call while a loop is running, or after `close()`, does
     /// nothing.
@@ -2715,7 +2717,7 @@ impl RequestBasedMetadata {
     /// Get version-partition map key
     ///
     /// **Java method**: `private String getVersionPartitionMapKey(int version, int partition)`
-    /// (RequestBasedMetadata.java lines 181-183)
+    /// (RequestBasedMetadata.java lines 251-253)
     pub(crate) fn get_version_partition_map_key(version: i32, partition: i32) -> String {
         format!("{}{}{}", version, VERSION_PARTITION_SEPARATOR, partition)
     }
@@ -2723,7 +2725,7 @@ impl RequestBasedMetadata {
     /// Get version from version-partition key
     ///
     /// **Java method**: `private int getVersionFromKey(String key)`
-    /// (RequestBasedMetadata.java lines 191-193)
+    /// (RequestBasedMetadata.java lines 261-263)
     fn get_version_from_key(key: &str) -> i32 {
         key.split(VERSION_PARTITION_SEPARATOR)
             .next()
@@ -2811,7 +2813,7 @@ impl RequestBasedMetadata {
     /// Set refresh interval (for testing)
     ///
     /// **Java method**: `public void setRefreshIntervalInSeconds(long refreshIntervalInSeconds)`
-    /// (RequestBasedMetadata.java lines 804-806)
+    /// (RequestBasedMetadata.java lines 1246-1248)
     #[cfg(test)]
     pub fn set_refresh_interval_secs(&self, secs: u64) {
         self.refresh_interval_secs.store(secs, Ordering::Release);
@@ -2820,7 +2822,7 @@ impl RequestBasedMetadata {
     /// Get refresh interval (for testing)
     ///
     /// **Java method**: `public long getRefreshIntervalInSeconds()`
-    /// (RequestBasedMetadata.java lines 808-810)
+    /// (RequestBasedMetadata.java lines 1250-1252)
     #[cfg(test)]
     pub fn get_refresh_interval_secs(&self) -> u64 {
         self.refresh_interval_secs.load(Ordering::Acquire)

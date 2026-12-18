@@ -75,7 +75,7 @@ impl<K> KeyInfo<K> {
 /// request context by `MultiKeyRequestContext::complete`.
 ///
 /// **Java equivalent**: private `MultiKeyRequestContext.RouteRequestContext<K>`
-/// (`MultiKeyRequestContext.java` lines 226–237)
+/// (`MultiKeyRequestContext.java` lines 253-264)
 #[derive(Debug)]
 pub(crate) struct RouteRequestContext<K> {
     /// Keys dispatched to this route.
@@ -259,7 +259,7 @@ pub struct MultiKeyRequestContext<K> {
     /// the timer fires, while the spawn task can read it for metrics.
     ///
     /// **Java field**: `MultiKeyRetryContext<K, V> retryContext`
-    /// (`MultiKeyRequestContext.java` line 45)
+    /// (`MultiKeyRequestContext.java` line 46)
     retry_context: Option<Arc<MultiKeyRetryContext>>,
 }
 
@@ -269,15 +269,15 @@ pub struct MultiKeyRequestContext<K> {
 /// streaming spawn task) and the retry client. Uses `AtomicBool` for
 /// lock-free updates.
 ///
-/// **Java equivalent**: `MultiKeyRequestContext.MultiKeyRetryContext<K, V>`
-/// (`MultiKeyRequestContext.java` lines 272-278)
+/// **Java equivalent**: `MultiKeyRequestContext.RetryContext<K, V>`
+/// (`MultiKeyRequestContext.java` lines 300-307)
 #[derive(Debug)]
 pub struct MultiKeyRetryContext {
     /// Whether the retry request was actually triggered (timer fired and
     /// budget allowed).
     ///
     /// **Java**: `retryRequestContext != null` signals the retry fired.
-    /// (`RetriableAvroGenericStoreClient.java` line 349)
+    /// (`RetriableAvroGenericStoreClient.java` line 413)
     retry_request_triggered: AtomicBool,
 }
 
@@ -332,7 +332,7 @@ impl<K> MultiKeyRequestContext<K> {
     /// `set_retry_request_triggered()` after the timer fires.
     ///
     /// **Java**: `requestContext.retryContext = new MultiKeyRetryContext<K, V>()`
-    /// (`RetriableAvroGenericStoreClient.java` line 313)
+    /// (`RetriableAvroGenericStoreClient.java` line 377)
     pub fn init_retry_context(&mut self) -> Arc<MultiKeyRetryContext> {
         let ctx = Arc::new(MultiKeyRetryContext::default());
         self.retry_context = Some(Arc::clone(&ctx));
@@ -402,7 +402,7 @@ impl<K> MultiKeyRequestContext<K> {
     /// Assign a key to a route and record the partition mapping.
     ///
     /// **Java**: `public void addKey(String route, K key, byte[] serializedKey, int partitionId)`
-    /// (`MultiKeyRequestContext.java` lines 74–78)
+    /// (`MultiKeyRequestContext.java` lines 98-102)
     pub fn add_key(&mut self, route: String, key: K, serialized_key: Vec<u8>, partition_id: i32) {
         self.route_requests
             .entry(route.clone())
@@ -452,7 +452,7 @@ impl<K> MultiKeyRequestContext<K> {
     /// retry context).
     ///
     /// **Java**: `public void setRoutesForPartitionMapping(...)`
-    /// (`MultiKeyRequestContext.java` lines 197–210)
+    /// (`MultiKeyRequestContext.java` lines 224-237)
     pub fn set_routes_for_partition_mapping(&mut self, mapping: HashMap<i32, HashSet<String>>) {
         self.routes_for_partition = mapping;
     }
@@ -541,7 +541,7 @@ impl<K> MultiKeyRequestContext<K> {
     /// Only the first call sets `first_request_sent_ts`.
     ///
     /// **Java**: `void recordRequestSentTimeStamp(String routeId)`
-    /// (`MultiKeyRequestContext.java` lines 155–161)
+    /// (`MultiKeyRequestContext.java` lines 182-188)
     pub fn record_request_sent_timestamp(&self) {
         self.first_request_sent_ts
             .compare_exchange(
@@ -615,7 +615,7 @@ impl<K> MultiKeyRequestContext<K> {
     /// sub-requests have completed.
     ///
     /// **Java**: `void complete()`
-    /// (`MultiKeyRequestContext.java` lines 99–123)
+    /// (`MultiKeyRequestContext.java` lines 123-147)
     pub fn complete(&mut self) {
         if self.completed {
             return;
@@ -667,7 +667,7 @@ impl<K> MultiKeyRequestContext<K> {
     /// Copy state needed to construct a retry request context.
     ///
     /// **Java**: `protected void copyStateToRetryRequestContext(MultiKeyRequestContext retryContext)`
-    /// (`MultiKeyRequestContext.java` lines 125–133)
+    /// (`MultiKeyRequestContext.java` lines 149-157)
     pub fn copy_state_to_retry_context(&self, retry: &mut MultiKeyRequestContext<K>) {
         retry
             .base

@@ -704,7 +704,7 @@ pub fn load_multi_get_response_schema() -> VeniceResult<Schema> {
 /// until the buffer is exhausted — matching Venice's wire format.
 ///
 /// **Java equivalent**: `deserializer.deserializeObjects(new ByteBufferOptimizedBinaryDecoder(body))`
-/// (`DispatchingAvroGenericStoreClient.java` lines 473–477)
+/// (`DispatchingAvroGenericStoreClient.java` lines 694-698)
 pub fn deserialize_multi_get_response(
     schema: &Schema,
     data: &[u8],

@@ -2,7 +2,7 @@
 //!
 //! Java: `com.linkedin.venice.fastclient.meta.InstanceHealthMonitor` (InstanceHealthMonitor.java)
 //!
-//! # Strategy (Java lines 30-42)
+//! # Strategy (Java lines 34-46)
 //!
 //! 1. Maintains a pending request map to track pending request count per instance.
 //! 2. If pending request count exceeds threshold, the instance is blocked.
@@ -41,7 +41,7 @@ const SC_SERVICE_UNAVAILABLE: i32 = 503;
 /// Must be completed with an HTTP status code when the request finishes.
 ///
 /// Java equivalent: `ChainedCompletableFuture<Integer, Integer>` returned by
-/// `trackHealthBasedOnRequestToInstance` (InstanceHealthMonitor.java:216).
+/// `trackHealthBasedOnRequestToInstance` (InstanceHealthMonitor.java:198).
 ///
 /// The caller completes this tracker with the HTTP status code, which triggers
 /// counter decrement and load recording. If dropped without completing, it
@@ -115,7 +115,7 @@ impl RequestTracker {
         }
 
         if http_status == SC_GONE {
-            // Java lines 200-208: For timeout cases, delay the counter reset to reduce
+            // Java lines 252-258: For timeout cases, delay the counter reset to reduce
             // traffic to this suspicious instance before heartbeat makes a decision
             let state = Arc::clone(&inner.state);
             let instance = inner.instance.clone();
@@ -158,15 +158,15 @@ struct InstanceHealthMonitorState {
     heartbeat_client: Arc<HyperHttpClient>,
 
     /// Pending request count per instance.
-    /// Java: `pendingRequestCounterMap` (InstanceHealthMonitor.java:49)
+    /// Java: `pendingRequestCounterMap` (InstanceHealthMonitor.java:53)
     pending_request_counter_map: DashMap<String, u32>,
 
     /// Instances confirmed unhealthy via heartbeat failure.
-    /// Java: `unhealthyInstanceSet` (InstanceHealthMonitor.java:50)
+    /// Java: `unhealthyInstanceSet` (InstanceHealthMonitor.java:54)
     unhealthy_instance_set: DashMap<String, ()>,
 
     /// Instances with timeouts, pending heartbeat verification.
-    /// Java: `suspiciousInstanceSet` (InstanceHealthMonitor.java:51)
+    /// Java: `suspiciousInstanceSet` (InstanceHealthMonitor.java:55)
     suspicious_instance_set: DashMap<String, ()>,
 
     /// Instances currently serving this store, refreshed from metadata.
@@ -226,7 +226,7 @@ impl InstanceHealthMonitorState {
     }
 
     /// Increment pending request counter for an instance.
-    /// Java: `pendingRequestCounterMap.compute` (InstanceHealthMonitor.java:159-166)
+    /// Java: `pendingRequestCounterMap.compute` (InstanceHealthMonitor.java:190-197)
     fn increment_pending_counter(&self, instance: &str) {
         self.pending_request_counter_map
             .entry(instance.to_string())
@@ -285,20 +285,20 @@ pub trait HealthMonitor: Send + Sync {
 
 /// Instance health monitor for tracking server health.
 ///
-/// Java: `InstanceHealthMonitor implements Closeable` (InstanceHealthMonitor.java:43)
+/// Java: `InstanceHealthMonitor implements Closeable` (InstanceHealthMonitor.java:47)
 ///
 /// Tracks the health of Venice storage instances based on pending requests,
 /// timeouts, and heartbeat responses. Instances can be:
 /// - **Healthy**: Normal state, accepts all requests
-/// - **Suspicious**: Request timed out, heartbeat in progress (Java line 37-38)
-/// - **Unhealthy**: Heartbeat failed, requests are blocked (Java line 39-40)
-/// - **Blocked**: Too many pending requests, temporarily blocked (Java line 35-36)
+/// - **Suspicious**: Request timed out, heartbeat in progress (Java lines 39-40)
+/// - **Unhealthy**: Heartbeat failed, requests are blocked (Java lines 41-44)
+/// - **Blocked**: Too many pending requests, temporarily blocked (Java line 38)
 pub struct InstanceHealthMonitor {
     /// Shared state accessed by heartbeat task and request tracking.
     state: Arc<InstanceHealthMonitorState>,
 
     /// Background heartbeat task handle, set by [`InstanceHealthMonitor::start_heartbeat`].
-    /// Java: `heartBeatScheduler` (InstanceHealthMonitor.java:55-56)
+    /// Java: `heartBeatScheduler` (InstanceHealthMonitor.java:69-70)
     heartbeat_handle: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -621,14 +621,14 @@ impl InstanceHealthMonitor {
     }
 
     /// Check if an instance is healthy (not in unhealthy set).
-    /// Java: `isInstanceHealthy` (InstanceHealthMonitor.java:225-227)
+    /// Java: `isInstanceHealthy` (InstanceHealthMonitor.java:295-297)
     pub fn is_instance_healthy(&self, instance: &str) -> bool {
         // Java: return !unhealthyInstanceSet.contains(instance)
         !self.state.unhealthy_instance_set.contains_key(instance)
     }
 
     /// Check if an instance is blocked due to too many pending requests.
-    /// Java: `isInstanceBlocked` (InstanceHealthMonitor.java:233-235)
+    /// Java: `isInstanceBlocked` (InstanceHealthMonitor.java:303-305)
     pub fn is_instance_blocked(&self, instance: &str) -> bool {
         // Java: return getPendingRequestCounter(instance) >= config.getRoutingPendingRequestCounterInstanceBlockThreshold()
         self.get_pending_request_counter(instance)
@@ -646,7 +646,7 @@ impl InstanceHealthMonitor {
     }
 
     /// Get number of blocked instances.
-    /// Java: `getBlockedInstanceCount` (InstanceHealthMonitor.java:245-254)
+    /// Java: `getBlockedInstanceCount` (InstanceHealthMonitor.java:315-324)
     pub fn get_blocked_instance_count(&self) -> u32 {
         let threshold = self
             .state
@@ -684,14 +684,14 @@ impl InstanceHealthMonitor {
     }
 
     /// Get number of unhealthy instances.
-    /// Java: `getUnhealthyInstanceCount` (InstanceHealthMonitor.java:264-266)
+    /// Java: `getUnhealthyInstanceCount` (InstanceHealthMonitor.java:334-336)
     pub fn get_unhealthy_instance_count(&self) -> u32 {
         // Java: return unhealthyInstanceSet.size()
         self.state.unhealthy_instance_set.len() as u32
     }
 
     /// Get pending request count for an instance.
-    /// Java: `getPendingRequestCounter` (InstanceHealthMonitor.java:268-271)
+    /// Java: `getPendingRequestCounter` (InstanceHealthMonitor.java:371-374)
     pub fn get_pending_request_counter(&self, instance: &str) -> u32 {
         // Java: return pendingRequestCounter == null ? 0 : pendingRequestCounter
         self.state
@@ -702,7 +702,7 @@ impl InstanceHealthMonitor {
     }
 }
 
-/// Java: `isRequestAllowed` (InstanceHealthMonitor.java:241-243)
+/// Java: `isRequestAllowed` (InstanceHealthMonitor.java:311-313)
 impl HealthMonitor for InstanceHealthMonitor {
     fn is_request_allowed(&self, instance: &str) -> bool {
         // Java: return isInstanceHealthy(instance) && !isInstanceBlocked(instance) && !shouldRejectRequest(instance)
@@ -717,7 +717,7 @@ impl HealthMonitor for InstanceHealthMonitor {
     }
 }
 
-/// Java: `close()` (InstanceHealthMonitor.java:274-292)
+/// Java: `close()` (InstanceHealthMonitor.java:382-402)
 /// Shuts down heartbeat scheduler and timeout processor.
 impl Drop for InstanceHealthMonitor {
     fn drop(&mut self) {

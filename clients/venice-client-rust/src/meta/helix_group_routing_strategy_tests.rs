@@ -47,7 +47,7 @@ impl HealthMonitor for MockHealthMonitor {
 }
 
 /// Helper to create standard helix group info mapping for tests.
-/// Maps to getHelixGroupInfo() in Java test (lines 39-46).
+/// Maps to getHelixGroupInfo() in Java test (lines 41-48).
 fn get_helix_group_info() -> HashMap<String, i32> {
     let mut mapping = HashMap::new();
     mapping.insert(INSTANCE1.to_string(), 0);
@@ -82,7 +82,7 @@ fn test_helix_group_routing_strategy_update_info() {
 }
 
 /// Test: Get replicas with round-robin distribution.
-/// Java test: testGetReplicasWithRoundRobin (lines 68-74).
+/// Java test: testGetReplicasWithRoundRobin (lines 70-76).
 #[test]
 fn test_get_replicas_with_round_robin() {
     let health_monitor = make_health_monitor();
@@ -122,7 +122,7 @@ fn test_get_replicas_with_round_robin() {
 }
 
 /// Test: Get replicas with blocked instances.
-/// Java test: testGetReplicaWithBlockedInstances (lines 77-84).
+/// Java test: testGetReplicaWithBlockedInstances (lines 79-86).
 ///
 /// Uses a simple mock health monitor to simulate blocked instances.
 /// The Java test uses Mockito to do this.
@@ -170,7 +170,7 @@ fn test_get_replica_with_blocked_instances() {
 }
 
 /// Test: Get replicas without any filtered replicas (empty list).
-/// Java test: testGetReplicasWithoutAnyFilteredReplicas (lines 87-90).
+/// Java test: testGetReplicasWithoutAnyFilteredReplicas (lines 89-92).
 #[test]
 fn test_get_replicas_without_any_filtered_replicas() {
     let health_monitor = make_health_monitor();
@@ -187,7 +187,7 @@ fn test_get_replicas_without_any_filtered_replicas() {
 }
 
 /// Test: Large request ID handling.
-/// Java test: testLargeRequestId (lines 93-98).
+/// Java test: testLargeRequestId (lines 95-100).
 #[test]
 fn test_large_request_id() {
     let health_monitor = make_health_monitor();
@@ -208,7 +208,7 @@ fn test_large_request_id() {
 }
 
 /// Test: Get group ID calculation.
-/// Java test: testGetGroupId (lines 101-111).
+/// Java test: testGetGroupId (lines 103-113).
 #[test]
 fn test_get_group_id() {
     let health_monitor = make_health_monitor();
@@ -230,7 +230,7 @@ fn test_get_group_id() {
 }
 
 /// Test: Track request and verify metrics recording.
-/// Java test: testTrackRequest (lines 114-135).
+/// Java test: testTrackRequest (lines 116-138).
 ///
 /// Note: Java test uses Mockito to verify recordGroupNum, recordGroupRequest,
 /// and recordGroupResponseWaitingTime are called. In Rust, we verify the behavior
@@ -280,7 +280,7 @@ fn test_track_request() {
 }
 
 /// Test: Get replicas with missing helix group info.
-/// Java test: testGetReplicasWithMissingHelixGroupInfo (lines 143-157).
+/// Java test: testGetReplicasWithMissingHelixGroupInfo (lines 166-180).
 ///
 /// Tests defensive behavior when there's a race condition between routing info
 /// and helix group info updates.
@@ -307,7 +307,7 @@ fn test_get_replicas_with_missing_helix_group_info() {
 }
 
 /// Test: Get replicas with race condition scenario.
-/// Java test: testGetReplicasWithRaceConditionScenario (lines 164-188).
+/// Java test: testGetReplicasWithRaceConditionScenario (lines 187-211).
 ///
 /// Simulates scenario where:
 /// - New replica appears in routing info (from CustomizedView)
@@ -348,7 +348,7 @@ fn test_get_replicas_with_race_condition_scenario() {
 }
 
 /// Test: Get replicas when all replicas are missing from helix group info.
-/// Java test: testGetReplicasWhenAllReplicasMissing (lines 194-205).
+/// Java test: testGetReplicasWhenAllReplicasMissing (lines 217-228).
 #[test]
 fn test_get_replicas_when_all_replicas_missing() {
     let health_monitor = make_health_monitor();
@@ -368,7 +368,7 @@ fn test_get_replicas_when_all_replicas_missing() {
 }
 
 /// Test: Normal operation with all known replicas.
-/// Java test: testGetReplicasNormalOperation (lines 211-228).
+/// Java test: testGetReplicasNormalOperation (lines 234-251).
 ///
 /// Regression test to verify normal operation still works correctly.
 #[test]
