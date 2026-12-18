@@ -88,11 +88,11 @@ fn route_error_from_handler_panic<K, V>(
 }
 
 /// URI separator constant
-/// **Java**: `private static final String URI_SEPARATOR = "/";` (line 67)
+/// **Java**: `private static final String URI_SEPARATOR = "/";` (line 75)
 pub(crate) const URI_SEPARATOR: &str = "/";
 
 /// Storage type constant for URI composition
-/// **Java**: `AbstractAvroStoreClient.TYPE_STORAGE` (line 146)
+/// **Java**: `AbstractAvroStoreClient.TYPE_STORAGE` (line 186)
 pub(crate) const TYPE_STORAGE: &str = "storage";
 
 /// Compute type constant for URI composition
@@ -100,7 +100,7 @@ pub(crate) const TYPE_STORAGE: &str = "storage";
 pub(crate) const TYPE_COMPUTE: &str = "compute";
 
 /// Base64 format suffix for keys
-/// **Java**: `AbstractAvroStoreClient.B64_FORMAT` (line 147)
+/// **Java**: `AbstractAvroStoreClient.B64_FORMAT` (line 187)
 const B64_FORMAT: &str = "?f=b64";
 
 // ---------------------------------------------------------------------------
@@ -135,19 +135,19 @@ const API_VERSION_COMPUTE: &str = "3";
 /// This client handles routing, serialization, and deserialization for Venice store operations.
 ///
 /// **Java equivalent**: `DispatchingAvroGenericStoreClient<K, V>`
-/// (DispatchingAvroGenericStoreClient.java lines 65-794)
+/// (DispatchingAvroGenericStoreClient.java lines 73-1105)
 pub struct AvroGenericStoreClient {
     /// Store metadata for routing and schema information
-    /// **Java**: `protected final StoreMetadata metadata;` (line 73)
+    /// **Java**: `protected final StoreMetadata metadata;` (line 82)
     metadata: Arc<RequestBasedMetadata>,
 
     /// Client configuration
-    /// **Java**: `private final ClientConfig config;` (line 75)
+    /// **Java**: `private final ClientConfig config;` (line 84)
     #[allow(dead_code)]
     config: ClientConfig,
 
     /// Transport client for Venice storage GET requests
-    /// **Java**: `private final TransportClient transportClient;` (line 76)
+    /// **Java**: `private final TransportClient transportClient;` (line 85)
     transport_client: Arc<dyn TransportClient>,
 
     /// Application-level OTel metrics (CallCount, CallTime).
@@ -367,7 +367,7 @@ impl SingleGetExchange {
                 &response,
             );
         }
-        // **Java**: requestContext.requestSubmissionToResponseHandlingTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeSendingRequest); (line 232-233)
+        // **Java**: requestContext.requestSubmissionToResponseHandlingTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeSendingRequest); (lines 287-288)
         let submission_to_handling_ms = start_time.elapsed().as_micros() as f64 / 1000.0;
 
         // **Java**: routeRequestFutureFinal.complete(SC_OK) or complete(SC_NOT_FOUND), or
@@ -725,11 +725,11 @@ impl AvroGenericStoreClient {
                 .start_request(RequestType::SingleGet, 1, abandon_signal);
 
         // 1. Verify metadata initialized
-        // **Java**: verifyMetadataInitialized(); (line 181)
+        // **Java**: verifyMetadataInitialized(); (line 223)
         unrecorded_on_error(&mut metrics_guard, self.verify_metadata_initialized())?;
 
         // 2. Create request context and serialize the key upfront
-        // **Java**: requestContext.key = key; (line 182)
+        // **Java**: requestContext.key = key; (line 224)
         let serialization_start = Instant::now();
         let key_serializer = unrecorded_on_error(
             &mut metrics_guard,
@@ -778,18 +778,18 @@ impl AvroGenericStoreClient {
         }
 
         // Track start time for latency measurement
-        // **Java**: long nanoTsBeforeSendingRequest = System.nanoTime(); (line 186)
+        // **Java**: long nanoTsBeforeSendingRequest = System.nanoTime(); (line 228)
         let start_time = Instant::now();
 
         // 3. Route the request: sets current_version, request_id, helix_group_id,
         // partition_id, and route on the context via the configured routing strategy.
-        // **Java**: metadata.routeRequest(requestContext, keySerializer); (line 188)
+        // **Java**: metadata.routeRequest(requestContext, keySerializer); (line 230)
         unrecorded_on_error(
             &mut metrics_guard,
             self.metadata.route_request(&mut request_context).await,
         )?;
 
-        // **Java**: if (requestContext.hasNonAvailablePartition()) { ... } (line 189)
+        // **Java**: if (requestContext.hasNonAvailablePartition()) { ... } (line 244)
         if request_context.base().has_non_available_partition() {
             if attempt.exclude_route.is_some() {
                 // A retry that excluded the only usable replica never reaches a server, so it is
@@ -839,7 +839,7 @@ impl AvroGenericStoreClient {
         let url = format!("{}{}", route, uri);
 
         // Record request sent timestamp right before transport call
-        // **Java**: requestContext.requestSentTimestampNS = System.nanoTime(); (line 217)
+        // **Java**: requestContext.requestSentTimestampNS = System.nanoTime(); (line 272)
         // Java's `System.nanoTime()` is monotonic, so this is nanoseconds elapsed from the
         // request's own origin rather than a wall-clock epoch: the batch path stores the same
         // thing in this field, and a clock adjustment must not skew a value derived from it.
@@ -856,7 +856,7 @@ impl AvroGenericStoreClient {
         // When a retry calls metadata.route_request(), it collects route_request_map keys
         // as excluded_instances and passes them to get_replica() (request_metadata.rs:714-719),
         // ensuring the same server instance is not selected twice for the same key.
-        // **Java**: requestContext.routeRequestMap.put(route, routeRequestFuture); (line 228)
+        // **Java**: requestContext.routeRequestMap.put(route, routeRequestFuture); (line 283)
         request_context
             .base_mut()
             .get_route_request_map_mut()
@@ -904,17 +904,17 @@ impl AvroGenericStoreClient {
             )));
         };
 
-        // **Java**: requestContext.requestSubmissionToResponseHandlingTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeSendingRequest); (line 232-233)
+        // **Java**: requestContext.requestSubmissionToResponseHandlingTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeSendingRequest); (lines 287-288)
         request_context
             .base_mut()
             .set_request_submission_to_response_handling_time(submission_to_handling_ms);
 
         // 7. Handle response
-        // **Java**: transportFuture.whenCompleteAsync((response, throwable) -> { ... (line 231)
+        // **Java**: transportFuture.whenCompleteAsync((response, throwable) -> { ... (line 286)
         let transport_outcome = single_get_outcome(&response);
         let result = match response {
             // Key not found (HTTP 404): server has no value for this key
-            // **Java**: else if (response == null) { routeRequestFutureFinal.complete(SC_NOT_FOUND); valueFuture.complete(null); } (line 237-239)
+            // **Java**: else if (response == null) { routeRequestFutureFinal.complete(SC_NOT_FOUND); valueFuture.complete(null); } (lines 292-294)
             Err(VeniceError::KeyNotFound) => {
                 metrics_guard.complete(transport_outcome);
                 Ok(None)
@@ -929,12 +929,12 @@ impl AvroGenericStoreClient {
             }
             Err(e) => {
                 metrics_guard.complete(transport_outcome);
-                // **Java**: LOGGER.error("Received exception while sending request to route: {}", requestContext.route, e); (line 268)
+                // **Java**: LOGGER.error("Received exception while sending request to route: {}", requestContext.route, e); (line 342)
                 error!(
                     "Received exception while sending request to route {}: {}",
                     route, e
                 );
-                // **Java**: if (throwable != null) { valueFuture.completeExceptionally(throwable); } (line 234-236)
+                // **Java**: if (throwable != null) { valueFuture.completeExceptionally(throwable); } (lines 289-291)
                 // Java hands the caller its `VeniceClientHttpException` with the status intact, so
                 // a server status is propagated rather than flattened into a transport error. A
                 // transport timeout stays a `Timeout`, as it does on a multi-key route.
@@ -952,7 +952,7 @@ impl AvroGenericStoreClient {
                 // first and, when either step throws, fails only the value future (lines
                 // 297-330), so the route stays healthy while this attempt fails. A retry layer
                 // above then makes an error retry instead of returning an unreadable value.
-                // **Java**: ByteBuffer data = decompressRecord(...) (line 245-249)
+                // **Java**: ByteBuffer data = decompressRecord(...) (lines 301-305)
                 let decompression_start = Instant::now();
                 let read_result = match self.decompress_record(
                     response.compression_strategy,
@@ -960,7 +960,7 @@ impl AvroGenericStoreClient {
                     current_version,
                 ) {
                     Ok(decompressed_data) => {
-                        // **Java**: requestContext.decompressionTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeDecompression); (line 250)
+                        // **Java**: requestContext.decompressionTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeDecompression); (line 306)
                         request_context.base_mut().set_decompression_time(
                             decompression_start.elapsed().as_secs_f64() * 1000.0,
                         );
@@ -987,11 +987,11 @@ impl AvroGenericStoreClient {
 
                 match read_result {
                     Ok(value) => {
-                        // **Java**: requestContext.successRequestKeyCount.incrementAndGet(); (line 256)
+                        // **Java**: requestContext.successRequestKeyCount.incrementAndGet(); (line 325)
                         request_context.base().increment_success_key_count();
                         // Java: healthy request with keyCount>=1 → HTTP 200
                         metrics_guard.complete(transport_outcome);
-                        // **Java**: valueFuture.complete(value); (line 257)
+                        // **Java**: valueFuture.complete(value); (line 326)
                         Ok(Some(value))
                     }
                     Err(e) => {
@@ -1656,7 +1656,7 @@ impl AvroGenericStoreClient {
     ///
     /// | Rust                        | Java method / lines                                                  |
     /// |-----------------------------|----------------------------------------------------------------------|
-    /// | `stream_batch_get_internal` | `streamingBatchGet()` (lines 293-309) → `multiKeyStreamingRequest()` |
+    /// | `stream_batch_get_internal` | `streamingBatchGet()` (lines 367-412) → `multiKeyStreamingRequest()` |
     pub(crate) async fn stream_batch_get_internal<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         keys: HashSet<K>,
@@ -1677,7 +1677,7 @@ impl AvroGenericStoreClient {
         // with no route, and its stats layer records a healthy call with no keys.
         let key_count = keys.len();
 
-        // Java: RequestHeadersProvider.getStreamingBatchGetHeaders(keys.size()) (line 303)
+        // Java: RequestHeadersProvider.getStreamingBatchGetHeaders(keys.size()) (line 402)
         let mut request_headers = HashMap::new();
         request_headers.insert(
             HEADER_API_VERSION.to_string(),
@@ -1921,10 +1921,10 @@ impl AvroGenericStoreClient {
             abandon_signal,
         ));
 
-        // Java: verifyMetadataInitialized(); (line 350)
+        // Java: verifyMetadataInitialized(); (line 534)
         unrecorded_on_error(&mut metrics_guard, self.verify_metadata_initialized())?;
 
-        // Java: if (keyCnt > metadata.getBatchGetLimit()) { ... } (lines 352-357). Java
+        // Java: if (keyCnt > metadata.getBatchGetLimit()) { ... } (lines 536-541). Java
         // completes the callback with the exception rather than throwing, so the stats layer
         // records it, as the guard's drop does here.
         let key_count = keys.len();
@@ -1938,10 +1938,10 @@ impl AvroGenericStoreClient {
             )));
         }
 
-        // Java: requestContext.setKeys(keys); (line 358)
+        // Java: requestContext.setKeys(keys); (line 542)
         request_context.set_keys(keys);
 
-        // Java: metadata.routeRequest(multiKeyRequestContext, keySerializer); (line 366)
+        // Java: metadata.routeRequest(multiKeyRequestContext, keySerializer); (line 550)
         let key_serializer = unrecorded_on_error(
             &mut metrics_guard,
             self.metadata.build_key_serializer().await,
@@ -1970,7 +1970,7 @@ impl AvroGenericStoreClient {
         // Create retry context only if the caller signaled retry is configured
         // (by calling init_retry_context() before passing the context in).
         // This avoids the cost of copy_state_to_retry_context on non-retry paths.
-        // **Java**: createRetryRequestContext is called inside retryTask (line 347),
+        // **Java**: createRetryRequestContext is called inside retryTask (RetriableAvroGenericStoreClient.java line 411),
         // only when retry actually fires.
         let retry_context = if request_context.get_retry_context().is_some() {
             let mut ctx = MultiKeyRequestContext::new(
@@ -1983,10 +1983,10 @@ impl AvroGenericStoreClient {
             None
         };
 
-        // Java: int currentVersion = requestContext.currentVersion; (line 367)
+        // Java: int currentVersion = requestContext.currentVersion; (line 551)
         let current_version = request_context.base().get_current_version();
 
-        // Java: Set<Integer> partitionsWithNoRoutes (line 368)
+        // Java: Set<Integer> partitionsWithNoRoutes (line 552)
         let partitions_with_no_routes = request_context
             .base()
             .get_non_available_replica_partitions()
@@ -2001,7 +2001,7 @@ impl AvroGenericStoreClient {
         // `OnceLock` gives that first-writer-wins capture without a lock on the fan-out path.
         let shared_route_failure: Arc<OnceLock<RouteFailure>> = Arc::new(OnceLock::new());
 
-        // Java: if (!partitionsWithNoRoutes.isEmpty()) { ... } (lines 399-415)
+        // Java: if (!partitionsWithNoRoutes.isEmpty()) { ... } (lines 589-605)
         if has_unavailable_partitions {
             let error_message = format!(
                 "No available route for store: {}, version: {}, partitions: {:?}",
@@ -2031,7 +2031,7 @@ impl AvroGenericStoreClient {
             }
         }
 
-        // Java: composeURIForMultiKeyRequest(requestContext) (line 373)
+        // Java: composeURIForMultiKeyRequest(requestContext) (line 557)
         let multi_key_uri = format!(
             "{}{}{}{}",
             URI_SEPARATOR,
@@ -2083,10 +2083,10 @@ impl AvroGenericStoreClient {
             for (route_index, route) in routes.iter().enumerate() {
                 let route_keys: Vec<KeyInfo<K>> = request_context.take_keys_for_route(route);
 
-                // Java: long nanoTsBeforeSerialization = System.nanoTime(); (line 378)
+                // Java: long nanoTsBeforeSerialization = System.nanoTime(); (line 562)
                 let serialization_start = Instant::now();
 
-                // Java: byte[] serializedRequest = requestSerializer.apply(keysForRoutes); (line 380)
+                // Java: byte[] serializedRequest = requestSerializer.apply(keysForRoutes); (line 564)
                 let body = match request_serializer(&route_keys) {
                     Ok(b) => b,
                     Err(e) => {
@@ -2105,20 +2105,20 @@ impl AvroGenericStoreClient {
                     }
                 };
 
-                // Java: requestContext.recordRequestSerializationTime(route, ...) (line 381)
+                // Java: requestContext.recordRequestSerializationTime(route, ...) (line 565)
                 request_context.record_request_serialization_time(
                     route,
                     serialization_start.elapsed().as_nanos() as i64,
                 );
 
-                // Java: requestContext.recordRequestSentTimeStamp(route); (line 382)
+                // Java: requestContext.recordRequestSentTimeStamp(route); (line 566)
                 request_context.record_request_sent_timestamp();
                 route_sent = true;
 
-                // Java: routeRequestFuture = metadata.trackHealthBasedOnRequestToInstance(...) (line 385-386)
+                // Java: routeRequestFuture = metadata.trackHealthBasedOnRequestToInstance(...) (lines 569-570)
                 let mut request_tracker = metadata.track_health_based_on_request_to_instance(route);
 
-                // Java: requestContext.routeRequestMap.put(route, routeRequestFuture.getOriginalFuture()); (line 387)
+                // Java: requestContext.routeRequestMap.put(route, routeRequestFuture.getOriginalFuture()); (line 571)
                 request_context
                     .base_mut()
                     .get_route_request_map_mut()
@@ -2283,8 +2283,9 @@ impl AvroGenericStoreClient {
                                 // layer can detect 429 and suppress retry. The keys stay
                                 // unresolved so the caller can distinguish a quota
                                 // rejection from a genuine key-not-found.
-                                // **Java**: savedException.compareAndSet(null, exception)
-                                // in getStreamingCallback.onCompletion (line 459)
+                                // **Java**: savedException.compareAndSet(null, exceptionToSave.get())
+                                // in getStreamingCallback.onCompletion
+                                // (RetriableAvroGenericStoreClient.java lines 563-570)
                                 let _ = tx.send(Err(VeniceError::RateExceeded)).await;
                             } else {
                                 // Emit nothing for this route's keys, matching Java's
@@ -2380,7 +2381,7 @@ impl AvroGenericStoreClient {
                 }
             }
 
-            // Java: requestContext.complete(); (line 418)
+            // Java: requestContext.complete(); (line 609)
             request_context.complete();
 
             // Determine overall success/failure
@@ -2524,7 +2525,7 @@ impl AvroGenericStoreClient {
     /// Compose URI for single GET request
     ///
     /// **Java method**: `private String composeURIForSingleGet(GetRequestContext<K> requestContext)`
-    /// (DispatchingAvroGenericStoreClient.java lines 134-150)
+    /// (DispatchingAvroGenericStoreClient.java lines 174-190)
     ///
     /// Format: `/storage/{store_name}_v{version}/{partition_id}/{base64_key}?f=b64`
     fn compose_uri_for_single_get<K>(
@@ -2532,33 +2533,33 @@ impl AvroGenericStoreClient {
         request_context: &mut GetRequestContext<K>,
     ) -> VeniceResult<String> {
         // Check if URI is already cached
-        // **Java**: if (uri != null) { return uri; } (line 136-138)
+        // **Java**: if (uri != null) { return uri; } (lines 176-178)
         if let Some(cached_uri) = request_context.get_request_uri() {
             return Ok(cached_uri.to_string());
         }
 
         // Get version and construct resource name
-        // **Java**: int currentVersion = requestContext.getCurrentVersion(); (line 140)
+        // **Java**: int currentVersion = requestContext.getCurrentVersion(); (line 180)
         let current_version = request_context.base().get_current_version();
 
-        // **Java**: String resourceName = getResourceName(currentVersion); (line 141)
+        // **Java**: String resourceName = getResourceName(currentVersion); (line 181)
         let resource_name = self.get_resource_name(current_version);
 
         // Get key bytes
-        // **Java**: byte[] keyBytes = requestContext.serializedKey; (line 142)
+        // **Java**: byte[] keyBytes = requestContext.serializedKey; (line 182)
         let key_bytes = request_context.get_serialized_key();
 
         // Get partition ID
-        // **Java**: int partitionId = requestContext.getPartitionId(); (line 143)
+        // **Java**: int partitionId = requestContext.getPartitionId(); (line 183)
         let partition_id = request_context.get_partition_id();
 
         // Base64 encode key
-        // **Java**: String b64EncodedKeyBytes = EncodingUtils.base64EncodeToString(keyBytes); (line 144)
+        // **Java**: String b64EncodedKeyBytes = EncodingUtils.base64EncodeToString(keyBytes); (line 184)
         let b64_encoded_key_bytes = BASE64.encode(key_bytes);
 
         // Compose URI
         // **Java**: uri = URI_SEPARATOR + AbstractAvroStoreClient.TYPE_STORAGE + URI_SEPARATOR + resourceName + URI_SEPARATOR
-        //          + partitionId + URI_SEPARATOR + b64EncodedKeyBytes + AbstractAvroStoreClient.B64_FORMAT; (lines 146-147)
+        //          + partitionId + URI_SEPARATOR + b64EncodedKeyBytes + AbstractAvroStoreClient.B64_FORMAT; (lines 186-187)
         let uri = format!(
             "{}{}{}{}{}{}{}{}",
             URI_SEPARATOR,
@@ -2572,7 +2573,7 @@ impl AvroGenericStoreClient {
         ) + B64_FORMAT;
 
         // Cache URI on the context for potential reuse
-        // **Java**: requestContext.requestUri = uri; (line 148)
+        // **Java**: requestContext.requestUri = uri; (line 188)
         request_context.set_request_uri(uri.clone());
 
         Ok(uri)
@@ -2581,18 +2582,18 @@ impl AvroGenericStoreClient {
     /// Get resource name from version
     ///
     /// **Java method**: `private String getResourceName(int currentVersion)`
-    /// (DispatchingAvroGenericStoreClient.java lines 170-172)
+    /// (DispatchingAvroGenericStoreClient.java lines 210-212)
     ///
     /// Format: `{store_name}_v{version}`
     fn get_resource_name(&self, current_version: i32) -> String {
-        // **Java**: return metadata.getStoreName() + "_v" + currentVersion; (line 171)
+        // **Java**: return metadata.getStoreName() + "_v" + currentVersion; (line 211)
         format!("{}_v{}", self.metadata.get_store_name(), current_version)
     }
 
     /// Decompress a record using the specified compression strategy
     ///
     /// **Java method**: `private ByteBuffer decompressRecord(CompressionStrategy compressionStrategy, ByteBuffer data, int version, VeniceCompressor compressor)`
-    /// (DispatchingAvroGenericStoreClient.java lines 693-717)
+    /// (DispatchingAvroGenericStoreClient.java lines 940-964)
     /// Decompress a record using the compressor resolved from metadata.
     ///
     /// For `NO_OP` the bytes are returned unchanged.  For all other strategies the
@@ -2601,7 +2602,7 @@ impl AvroGenericStoreClient {
     /// decompress the payload.
     ///
     /// **Java equivalent**: `DispatchingAvroGenericStoreClient.decompressRecord()`
-    /// (DispatchingAvroGenericStoreClient.java lines 693-717)
+    /// (DispatchingAvroGenericStoreClient.java lines 940-964)
     fn decompress_record(
         &self,
         compression_strategy: CompressionStrategy,
@@ -2620,7 +2621,7 @@ impl AvroGenericStoreClient {
         }
 
         // Resolve the compressor from metadata (includes ZSTD dictionary lookup).
-        // **Java**: metadata.getCompressor(compressionStrategy, requestContext.currentVersion) (line 248-249)
+        // **Java**: metadata.getCompressor(compressionStrategy, requestContext.currentVersion) (line 305)
         let compressor = self
             .metadata
             .get_compressor(compression_strategy, version)
@@ -2637,7 +2638,7 @@ impl AvroGenericStoreClient {
         // Decompress and propagate any codec error with store/version context.
         // The compressor returns `Vec<u8>`; wrap into `Bytes` (zero-copy move
         // of the buffer ownership).
-        // **Java**: compressor.decompress(data) wrapped in try/catch (lines 707-714)
+        // **Java**: compressor.decompress(data) wrapped in try/catch (lines 945-963)
         compressor.decompress(data).map(Bytes::from).map_err(|e| {
             VeniceError::ClientException(format!(
                 "Unable to decompress the record, compressionStrategy:{} store:{} version:{}: {}",
@@ -2652,9 +2653,9 @@ impl AvroGenericStoreClient {
     /// Verify metadata is initialized
     ///
     /// **Java method**: `void verifyMetadataInitialized()`
-    /// (DispatchingAvroGenericStoreClient.java lines 740-748)
+    /// (DispatchingAvroGenericStoreClient.java lines 987-998)
     pub(crate) fn verify_metadata_initialized(&self) -> VeniceResult<()> {
-        // **Java**: if (!metadata.isReady()) { throw new VeniceClientException(...) } (line 741-743)
+        // **Java**: if (!metadata.isReady()) { throw new VeniceClientException(...) } (lines 988-993)
         if !self.metadata.is_ready() {
             return Err(VeniceError::MetadataError(format!(
                 "{} metadata is not ready yet, retry in sometime",
@@ -2667,7 +2668,7 @@ impl AvroGenericStoreClient {
     /// Get the store name
     ///
     /// **Java method**: `public String getStoreName()`
-    /// (DispatchingAvroGenericStoreClient.java lines 775-777)
+    /// (DispatchingAvroGenericStoreClient.java lines 1045-1047)
     pub fn get_store_name(&self) -> &str {
         self.metadata.get_store_name()
     }
@@ -2675,18 +2676,18 @@ impl AvroGenericStoreClient {
     /// Start the client (initializes metadata)
     ///
     /// **Java method**: `public void start()`
-    /// (DispatchingAvroGenericStoreClient.java lines 751-753)
+    /// (DispatchingAvroGenericStoreClient.java lines 1001-1015)
     pub async fn start(&self) -> VeniceResult<()> {
-        // **Java**: metadata.start(); (line 752)
+        // **Java**: metadata.start(); (line 1003)
         self.metadata.start().await
     }
 
     /// Close the client
     ///
     /// **Java method**: `public void close()`
-    /// (DispatchingAvroGenericStoreClient.java lines 766-772)
+    /// (DispatchingAvroGenericStoreClient.java lines 1035-1042)
     pub async fn close(&self) -> VeniceResult<()> {
-        // **Java**: metadata.close(); (line 768)
+        // **Java**: metadata.close(); (line 1038)
         self.metadata.close().await;
         Ok(())
     }

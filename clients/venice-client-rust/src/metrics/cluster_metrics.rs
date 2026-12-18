@@ -121,7 +121,7 @@ impl ClusterMetrics {
 
         // Register ObservableGauge for metadata staleness.
         // The callback computes `now - cache_timestamp_ms` on each OTel scrape,
-        // matching Java's AsyncGauge in FastClientStats (lines 160-173).
+        // matching Java's AsyncGauge in FastClientStats (lines 316-329).
         // The handle must be stored to keep the callback alive.
         let cache_ts = Arc::clone(&last_refresh_ms);
         let staleness_store_name = store_name.to_string();
@@ -192,8 +192,8 @@ impl ClusterMetrics {
 
     /// Record a version update failure.
     ///
-    /// **Java equivalent**: `ClusterStats.recordVersionUpdateFailure()` (line 141),
-    /// called from `RequestBasedMetadata.updateCache()` (line 539) when metadata
+    /// **Java equivalent**: `ClusterStats.recordVersionUpdateFailure()` (line 144),
+    /// called from `RequestBasedMetadata.updateCache()` (line 723) when metadata
     /// fetch fails twice (initial failure + on-demand retry failure).
     pub fn record_version_update_failure(&self) {
         let attrs = [KeyValue::new(
@@ -240,10 +240,10 @@ impl ClusterMetrics {
 
     /// Record instance error counts (blocked, unhealthy, overloaded).
     ///
-    /// **Java equivalent**: `ClusterStats.recordBlockedInstanceCount()` (line 124),
-    /// `recordUnhealthyInstanceCount()` (line 128), `recordOverloadedInstanceCount()`
-    /// (line 132), called from `StatsAvroGenericStoreClient.recordPerRouteMetrics()`
-    /// (lines 250-252) once per request before the per-route iteration.
+    /// **Java equivalent**: `ClusterStats.recordBlockedInstanceCount()` (line 128),
+    /// `recordUnhealthyInstanceCount()` (line 132), `recordOverloadedInstanceCount()`
+    /// (line 136), called from `StatsAvroGenericStoreClient.recordPerRouteMetrics()`
+    /// (lines 253-255) once per request before the per-route iteration.
     pub fn record_instance_error_counts(
         &self,
         blocked_count: u32,

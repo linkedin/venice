@@ -367,8 +367,8 @@ impl ClientMetrics {
 
     /// Record the total request serialization time for a request.
     ///
-    /// **Java equivalent**: `ClientStats.recordRequestSerializationTime(double)` (line 121),
-    /// called from `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 210)
+    /// **Java equivalent**: `ClientStats.recordRequestSerializationTime(double)` (line 273),
+    /// called from `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 177)
     /// with `requestContext.requestSerializationTime`.
     /// - Single-get: time to build the key serializer and serialize the key for routing.
     /// - Batch-get: sum of per-route serialization times rolled up by
@@ -394,8 +394,8 @@ impl ClientMetrics {
     /// Record the time between submitting the request and starting to handle the response.
     ///
     /// **Java equivalent**: `ClientStats.recordRequestSubmissionToResponseHandlingTime(double)`
-    /// (`ClientStats.java` line 264), called from
-    /// `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 175-178).
+    /// (`ClientStats.java` line 277), called from
+    /// `StatsAvroGenericStoreClient.recordRequestMetrics()` (lines 180-181).
     /// - Single-get: elapsed time from before transport send to after transport response.
     /// - Batch-get: time from first route request sent to first route response received,
     ///   computed by `MultiKeyRequestContext.complete()`.
@@ -481,8 +481,8 @@ impl ClientMetrics {
     /// Record response decompression time.
     ///
     /// **Java equivalent**: `ClientStats.recordResponseDecompressionTime(double)`
-    /// (`ClientStats.java` line 272), called from
-    /// `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 179-180).
+    /// (`ClientStats.java` line 285), called from
+    /// `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 184).
     /// - Single-get: time to decompress the single response body.
     /// - Batch-get: sum of per-route decompression times rolled up by
     ///   `BatchGetRequestContext.complete()`.
@@ -507,8 +507,8 @@ impl ClientMetrics {
     /// Record response deserialization time.
     ///
     /// **Java equivalent**: `ClientStats.recordResponseDeserializationTime(double)`
-    /// (`ClientStats.java` line 268), called from
-    /// `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 182-184).
+    /// (`ClientStats.java` line 281), called from
+    /// `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 187).
     /// - Single-get: time to read the value, as Java times `tryToDeserialize`.
     /// - Batch-get and compute: time to deserialize each route's response and read its values,
     ///   accumulated via `MultiKeyRequestContext.deserialization_ns_accumulator`.
@@ -579,9 +579,9 @@ impl ClientMetrics {
     /// Record a retry call count increment.
     ///
     /// **Java equivalent**: `FastClientStats.recordLongTailRetryRequest()` records with
-    /// `LONG_TAIL_RETRY`, and `ClientStats.recordErrorRetryRequest()` records with
+    /// `LONG_TAIL_RETRY`, and `FastClientStats.recordErrorRetryRequest()` records with
     /// `ERROR_RETRY`.
-    /// (`FastClientStats.java` lines 212-219)
+    /// (`FastClientStats.java` lines 354-361)
     pub(crate) fn record_retry_call_count(
         &self,
         request_type: RequestType,
@@ -602,7 +602,7 @@ impl ClientMetrics {
     /// Record the number of keys sent in a retry request.
     ///
     /// **Java equivalent**: `ClientStats.recordRetryRequestKeyCount(int)`
-    /// (`ClientStats.java` line 300)
+    /// (`ClientStats.java` line 313)
     pub(crate) fn record_retry_request_key_count(&self, request_type: RequestType, key_count: u64) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
@@ -618,7 +618,7 @@ impl ClientMetrics {
     /// Record the number of keys successfully returned by a retry request.
     ///
     /// **Java equivalent**: `ClientStats.recordRetryRequestSuccessKeyCount(int)`
-    /// (`ClientStats.java` line 304)
+    /// (`ClientStats.java` line 317)
     pub(crate) fn record_retry_response_key_count(
         &self,
         request_type: RequestType,
@@ -640,7 +640,7 @@ impl ClientMetrics {
     /// Record a retry request win — the retry response was used instead of the original.
     ///
     /// **Java equivalent**: `FastClientStats.recordRetryRequestWin()`
-    /// (`FastClientStats.java` line 221)
+    /// (`FastClientStats.java` line 363)
     pub(crate) fn record_retry_request_win(&self, request_type: RequestType) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
