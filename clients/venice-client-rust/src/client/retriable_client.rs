@@ -976,6 +976,8 @@ impl RetriableAvroGenericStoreClient {
         let timer = sleep(threshold);
         tokio::pin!(timer);
         let mut timer_fired = false;
+        // Whether the original's stream has closed, which means every one of its routes is done.
+        let mut original_closed = false;
 
         loop {
             tokio::select! {
@@ -992,7 +994,10 @@ impl RetriableAvroGenericStoreClient {
                         // **Java**: `savedException.compareAndSet(null, exception)` — keeps first error
                         Some(Err(e)) => { original_error.get_or_insert(e); }
                         // **Java**: channel closed = `onCompletion` called (line 442)
-                        None => break,
+                        None => {
+                            original_closed = true;
+                            break;
+                        }
                     }
                 }
                 // **Java**: `timeoutProcessor.schedule(retryTask, longTailRetryThresholdInMicroSeconds)`
@@ -1058,22 +1063,27 @@ impl RetriableAvroGenericStoreClient {
         // select is unbiased, so a response sitting in the channel can lose the race and its key
         // be retried needlessly, adding load to servers that are already slow. Take everything
         // buffered before deciding what is still pending.
-        while let Ok(item) = rx.try_recv() {
-            match item {
-                Ok((key, Some(value))) => {
+        loop {
+            match rx.try_recv() {
+                Ok(Ok((key, Some(value)))) => {
                     answered.entry(key).or_insert(value);
                 }
-                Ok((key, None)) => {
+                Ok(Ok((key, None))) => {
                     if !answered.contains_key(&key) {
                         non_existing.insert(key);
                     }
                 }
-                Err(VeniceError::RateExceeded) => {
+                Ok(Err(VeniceError::RateExceeded)) => {
                     saw_rate_exceeded = true;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     original_error.get_or_insert(e);
                 }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    original_closed = true;
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
             }
         }
 
@@ -1136,7 +1146,14 @@ impl RetriableAvroGenericStoreClient {
         // (lines 343-344)
         // Java allows retry unconditionally when `throwable != null` (original had an error),
         // even if the retry budget is exhausted. This ensures error recovery is always attempted.
-        let retry_allowed = original_error.is_some()
+        // A route that fails in a request allowing partial success sends no error item, so the
+        // original's stream closing with keys still pending stands for that error: Java's
+        // dispatcher records the route failure, or the partitions with no route, in the request
+        // context (`MultiKeyRequestContext.markCompleteExceptionally`), and the original's
+        // `onCompletion` saves it as `savedException` (line 553) even when no exception reaches
+        // the callback.
+        let original_failed = original_error.is_some() || original_closed;
+        let retry_allowed = original_failed
             || self
                 .multi_key_long_tail_retry_manager
                 .as_ref()

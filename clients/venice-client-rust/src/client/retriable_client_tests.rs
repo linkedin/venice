@@ -3763,11 +3763,8 @@ async fn test_a_429_after_the_retry_keeps_the_keys_answered_so_far() {
     }
 }
 
-/// With the retry budget spent, the original alone settles the request, the same way the two
-/// attempts do when a retry runs: a request that allows partial success keeps the keys answered
-/// before a later failure, and one that does not fails with it.
-#[tokio::test(start_paused = true)]
-async fn test_without_retry_budget_a_partial_request_keeps_its_answered_keys() {
+/// A client whose multi-key retry budget is spent, so a long-tail retry gets no token.
+async fn make_retriable_client_with_spent_multi_key_budget() -> RetriableAvroGenericStoreClient {
     let mgr = RetryManager::new(
         "test_store",
         RequestType::MultiGet,
@@ -3782,6 +3779,56 @@ async fn test_without_retry_budget_a_partial_request_keeps_its_answered_keys() {
     while mgr.is_retry_allowed() {}
     let mut client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
     client.multi_key_long_tail_retry_manager = Some(mgr);
+    client
+}
+
+/// A route that fails in a request allowing partial success sends nothing for its keys, so the
+/// original's stream closes with `b` still pending. That is the original failing, and its keys are
+/// retried without a budget token.
+///
+/// **Java**: the dispatcher records the route failure in the request context
+/// (`MultiKeyRequestContext.markCompleteExceptionally`), the original's `onCompletion` saves it as
+/// `savedException` (`RetriableAvroGenericStoreClient.java:553`), and the retry task then retries
+/// without asking the budget (line 407).
+#[tokio::test(start_paused = true)]
+async fn test_a_partial_route_failure_is_retried_without_a_budget_token() {
+    let client = make_retriable_client_with_spent_multi_key_budget().await;
+    let a = VeniceKey::from_string("a".to_string());
+    let b = VeniceKey::from_string("b".to_string());
+    let all_keys: HashSet<VeniceKey<String>> = [a.clone(), b.clone()].into_iter().collect();
+
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Ok((a.clone(), Some(1u32)))).await.unwrap();
+    drop(tx);
+
+    let abandon = AbandonSignal::new();
+    let retried = b.clone();
+    let result = client
+        .retry_streaming_multi_key_request(
+            all_keys,
+            LONG_TAIL_RETRY_THRESHOLD,
+            rx,
+            move |pending: HashSet<VeniceKey<String>>| async move {
+                assert_eq!(pending, HashSet::from([retried.clone()]));
+                Ok((HashMap::from([(retried, 2u32)]), HashSet::new()))
+            },
+            &abandon,
+            true,
+        )
+        .await
+        .expect("the retry answers the failed route's key");
+
+    assert!(result.retry_dispatched);
+    assert_eq!(result.answered.get(&a), Some(&1u32));
+    assert_eq!(result.answered.get(&b), Some(&2u32));
+}
+
+/// With the retry budget spent, the original alone settles the request, the same way the two
+/// attempts do when a retry runs: a request that allows partial success keeps the keys answered
+/// before a later failure, and one that does not fails with it.
+#[tokio::test(start_paused = true)]
+async fn test_without_retry_budget_a_partial_request_keeps_its_answered_keys() {
+    let client = make_retriable_client_with_spent_multi_key_budget().await;
 
     let failures: [fn() -> VeniceError; 2] = [
         || VeniceError::RateExceeded,
