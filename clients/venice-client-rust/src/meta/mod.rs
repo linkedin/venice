@@ -78,4 +78,4 @@ pub use store_listeners::{
     ExternalStorageReadMode, StorageMode, StoreConfigChangeListener, StoreConfigSnapshot,
     StoreVersionSwitchListener,
 };
-pub use types::{INVALID_VALUE_SCHEMA_ID, ReplicaInstance, RoutingTable, SchemaInfo, StoreVersion};
+pub use types::INVALID_VALUE_SCHEMA_ID;
