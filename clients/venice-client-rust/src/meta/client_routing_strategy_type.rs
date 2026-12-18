@@ -34,8 +34,8 @@
 ///   This strategy tracks pending requests per replica and routes to the replica with the fewest outstanding requests.
 ///
 /// - `HelixAssisted`: Select replicas prioritizing using hosts from the same helix/zone group to minimize request blast
-///   radius for batch gets. This strategy uses Helix group information to distribute load evenly across groups and
-///   reduce cross-zone traffic.
+///   radius for batch gets. Each request is served from one Helix group, chosen by recent multi-key latency by default
+///   or round-robin, and a partition uses another group only when that group has no allowed replica for it.
 ///
 /// # Default
 ///
@@ -68,8 +68,11 @@ pub enum ClientRoutingStrategyType {
     /// **Java**: `ClientRoutingStrategyType.HELIX_ASSISTED`
     ///
     /// This strategy prioritizes hosts from the same helix/zone group to minimize request blast
-    /// radius for batch gets. It distributes requests evenly across Helix groups using round-robin
-    /// and falls back to other groups if the preferred group is unavailable.
+    /// radius for batch gets. Each request is assigned one Helix group, and a partition with no
+    /// allowed replica in that group falls back to the next group. By default the group is chosen
+    /// by its recent multi-key latency; with
+    /// [`least_loaded_routing_strategy_for_helix_group_routing(false)`](crate::config::ClientConfigBuilder::least_loaded_routing_strategy_for_helix_group_routing)
+    /// the groups take turns round-robin.
     HelixAssisted,
 }
 

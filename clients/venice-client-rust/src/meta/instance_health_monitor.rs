@@ -661,9 +661,10 @@ impl InstanceHealthMonitor {
     }
 
     /// Get number of overloaded instances.
-    /// Java: `getOverloadedInstanceCount` (InstanceHealthMonitor.java:256-258)
+    /// Java: `getOverloadedInstanceCount` (InstanceHealthMonitor.java:326-328)
     ///
-    /// TODO: Invoked by StatsAvroGenericStoreClient (TODO). Not Needed for now.
+    /// The client records it in its cluster metrics once per request, as Java's
+    /// `StatsAvroGenericStoreClient` does (StatsAvroGenericStoreClient.java:255).
     pub fn get_overloaded_instance_count(&self) -> u32 {
         // Java: return loadController.getTotalNumberOfOverLoadedInstances()
         self.state.load_controller.overloaded_instance_count()
