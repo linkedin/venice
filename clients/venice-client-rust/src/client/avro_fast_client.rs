@@ -885,7 +885,7 @@ impl AvroFastClient {
 
     /// [`load_controlled`](Self::load_controlled) for a streaming request: a shed request arrives
     /// the way a server's `429` does, as a single [`VeniceError::RateExceeded`] item on the stream,
-    /// and a sent one is recorded when its stream ends.
+    /// and a sent one is recorded as accepted when its stream ends, whatever its routes did.
     async fn load_controlled_stream<K, V>(
         &self,
         request_type: RequestType,
@@ -918,21 +918,20 @@ impl AvroFastClient {
         };
         let (tx, rx) = mpsc::channel(key_count.max(1) + 1);
         let task = tokio::spawn(async move {
-            // Java's completion callback receives the first error the request saw.
-            let mut first_error_was_rate_exceeded = None;
             let mut caller_listening = true;
             while let Some(item) = source.recv().await {
-                if let Err(e) = &item {
-                    first_error_was_rate_exceeded
-                        .get_or_insert(matches!(e, VeniceError::RateExceeded));
-                }
                 // Keep draining after the caller drops its receiver, so the outcome is still
                 // recorded when the request finishes, as Java's completion callback still runs.
                 if caller_listening && tx.send(item).await.is_err() {
                     caller_listening = false;
                 }
             }
-            recorder.record(first_error_was_rate_exceeded.unwrap_or(false));
+            // A streaming read allows partial success, so it completes normally whatever its
+            // routes did, a 429 included, and Java's controller, which hears only how a request
+            // completed, records it as accepted.
+            // **Java**: `LoadControlledAvroGenericStoreClient.java` lines 62-65 and 97-100,
+            // `DispatchingAvroGenericStoreClient.java` lines 629-650.
+            recorder.record(false);
             drop(tx);
             // This task holds the producer's handle, so a producer panic has to resurface through
             // this task's handle, or the caller could not tell a crash from a clean end.

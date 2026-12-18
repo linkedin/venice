@@ -1490,34 +1490,85 @@ async fn failures_other_than_store_quota_rejections_are_never_shed() {
 }
 
 /// A streaming read the controller sheds arrives the way a server's `429` does, as one
-/// `RateExceeded` item, and the stream then ends. The admitted reads' `429`s also arrive as
-/// stream items, and they are what raised the ratio, so the forwarding task must report them.
+/// `RateExceeded` item, and the stream then ends. Single gets that fail on a `429` raise the
+/// ratio here, since an admitted streaming read does not count against the store (see
+/// `streaming_reads_alone_never_raise_the_store_ratio`).
 #[tokio::test(start_paused = true)]
 async fn a_shed_streaming_read_arrives_as_one_rate_exceeded_item() {
     let transport = FailingTransport::new(|| VeniceError::RateExceeded);
     let client = make_client(store_controller_config(true, false), transport.clone());
     let keys: HashSet<VeniceKey<String>> = HashSet::from([VeniceKey::from_string("k".to_string())]);
+    gets_all_rate_exceeded(&client, 50).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
 
-    for round in [50, 200] {
-        for _ in 0..round {
-            let mut handle = client
+    for _ in 0..200 {
+        let items = stream_items(
+            client
                 .stream_batch_get_entities_with_receiver(keys.clone(), &NoContext)
                 .await
-                .expect("a streaming read reports failures on the stream");
-            let mut items = Vec::new();
-            while let Some(item) = handle.rx.recv().await {
-                items.push(item);
-            }
-            handle.task.await.expect("the stream ends cleanly");
-            assert!(
-                matches!(items.as_slice(), [Err(VeniceError::RateExceeded)]),
-                "{items:?}"
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(4)).await;
+                .expect("a streaming read reports failures on the stream"),
+        )
+        .await;
+        assert!(
+            matches!(items.as_slice(), [Err(VeniceError::RateExceeded)]),
+            "{items:?}"
+        );
     }
     let shed = 250 - transport.calls();
     assert!((140..=200).contains(&shed), "shed {shed}");
+}
+
+/// Every item of a stream, once it has ended cleanly.
+async fn stream_items<V>(
+    mut handle: StreamingHandle<VeniceKey<String>, V>,
+) -> Vec<VeniceResult<(VeniceKey<String>, Option<V>)>> {
+    let mut items = Vec::new();
+    while let Some(item) = handle.rx.recv().await {
+        items.push(item);
+    }
+    handle.task.await.expect("the stream ends cleanly");
+    items
+}
+
+/// A streaming read the servers reject for read quota counts as accepted, as in Java: it allows
+/// partial success, so it completes normally, and Java's controller hears only how a request
+/// completed. Streaming reads alone therefore never get a read shed.
+///
+/// **Java**: `LoadControlledAvroGenericStoreClient.java` lines 62-65 and 97-100,
+/// `DispatchingAvroGenericStoreClient.java` lines 629-650.
+#[tokio::test(start_paused = true)]
+async fn streaming_reads_alone_never_raise_the_store_ratio() {
+    let transport = FailingTransport::new(|| VeniceError::RateExceeded);
+    let client = make_client(store_controller_config(true, false), transport.clone());
+    let keys: HashSet<VeniceKey<String>> = HashSet::from([VeniceKey::from_string("k".to_string())]);
+    let compute = client.compute().project(["version"]);
+
+    for round in [50, 200] {
+        for read in 0..round {
+            let items = if read % 2 == 0 {
+                stream_items(
+                    client
+                        .stream_batch_get_entities_with_receiver(keys.clone(), &NoContext)
+                        .await
+                        .expect("streams"),
+                )
+                .await
+                .len()
+            } else {
+                stream_items(
+                    compute
+                        .streaming_execute_with_receiver(keys.clone(), &NoContext)
+                        .await
+                        .expect("streams"),
+                )
+                .await
+                .len()
+            };
+            assert_eq!(items, 1, "the route's 429");
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    assert_eq!(transport.calls(), 250, "nothing is shed");
 }
 
 /// The collected partial reads fail only when the store-level load controller sheds the request,
@@ -2169,24 +2220,21 @@ async fn a_shed_compute_stream_arrives_as_one_rate_exceeded_item() {
     let client = make_client(store_controller_config(true, false), transport.clone());
     let keys: HashSet<VeniceKey<String>> = HashSet::from([VeniceKey::from_string("k".to_string())]);
     let request = client.compute().project(["version"]);
+    gets_all_rate_exceeded(&client, 50).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
 
-    for round in [50, 200] {
-        for _ in 0..round {
-            let mut handle = request
+    for _ in 0..200 {
+        let items = stream_items(
+            request
                 .streaming_execute_with_receiver(keys.clone(), &NoContext)
                 .await
-                .expect("a streaming compute reports failures on the stream");
-            let mut items = Vec::new();
-            while let Some(item) = handle.rx.recv().await {
-                items.push(item);
-            }
-            handle.task.await.expect("the stream ends cleanly");
-            assert!(
-                matches!(items.as_slice(), [Err(VeniceError::RateExceeded)]),
-                "{items:?}"
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(4)).await;
+                .expect("a streaming compute reports failures on the stream"),
+        )
+        .await;
+        assert!(
+            matches!(items.as_slice(), [Err(VeniceError::RateExceeded)]),
+            "{items:?}"
+        );
     }
     let shed = 250 - transport.calls();
     assert!((140..=200).contains(&shed), "shed {shed}");

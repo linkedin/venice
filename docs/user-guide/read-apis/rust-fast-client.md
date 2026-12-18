@@ -185,8 +185,9 @@ The Java client's latency-adaptive group selection is not supported.
 
 Two load controllers, both off by default, react to overload in the client. `load_controller_enabled` sends fewer
 requests to a replica that answers with 529. `store_load_controller_enabled` sheds a share of reads while the store's
-reads come back with 429 for exceeding its read quota; a shed read fails with `VeniceError::RateExceeded` without
-reaching a server.
+reads fail with 429 for exceeding its read quota; a shed read fails with `VeniceError::RateExceeded` without reaching a
+server. As in Java, it counts only reads that fail, so a streaming read, which completes with the keys its other routes
+answered, does not count when some of its routes get a 429.
 
 Stores use Venice's default partitioner unless they were created with another one. For a store whose metadata names
 another partitioner class, register a factory under that class name with `partitioner_factory`. The client calls it with
