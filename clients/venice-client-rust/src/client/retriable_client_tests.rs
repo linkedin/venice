@@ -113,9 +113,8 @@ struct SequentialTransportClient {
     retry_delay: Duration,
     retry_error: bool,
     payload: Vec<u8>,
-    /// Set once the original (first) call's delay has elapsed and it is about to return. It stays
-    /// `false` when the routing timeout cancelled the call while it was still in flight, which is
-    /// what distinguishes a cancelled request from one left running unobserved.
+    /// Set once the original (first) call's delay has elapsed and it is about to return, so it
+    /// shows the call ran to completion rather than being cancelled.
     original_completed: Arc<AtomicBool>,
 }
 
@@ -501,13 +500,12 @@ async fn test_get_long_tail_retry_races_health_monitor_routing_timeout() {
         "the pending counter must settle back to 0 after the reset delay"
     );
 
-    // Advance well past the original's 2000ms delay: its transport call was cancelled by the
-    // routing timeout, so it must never complete.
+    // Advance well past the original's 2000ms delay: the routing timeout failed the original
+    // but left its transport call running, as Java's R2 request keeps running.
     tokio::time::sleep(LONG_TAIL_RETRY_THRESHOLD * 30).await;
     assert!(
-        !transport.original_completed(),
-        "the original's transport call must be cancelled by its routing timeout, not left \
-         running to completion unobserved"
+        transport.original_completed(),
+        "the original's transport call must keep running past its routing timeout"
     );
 }
 
@@ -1872,8 +1870,7 @@ async fn test_stream_batch_get_with_receiver_returns_before_retry_completes() {
 
 #[tokio::test(start_paused = true)]
 async fn test_stream_batch_get_with_receiver_abort_preserves_retry_route_health() {
-    let (transport, started, started_changed, dropped, dropped_changed) =
-        HangingRetryTransport::new();
+    let (transport, started, started_changed, dropped, _) = HangingRetryTransport::new();
     let routing_timeout = Duration::from_millis(30);
     let client = make_batch_get_retriable_client_with_routing_timeout(
         Arc::new(transport),
@@ -1920,17 +1917,11 @@ async fn test_stream_batch_get_with_receiver_abort_preserves_retry_route_health(
     );
 
     tokio::time::sleep(routing_timeout).await;
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !dropped.load(Ordering::Acquire) {
-            let changed = dropped_changed.notified();
-            if dropped.load(Ordering::Acquire) {
-                break;
-            }
-            changed.await;
-        }
-    })
-    .await
-    .expect("the routing timeout should cancel the retry route transport");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(
+        !dropped.load(Ordering::Acquire),
+        "the routing timeout must leave the retry route transport running"
+    );
     assert!(
         health_monitor.is_instance_suspicious("http://host1:8080"),
         "the detached retry route must still mark the slow host suspicious"
