@@ -165,75 +165,84 @@ impl ClientMetrics {
             inner: Arc::new(ClientMetricsInner {
                 call_count: meter
                     .u64_counter(names.call_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description(
                         "Count of all requests during response handling along with response codes",
                     )
                     .init(),
                 call_time: meter
                     .f64_histogram(names.call_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description("Latency based on all responses")
                     .init(),
                 request_key_count: meter
                     .u64_histogram(names.request_key_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Count of keys for venice client request")
                     .init(),
                 response_key_count: meter
                     .u64_histogram(names.response_key_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Count of keys for venice client response")
                     .init(),
                 route_call_count: meter
                     .u64_counter(names.route_call_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description(
                         "Count of all requests routed to different instances in a cluster",
                     )
                     .init(),
                 route_call_time: meter
                     .f64_histogram(names.route_call_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description(
                         "Time taken for requests routed to different instances in a cluster",
                     )
                     .init(),
                 route_pending_count: meter
                     .u64_histogram(names.route_pending_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description(
                         "Pending request count for requests routed to different instances in a cluster",
                     )
                     .init(),
                 route_rejection_ratio: meter
                     .f64_histogram(names.route_rejection_ratio)
+                    .with_unit(UNIT_NUMBER)
                     .with_description(
                         "Ratio of requests this client is shedding for an overloaded instance",
                     )
                     .init(),
                 request_rejection_count: meter
                     .u64_counter(names.request_rejection_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Count of requests rejected by the client")
                     .init(),
                 request_rejection_ratio: meter
                     .f64_histogram(names.request_rejection_ratio)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Ratio of requests rejected by the client to total requests")
                     .init(),
                 request_fanout_count: meter
                     .u64_histogram(names.request_fanout_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Fanout size for requests")
                     .init(),
                 request_serialization_time: meter
                     .f64_histogram(names.request_serialization_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description("Time spent serializing request")
                     .init(),
                 call_submission_to_handling_time: meter
                     .f64_histogram(names.call_submission_to_handling_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description(
                         "Time between submitting the request and starting to handle the response",
                     )
                     .init(),
                 transport_time: meter
                     .f64_histogram(names.transport_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description(
                         "Time spent inside the transport layer per request \
                          (single-get: one GET; multi-get: one POST per route)",
@@ -241,35 +250,39 @@ impl ClientMetrics {
                     .init(),
                 response_decompression_time: meter
                     .f64_histogram(names.response_decompression_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description("Time to decompress the response payload in milliseconds")
                     .init(),
                 response_deserialization_time: meter
                     .f64_histogram(names.response_deserialization_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description("Time to deserialize the response payload in milliseconds")
                     .init(),
                 response_batch_stream_progress_time: meter
                     .f64_histogram(names.response_batch_stream_progress_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description(
                         "Batch streaming progress time in milliseconds",
                     )
                     .init(),
                 retry_call_count: meter
                     .u64_counter(names.retry_call_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Count of all retry requests for client")
                     .init(),
                 retry_request_key_count: meter
                     .u64_histogram(names.retry_request_key_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Key count of retry requests for client")
                     .init(),
                 retry_response_key_count: meter
                     .u64_histogram(names.retry_response_key_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Key count of retry responses for client")
                     .init(),
                 retry_request_win_count: meter
                     .u64_counter(names.retry_request_win_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Count of retry requests that won over original")
                     .init(),
             }),

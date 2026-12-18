@@ -112,6 +112,7 @@ impl ClusterMetrics {
         let version_attrs = [KeyValue::new(names.dim_store_name, store_name.to_string())];
         let version_current = meter
             .i64_observable_gauge(names.version_current)
+            .with_unit(UNIT_NUMBER)
             .with_description("Current store version served by the client")
             .with_callback(move |observer| {
                 observer.observe(version_for_gauge.load(Ordering::Acquire), &version_attrs);
@@ -130,7 +131,7 @@ impl ClusterMetrics {
         let cluster_for_test = cluster.clone();
         let metadata_staleness = meter
             .i64_observable_gauge(names.metadata_staleness)
-            .with_unit("ms")
+            .with_unit(UNIT_MILLISECOND)
             .with_description("High watermark of metadata staleness in ms")
             .with_callback(move |observer| {
                 // **Java**: FastClientStats re-registers this gauge with the new cluster in its
@@ -154,12 +155,14 @@ impl ClusterMetrics {
             inner: Arc::new(ClusterMetricsInner {
                 version_update_failure_count: meter
                     .u64_counter(names.version_update_failure_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Count of version update failures for the store")
                     .init(),
                 _version_current: version_current,
                 _metadata_staleness: metadata_staleness,
                 instance_error_count: meter
                     .u64_histogram(names.instance_error_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Count of instance errors for the store")
                     .init(),
             }),

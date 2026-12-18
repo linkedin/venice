@@ -143,15 +143,17 @@ impl HelixGroupStats {
             inner: Arc::new(HelixGroupStatsInner {
                 helix_group_count: meter
                     .f64_histogram(names.helix_group_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Number of Helix groups for the store")
                     .init(),
                 helix_group_call_count: meter
                     .u64_counter(names.helix_group_call_count)
+                    .with_unit(UNIT_NUMBER)
                     .with_description("Request count per Helix group")
                     .init(),
                 helix_group_call_time: meter
                     .f64_histogram(names.helix_group_call_time)
-                    .with_unit("ms")
+                    .with_unit(UNIT_MILLISECOND)
                     .with_description("Response waiting time per Helix group in milliseconds")
                     .init(),
                 latency_windows: Mutex::new(HashMap::new()),

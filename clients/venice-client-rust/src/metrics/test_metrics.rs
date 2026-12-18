@@ -165,6 +165,23 @@ pub(crate) fn get_i64_gauge_values(reader: &TestMetricReader, metric_name: &str)
         .collect()
 }
 
+/// The meter (instrumentation scope) name, metric name and unit of every metric the reader
+/// collects.
+pub(crate) fn metric_scopes_and_units(reader: &TestMetricReader) -> Vec<(String, String, String)> {
+    collect_metrics(reader)
+        .iter()
+        .flat_map(|sm| {
+            sm.metrics.iter().map(move |m| {
+                (
+                    sm.scope.name.to_string(),
+                    m.name.to_string(),
+                    m.unit.to_string(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// The name and attributes of every data point the reader collects, whatever the instrument.
 pub(crate) fn data_point_attributes(
     reader: &TestMetricReader,

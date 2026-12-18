@@ -19,7 +19,12 @@ use super::*;
 /// Default name of the OpenTelemetry meter (instrumentation scope) the client
 /// records into. Set another one with
 /// [`ClientConfigBuilder::meter_name`](crate::config::ClientConfigBuilder::meter_name).
-pub const DEFAULT_METER_NAME: &str = "venice-client";
+///
+/// **Java**: `VeniceOpenTelemetryMetricsRepository` names its meter after the
+/// metric prefix, `venice.` followed by `ClientType.FAST_CLIENT.getMetricsPrefix()`
+/// for the fast client, in the configured naming format. This is that name in
+/// the default `snake_case` format.
+pub const DEFAULT_METER_NAME: &str = "venice.fast_client";
 
 /// How metric names and attribute keys are written on the wire.
 ///
@@ -323,7 +328,7 @@ mod tests {
         let settings = MetricsSettings::default();
         assert_eq!(settings.format, MetricNamingFormat::Snake);
         assert_eq!(settings.meter_name, DEFAULT_METER_NAME);
-        assert_eq!(DEFAULT_METER_NAME, "venice-client");
+        assert_eq!(DEFAULT_METER_NAME, "venice.fast_client");
         assert_eq!(MetricNamingFormat::default(), MetricNamingFormat::Snake);
     }
 }

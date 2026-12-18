@@ -11,8 +11,11 @@
 //! other formats. Attribute values are not transformed.
 //!
 //! The client records into the global meter provider's meter named
-//! [`DEFAULT_METER_NAME`] (`venice-client`), or the one set with
+//! [`DEFAULT_METER_NAME`] (`venice.fast_client`, the name Java gives its fast
+//! client's meter), or the one set with
 //! [`ClientConfigBuilder::meter_name`](crate::config::ClientConfigBuilder::meter_name).
+//! Times are in `MILLISECOND` and everything else in `NUMBER`, Java's unit
+//! strings.
 //!
 //! ## Application-level metrics (`ClientMetrics`)
 //!
@@ -82,6 +85,17 @@ use crate::client::request_context::RequestType;
 use crate::error::VeniceError;
 use arc_swap::ArcSwap;
 use std::sync::Arc;
+
+/// Unit of the time instruments.
+///
+/// **Java**: `VeniceOpenTelemetryMetricsRepository` sets `metricEntity.getUnit().name()`, the
+/// `MetricUnit` constant's name, rather than a UCUM unit such as `ms`. The client uses Java's, so an
+/// exporter that derives names or conversions from the unit treats Rust and Java metrics alike.
+pub(crate) const UNIT_MILLISECOND: &str = "MILLISECOND";
+
+/// Unit of every instrument that is not a time: counts, key counts, pending counts and ratios
+/// (Java declares its ratios `MetricUnit.NUMBER` too). See [`UNIT_MILLISECOND`].
+pub(crate) const UNIT_NUMBER: &str = "NUMBER";
 
 // Metric names and attribute keys, in `snake_case`. Instruments and attributes
 // are created with these names rendered in the configured `MetricNamingFormat`
@@ -551,6 +565,56 @@ mod status_mapping_tests {
         ] {
             assert!(checked.contains(metric), "{metric} was not recorded");
         }
+    }
+
+    /// Every instrument carries the unit Java's `VeniceOpenTelemetryMetricsRepository` gives it,
+    /// `metricEntity.getUnit().name()`, and records into the meter Java names after the fast
+    /// client's metric prefix, `transformMetricName("venice." + "fast_client", format)`.
+    #[test]
+    fn instruments_carry_javas_units_and_meter_name() {
+        let (reader, provider) = super::test_metrics::setup_test_metrics();
+        let _instruments = super::test_util::record_every_instrument(
+            &crate::config::ClientConfig::for_test(),
+            &provider,
+        );
+        // **Java**: the `MetricUnit` of each `MetricEntity` in `BasicClientStats`,
+        // `ClientMetricEntity`, `FastClientMetricEntity`, `ClusterMetricEntity`,
+        // `RoutingMetricEntity` and `RetryManagerMetricEntity`: MILLISECOND for the times,
+        // NUMBER for everything else, the ratios included. The Rust-only transport time is a time.
+        let milliseconds = [
+            METRIC_CALL_TIME,
+            METRIC_ROUTE_CALL_TIME,
+            METRIC_REQUEST_SERIALIZATION_TIME,
+            METRIC_CALL_SUBMISSION_TO_HANDLING_TIME,
+            METRIC_TRANSPORT_TIME,
+            METRIC_RESPONSE_DECOMPRESSION_TIME,
+            METRIC_RESPONSE_DESERIALIZATION_TIME,
+            METRIC_RESPONSE_BATCH_STREAM_PROGRESS_TIME,
+            METRIC_METADATA_STALENESS,
+            METRIC_HELIX_GROUP_CALL_TIME,
+        ];
+        // The retry manager's rate-limit instruments are defined in its own module.
+        let defined_elsewhere = [
+            METRIC_RETRY_RATE_LIMIT_TARGET_TOKENS,
+            METRIC_RETRY_RATE_LIMIT_REMAINING_TOKENS,
+            METRIC_RETRY_RATE_LIMIT_REJECTION_COUNT,
+        ];
+        let metrics = super::test_metrics::metric_scopes_and_units(&reader);
+        let mut checked = std::collections::HashSet::new();
+        for (scope, metric, unit) in metrics {
+            assert_eq!(scope, "venice.fast_client", "{metric}");
+            if defined_elsewhere.contains(&metric.as_str()) {
+                continue;
+            }
+            let expected = if milliseconds.contains(&metric.as_str()) {
+                "MILLISECOND"
+            } else {
+                "NUMBER"
+            };
+            assert_eq!(unit, expected, "{metric}");
+            checked.insert(metric);
+        }
+        assert_eq!(checked.len(), 28, "metrics checked: {checked:?}");
     }
 
     /// Enum-valued dimensions carry Java's values: `VeniceDimensionInterface.getDimensionValue()`
