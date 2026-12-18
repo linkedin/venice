@@ -65,8 +65,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Values are `apache_avro::types::Value`s, decoded with the schema each value was written with. `batch_get` returns the
-keys that were found with their values.
+Values are `apache_avro::types::Value`s, decoded with the schema each value was written with. As in the Java client,
+logical types are not converted: a `timestamp-millis` field reads as a `Long` and a `uuid` as a `String`. `batch_get`
+returns the keys that were found with their values.
 
 Without ZooKeeper, `discovery::StaticServiceTransportFactory` takes a fixed list of hosts per service, for example
 routers and servers behind load balancers. Other registries can be plugged in by implementing
@@ -78,9 +79,10 @@ routers and servers behind load balancers. Other registries can be plugged in by
 specific-record client reads them into a generated class. The caller passes a reader schema, and each value is resolved
 from the schema it was written with to that one by the Avro rules, so the reader schema can leave out fields, add fields
 that have defaults and widen types such as `int` to `long`. A conversion the rules do not allow, such as a `long` read
-as an `int`, fails the read when a value needs it. Unlike in Java, aliases are not applied, and enum and fixed names are
-not compared. A `bytes` field needs `#[serde(with = "serde_bytes")]`, since serde reads a plain `Vec<u8>` as an array.
-The crate re-exports `apache_avro`, so the schema needs no separate dependency:
+as an `int`, fails the read when a value needs it. Logical types are not applied on either side, so a `timestamp-millis`
+field reads into an `i64` whether or not the reader schema declares the logical type. Unlike in Java, aliases are not
+applied, and enum and fixed names are not compared. A `bytes` field needs `#[serde(with = "serde_bytes")]`, since serde
+reads a plain `Vec<u8>` as an array. The crate re-exports `apache_avro`, so the schema needs no separate dependency:
 
 ```rust
 #[derive(serde::Deserialize)]
@@ -95,8 +97,9 @@ let reader_schema = venice_client::apache_avro::Schema::parse_str(ENTITY_SCHEMA)
 let entity: Option<Entity> = client.get_typed(&VeniceKey::new("1".to_string()), &reader_schema, &NoContext).await?;
 ```
 
-`stream_batch_get_typed_with_receiver` delivers the values as each route completes. `stream_batch_get_typed` collects
-them into the values found, the keys the store does not have, and `is_full_response`.
+`stream_batch_get_typed_with_receiver` delivers the values as each route completes. With long-tail retry, a key arrives
+as soon as either attempt answers it, and only once. `stream_batch_get_typed` collects them into the values found, the
+keys the store does not have, and `is_full_response`.
 
 Values are decoded inside the route that fetched them, as in Java, so a value that cannot be decoded or read into the
 type fails its route. With long-tail retry enabled, the route's keys are asked for again. When they still cannot be
@@ -139,9 +142,10 @@ before sending anything. A projected field that schema does not have fails the r
 `setProjectionFieldValidationEnabled` allows, in which case the field is left out of the request and its results. A
 result field is null when the value's field is null. When a server cannot compute it, for example because a vector's
 length differs from the stored one, `ComputeResult::get` returns the server's error for that field.
-`streaming_execute_with_receiver` delivers each key's result as its route completes, and `streaming_execute` collects
-them with the keys the store does not have. Both allow partial success as the streaming batch gets do, so a route whose
-server reports an error in its response leaves its keys out.
+`streaming_execute_with_receiver` delivers each key's result as its route completes, or under long-tail retry as soon as
+either attempt answers it, and `streaming_execute` collects them with the keys the store does not have. Both allow
+partial success as the streaming batch gets do, so a route whose server reports an error in its response leaves its keys
+out.
 
 The store needs read compute enabled, for example with the admin tool's `--update-store` and
 `--read-computation-enabled true`.
@@ -168,8 +172,11 @@ refresh. Listeners run one after another and should return quickly. One that pan
 
 `ClientConfig::builder()` mirrors the Java client's settings: routing strategy, long-tail retry, instance health
 tracking, metadata refresh interval and request timeouts, with the same defaults. Requests go to the least-loaded
-replica, and long-tail retry is on for single get, after 1 ms, and for batch get, after a threshold that grows with the
-number of keys.
+replica, and long-tail retry is on: a single get is retried after 1 ms, and a batch get or compute after a threshold
+that grows with the number of keys. As in Java, any of the three `long_tail_retry_enabled_for_*` flags turns retry on
+for all three operations, so turning one of them off does nothing while another is on. A single get that the application
+stops waiting for, for example with a timeout, sends no retry if it has not sent one yet, where Java's still does; a
+batch get or compute runs on to completion, retry included, as in Java.
 
 Servers can advertise batch-get and compute retry thresholds for their cluster, set with
 `server.fast.client.multi.key.long.tail.retry.thresholds.ms`. As in Java, the client then uses those in place of its
@@ -195,7 +202,8 @@ the partitioner parameters from the store's metadata and routes keys with the pa
 the class by name. Without a factory for the class, `start()` fails with a configuration error.
 
 The builder rejects settings the client does not support: VSON stores, and a non-empty `har_clusters`, with which the
-Java client switches to Helix-assisted routing for those clusters.
+Java client switches to Helix-assisted routing for those clusters. As in Java, it also rejects a retry budget outside 0
+to 1, a single-get retry threshold of zero while single-get retry is on, and a retry range that does not parse.
 
 By default the client uses HTTP/2 when a TLS server negotiates it and HTTP/1.1 otherwise. Servers accept HTTP/2 only
 with SSL enabled, so a plaintext deployment such as the quickstart is read over HTTP/1.1. `http_protocol` can require
@@ -216,8 +224,9 @@ entirely.
 
 The client's background work runs on tasks it spawns on the Tokio runtime that `start()` runs on, where Java takes a
 `metadataRefreshExecutor`: the metadata refresh, every `metadata_refresh_interval` (60 seconds by default), the replica
-heartbeats, every `heartbeat_interval`, and connection warmup. `close()` stops the refresh, the heartbeat rounds and the
-warmups; a heartbeat already sent ends on its own within `heartbeat_request_timeout`. With
+heartbeats, every `heartbeat_interval`, and connection warmup. With long-tail retry, the retry budget is refilled by a
+task that the first read starts on its own runtime. `close()` stops the refresh, the heartbeat rounds, the warmups and
+the budget refill; a heartbeat already sent ends on its own within `heartbeat_request_timeout`. With
 `ZkD2ServiceTransportFactory`, the ZooKeeper session runs on the runtime that called `connect()`, and each transport the
 factory creates watches ZooKeeper from a task on the runtime that created it: the one the client is created on for the
 cluster discovery service, and the one `start()` runs on for the server service. If the session's runtime stops, the
@@ -253,7 +262,8 @@ The output differs from Java's in four ways:
 - Java's `request.timeout.*` metrics, which Java records when the application's wait for a read times out, are not
   recorded.
 - The request metrics are recorded below the retry layer. When a request's first attempt fails and a retry then answers
-  it, both attempts are recorded, where Java records the request once.
+  it, both attempts are recorded, where Java records the request once. Two attempts that finish at almost the same
+  moment can also both be recorded.
 
 The client sets no histogram aggregation. On a meter provider without views, the SDK's default buckets (0, 5, 10, 25 ms
 and up) put every read faster than 5 ms in one bucket. Java aggregates its latency and key-count histograms as base-2
