@@ -881,7 +881,7 @@ impl AvroFastClient {
         }
         metrics.record_request_rejection(request_type, RejectionReason::ThrottledByLoadController);
         metrics
-            .start_request(request_type, None)
+            .start_request(request_type, key_count, None)
             .complete(RequestOutcome {
                 is_healthy: false,
                 http_status: SC_TOO_MANY_REQUESTS as u16,

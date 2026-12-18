@@ -200,6 +200,24 @@ pub const DIM_RETRY_TYPE: &str = "venice.request.retry_type";
 pub const DIM_STREAM_PROGRESS: &str = "venice.stream.progress";
 #[doc(hidden)]
 pub const DIM_HELIX_GROUP_ID: &str = "venice.helix_group.id";
+#[doc(hidden)]
+pub const DIM_REQUEST_KEY_COUNT_BUCKET: &str = "venice.request.key_count_bucket";
+
+/// The request's key count as the coarse bucket `call_time` carries.
+///
+/// **Java**: `VeniceRequestKeyCountBucket.fromKeyCount(int)`, as its lowercase dimension value.
+pub(crate) fn key_count_bucket(key_count: u64) -> &'static str {
+    match key_count {
+        0 => "keys_le_0",
+        1 => "keys_eq_1",
+        2..=150 => "keys_2_150",
+        151..=500 => "keys_151_500",
+        501..=1000 => "keys_501_1000",
+        1001..=2000 => "keys_1001_2000",
+        2001..=5000 => "keys_2001_5000",
+        _ => "keys_gt_5000",
+    }
+}
 
 /// The cluster dimension's value until the client has discovered the store's cluster.
 ///
@@ -435,6 +453,35 @@ mod status_mapping_tests {
         assert_ne!(app, SC_GONE as u16);
     }
 
+    /// The buckets and their boundaries are Java's.
+    #[test]
+    fn key_count_buckets_are_javas() {
+        let buckets: Vec<_> = [
+            0, 1, 2, 150, 151, 500, 501, 1000, 1001, 2000, 2001, 5000, 5001,
+        ]
+        .into_iter()
+        .map(key_count_bucket)
+        .collect();
+        assert_eq!(
+            buckets,
+            [
+                "keys_le_0",
+                "keys_eq_1",
+                "keys_2_150",
+                "keys_2_150",
+                "keys_151_500",
+                "keys_151_500",
+                "keys_501_1000",
+                "keys_501_1000",
+                "keys_1001_2000",
+                "keys_1001_2000",
+                "keys_2001_5000",
+                "keys_2001_5000",
+                "keys_gt_5000",
+            ]
+        );
+    }
+
     /// Every metric Java tags with the store's cluster carries it, and the ones Java leaves it off
     /// do not. The per-replica metrics carry the cluster the request was routed in.
     #[test]
@@ -530,6 +577,7 @@ mod status_mapping_tests {
             DIM_INSTANCE_ERROR_TYPE,
             DIM_FANOUT_TYPE,
             DIM_RETRY_TYPE,
+            DIM_REQUEST_KEY_COUNT_BUCKET,
         ];
         let mut seen = std::collections::HashSet::new();
         for (metric, attributes) in super::test_metrics::data_point_attributes(&reader) {

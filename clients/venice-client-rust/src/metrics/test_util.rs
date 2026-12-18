@@ -41,7 +41,7 @@ pub fn record_every_instrument(
             arc_swap::ArcSwap::from_pointee(TEST_CLUSTER_NAME.to_string()),
         )));
     client
-        .start_request(RequestType::SingleGet, None)
+        .start_request(RequestType::SingleGet, 1, None)
         .complete(RequestOutcome {
             is_healthy: true,
             http_status: SC_OK as u16,

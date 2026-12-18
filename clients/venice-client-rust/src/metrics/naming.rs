@@ -181,6 +181,7 @@ metric_names! {
     dim_retry_type: DIM_RETRY_TYPE,
     dim_stream_progress: DIM_STREAM_PROGRESS,
     dim_helix_group_id: DIM_HELIX_GROUP_ID,
+    dim_request_key_count_bucket: DIM_REQUEST_KEY_COUNT_BUCKET,
 }
 
 impl MetricNames {
@@ -302,7 +303,7 @@ mod tests {
     /// so a Java and a Rust client configured with the default format agree.
     #[test]
     fn test_canonical_names_satisfy_java_snake_case_validation() {
-        assert_eq!(ALL_CANONICAL_NAMES.len(), 44);
+        assert_eq!(ALL_CANONICAL_NAMES.len(), 45);
         for name in ALL_CANONICAL_NAMES {
             assert!(!name.is_empty());
             assert!(

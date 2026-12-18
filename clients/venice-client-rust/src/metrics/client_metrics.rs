@@ -11,7 +11,7 @@
 //! | Metric name | Type | Dimensions |
 //! |-------------|------|------------|
 //! | `venice.fast_client.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
-//! | `venice.fast_client.call_time` | Histogram | (same) |
+//! | `venice.fast_client.call_time` | Histogram | (same), `venice.request.key_count_bucket` |
 //! | `venice.fast_client.request.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
 //! | `venice.fast_client.response.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
 //! | `venice.fast_client.route.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
@@ -292,8 +292,8 @@ impl ClientMetrics {
         self
     }
 
-    /// Start tracking a client-level request. Returns a guard whose `complete()`
-    /// or `Drop` records `CallCount` and `CallTime`.
+    /// Start tracking a client-level request for `request_key_count` keys. Returns a guard whose
+    /// `complete()` or `Drop` records `CallCount` and `CallTime`.
     ///
     /// `abandon_signal` names the [`AbandonSignal`] governing this attempt, if it is one side of a
     /// long-tail-retry race: the discarded side records nothing, so a request the race decides by
@@ -301,11 +301,13 @@ impl ClientMetrics {
     pub(crate) fn start_request(
         &self,
         request_type: RequestType,
+        request_key_count: usize,
         abandon_signal: Option<&AbandonSignal>,
     ) -> ClientRequestMetricsGuard {
         ClientRequestMetricsGuard {
             metrics: self.clone(),
             request_type,
+            request_key_count: request_key_count as u64,
             start: Instant::now(),
             recorded: false,
             abandoned: abandon_signal.map(AbandonSignal::flag),
@@ -798,6 +800,8 @@ impl AbandonSignal {
 pub(crate) struct ClientRequestMetricsGuard {
     metrics: ClientMetrics,
     request_type: RequestType,
+    /// The keys the request asked for, recorded if the guard is dropped without `complete()`.
+    request_key_count: u64,
     start: Instant,
     recorded: bool,
     /// Set when this guard belongs to one side of a long-tail-retry race.
@@ -861,7 +865,24 @@ impl ClientRequestMetricsGuard {
         ];
 
         self.metrics.inner.call_count.add(1, &attrs);
-        self.metrics.inner.call_time.record(latency_ms, &attrs);
+        // **Java**: BasicClientMetricEntity.CALL_TIME adds the request's key count bucket, which
+        // CALL_COUNT does not have.
+        let call_time_attrs = [
+            attrs[0].clone(),
+            attrs[1].clone(),
+            attrs[2].clone(),
+            attrs[3].clone(),
+            attrs[4].clone(),
+            attrs[5].clone(),
+            KeyValue::new(
+                self.metrics.names.dim_request_key_count_bucket,
+                key_count_bucket(outcome.request_key_count),
+            ),
+        ];
+        self.metrics
+            .inner
+            .call_time
+            .record(latency_ms, &call_time_attrs);
 
         // Key count metrics use only the store, cluster and request method (no status
         // dimensions), matching Java's BasicClientMetricEntity.REQUEST_KEY_COUNT.
@@ -896,7 +917,7 @@ impl Drop for ClientRequestMetricsGuard {
             self.record(RequestOutcome {
                 is_healthy: false,
                 http_status: SC_INTERNAL_SERVER_ERROR as u16,
-                request_key_count: 0,
+                request_key_count: self.request_key_count,
                 response_key_count: 0,
             });
         }
@@ -987,7 +1008,7 @@ mod tests {
     #[test]
     fn test_guard_complete_marks_recorded() {
         let metrics = ClientMetrics::new("test_store");
-        let mut guard = metrics.start_request(RequestType::SingleGet, None);
+        let mut guard = metrics.start_request(RequestType::SingleGet, 1, None);
         assert!(!guard.recorded);
         guard.complete(RequestOutcome {
             is_healthy: true,
@@ -1001,7 +1022,7 @@ mod tests {
     #[test]
     fn test_guard_complete_idempotent() {
         let metrics = ClientMetrics::new("test_store");
-        let mut guard = metrics.start_request(RequestType::SingleGet, None);
+        let mut guard = metrics.start_request(RequestType::SingleGet, 1, None);
         guard.complete(RequestOutcome {
             is_healthy: true,
             http_status: 200,
@@ -1021,9 +1042,53 @@ mod tests {
     #[test]
     fn test_guard_drop_without_complete_records_unhealthy() {
         let metrics = ClientMetrics::new("test_store");
-        let guard = metrics.start_request(RequestType::MultiGetStreaming, None);
+        let guard = metrics.start_request(RequestType::MultiGetStreaming, 3, None);
         // Should not panic — Drop records fallback metrics.
         drop(guard);
+    }
+
+    /// `call_time` carries the request's key count bucket and `call_count` does not, as in Java,
+    /// and a guard dropped without `complete()` still reports the keys the request asked for.
+    #[test]
+    fn test_call_time_carries_the_key_count_bucket() {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let metrics = ClientMetrics::with_meter("bucket_store", meter);
+        metrics
+            .start_request(RequestType::MultiGetStreaming, 200, None)
+            .complete(RequestOutcome {
+                is_healthy: true,
+                http_status: SC_OK as u16,
+                request_key_count: 200,
+                response_key_count: 20,
+            });
+        drop(metrics.start_request(RequestType::MultiGetStreaming, 3, None));
+
+        let call_times = |bucket| {
+            crate::metrics::test_metrics::get_histogram_count_with_dimension(
+                &reader,
+                METRIC_CALL_TIME,
+                DIM_REQUEST_KEY_COUNT_BUCKET,
+                bucket,
+            )
+        };
+        assert_eq!(
+            (call_times("keys_151_500"), call_times("keys_2_150")),
+            (1, 1)
+        );
+        let bucketed_calls = crate::metrics::test_metrics::data_point_attributes(&reader)
+            .into_iter()
+            .filter(|(metric, attributes)| {
+                metric == METRIC_CALL_COUNT
+                    && attributes
+                        .iter()
+                        .any(|attribute| attribute.key.as_str() == DIM_REQUEST_KEY_COUNT_BUCKET)
+            })
+            .count();
+        assert_eq!(bucketed_calls, 0, "call_count has no key count bucket");
     }
 
     /// Completing a guard records the request's latency, so `CallTime` reflects real elapsed
@@ -1038,7 +1103,7 @@ mod tests {
         let metrics = ClientMetrics::with_meter("latency_store", meter);
 
         metrics
-            .start_request(RequestType::SingleGet, None)
+            .start_request(RequestType::SingleGet, 1, None)
             .complete(RequestOutcome {
                 is_healthy: true,
                 http_status: 200,

@@ -428,9 +428,9 @@ impl AvroGenericStoreClient {
         let abandon_signal = attempt.abandon_signal;
         // Start application-level metrics guard.
         // Java: StatsAvroGenericStoreClient.get() captures startTimeInNS before delegating.
-        let mut metrics_guard = self
-            .client_metrics
-            .start_request(RequestType::SingleGet, abandon_signal);
+        let mut metrics_guard =
+            self.client_metrics
+                .start_request(RequestType::SingleGet, 1, abandon_signal);
 
         // 1. Verify metadata initialized
         // **Java**: verifyMetadataInitialized(); (line 181)
@@ -1668,9 +1668,9 @@ impl AvroGenericStoreClient {
             + 'static,
     {
         // Start application-level metrics guard for the request.
-        let mut metrics_guard = self
-            .client_metrics
-            .start_request(request_type, abandon_signal);
+        let mut metrics_guard =
+            self.client_metrics
+                .start_request(request_type, keys.len(), abandon_signal);
 
         // Track streaming progress (TTFR, P50, P90) for batch stream progress time metric.
         // Created before metadata verification and routing to match Java's
