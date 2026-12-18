@@ -808,14 +808,19 @@ impl ClientConfigBuilder {
         // Java: InstanceHealthMonitorConfig.builder().setClient(this.r2Client).build()
         // (ClientConfig.java lines 213-218)
         // A malformed range-based threshold would otherwise be discovered lazily and silently
-        // switch long-tail retry off. Java throws from the client constructor instead.
+        // switch long-tail retry off. Java throws from the retry client's constructor instead,
+        // which parses both ranges and which `ClientFactory` builds when any of the three retry
+        // flags is set (ClientFactory.java lines 113-115), so either flag checks both ranges.
+        let any_retry = self.long_tail_retry_enabled_for_single_get.unwrap_or(true)
+            || self.long_tail_retry_enabled_for_batch_get.unwrap_or(true)
+            || self.long_tail_retry_enabled_for_compute.unwrap_or(false);
         for (label, enabled, spec) in [
             (
                 "batch-get",
                 // A positive flat threshold wins, and the range spec is then never parsed. The
                 // flat threshold defaults to zero, as in Java, which hands batch-get over to the
                 // range spec.
-                self.long_tail_retry_enabled_for_batch_get.unwrap_or(true)
+                any_retry
                     && self
                         .long_tail_retry_threshold_for_batch_get
                         .is_none_or(|d| d.is_zero()),
@@ -824,7 +829,7 @@ impl ClientConfigBuilder {
             ),
             (
                 "compute",
-                self.long_tail_retry_enabled_for_compute.unwrap_or(false),
+                any_retry,
                 self.long_tail_range_based_retry_threshold_for_compute
                     .as_deref(),
             ),
@@ -1781,6 +1786,33 @@ mod retry_threshold_validation_tests {
             .build()
             .expect_err("a whitespace-only threshold must fail the build");
         assert!(matches!(err, ConfigError::InvalidConfig(_)));
+    }
+
+    /// Any retry flag makes the client retry batch gets and compute, so it checks both ranges, as
+    /// Java's retry client does, and only a client with every flag off leaves them unread.
+    #[test]
+    fn test_any_retry_flag_checks_both_ranges() {
+        let only_single_get = || {
+            ClientConfig::test_builder()
+                .long_tail_retry_enabled_for_single_get(true)
+                .long_tail_retry_enabled_for_batch_get(false)
+                .long_tail_retry_enabled_for_compute(false)
+        };
+        for builder in [
+            only_single_get().long_tail_range_based_retry_threshold_for_batch_get("not-a-range"),
+            only_single_get().long_tail_range_based_retry_threshold_for_compute("not-a-range"),
+        ] {
+            let err = builder.build().expect_err("a range the retry client reads");
+            assert!(matches!(err, ConfigError::InvalidConfig(_)), "{err:?}");
+        }
+
+        ClientConfig::test_builder()
+            .long_tail_retry_enabled_for_single_get(false)
+            .long_tail_retry_enabled_for_batch_get(false)
+            .long_tail_range_based_retry_threshold_for_batch_get("not-a-range")
+            .long_tail_range_based_retry_threshold_for_compute("not-a-range")
+            .build()
+            .expect("without retry the ranges are never read");
     }
 
     #[test]
