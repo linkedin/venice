@@ -2,8 +2,8 @@ name: Rust Fast Client E2E
 
 # End-to-end test of the Rust Fast Client crate (clients/venice-client-rust, see VIP-7) against venice-standalone built
 # from the same commit. Besides the crate and its protocol schema sources, it runs when the server or router code that
-# the client talks to changes, or the standalone cluster it starts, so a change that breaks the client's read path shows
-# a failing check on its own pull request.
+# the client talks to changes, the D2 announcements it reads, the default partitioner it reimplements, or the standalone
+# cluster it starts, so a change that breaks the client's read path shows a failing check on its own pull request.
 on:
   push:
     branches: [main]
@@ -11,6 +11,8 @@ on:
       - 'clients/venice-client-rust/**'
       - 'internal/venice-common/src/main/resources/avro/**'
       - 'internal/venice-client-common/src/main/resources/avro/**'
+      - 'internal/venice-common/src/main/java/com/linkedin/venice/d2/**'
+      - 'internal/venice-client-common/src/main/java/com/linkedin/venice/partitioner/DefaultVenicePartitioner.java'
       - 'services/venice-server/src/main/**'
       - 'services/venice-router/src/main/**'
       - 'services/venice-standalone/**'
@@ -21,6 +23,8 @@ on:
       - 'clients/venice-client-rust/**'
       - 'internal/venice-common/src/main/resources/avro/**'
       - 'internal/venice-client-common/src/main/resources/avro/**'
+      - 'internal/venice-common/src/main/java/com/linkedin/venice/d2/**'
+      - 'internal/venice-client-common/src/main/java/com/linkedin/venice/partitioner/DefaultVenicePartitioner.java'
       - 'services/venice-server/src/main/**'
       - 'services/venice-router/src/main/**'
       - 'services/venice-standalone/**'
