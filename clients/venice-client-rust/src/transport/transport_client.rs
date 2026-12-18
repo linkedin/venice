@@ -424,7 +424,8 @@ pub struct HttpClientOptions {
     /// [`protocol`](Self::protocol) calls for. Without one, `https://`
     /// requests fail with an error naming this option; plain `http://` works.
     pub tls_config: Option<rustls::ClientConfig>,
-    /// Per-request timeout for GET and POST. Default
+    /// Per-request timeout for GET and POST. Must be greater than zero.
+    /// Default
     /// [`DEFAULT_REQUEST_TIMEOUT`](crate::config::client_config::DEFAULT_REQUEST_TIMEOUT).
     pub request_timeout: Duration,
     /// Number of GET clients. Default [`DEFAULT_GET_CLIENT_POOL_SIZE`].
@@ -620,8 +621,9 @@ impl HyperHttpClient {
     /// # Errors
     /// Returns [`VeniceError::TransportError`] if either pool size is outside
     /// `1..=`[`MAX_HYPER_CLIENT_POOL_SIZE`] (an empty pool would make client
-    /// selection impossible; an oversized pool is almost always a config typo)
-    /// or `http1_max_idle_connections_per_host` is 0.
+    /// selection impossible; an oversized pool is almost always a config typo),
+    /// `http1_max_idle_connections_per_host` is 0, or `request_timeout` is
+    /// zero (every request would fail at once with [`VeniceError::Timeout`]).
     pub fn with_options(options: HttpClientOptions) -> VeniceResult<Self> {
         let (get_pool_size, post_pool_size) = (options.get_pool_size, options.post_pool_size);
         let allowed = 1..=MAX_HYPER_CLIENT_POOL_SIZE;
@@ -635,6 +637,11 @@ impl HyperHttpClient {
         if options.http1_max_idle_connections_per_host == 0 {
             return Err(VeniceError::TransportError(anyhow::anyhow!(
                 "http1_max_idle_connections_per_host must be at least 1"
+            )));
+        }
+        if options.request_timeout.is_zero() {
+            return Err(VeniceError::TransportError(anyhow::anyhow!(
+                "request_timeout must be greater than zero"
             )));
         }
         let tls_configured = options.tls_config.is_some();
@@ -655,7 +662,7 @@ impl HyperHttpClient {
     ///
     /// # Errors
     /// Returns [`VeniceError::TransportError`] if either pool size is outside
-    /// `1..=`[`MAX_HYPER_CLIENT_POOL_SIZE`].
+    /// `1..=`[`MAX_HYPER_CLIENT_POOL_SIZE`] or `request_timeout` is zero.
     pub fn new(
         tls_config: rustls::ClientConfig,
         request_timeout: Duration,

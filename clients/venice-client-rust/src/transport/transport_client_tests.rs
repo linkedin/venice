@@ -475,6 +475,20 @@ fn test_hyper_http_client_new_rejects_out_of_range_pool_sizes() {
     );
 }
 
+/// A zero request timeout would fail every request at once with `Timeout`, so it is rejected at
+/// construction like the pool sizes.
+#[test]
+fn test_hyper_http_client_rejects_a_zero_request_timeout() {
+    let options = HttpClientOptions {
+        request_timeout: std::time::Duration::ZERO,
+        ..HttpClientOptions::default()
+    };
+    assert!(
+        matches!(HyperHttpClient::with_options(options), Err(VeniceError::TransportError(ref e)) if e.to_string().contains("request_timeout")),
+        "a zero request_timeout must be rejected"
+    );
+}
+
 /// The transport must build a parallel pool of GET clients sized to
 /// [`DEFAULT_GET_CLIENT_POOL_SIZE`] and a parallel pool of POST clients sized
 /// to [`DEFAULT_POST_CLIENT_POOL_SIZE`] — both default to spreading across
