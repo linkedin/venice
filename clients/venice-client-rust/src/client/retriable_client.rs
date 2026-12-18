@@ -1411,7 +1411,16 @@ impl RetriableAvroGenericStoreClient {
         // records it if it settled any key, so the caller does not wait on the original's slow
         // routes for keys the retry already answered; otherwise the original, which then answered
         // every key, records it.
-        let retry_abandoned = !retry_finished && (retry_resolved_keys == 0 || original_drained);
+        //
+        // The exception is an original that failed a route in a request that does not allow
+        // partial success. It has recorded the request as failed, so a retry that answered keys
+        // for it records the request's success as well, where Java records the request once, as
+        // a success. In a request that allows partial success Java records it as failed, from
+        // the original's partial response exception (`StatsAvroGenericStoreClient.java:160`), as
+        // the original's record alone does here.
+        let retry_abandoned = !retry_finished
+            && (retry_resolved_keys == 0
+                || (original_drained && (is_partial_success_allowed || original_error.is_none())));
         if retry_abandoned {
             retry_abandon_signal.mark();
         }

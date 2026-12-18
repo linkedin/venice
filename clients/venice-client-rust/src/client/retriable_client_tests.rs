@@ -3408,9 +3408,12 @@ async fn test_a_dropped_compute_runs_on_and_is_recorded_once() {
 }
 
 /// Answers each POST after the delay set for its host, with a one-key response whose value names
-/// the host: a multi-get response, or a compute response when `compute` is set.
+/// the host: a multi-get response, or a compute response when `compute` is set. A host in
+/// `failing` fails the request instead, and one in `rate_limited` rejects it with a 429.
 struct HostDelayTransport {
     delays: HashMap<&'static str, Duration>,
+    failing: &'static [&'static str],
+    rate_limited: &'static [&'static str],
     compute: bool,
 }
 
@@ -3436,6 +3439,14 @@ impl TransportClient for HostDelayTransport {
             .find(|(host, _)| request_path.starts_with(**host))
             .expect("a host with a delay");
         tokio::time::sleep(*delay).await;
+        if self.failing.contains(host) {
+            return Err(VeniceError::TransportError(anyhow::anyhow!(
+                "{host} failed"
+            )));
+        }
+        if self.rate_limited.contains(host) {
+            return Err(VeniceError::RateExceeded);
+        }
         let value = host.as_bytes().to_vec();
         let body = if self.compute {
             encode_compute_response(&[(0, value)])
@@ -3471,6 +3482,30 @@ async fn make_three_partition_retry_client(
     compute: bool,
     meter: opentelemetry::metrics::Meter,
 ) -> (RetriableAvroGenericStoreClient, [VeniceKey<String>; 3]) {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    let transport = HostDelayTransport {
+        delays: HashMap::from([
+            ("http://host1:8080", T / 2),
+            ("http://host2:8080", T * 20),
+            ("http://host3:8080", T),
+            ("http://host4:8080", T * 20),
+            ("http://host5:8080", T * 5),
+        ]),
+        failing: &[],
+        rate_limited: &[],
+        compute,
+    };
+    make_three_partition_client(transport, meter).await
+}
+
+/// A client over three partitions whose replicas answer as `transport` sets per host, with
+/// long-tail retry at [`LONG_TAIL_RETRY_THRESHOLD`] for batch get and compute, and a key on each
+/// partition: `a` on host1 alone, `b` on host2 then host3, and `c` on host4 then host5. The
+/// original asks the first replica of each partition, and the retry the second.
+async fn make_three_partition_client(
+    transport: HostDelayTransport,
+    meter: opentelemetry::metrics::Meter,
+) -> (RetriableAvroGenericStoreClient, [VeniceKey<String>; 3]) {
     use crate::partitioner::VenicePartitioner;
     const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
     let key_on = |partition: i32| {
@@ -3487,16 +3522,7 @@ async fn make_three_partition_retry_client(
             .map(VeniceKey::from_string)
             .expect("some key is on the partition")
     };
-    let transport = Arc::new(HostDelayTransport {
-        delays: HashMap::from([
-            ("http://host1:8080", T / 2),
-            ("http://host2:8080", T * 20),
-            ("http://host3:8080", T),
-            ("http://host4:8080", T * 20),
-            ("http://host5:8080", T * 5),
-        ]),
-        compute,
-    });
+    let transport = Arc::new(transport);
     let config = ClientConfig::builder()
         .store_name("three_partition_retry_store")
         .routing_request_default_timeout(Duration::from_secs(60))
@@ -3644,6 +3670,108 @@ async fn test_a_retried_request_returns_when_its_last_key_settles() {
             )
         };
         assert_eq!((calls("200"), calls("500")), (1, 0), "compute: {compute}");
+    }
+}
+
+/// An original that fails a route has recorded the request as failed by the time it is done.
+/// When the retry then answers that route's keys in a request that does not allow partial
+/// success, the retry's success is recorded too, rather than the request being recorded as
+/// failed alone: both attempts are recorded, the difference from Java's single record that the
+/// user guide lists. A stream allows partial success, and keeps the original's record alone, as
+/// Java records it as failed from the original's partial response, a 429 included.
+///
+/// **Java**: `StatsAvroGenericStoreClient.recordRequestMetrics` (lines 137-173) records the
+/// request once, unhealthy when the final future failed or, with partial success allowed, the
+/// original's request context holds a partial response exception (line 160).
+#[tokio::test(start_paused = true)]
+async fn test_a_failed_original_and_the_retry_that_answers_for_it_are_recorded() {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    // The original fails `b` and answers `c` after the threshold, then is done; the retry answers
+    // `b` after that, while its route for `c` is still out. Expected CallCounts: 200, 500, 429.
+    for (operation, rate_limited, expected) in [
+        ("batch_get", false, (1, 1, 0)),
+        ("compute", false, (1, 1, 0)),
+        ("stream", false, (0, 1, 0)),
+        // The 429 arrives once the retry is out, so the retry still runs.
+        ("stream", true, (0, 0, 1)),
+    ] {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let host2: &'static [&'static str] = &["http://host2:8080"];
+        let transport = HostDelayTransport {
+            delays: HashMap::from([
+                ("http://host1:8080", T / 2),
+                (
+                    "http://host2:8080",
+                    if rate_limited { T * 6 / 5 } else { T / 2 },
+                ),
+                ("http://host3:8080", T),
+                ("http://host4:8080", T * 3 / 2),
+                ("http://host5:8080", T * 20),
+            ]),
+            failing: if rate_limited { &[] } else { host2 },
+            rate_limited: if rate_limited { host2 } else { &[] },
+            compute: operation == "compute",
+        };
+        let (client, [a, b, c]) = make_three_partition_client(transport, meter).await;
+        let keys = HashSet::from([a.clone(), b.clone(), c.clone()]);
+        let start = tokio::time::Instant::now();
+        let values: HashMap<VeniceKey<String>, Vec<u8>> = match operation {
+            "compute" => client
+                .compute(keys, vec![], 1, 0, &test_context())
+                .await
+                .unwrap(),
+            "stream" => {
+                let response = client
+                    .stream_batch_get(keys, &test_context())
+                    .await
+                    .unwrap();
+                assert!(response.is_full_response);
+                response
+                    .value_map
+                    .into_iter()
+                    .map(|(k, e)| (k, e.avro_value.to_vec()))
+                    .collect()
+            }
+            _ => client
+                .batch_get(keys, &test_context())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(k, e)| (k, e.avro_value.to_vec()))
+                .collect(),
+        };
+        let case = format!("{operation}, 429: {rate_limited}");
+        // The caller has every value once the retry answers `b`.
+        assert_eq!(start.elapsed(), T * 2, "{case}");
+        assert_eq!(
+            values,
+            HashMap::from([
+                (a.clone(), b"http://host1:8080".to_vec()),
+                (b.clone(), b"http://host3:8080".to_vec()),
+                (c.clone(), b"http://host4:8080".to_vec()),
+            ]),
+            "{case}"
+        );
+
+        tokio::time::sleep(T * 40).await;
+        tokio::task::yield_now().await;
+        let calls = |status| {
+            crate::metrics::test_metrics::get_counter_value_with_dimension(
+                &reader,
+                "venice.fast_client.call_count",
+                crate::metrics::DIM_HTTP_STATUS_CODE,
+                status,
+            )
+        };
+        assert_eq!(
+            (calls("200"), calls("500"), calls("429")),
+            expected,
+            "{case}"
+        );
     }
 }
 
