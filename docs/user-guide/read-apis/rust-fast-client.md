@@ -69,6 +69,9 @@ Values are `apache_avro::types::Value`s, decoded with the schema each value was 
 logical types are not converted: a `timestamp-millis` field reads as a `Long` and a `uuid` as a `String`. `batch_get`
 returns the keys that were found with their values.
 
+When serializing a map as a composite key, the client rejects any integer that does not fit its declared Avro `int`
+field, including nested fields, rather than truncating it and reading a different key.
+
 Without ZooKeeper, `discovery::StaticServiceTransportFactory` takes a fixed list of hosts per service, for example
 routers and servers behind load balancers. Other registries can be plugged in by implementing
 `transport::ServiceTransportFactory`.
@@ -215,9 +218,10 @@ does when SSL is not enabled: of a service that lists `https` and then `http`, t
 service that lists only `https` has no hosts for it.
 
 Reads go to the servers' HTTP API through the client's `HyperHttpClient`, and so do the client's other requests to the
-replicas: heartbeats, connection warmup and dictionary fetches. An application can pass a client of its own with
-`http_client`, or have every request of the one the builder makes go through an `HttpMiddleware`, for example to add
-headers or record traces. Neither replaces HTTP: the client has no gRPC transport for reads, as Java's `setUseGrpc`
+replicas: heartbeats, connection warmup and dictionary fetches. The built-in HTTP transport omits the path and query
+from GET errors and debug logs so the encoded key does not appear there. An application can pass a client of its own
+with `http_client`, or have every request of the one the builder makes go through an `HttpMiddleware`, for example to
+add headers or record traces. Neither replaces HTTP: the client has no gRPC transport for reads, as Java's `setUseGrpc`
 provides, and takes no other transport for them, as a caller-supplied R2 client does in Java. A
 `ServiceTransportFactory` supplies the transports for cluster discovery and the store's metadata, and can replace those
 entirely.

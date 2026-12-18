@@ -5,7 +5,8 @@
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::metadata_response::MetadataResponseRecord;
 use apache_avro::schema::{
-    ArraySchema, FixedSchema, MapSchema, Name, RecordField, RecordSchema, UnionSchema,
+    ArraySchema, FixedSchema, MapSchema, Name, NamesRef, Namespace, RecordField, RecordSchema,
+    ResolvedSchema, UnionSchema,
 };
 use apache_avro::{Schema, from_avro_datum, to_avro_datum, to_value, types::Value as AvroValue};
 use serde::Serialize;
@@ -320,19 +321,25 @@ pub fn serialize_key<K: Serialize>(schema: &Schema, key: &K) -> VeniceResult<Vec
     // `Long(9_000_000_000)` against an `"int"` schema resolves to
     // `Int(410065408)`, i.e. a successful read of the wrong row.
     //
-    // Restricting the call is not enough on its own, because `resolve` recurses
-    // into record fields and performs the same promotion one level down. The
-    // range check therefore runs first, against the declared field types, since
-    // after resolution the original width is no longer recoverable.
+    // Resolution narrows integer fields even inside nested structures. Check
+    // the original values before resolution loses their width.
     let value = match value {
         AvroValue::Map(_) => {
-            reject_out_of_range_int_fields(schema, &value)?;
-            value.resolve(schema).map_err(|e| {
+            let resolution_error = |e| {
                 VeniceError::SerializationError(format!(
                     "Failed to resolve composite key against schema: {}",
                     e
                 ))
-            })?
+            };
+            let resolved = ResolvedSchema::try_from(schema).map_err(resolution_error)?;
+            reject_out_of_range_int_fields(
+                schema,
+                &value,
+                resolved.get_names(),
+                &schema.namespace(),
+                "key",
+            )?;
+            value.resolve(schema).map_err(resolution_error)?
         }
         other => other,
     };
@@ -341,45 +348,74 @@ pub fn serialize_key<K: Serialize>(schema: &Schema, key: &K) -> VeniceResult<Vec
     })
 }
 
-/// Reject a composite-key field whose value does not fit its declared Avro type.
-///
-/// `Value::resolve` promotes numerics rather than failing, so a `Long` against
-/// an `"int"` field becomes `n as i32` — a silent truncation that produces a
-/// successful read of a different row. The top-level scalar case is handled by
-/// not calling `resolve` at all; a record field has to be checked explicitly,
-/// before resolution, because afterwards the original value is gone.
-///
-/// Only the narrowing direction is checked. Widening (`Int` into a `"long"`
-/// field) is lossless and is left to `resolve`, as is every non-numeric
-/// mismatch, which `resolve` already rejects.
-fn reject_out_of_range_int_fields(schema: &Schema, value: &AvroValue) -> VeniceResult<()> {
-    let (Schema::Record(record), AvroValue::Map(fields)) = (schema, value) else {
-        return Ok(());
+/// Reject overflowing `long` to `int` conversions along the path `Value::resolve` takes.
+/// The resolver itself reports incompatible shapes and missing fields.
+fn reject_out_of_range_int_fields(
+    schema: &Schema,
+    value: &AvroValue,
+    names: &NamesRef<'_>,
+    namespace: &Namespace,
+    field_name: &str,
+) -> VeniceResult<()> {
+    let value = match value {
+        AvroValue::Union(_, inner) => inner.as_ref(),
+        other => other,
     };
 
-    for field in &record.fields {
-        let Some(supplied) = fields.get(&field.name) else {
-            continue; // a missing field is `resolve`'s to reject
-        };
-        // Unwrap one union level: a nullable field declares ["null", "int"].
-        let declared = match &field.schema {
-            Schema::Union(u) => u.variants().iter().find(|v| !matches!(v, Schema::Null)),
-            other => Some(other),
-        };
-        if !matches!(declared, Some(Schema::Int)) {
-            continue;
+    match (schema, value) {
+        (Schema::Int, AvroValue::Long(n)) if i32::try_from(*n).is_err() => {
+            Err(VeniceError::SerializationError(format!(
+                "Key field '{field_name}' is declared int but the value does not fit in 32 bits; \
+                 resolving it would silently truncate the key"
+            )))
         }
-        if let AvroValue::Long(n) = supplied
-            && i32::try_from(*n).is_err()
-        {
-            return Err(VeniceError::SerializationError(format!(
-                "Key field '{}' is declared int but {} does not fit in 32 bits; \
-                 resolving it would silently truncate the key and read a different row",
-                field.name, n
-            )));
+        (Schema::Record(record), _) => {
+            for field in &record.fields {
+                let supplied = match value {
+                    AvroValue::Map(fields) => fields.get(&field.name),
+                    AvroValue::Record(fields) => fields
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == &field.name)
+                        .map(|(_, value)| value),
+                    _ => None,
+                };
+                if let Some(supplied) = supplied {
+                    reject_out_of_range_int_fields(
+                        &field.schema,
+                        supplied,
+                        names,
+                        namespace,
+                        &field.name,
+                    )?;
+                }
+            }
+            Ok(())
         }
+        (Schema::Array(array), AvroValue::Array(items)) => items.iter().try_for_each(|item| {
+            reject_out_of_range_int_fields(&array.items, item, names, namespace, field_name)
+        }),
+        (Schema::Map(map), AvroValue::Map(entries)) => entries.values().try_for_each(|entry| {
+            reject_out_of_range_int_fields(&map.types, entry, names, namespace, field_name)
+        }),
+        (Schema::Union(union), _) => {
+            if let Some((_, branch)) =
+                union.find_schema_with_known_schemata(value, Some(names), namespace)
+            {
+                reject_out_of_range_int_fields(branch, value, names, namespace, field_name)?;
+            }
+            Ok(())
+        }
+        (Schema::Ref { name }, _) => {
+            let name = name.fully_qualified_name(namespace);
+            if let Some(schema) = names.get(&name) {
+                reject_out_of_range_int_fields(schema, value, names, &name.namespace, field_name)?;
+            }
+            Ok(())
+        }
+        // Leave other conversions and schema mismatches to the Avro resolver.
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Deserialize an Avro-encoded store value using a schema string fetched from the
@@ -1527,9 +1563,81 @@ mod tests {
                  {"name":"memberId","type":"long"}]}"#,
         )
         .unwrap();
-        let mut ok: BTreeMap<String, i64> = BTreeMap::new();
+        let mut ok: BTreeMap<String, i32> = BTreeMap::new();
         ok.insert("memberId".to_string(), 7);
         assert!(serialize_key(&widening, &ok).is_ok());
+
+        let int_or_long = Schema::parse_str(
+            r#"{"type":"record","name":"K","fields":[
+                 {"name":"version","type":["int","long"]}]}"#,
+        )
+        .unwrap();
+        let bytes = serialize_key(&int_or_long, &key).unwrap();
+        assert_eq!(
+            from_avro_datum(&int_or_long, &mut Cursor::new(bytes), None).unwrap(),
+            AvroValue::Record(vec![(
+                "version".to_string(),
+                AvroValue::Union(1, Box::new(AvroValue::Long(key["version"]))),
+            )]),
+        );
+    }
+
+    #[test]
+    fn test_serialize_key_record_rejects_out_of_range_nested_ints() {
+        #[derive(Serialize)]
+        struct Part {
+            version: i64,
+        }
+
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"Key","fields":[
+                 {"name":"part","type":["null",{"type":"record","name":"Part","fields":[
+                   {"name":"version","type":"int"}]}]}]}"#,
+        )
+        .unwrap();
+        let map_key = |version| BTreeMap::from([("part", BTreeMap::from([("version", version)]))]);
+        let struct_key = |version| BTreeMap::from([("part", Some(Part { version }))]);
+
+        let fits = i64::from(i32::MAX);
+        assert_eq!(
+            serialize_key(&schema, &map_key(fits)).unwrap(),
+            serialize_key(&schema, &struct_key(fits)).unwrap(),
+        );
+        for result in [
+            serialize_key(&schema, &map_key(fits + 1)),
+            serialize_key(&schema, &struct_key(i64::from(i32::MIN) - 1)),
+        ] {
+            assert!(matches!(
+                result,
+                Err(VeniceError::SerializationError(message)) if message.contains("version")
+                    && message.contains("does not fit")
+            ));
+        }
+    }
+
+    #[test]
+    fn test_serialize_key_record_rejects_out_of_range_ints_in_referenced_records() {
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"Key","namespace":"test.keys","fields":[
+                 {"name":"part","type":{"type":"record","name":"Part","fields":[
+                   {"name":"version","type":"int"}]}},
+                 {"name":"related","type":{"type":"map","values":{"type":"array","items":"Part"}}}
+               ]}"#,
+        )
+        .unwrap();
+        let key = |version| {
+            serde_json::json!({
+                "part": {"version": 1},
+                "related": {"test": [{"version": version}]}
+            })
+        };
+
+        assert!(serialize_key(&schema, &key(7)).is_ok());
+        assert!(matches!(
+            serialize_key(&schema, &key(i64::from(i32::MAX) + 1)),
+            Err(VeniceError::SerializationError(message)) if message.contains("version")
+                && message.contains("does not fit")
+        ));
     }
 
     /// A field the schema does not declare is rejected rather than dropped.
