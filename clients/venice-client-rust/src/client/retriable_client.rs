@@ -583,27 +583,6 @@ async fn send_multi_key_retry_result<K, V>(
     }
 }
 
-/// Marks an attempt discarded when dropped while armed, so that it records no app-level metrics.
-struct DiscardOnDrop(Option<AbandonSignal>);
-
-impl DiscardOnDrop {
-    fn new(signal: AbandonSignal) -> Self {
-        Self(Some(signal))
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for DiscardOnDrop {
-    fn drop(&mut self) {
-        if let Some(signal) = &self.0 {
-            signal.mark();
-        }
-    }
-}
-
 struct AbortOnDrop(Option<tokio::task::AbortHandle>);
 
 impl AbortOnDrop {
@@ -624,13 +603,13 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Run a retried multi-key request in a task of its own and wait for its answer.
+/// Run a retried request in a task of its own and wait for its answer.
 ///
 /// A caller that drops the returned future stops waiting but cancels nothing: the request runs on
 /// as if it were still awaited, so the retry still fires at the threshold, the attempt that loses
 /// the race is still marked discarded, both attempts finish (the original's Helix group latency is
-/// recorded when it completes) and the request records its metrics once. Racing the attempts in
-/// the caller's own future would drop the race with the future.
+/// recorded when it completes) and the request records the metrics it would record if awaited.
+/// Racing the attempts in the caller's own future would drop the race with the future.
 ///
 /// **Java**: cancelling the caller's future does not reach the requests under it.
 /// `HelixGroupRoutingStrategy` records the group latency when the request's result future
@@ -886,7 +865,7 @@ impl RetriableAvroGenericStoreClient {
         let original_route = SelectedRoute::new();
         let orig_route_slot = original_route.clone();
         let orig_read = Arc::clone(&read);
-        let original_handle = tokio::spawn(async move {
+        let mut original_handle = tokio::spawn(async move {
             orig_delegate
                 .get_speculative(
                     &orig_key,
@@ -900,8 +879,6 @@ impl RetriableAvroGenericStoreClient {
                 )
                 .await
         });
-
-        tokio::pin!(original_handle);
 
         // Race original request against the long-tail timer.
         // `biased` prefers the original: if it answered in the same wakeup the timer fired,
@@ -948,31 +925,43 @@ impl RetriableAvroGenericStoreClient {
                     // **Java**: the error retry runs through the same `retryTask`, which builds
                     // `createRetryRequestContext()` and so excludes the replica the original
                     // used — the one that just failed.
-                    let error_retry_result = match self
-                        .delegate
-                        .get_speculative(
-                            key,
-                            call_context,
-                            SpeculativeAttempt {
-                                abandon_signal: None,
-                                publish_route: None,
-                                exclude_route: Some(&original_route),
-                            },
-                            &*read,
-                        )
-                        .await
-                    {
-                        Ok(value) => {
-                            request_context
-                                .get_retry_context_mut()
-                                .unwrap()
-                                .set_retry_win(true);
-                            Ok(value)
-                        }
-                        Err(_) => result, // Retry also failed, return original error
-                    };
-                    self.record_single_get_retry_metrics(&request_context);
-                    error_retry_result
+                    //
+                    // Like a long-tail retry, the error retry runs in a task of its own, so a
+                    // caller that stops waiting does not cancel it (see Path 2).
+                    let retry_client = self.clone();
+                    let key = key.clone();
+                    let call_context = call_context.clone();
+                    run_to_completion(
+                        async move {
+                            let error_retry_result = match retry_client
+                                .delegate
+                                .get_speculative(
+                                    &key,
+                                    &call_context,
+                                    SpeculativeAttempt {
+                                        abandon_signal: None,
+                                        publish_route: None,
+                                        exclude_route: Some(&original_route),
+                                    },
+                                    &*read,
+                                )
+                                .await
+                            {
+                                Ok(value) => {
+                                    request_context
+                                        .get_retry_context_mut()
+                                        .unwrap()
+                                        .set_retry_win(true);
+                                    Ok(value)
+                                }
+                                Err(_) => result, // Retry also failed, return original error
+                            };
+                            retry_client.record_single_get_retry_metrics(&request_context);
+                            error_retry_result
+                        },
+                        "Error-retried get",
+                    )
+                    .await
                 }
             };
         }
@@ -1010,7 +999,7 @@ impl RetriableAvroGenericStoreClient {
         // than read here, so the retry sees a replica the original publishes after this point.
         let excluded = original_route.clone();
         let retry_read = Arc::clone(&read);
-        let retry_handle = tokio::spawn(async move {
+        let mut retry_handle = tokio::spawn(async move {
             retry_delegate
                 .get_speculative(
                     &retry_key,
@@ -1024,90 +1013,98 @@ impl RetriableAvroGenericStoreClient {
                 )
                 .await
         });
-        tokio::pin!(retry_handle);
 
-        // A caller that drops this read while both attempts are in flight leaves nothing here to
-        // decide which one answered, and each would record the request when it finishes. The
-        // retry is then the discarded side, as when the original answers first, so the request is
-        // recorded once, as Java records it.
-        let mut discard_retry_on_drop = DiscardOnDrop::new(retry_abandon_signal.clone());
-
-        // Race the original (still running) and the retry.
-        // First successful result wins. If both fail, return the original error.
-        // Both attempts run to completion: the loser's RequestTracker feeds the routing
-        // timeout and the instance's pending-request counter.
-        // **Java**: CompletableFuture.allOf(originalRequestFuture, retryFuture).whenComplete(...)
-        let result = {
-            let retry_ctx = request_context.get_retry_context_mut().unwrap();
-            tokio::select! {
-                biased;
-                orig_result = &mut original_handle => {
-                    discard_retry_on_drop.disarm();
-                    match orig_result {
-                        Ok(Ok(value)) => {
-                            // **Java**: requestContext.retryContext.retryWin = false;
-                            retry_abandon_signal.mark();
-                            retry_ctx.set_retry_win(false);
-                            Ok(value)
-                        }
-                        Ok(Err(orig_err)) => {
-                            // Original failed — wait for retry.
-                            match retry_handle.await {
+        // Once the retry is sent, the race runs in a task of its own, so a caller that stops
+        // waiting changes nothing about it: the request records what it would record if the
+        // caller still waited, retry metrics included. That is once when the first attempt to
+        // finish answers, as the other is then marked discarded, and by both attempts when the
+        // first to finish fails (see `AbandonSignal`). A get dropped before the threshold sends no
+        // retry, where Java's timer still sends one; running the race in its own task from the
+        // start would cost every single get another task.
+        // **Java**: cancelling the caller's future does not reach the attempts under it, and
+        // `StatsAvroGenericStoreClient.recordRequestMetrics` records the request once, from the
+        // retry layer's own future (line 143).
+        let retry_client = self.clone();
+        run_to_completion(
+            async move {
+                // Race the original (still running) and the retry.
+                // First successful result wins. If both fail, return the original error.
+                // Both attempts run to completion: the loser's RequestTracker feeds the routing
+                // timeout and the instance's pending-request counter.
+                // **Java**: CompletableFuture.allOf(originalRequestFuture, retryFuture).whenComplete(...)
+                let result = {
+                    let retry_ctx = request_context.get_retry_context_mut().unwrap();
+                    tokio::select! {
+                        biased;
+                        orig_result = &mut original_handle => {
+                            match orig_result {
                                 Ok(Ok(value)) => {
-                                    retry_ctx.set_retry_win(true);
-                                    Ok(value)
-                                }
-                                Ok(Err(_retry_err)) => Err(orig_err),
-                                Err(join_err) => Err(VeniceError::ClientException(
-                                    format!("Retry get task failed: {join_err}")
-                                )),
-                            }
-                        }
-                        Err(join_err) => {
-                            retry_abandon_signal.mark();
-                            Err(VeniceError::ClientException(
-                                format!("Original get task failed: {join_err}")
-                            ))
-                        }
-                    }
-                }
-                retry_result = &mut retry_handle => {
-                    discard_retry_on_drop.disarm();
-                    match retry_result {
-                        Ok(Ok(value)) => {
-                            // **Java**: requestContext.retryContext.retryWin = true;
-                            original_abandon_signal.mark();
-                            retry_ctx.set_retry_win(true);
-                            Ok(value)
-                        }
-                        Ok(Err(_retry_err)) => {
-                            // Retry failed — wait for original.
-                            match original_handle.await {
-                                Ok(Ok(value)) => {
+                                    // **Java**: requestContext.retryContext.retryWin = false;
+                                    retry_abandon_signal.mark();
                                     retry_ctx.set_retry_win(false);
                                     Ok(value)
                                 }
-                                Ok(Err(orig_err)) => Err(orig_err),
-                                Err(join_err) => Err(VeniceError::ClientException(
-                                    format!("Original get task failed: {join_err}")
-                                )),
+                                Ok(Err(orig_err)) => {
+                                    // Original failed — wait for retry.
+                                    match (&mut retry_handle).await {
+                                        Ok(Ok(value)) => {
+                                            retry_ctx.set_retry_win(true);
+                                            Ok(value)
+                                        }
+                                        Ok(Err(_retry_err)) => Err(orig_err),
+                                        Err(join_err) => Err(VeniceError::ClientException(
+                                            format!("Retry get task failed: {join_err}")
+                                        )),
+                                    }
+                                }
+                                Err(join_err) => {
+                                    retry_abandon_signal.mark();
+                                    Err(VeniceError::ClientException(
+                                        format!("Original get task failed: {join_err}")
+                                    ))
+                                }
                             }
                         }
-                        Err(join_err) => {
-                            // Retry task panicked — wait for original.
-                            match original_handle.await {
-                                Ok(orig_result) => orig_result,
-                                Err(join_err2) => Err(VeniceError::ClientException(
-                                    format!("Both tasks failed: original={join_err2}, retry={join_err}")
-                                )),
+                        retry_result = &mut retry_handle => {
+                            match retry_result {
+                                Ok(Ok(value)) => {
+                                    // **Java**: requestContext.retryContext.retryWin = true;
+                                    original_abandon_signal.mark();
+                                    retry_ctx.set_retry_win(true);
+                                    Ok(value)
+                                }
+                                Ok(Err(_retry_err)) => {
+                                    // Retry failed — wait for original.
+                                    match (&mut original_handle).await {
+                                        Ok(Ok(value)) => {
+                                            retry_ctx.set_retry_win(false);
+                                            Ok(value)
+                                        }
+                                        Ok(Err(orig_err)) => Err(orig_err),
+                                        Err(join_err) => Err(VeniceError::ClientException(
+                                            format!("Original get task failed: {join_err}")
+                                        )),
+                                    }
+                                }
+                                Err(join_err) => {
+                                    // Retry task panicked — wait for original.
+                                    match (&mut original_handle).await {
+                                        Ok(orig_result) => orig_result,
+                                        Err(join_err2) => Err(VeniceError::ClientException(
+                                            format!("Both tasks failed: original={join_err2}, retry={join_err}")
+                                        )),
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
-        };
-        self.record_single_get_retry_metrics(&request_context);
-        result
+                };
+                retry_client.record_single_get_retry_metrics(&request_context);
+                result
+            },
+            "Retried get",
+        )
+        .await
     }
 
     /// Multi-key streaming retry for both batch-get and compute operations.

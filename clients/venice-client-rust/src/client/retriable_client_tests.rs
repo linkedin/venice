@@ -3276,6 +3276,191 @@ async fn test_a_partial_request_with_unanswered_keys_records_no_retry_win() {
     );
 }
 
+/// What one single get with long-tail retry records: the requests it sent, its `call_count` for
+/// 200 and 500, and its retry calls and wins. The caller gives up after `drop_after`, or waits for
+/// the answer when it is `None`.
+async fn record_single_get_with_retry(
+    original_delay: Duration,
+    original_fails: bool,
+    retry_delay: Duration,
+    retry_fails: bool,
+    drop_after: Option<Duration>,
+) -> (usize, (u64, u64), (u64, u64)) {
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let transport = Arc::new(SequentialTransportClient::new(
+        original_delay,
+        original_fails,
+        retry_delay,
+        retry_fails,
+    ));
+    let config = ClientConfig::builder()
+        .store_name("dropped_get_store")
+        .routing_request_default_timeout(Duration::from_secs(60))
+        .client_routing_strategy_type(HELIX_ASSISTED_FOR_KNOWN_REPLICA)
+        .build()
+        .expect("Failed to build test config");
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    let replica1 = "http://host1:8080".to_string();
+    let replica2 = "http://host2:8080".to_string();
+    metadata.insert_replicas_for_test(1, 0, vec![replica1.clone(), replica2.clone()]);
+    metadata.update_helix_group_info_for_test(HashMap::from([(replica1, 0), (replica2, 0)]));
+    let client = RetriableAvroGenericStoreClient {
+        delegate: Arc::new(AvroGenericStoreClient::new_with_transport_and_meter(
+            metadata,
+            config,
+            transport.clone(),
+            meter,
+        )),
+        long_tail_retry_threshold_for_single_get: LONG_TAIL_RETRY_THRESHOLD,
+        single_key_long_tail_retry_manager: None,
+        long_tail_retry_threshold_for_batch_get: Duration::ZERO,
+        batch_get_retry_threshold_map: None,
+        multi_key_long_tail_retry_manager: None,
+        batch_get_retry_range_explicit: false,
+        compute_retry_range_explicit: false,
+        compute_retry_threshold_map: None,
+    };
+
+    let key = VeniceKey::from_string("test_key".to_string());
+    match drop_after {
+        Some(drop_after) => {
+            let dropped = tokio::time::timeout(drop_after, client.get(&key, &test_context())).await;
+            assert!(dropped.is_err(), "the caller stops waiting first");
+        }
+        None => {
+            let _ = client.get(&key, &test_context()).await;
+        }
+    }
+
+    tokio::time::sleep(LONG_TAIL_RETRY_THRESHOLD * 40).await;
+    tokio::task::yield_now().await;
+    let calls = |status| {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            "venice.fast_client.call_count",
+            crate::metrics::DIM_HTTP_STATUS_CODE,
+            status,
+        )
+    };
+    let retry_count = |name| {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            name,
+            "venice.store.name",
+            "dropped_get_store",
+        )
+    };
+    (
+        transport.call_count.load(Ordering::SeqCst),
+        (calls("200"), calls("500")),
+        (
+            retry_count(crate::metrics::METRIC_RETRY_CALL_COUNT),
+            retry_count(crate::metrics::METRIC_RETRY_REQUEST_WIN_COUNT),
+        ),
+    )
+}
+
+/// A caller that drops a get once its retry is sent stops waiting but cancels nothing: the race
+/// runs on and records what an awaited get records, retry metrics included. The first attempt to
+/// answer wins and the request is recorded once; when the first attempt to finish fails, both
+/// attempts are recorded, as the user guide says, where Java records the request once. Dropped
+/// before its retry is sent, the get sends none, where Java's timer still fires one.
+///
+/// **Java**: cancelling the caller's future does not reach the attempts under it, and
+/// `StatsAvroGenericStoreClient.recordRequestMetrics` records the request once, from the retry
+/// layer's own future (line 143), which a successful retry completes whatever the original does
+/// (`RetriableAvroGenericStoreClient.java` lines 189-204).
+#[tokio::test(start_paused = true)]
+async fn test_a_dropped_get_records_what_an_awaited_one_does() {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    // (original delay, original fails, retry delay, retry fails, caller gives up after, whether
+    // the retry is sent by then, (requests sent, (200s, 500s), (retry calls, retry wins)))
+    let cases = [
+        // Dropped before the threshold.
+        (
+            T * 3,
+            false,
+            T * 10,
+            false,
+            T / 2,
+            false,
+            (1, (1, 0), (0, 0)),
+        ),
+        // The original answers first.
+        (
+            T * 3,
+            false,
+            T * 10,
+            false,
+            T * 2,
+            true,
+            (2, (1, 0), (1, 0)),
+        ),
+        // The retry answers first, and the original then answers or fails.
+        (
+            T * 20,
+            false,
+            T * 2,
+            false,
+            T * 2,
+            true,
+            (2, (1, 0), (1, 1)),
+        ),
+        (T * 20, true, T * 2, false, T * 2, true, (2, (1, 0), (1, 1))),
+        // The first attempt to finish fails: both attempts are recorded.
+        (T * 2, true, T * 5, false, T * 3, true, (2, (1, 1), (1, 1))),
+        (T * 5, false, T, true, T * 3, true, (2, (1, 1), (1, 0))),
+        (T * 3, true, T * 5, true, T * 4, true, (2, (0, 2), (1, 0))),
+        // The original fails before the threshold, and its error retry answers.
+        (T / 2, true, T * 2, false, T, true, (2, (1, 1), (1, 1))),
+    ];
+    for (
+        original_delay,
+        original_fails,
+        retry_delay,
+        retry_fails,
+        drop_after,
+        retry_sent,
+        expected,
+    ) in cases
+    {
+        let case = format!(
+            "original {original_delay:?} fails {original_fails}, retry {retry_delay:?} fails \
+             {retry_fails}, drop {drop_after:?}"
+        );
+        let dropped = record_single_get_with_retry(
+            original_delay,
+            original_fails,
+            retry_delay,
+            retry_fails,
+            Some(drop_after),
+        )
+        .await;
+        assert_eq!(dropped, expected, "{case}");
+        if retry_sent {
+            let awaited = record_single_get_with_retry(
+                original_delay,
+                original_fails,
+                retry_delay,
+                retry_fails,
+                None,
+            )
+            .await;
+            assert_eq!(awaited, expected, "{case}, awaited");
+        }
+    }
+}
+
 /// A caller that drops a batch get stops waiting but cancels nothing: the request runs on as if it
 /// were still awaited, so the retry still fires at the threshold, both attempts finish (the
 /// original's Helix group latency is recorded when it completes) and the request's metrics record
@@ -3285,85 +3470,6 @@ async fn test_a_partial_request_with_unanswered_keys_records_no_retry_win() {
 /// `HelixGroupRoutingStrategy` records the group latency when the request's result future
 /// completes (lines 108-112), and `StatsAvroGenericStoreClient.recordRequestMetrics` records the
 /// request once, from the retry layer's own future (line 143).
-/// A caller that drops a get while both attempts are in flight stops waiting but cancels
-/// neither, and the request is recorded once, by the original, as Java records it once
-/// (`StatsAvroGenericStoreClient.recordRequestMetrics`). Dropped before the threshold, the get
-/// sends no retry, where Java's timer still fires one.
-#[tokio::test(start_paused = true)]
-async fn test_a_dropped_get_is_recorded_once() {
-    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
-    // (original delay, retry delay, caller gives up after, requests sent in the end)
-    for (original_delay, retry_delay, drop_after, sent) in [
-        (T * 3, T * 10, T / 2, 1),
-        (T * 3, T * 10, T * 2, 2),
-        (T * 20, T * 2, T * 2, 2),
-    ] {
-        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
-        let meter = {
-            use opentelemetry::metrics::MeterProvider;
-            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
-        };
-        let transport = Arc::new(SequentialTransportClient::new(
-            original_delay,
-            false,
-            retry_delay,
-            false,
-        ));
-        let config = ClientConfig::builder()
-            .store_name("dropped_get_store")
-            .routing_request_default_timeout(Duration::from_secs(60))
-            .client_routing_strategy_type(HELIX_ASSISTED_FOR_KNOWN_REPLICA)
-            .build()
-            .expect("Failed to build test config");
-        let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
-            config.clone(),
-            Arc::new(FixedTransport(vec![])),
-        ));
-        metadata.set_ready_with_version(1);
-        metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
-        metadata.set_key_schema_for_test("\"string\"");
-        let replica1 = "http://host1:8080".to_string();
-        let replica2 = "http://host2:8080".to_string();
-        metadata.insert_replicas_for_test(1, 0, vec![replica1.clone(), replica2.clone()]);
-        metadata.update_helix_group_info_for_test(HashMap::from([(replica1, 0), (replica2, 0)]));
-        let client = RetriableAvroGenericStoreClient {
-            delegate: Arc::new(AvroGenericStoreClient::new_with_transport_and_meter(
-                metadata,
-                config,
-                transport.clone(),
-                meter,
-            )),
-            long_tail_retry_threshold_for_single_get: T,
-            single_key_long_tail_retry_manager: None,
-            long_tail_retry_threshold_for_batch_get: Duration::ZERO,
-            batch_get_retry_threshold_map: None,
-            multi_key_long_tail_retry_manager: None,
-            batch_get_retry_range_explicit: false,
-            compute_retry_range_explicit: false,
-            compute_retry_threshold_map: None,
-        };
-
-        let key = VeniceKey::from_string("test_key".to_string());
-        let dropped = tokio::time::timeout(drop_after, client.get(&key, &test_context())).await;
-        assert!(dropped.is_err(), "the caller stops waiting first");
-
-        tokio::time::sleep(T * 40).await;
-        tokio::task::yield_now().await;
-        let case =
-            format!("original {original_delay:?}, retry {retry_delay:?}, drop {drop_after:?}");
-        assert_eq!(transport.call_count.load(Ordering::SeqCst), sent, "{case}");
-        let calls = |status| {
-            crate::metrics::test_metrics::get_counter_value_with_dimension(
-                &reader,
-                "venice.fast_client.call_count",
-                crate::metrics::DIM_HTTP_STATUS_CODE,
-                status,
-            )
-        };
-        assert_eq!((calls("200"), calls("500")), (1, 0), "{case}");
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn test_a_dropped_batch_get_runs_on_and_is_recorded_once() {
     const T: Duration = LONG_TAIL_RETRY_THRESHOLD;

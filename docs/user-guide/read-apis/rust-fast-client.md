@@ -175,8 +175,8 @@ tracking, metadata refresh interval and request timeouts, with the same defaults
 replica, and long-tail retry is on: a single get is retried after 1 ms, and a batch get or compute after a threshold
 that grows with the number of keys. As in Java, any of the three `long_tail_retry_enabled_for_*` flags turns retry on
 for all three operations, so turning one of them off does nothing while another is on. A single get that the application
-stops waiting for, for example with a timeout, sends no retry if it has not sent one yet, where Java's still does; a
-batch get or compute runs on to completion, retry included, as in Java.
+stops waiting for, for example with a timeout, sends no retry if it has not sent one yet, where Java's still does. Once
+it has sent one, it runs on to completion like a batch get or compute, retry included, as in Java.
 
 Servers can advertise batch-get and compute retry thresholds for their cluster, set with
 `server.fast.client.multi.key.long.tail.retry.thresholds.ms`. As in Java, the client then uses those in place of its
