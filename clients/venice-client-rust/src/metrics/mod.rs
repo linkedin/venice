@@ -59,8 +59,10 @@
 //! The client records `call_count`, `call_time`, the key counts and the serialization,
 //! submission-to-handling, decompression and deserialization times for each attempt of a read,
 //! below its retry layer, where Java's `StatsAvroGenericStoreClient` records them once per read,
-//! above it. The side of a long-tail retry race the client discards records nothing, but a
-//! single get whose first attempt fails and whose error retry answers it is recorded twice.
+//! above it, timed from the read's start. The side of a long-tail retry race the client discards
+//! records nothing, so a read whose first attempt to finish answers is recorded once. When that
+//! attempt fails, both attempts are recorded. A read its retry answers is recorded by the retry:
+//! timed from the retry's send, and for a batch get or compute, with the keys the retry asked for.
 //! `transport_time`, the time an attempt spends in the HTTP transport, has no Java counterpart.
 //!
 //! The per-replica `route.*` metrics are off by default, as in Java;
