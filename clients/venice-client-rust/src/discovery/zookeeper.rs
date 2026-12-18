@@ -7,6 +7,7 @@ use crate::error::{VeniceError, VeniceResult};
 use crate::transport::TransportClient;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -92,6 +93,8 @@ struct Inner {
     config: ZkD2Config,
     base_path: String,
     session: tokio::sync::Mutex<Option<zk::Client>>,
+    /// [`RESYNC_INTERVAL`], unless a test shortens it.
+    resync_interval: Duration,
 }
 
 /// One read of a service: its hosts, plus watches that fire when the service record, the cluster
@@ -126,6 +129,41 @@ impl Watches {
     }
 }
 
+/// The host records one transport has read, by child node name, so that a change of the host
+/// list reads only the hosts that are new.
+///
+/// Java: rest.li's `ZooKeeperEphemeralStore.EphemeralStoreWatcher` keeps `_childrenMap` the same
+/// way (`calculateChildrenDeltaAndUpdateState`) and empties it when the host-list node is created
+/// anew (`initCurrentNode`).
+#[derive(Default)]
+struct HostRecords {
+    /// The host-list node the records were read from: its path and the zxid that created it.
+    /// Child names start over in a node created anew, so records of an earlier node never apply.
+    node: Option<(String, i64)>,
+    by_child: HashMap<String, D2Uris>,
+}
+
+impl HostRecords {
+    /// Keeps the records of `children` of the host-list node at `path` created by `czxid`, and
+    /// forgets the rest.
+    fn retain(&mut self, path: &str, czxid: i64, children: &[String]) {
+        if self
+            .node
+            .as_ref()
+            .is_some_and(|(node, created)| node == path && *created == czxid)
+        {
+            let listed: HashSet<&str> = children.iter().map(String::as_str).collect();
+            self.by_child
+                .retain(|child, _| listed.contains(child.as_str()));
+        } else {
+            *self = Self {
+                node: Some((path.to_string(), czxid)),
+                by_child: HashMap::new(),
+            };
+        }
+    }
+}
+
 /// Why a read of a service failed.
 enum ReadError {
     /// A request failed in a way that means the session is gone (see [`session_gone`]): reading
@@ -150,7 +188,8 @@ impl From<ReadError> for VeniceError {
 
 /// Reads of one service start over at most this many times when nodes appear while being read.
 const READ_ATTEMPTS: usize = 5;
-/// Longest time between two reads of a service, even when no watch fires.
+/// A transport reads its service again in full, every host record included, at least this often,
+/// whether or not its watches fire.
 const RESYNC_INTERVAL: Duration = Duration::from_secs(300);
 const MIN_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -165,6 +204,7 @@ impl ZkD2ServiceTransportFactory {
                 config,
                 base_path,
                 session: tokio::sync::Mutex::new(Some(client)),
+                resync_interval: RESYNC_INTERVAL,
             }),
         })
     }
@@ -182,7 +222,8 @@ impl ZkD2ServiceTransportFactory {
     ) -> VeniceResult<Arc<ServiceTransportClient>> {
         validate_service_name(service_name)?;
         let https = http_client.supports_https();
-        let snapshot = self.read_service(service_name, https).await?;
+        let mut hosts = HostRecords::default();
+        let snapshot = self.read_service(service_name, https, &mut hosts).await?;
         let Some(service) = &snapshot.service else {
             return Err(VeniceError::ServiceDiscovery(format!(
                 "service '{service_name}' is not registered under {}/services",
@@ -203,6 +244,7 @@ impl ZkD2ServiceTransportFactory {
             Arc::downgrade(&shared),
             snapshot.watches,
             https,
+            hosts,
         ));
         Ok(Arc::new(
             ServiceTransportClient::new(service_name, shared, http_client)
@@ -218,9 +260,19 @@ impl ZkD2ServiceTransportFactory {
         target: Weak<ArcSwap<EndpointSet>>,
         watches: Watches,
         https: bool,
+        mut hosts: HostRecords,
     ) {
         let mut pending = Some(watches);
         let mut backoff = MIN_BACKOFF;
+        // Watch events do not move the next resync, or a host list that keeps changing would put
+        // off reading again the records of hosts that stay. A resync that comes due while the
+        // transport is reading or backing off runs at its next wait, and the period counts from
+        // then.
+        let mut resync = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.inner.resync_interval,
+            self.inner.resync_interval,
+        );
+        resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             match pending.take() {
                 Some(watches) => {
@@ -251,9 +303,14 @@ impl ZkD2ServiceTransportFactory {
                                 self.discard(session).await;
                             }
                         },
-                        // Safety net: re-read even if no watch fires, so a missed event cannot
-                        // leave the hosts stale for longer than this.
-                        _ = tokio::time::sleep(RESYNC_INTERVAL) => {}
+                        // Safety net: re-read everything, host records included, even if no
+                        // watch fires, so that neither a missed event nor a host record changed
+                        // in place leaves the hosts stale for longer than the resync interval.
+                        // rest.li has no such re-read: its executor only delays re-setting a
+                        // watch (ZooKeeperEphemeralStore.processWatch).
+                        _ = resync.tick() => {
+                            hosts = HostRecords::default();
+                        }
                     }
                 }
                 None => {
@@ -261,7 +318,7 @@ impl ZkD2ServiceTransportFactory {
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
             }
-            let read = self.read_service(&service_name, https).await;
+            let read = self.read_service(&service_name, https, &mut hosts).await;
             let Some(shared) = target.upgrade() else {
                 return;
             };
@@ -327,9 +384,14 @@ impl ZkD2ServiceTransportFactory {
 
     /// Reads the service through the factory's session, opening a new session and reading again
     /// if a request shows that the session is gone.
-    async fn read_service(&self, service_name: &str, https: bool) -> VeniceResult<Snapshot> {
+    async fn read_service(
+        &self,
+        service_name: &str,
+        https: bool,
+        hosts: &mut HostRecords,
+    ) -> VeniceResult<Snapshot> {
         let client = self.client().await?;
-        match self.read(&client, service_name, https).await {
+        match self.read(&client, service_name, https, hosts).await {
             Err(ReadError::SessionGone(error)) => {
                 log::info!(
                     "ZooKeeper session {} is gone ({error}); opening a new one",
@@ -337,7 +399,7 @@ impl ZkD2ServiceTransportFactory {
                 );
                 self.discard(client.session_id()).await;
                 let client = self.client().await?;
-                Ok(self.read(&client, service_name, https).await?)
+                Ok(self.read(&client, service_name, https, hosts).await?)
             }
             read => Ok(read?),
         }
@@ -348,15 +410,17 @@ impl ZkD2ServiceTransportFactory {
     ///
     /// A missing service record, cluster record or host list is not an error here: it yields no
     /// hosts and a watch that fires when the node is created. `https` says whether the transport
-    /// can send `https` requests (see [`D2Service::endpoints`]).
+    /// can send `https` requests (see [`D2Service::endpoints`]). Host records already in `hosts`
+    /// are not read again.
     async fn read(
         &self,
         client: &zk::Client,
         service_name: &str,
         https: bool,
+        hosts: &mut HostRecords,
     ) -> Result<Snapshot, ReadError> {
         for _ in 0..READ_ATTEMPTS {
-            if let Some(snapshot) = self.try_read(client, service_name, https).await? {
+            if let Some(snapshot) = self.try_read(client, service_name, https, hosts).await? {
                 return Ok(snapshot);
             }
         }
@@ -374,6 +438,7 @@ impl ZkD2ServiceTransportFactory {
         client: &zk::Client,
         service_name: &str,
         https: bool,
+        hosts: &mut HostRecords,
     ) -> Result<Option<Snapshot>, ReadError> {
         let service_path = format!("{}/services/{service_name}", self.inner.base_path);
         let (bytes, service_watch) = match client.get_and_watch_data(&service_path).await {
@@ -411,19 +476,38 @@ impl ZkD2ServiceTransportFactory {
 
         let hosts_path = format!("{}/uris/{}", self.inner.base_path, service.cluster_name);
         let (children, hosts_watch) = match client.get_and_watch_children(&hosts_path).await {
-            Ok((children, _, watch)) => (children, watch),
+            Ok((children, stat, watch)) => {
+                hosts.retain(&hosts_path, stat.czxid, &children);
+                (children, watch)
+            }
             Err(zk::Error::NoNode) => match watch_creation(client, &hosts_path).await? {
-                Some(watch) => (Vec::new(), watch),
+                Some(watch) => {
+                    *hosts = HostRecords::default();
+                    (Vec::new(), watch)
+                }
                 None => return Ok(None),
             },
             Err(e) => return Err(zk_error("list", &hosts_path, e)),
         };
-        let mut records = Vec::with_capacity(children.len());
-        for child in &children {
-            let child_path = format!("{hosts_path}/{child}");
-            match client.get_data(&child_path).await {
+        // Java: EphemeralStoreWatcher reads only the children it has not read yet, all at once
+        // (ZooKeeperEphemeralStore.java:710-711, :816-820). Each request is sent when get_data is
+        // called, so all of them are on their way before the first answer is awaited.
+        let reads: Vec<_> = children
+            .iter()
+            .filter(|child| !hosts.by_child.contains_key(*child))
+            .map(|child| {
+                let child_path = format!("{hosts_path}/{child}");
+                let read = client.get_data(&child_path);
+                (child, child_path, read)
+            })
+            .collect();
+        for (child, child_path, read) in reads {
+            match read.await {
                 Ok((bytes, _)) => match D2Uris::parse(&child_path, &bytes) {
-                    Ok(record) => records.push(record),
+                    Ok(record) => {
+                        hosts.by_child.insert(child.clone(), record);
+                    }
+                    // Not kept, so it is read again at the next change.
                     Err(e) => log::warn!("skipping unreadable D2 host record: {e}"),
                 },
                 // The host went away between listing and reading; the host-list watch fires for it.
@@ -431,9 +515,14 @@ impl ZkD2ServiceTransportFactory {
                 Err(e) => return Err(zk_error("read", &child_path, e)),
             }
         }
+        let records: Vec<&D2Uris> = children
+            .iter()
+            .filter_map(|child| hosts.by_child.get(child))
+            .collect();
+        let announced = records.len();
         Ok(Some(Snapshot {
-            endpoints: service.endpoints(cluster.as_ref(), &records, https),
-            announced: records.len(),
+            endpoints: service.endpoints(cluster.as_ref(), records, https),
+            announced,
             service: Some(service),
             cluster,
             watches: Watches {
@@ -549,6 +638,17 @@ mod tests {
         address
     }
 
+    impl ZkD2ServiceTransportFactory {
+        /// Shortens the time after which the factory's transports read their service again in
+        /// full. Only possible before the factory creates a transport.
+        fn with_resync_interval(mut self, interval: Duration) -> Self {
+            Arc::get_mut(&mut self.inner)
+                .expect("the factory is not shared yet")
+                .resync_interval = interval;
+            self
+        }
+    }
+
     /// A private D2 registry under a unique root, written the way rest.li writes it.
     struct Registry {
         client: zk::Client,
@@ -655,13 +755,7 @@ mod tests {
         async fn announce(&self, cluster: &str, uri: &str, weight: f64) -> String {
             let dir = format!("{}/uris/{cluster}", self.root);
             self.client.mkdir(&dir, &persistent()).await.unwrap();
-            let record = json!({
-                "weights": {uri: weight},
-                "partitionDesc": {uri: {"0": {"weight": weight}}},
-                "clusterName": cluster,
-                "uriSpecificProperties": {}
-            });
-            let bytes = serde_json::to_vec(&record).unwrap();
+            let bytes = uri_record(cluster, uri, weight);
             let options = zk::CreateMode::EphemeralSequential.with_acls(zk::Acls::anyone_all());
             let prefix = format!("{dir}/ephemoral-");
             let (_, sequence) = self.client.create(&prefix, &bytes, &options).await.unwrap();
@@ -737,6 +831,18 @@ mod tests {
             "prioritizedSchemes": [], "partitionProperties": {"partitionType": "NONE"},
             "darkClusters": {}, "bannedUris": banned, "clusterName": cluster,
             "delegated": false, "sslSessionValidationStrings": []
+        }))
+        .unwrap()
+    }
+
+    /// A host record as rest.li's ZooKeeperAnnouncer writes it, with both `weights` and
+    /// `partitionDesc`.
+    fn uri_record(cluster: &str, uri: &str, weight: f64) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "weights": {uri: weight},
+            "partitionDesc": {uri: {"0": {"weight": weight}}},
+            "clusterName": cluster,
+            "uriSpecificProperties": {}
         }))
         .unwrap()
     }
@@ -836,6 +942,103 @@ mod tests {
             ],
         )
         .await;
+        registry.remove().await;
+    }
+
+    /// As rest.li's ephemeral store watcher does, a change of the host list reads only the hosts
+    /// that are new, so a host record changed in place is not read again then. Records read from
+    /// a host-list node that was deleted are not reused, even under the same child names.
+    #[tokio::test]
+    async fn host_list_changes_read_only_new_host_records() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        registry.register_service("svc", "svc_d2_cluster").await;
+        let first = registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17001", 1.0)
+            .await;
+        let factory = registry.factory(&address).await;
+        let transport = factory
+            .create_transport("svc", Arc::new(RecordingHttp::default()))
+            .await
+            .unwrap();
+
+        let reweighted = uri_record("svc_d2_cluster", "http://127.0.0.1:17001", 5.0);
+        registry
+            .client
+            .set_data(&first, &reweighted, None)
+            .await
+            .unwrap();
+        let second = registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17002", 1.0)
+            .await;
+        wait_for_hosts(
+            &transport,
+            &[
+                host("http://127.0.0.1:17001", 1.0),
+                host("http://127.0.0.1:17002", 1.0),
+            ],
+        )
+        .await;
+
+        // In one transaction, delete the host list and create it again with a host under the
+        // first host's child name.
+        let dir = format!("{}/uris/svc_d2_cluster", registry.root);
+        let replacement = uri_record("svc_d2_cluster", "http://127.0.0.1:17003", 1.0);
+        let ephemeral = zk::CreateMode::Ephemeral.with_acls(zk::Acls::anyone_all());
+        let mut multi = registry.client.new_multi_writer();
+        multi.add_delete(&first, None).unwrap();
+        multi.add_delete(&second, None).unwrap();
+        multi.add_delete(&dir, None).unwrap();
+        multi.add_create(&dir, &[], &persistent()).unwrap();
+        multi.add_create(&first, &replacement, &ephemeral).unwrap();
+        multi.commit().await.unwrap();
+        wait_for_hosts(&transport, &[host("http://127.0.0.1:17003", 1.0)]).await;
+        registry.remove().await;
+    }
+
+    /// The periodic resync reads every host record again, so a record changed in place is seen
+    /// within the resync interval, also while the host list keeps changing.
+    #[tokio::test]
+    async fn resync_reads_every_host_record_again() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        registry.register_service("svc", "svc_d2_cluster").await;
+        let first = registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17001", 1.0)
+            .await;
+        let factory = registry
+            .factory(&address)
+            .await
+            .with_resync_interval(Duration::from_millis(400));
+        let transport = factory
+            .create_transport("svc", Arc::new(RecordingHttp::default()))
+            .await
+            .unwrap();
+
+        let reweighted = uri_record("svc_d2_cluster", "http://127.0.0.1:17001", 5.0);
+        registry
+            .client
+            .set_data(&first, &reweighted, None)
+            .await
+            .unwrap();
+        // A second host joins and leaves every 100 ms, more often than the resync runs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut second = None;
+        while !hosts(&transport).contains(&host("http://127.0.0.1:17001", 5.0)) {
+            assert!(Instant::now() < deadline, "hosts {:?}", hosts(&transport));
+            second = match second.take() {
+                None => Some(
+                    registry
+                        .announce("svc_d2_cluster", "http://127.0.0.1:17002", 1.0)
+                        .await,
+                ),
+                Some(child) => {
+                    registry.withdraw(&child).await;
+                    None
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         registry.remove().await;
     }
 
