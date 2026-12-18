@@ -160,9 +160,9 @@ pub struct RequestBasedMetadata {
     config: crate::config::ClientConfig,
     pub(crate) store_name: String,
 
-    // HTTP client for cluster D2 service discovery.
+    // HTTP client for cluster D2 service discovery, dropped by `close()`.
     // **Java**: `d2TransportClient` (lines 104-105, 142)
-    cluster_discovery_client: Arc<dyn TransportClient>,
+    cluster_discovery_client: Arc<std::sync::RwLock<Option<Arc<dyn TransportClient>>>>,
 
     // Atomic fields for lock-free reads
     /// **Java**: `private final AtomicInteger currentVersion` (line 94)
@@ -476,7 +476,9 @@ impl RequestBasedMetadata {
         Self {
             store_name: store_name.clone(),
             config,
-            cluster_discovery_client,
+            cluster_discovery_client: Arc::new(std::sync::RwLock::new(Some(
+                cluster_discovery_client,
+            ))),
             current_version: Arc::new(AtomicI32::new(-1)),
             latest_super_set_value_schema_id: Arc::new(AtomicI32::new(-1)),
             batch_get_limit: Arc::new(AtomicI32::new(0)),
@@ -1188,13 +1190,26 @@ impl RequestBasedMetadata {
         Ok(())
     }
 
+    /// The cluster discovery transport, until `close()` drops it.
+    fn cluster_discovery_client(&self) -> VeniceResult<Arc<dyn TransportClient>> {
+        self.cluster_discovery_client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| self.closed_error())
+    }
+
+    fn closed_error(&self) -> VeniceError {
+        VeniceError::ClientException(format!(
+            "The client for store {} has been closed",
+            self.store_name
+        ))
+    }
+
     /// Fails once `close()` has been called.
     fn check_not_closed(&self) -> VeniceResult<()> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(VeniceError::ClientException(format!(
-                "The client for store {} has been closed",
-                self.store_name
-            )));
+            return Err(self.closed_error());
         }
         Ok(())
     }
@@ -1215,6 +1230,18 @@ impl RequestBasedMetadata {
         self.stop_refresh_loop().await;
         // Java: AbstractStoreMetadata.close() closes the monitor it owns.
         self.instance_health_monitor.stop_heartbeat();
+        // Java shuts its warmup executor down (RequestBasedMetadata.java line 911). The two
+        // transports go too: with ZooKeeper discovery, each keeps a watch task running until it
+        // is dropped.
+        for entry in self.warmup_futures.iter() {
+            entry.value().handle.abort();
+        }
+        self.warmup_futures.clear();
+        *self
+            .cluster_discovery_client
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.metadata_transport.store(None);
 
         // Clear caches. Java closes its compressor factory (RequestBasedMetadata.java line 924).
         self.remove_compressors(|_| true);
@@ -1539,7 +1566,7 @@ impl RequestBasedMetadata {
         // (RequestBasedMetadata.java line 230)
         let discovery = D2ServiceDiscovery::new();
         let discovery_response = discovery
-            .find(self.cluster_discovery_client.clone(), &self.store_name)
+            .find(self.cluster_discovery_client()?, &self.store_name)
             .await?;
 
         // Extract and validate server D2 service name
@@ -2585,7 +2612,7 @@ impl RequestBasedMetadata {
         }
         let path = format!("/value_schema/{METADATA_RESPONSE_SCHEMA_STORE}/{schema_id}");
         let response = self
-            .cluster_discovery_client
+            .cluster_discovery_client()?
             .get(&path)
             .await
             .map_err(|e| match e {

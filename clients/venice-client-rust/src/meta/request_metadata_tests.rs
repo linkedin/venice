@@ -1385,6 +1385,78 @@ async fn a_refresh_that_panics_fails_only_that_refresh() {
     }
 }
 
+/// The mock metadata transport, recording when it is dropped.
+struct DropRecordingClient {
+    inner: MockMetadataHttpClient,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for DropRecordingClient {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl TransportClient for DropRecordingClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        self.inner.get(request_path).await
+    }
+}
+
+/// Java shuts its warmup executor down in close() (RequestBasedMetadata.java line 911). Here
+/// close() also drops the discovery and metadata transports, since with ZooKeeper discovery each
+/// keeps a watch task running until it is dropped, even while the closed client is still held.
+#[tokio::test]
+async fn close_drops_the_transports_and_cancels_warmups() {
+    let discovery_dropped = Arc::new(AtomicBool::new(false));
+    let metadata_dropped = Arc::new(AtomicBool::new(false));
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        Arc::new(DropRecordingClient {
+            inner: MockMetadataHttpClient {
+                return_discovery: true,
+            },
+            dropped: Arc::clone(&discovery_dropped),
+        }),
+    );
+    metadata.set_metadata_transport_client(Arc::new(DropRecordingClient {
+        inner: MockMetadataHttpClient {
+            return_discovery: true,
+        },
+        dropped: Arc::clone(&metadata_dropped),
+    }));
+    metadata.start().await.unwrap();
+
+    struct SetOnDrop(Arc<AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let warmup_cancelled = Arc::new(AtomicBool::new(false));
+    let guard = SetOnDrop(Arc::clone(&warmup_cancelled));
+    metadata.warmup_futures.insert(
+        "http://host1:8080".to_string(),
+        crate::meta::connection_warmup::WarmupEntry {
+            handle: tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            }),
+            succeeded: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    assert!(!discovery_dropped.load(Ordering::SeqCst));
+    assert!(!metadata_dropped.load(Ordering::SeqCst));
+
+    metadata.close().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(discovery_dropped.load(Ordering::SeqCst));
+    assert!(metadata_dropped.load(Ordering::SeqCst));
+    assert!(warmup_cancelled.load(Ordering::SeqCst));
+    assert!(metadata.warmup_futures.is_empty());
+}
+
 #[tokio::test]
 async fn test_close_clears_caches() {
     let config = ClientConfig::for_test_no_warmup();
