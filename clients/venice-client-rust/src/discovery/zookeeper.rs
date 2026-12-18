@@ -61,8 +61,12 @@ impl ZkD2Config {
 /// announce into ZooKeeper.
 ///
 /// All transports created by one factory share a single ZooKeeper session. Each transport watches
-/// its service record, its cluster's record and its cluster's host list, and switches to new
-/// hosts as soon as any of them changes. If ZooKeeper cannot be read, transports keep using the last hosts they saw; if the
+/// its service record, its cluster's record and its cluster's host list, and switches to new hosts
+/// as soon as either record changes or a host joins or leaves the list. Like rest.li, it reads a
+/// host's own record when the host joins, without a watch, so a change made to that record in
+/// place, such as a new weight, is seen only at the next resync, within five minutes. (rest.li's
+/// announcers change a weight by withdrawing the host and announcing it again, which is seen at
+/// once.) If ZooKeeper cannot be read, transports keep using the last hosts they saw; if the
 /// session expires, the factory opens a new one.
 ///
 /// # Runtimes

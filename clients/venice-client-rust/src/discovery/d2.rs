@@ -4,7 +4,8 @@
 //!
 //! - `services/<service>`: the service record. Its `clusterName` names the cluster whose hosts
 //!   serve the service, `path` is a prefix for every request path, `prioritizedSchemes` lists the
-//!   acceptable URI schemes in order of preference, and `banned` lists hosts to skip.
+//!   acceptable URI schemes in order of preference, and `banned` lists hosts to skip, which this
+//!   client honours and rest.li in effect ignores (see [`D2Service`]).
 //! - `clusters/<cluster>`: the cluster record. Its `bannedUris` lists hosts to skip for every
 //!   service of the cluster.
 //! - `uris/<cluster>/<child>`: one ephemeral node per announced host. Each holds that host's URI
@@ -33,7 +34,14 @@ pub(crate) struct D2Service {
     path: Option<String>,
     #[serde(default)]
     prioritized_schemes: Option<Vec<String>>,
-    /// rest.li writes this field as `banned` and reads it as `bannedUris`; accept both.
+    /// Hosts the service is not to use. rest.li writes this field as `banned` and reads it as
+    /// `bannedUris`; this client accepts both and skips the hosts listed.
+    ///
+    /// rest.li in effect never skips them: its reader puts the listed strings into a `Set<URI>`
+    /// through an unchecked cast (`ServicePropertiesJsonSerializer.java:238-239`,
+    /// `PropertyUtil.java:69`), so `ServiceProperties.isBanned(URI)`
+    /// (`ServiceProperties.java:269`) never matches. It converts cluster bans to URIs
+    /// (`ClusterPropertiesJsonSerializer.java:121-123`), so those it does apply.
     #[serde(default, alias = "bannedUris")]
     banned: Option<Vec<String>>,
 }
@@ -51,7 +59,8 @@ impl D2Service {
     /// announced for that cluster.
     ///
     /// Records are merged in order, so a later record for the same URI replaces an earlier one.
-    /// Hosts banned by the service or by the cluster are skipped. Of the remaining hosts, only
+    /// Hosts banned by the cluster are skipped, as in rest.li, and so are hosts banned by the
+    /// service, which rest.li in effect does not skip (see `banned`). Of the remaining hosts, only
     /// those with the first scheme in `prioritizedSchemes` that has any hosts are kept; a service
     /// that lists no schemes has no usable hosts, as in rest.li. Unless `https` says the client
     /// can send `https` requests, the `https` scheme is passed over, as rest.li passes it over
