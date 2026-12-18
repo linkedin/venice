@@ -11,7 +11,7 @@
 //! |-------------|------|------------|
 //! | `venice.fast_client.store.version.update_failure_count` | Counter | `venice.store.name` |
 //! | `venice.fast_client.store.version.current` | Gauge | `venice.store.name` |
-//! | `venice.fast_client.metadata.staleness_duration` | ObservableGauge (ms) | `venice.store.name` |
+//! | `venice.fast_client.metadata.staleness_duration` | ObservableGauge (ms) | `venice.store.name`, `venice.cluster.name` |
 //! | `venice.fast_client.instance.error_count` | Histogram | `venice.store.name`, `venice.instance.error_type` |
 //!
 //! **Java reference**: `com.linkedin.venice.fastclient.stats.ClusterStats`
@@ -52,6 +52,10 @@ pub(crate) struct ClusterMetrics {
     /// **Java equivalent**: `FastClientStats.cacheTimeStampInMs`
     last_refresh_ms: Arc<AtomicI64>,
 
+    /// The cluster the staleness gauge reports, kept for tests to read.
+    #[cfg(test)]
+    cluster: ClusterNameDimension,
+
     /// Monotonic origin for `last_refresh_ms`. Staleness is a local elapsed time — written on
     /// refresh, read on scrape — so it never leaves this process.
     origin: Instant,
@@ -62,18 +66,27 @@ impl ClusterMetrics {
     /// [`MetricsSettings`], recording into the global meter provider.
     #[cfg(test)]
     pub fn new(store_name: &str) -> Self {
-        Self::with_settings(store_name, &MetricsSettings::default())
+        Self::with_settings(
+            store_name,
+            ClusterNameDimension::unknown(),
+            &MetricsSettings::default(),
+        )
     }
 
-    /// Create a new `ClusterMetrics` for the given store, recording into the
+    /// Create a new `ClusterMetrics` for the given store in `cluster`, recording into the
     /// global meter provider's meter and naming format from `settings`.
-    pub fn with_settings(store_name: &str, settings: &MetricsSettings) -> Self {
-        Self::with_meter_and_names(store_name, settings.meter(), settings.names())
+    pub fn with_settings(
+        store_name: &str,
+        cluster: ClusterNameDimension,
+        settings: &MetricsSettings,
+    ) -> Self {
+        Self::with_meter_and_names(store_name, cluster, settings.meter(), settings.names())
     }
 
-    /// Create a `ClusterMetrics` recording into `meter` under `names`.
+    /// Create a `ClusterMetrics` for the store in `cluster`, recording into `meter` under `names`.
     pub fn with_meter_and_names(
         store_name: &str,
+        cluster: ClusterNameDimension,
         meter: opentelemetry::metrics::Meter,
         names: &'static MetricNames,
     ) -> Self {
@@ -87,15 +100,20 @@ impl ClusterMetrics {
         let cache_ts = Arc::clone(&last_refresh_ms);
         let staleness_store_name = store_name.to_string();
         let staleness_store_name_key = names.dim_store_name;
+        let staleness_cluster_key = names.dim_cluster_name;
+        #[cfg(test)]
+        let cluster_for_test = cluster.clone();
         let metadata_staleness = meter
             .i64_observable_gauge(names.metadata_staleness)
             .with_unit("ms")
             .with_description("High watermark of metadata staleness in ms")
             .with_callback(move |observer| {
-                let attrs = [KeyValue::new(
-                    staleness_store_name_key,
-                    staleness_store_name.clone(),
-                )];
+                // **Java**: FastClientStats re-registers this gauge with the new cluster in its
+                // base dimensions whenever the cluster changes; reading it here is the same.
+                let attrs = [
+                    KeyValue::new(staleness_store_name_key, staleness_store_name.clone()),
+                    KeyValue::new(staleness_cluster_key, cluster.value()),
+                ];
                 let last = cache_ts.load(Ordering::Acquire);
                 // Java: returns 0 for OTel when no successful refresh yet
                 let staleness_ms = if last < 0 {
@@ -127,7 +145,15 @@ impl ClusterMetrics {
             names,
             last_refresh_ms,
             origin,
+            #[cfg(test)]
+            cluster: cluster_for_test,
         }
+    }
+
+    /// The cluster the staleness gauge reports now.
+    #[cfg(test)]
+    pub(crate) fn cluster_for_test(&self) -> String {
+        self.cluster.value()
     }
 
     /// Record a version update failure.

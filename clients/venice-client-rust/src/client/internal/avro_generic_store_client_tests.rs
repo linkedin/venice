@@ -2044,6 +2044,41 @@ async fn route_metrics_are_recorded_only_when_turned_on() {
     }
 }
 
+/// The caller-facing metrics carry the store's cluster as the metadata knows it when they are
+/// recorded, as Java's do once discovery names the cluster.
+#[tokio::test]
+async fn the_client_metrics_carry_the_stores_cluster() {
+    const STORE: &str = "client_cluster_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let client = make_batch_get_client_with_store_name_and_meter(
+        STORE,
+        Arc::new(ValueTransportClient(b"value".to_vec())),
+        meter,
+    )
+    .await;
+    client.metadata().set_cluster_name_for_test("cluster-a");
+
+    client
+        .get(
+            &VeniceKey::from_string("key".to_string()),
+            &CallContext::empty(),
+        )
+        .await
+        .expect("the read must succeed");
+
+    let calls = crate::metrics::test_metrics::get_counter_value_with_dimension(
+        &reader,
+        crate::metrics::METRIC_CALL_COUNT,
+        crate::metrics::DIM_CLUSTER_NAME,
+        "cluster-a",
+    );
+    assert_eq!(calls, 1);
+}
+
 /// A failed batch fan-out reports the caller-facing failure with Java's app-level fallback, not
 /// the 503 its route metrics use. The two levels disagree by design — `BasicClientStats` maps a
 /// status-less throwable to 500 while `recordPerRouteMetrics` maps it to 503 — and asserting only

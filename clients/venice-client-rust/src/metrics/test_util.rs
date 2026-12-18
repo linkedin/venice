@@ -19,6 +19,9 @@ use crate::transport::TransportClientResponse;
 /// Store name the recorded samples carry.
 pub const TEST_STORE_NAME: &str = "metrics_test_store";
 
+/// Cluster name the recorded samples carry.
+pub const TEST_CLUSTER_NAME: &str = "metrics_test_cluster";
+
 /// Record one sample on every instrument the client defines, through the meter
 /// and naming format that `config` selects, taken from `provider`.
 ///
@@ -33,7 +36,10 @@ pub fn record_every_instrument(
     let names = settings.names();
     let meter = settings.meter_from(provider);
 
-    let client = ClientMetrics::with_meter_and_names(TEST_STORE_NAME, meter.clone(), names);
+    let client = ClientMetrics::with_meter_and_names(TEST_STORE_NAME, meter.clone(), names)
+        .with_cluster_name(ClusterNameDimension::new(Arc::new(
+            arc_swap::ArcSwap::from_pointee(TEST_CLUSTER_NAME.to_string()),
+        )));
     client
         .start_request(RequestType::SingleGet, None)
         .complete(RequestOutcome {
@@ -79,7 +85,14 @@ pub fn record_every_instrument(
         rejection_ratio: 0.0,
     });
 
-    let cluster = ClusterMetrics::with_meter_and_names(TEST_STORE_NAME, meter.clone(), names);
+    let cluster = ClusterMetrics::with_meter_and_names(
+        TEST_STORE_NAME,
+        ClusterNameDimension::new(Arc::new(arc_swap::ArcSwap::from_pointee(
+            TEST_CLUSTER_NAME.to_string(),
+        ))),
+        meter.clone(),
+        names,
+    );
     cluster.record_version_update_failure();
     cluster.record_current_version(1);
     cluster.update_cache_timestamp();

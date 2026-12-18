@@ -415,8 +415,12 @@ impl RequestBasedMetadata {
             .metadata_extension_factory
             .as_ref()
             .map(|factory| factory.create(&store_name));
-        let cluster_metrics =
-            crate::metrics::ClusterMetrics::with_settings(&store_name, &config.metrics_settings());
+        let server_cluster_name = Arc::new(ArcSwap::from_pointee(String::new()));
+        let cluster_metrics = crate::metrics::ClusterMetrics::with_settings(
+            &store_name,
+            crate::metrics::ClusterNameDimension::new(Arc::clone(&server_cluster_name)),
+            &config.metrics_settings(),
+        );
         let replica_transport = Arc::clone(&config.http_client) as Arc<dyn TransportClient>;
 
         Self {
@@ -428,7 +432,7 @@ impl RequestBasedMetadata {
             batch_get_limit: Arc::new(AtomicI32::new(0)),
             is_ready: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
-            server_cluster_name: Arc::new(ArcSwap::from_pointee(String::new())),
+            server_cluster_name,
             retry_policy: Arc::new(ArcSwap::from_pointee(RetryPolicySnapshot::default())),
             invalid_retry_policy_warned: Arc::new(std::sync::Mutex::new(None)),
             cluster_metrics,
@@ -539,6 +543,11 @@ impl RequestBasedMetadata {
     /// (RequestBasedMetadata.java lines 154-156)
     ///
     /// Lock-free: loads the current snapshot via atomic Arc swap.
+    /// The store's cluster as a metric dimension, following each discovery.
+    pub(crate) fn cluster_name_dimension(&self) -> crate::metrics::ClusterNameDimension {
+        crate::metrics::ClusterNameDimension::new(Arc::clone(&self.server_cluster_name))
+    }
+
     pub fn get_cluster_name(&self) -> String {
         (**self.server_cluster_name.load()).clone()
     }
@@ -2615,6 +2624,12 @@ impl Drop for RequestBasedMetadata {
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 impl RequestBasedMetadata {
+    /// Set the store's cluster as discovery would.
+    pub fn set_cluster_name_for_test(&self, cluster: &str) {
+        self.server_cluster_name
+            .store(Arc::new(cluster.to_string()));
+    }
+
     /// Mark the metadata as ready and set the current store version.
     pub fn set_ready_with_version(&self, version: i32) {
         self.current_version.store(version, Ordering::Release);

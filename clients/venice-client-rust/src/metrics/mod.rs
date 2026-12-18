@@ -79,6 +79,8 @@ pub(crate) use naming::{MetricNames, MetricsSettings};
 
 use crate::client::request_context::RequestType;
 use crate::error::VeniceError;
+use arc_swap::ArcSwap;
+use std::sync::Arc;
 
 // Metric names and attribute keys, in `snake_case`. Instruments and attributes
 // are created with these names rendered in the configured `MetricNamingFormat`
@@ -198,6 +200,41 @@ pub const DIM_RETRY_TYPE: &str = "venice.request.retry_type";
 pub const DIM_STREAM_PROGRESS: &str = "venice.stream.progress";
 #[doc(hidden)]
 pub const DIM_HELIX_GROUP_ID: &str = "venice.helix_group.id";
+
+/// The cluster dimension's value until the client has discovered the store's cluster.
+///
+/// **Java**: `OpenTelemetryMetricsSetup.UNKNOWN_CLUSTER_NAME`
+pub(crate) const UNKNOWN_CLUSTER_NAME: &str = "unknown_cluster";
+
+/// The store's Venice cluster as the cluster dimension, shared with the metadata that discovers it.
+///
+/// Read when each sample is recorded, so the samples after a store moves carry its new cluster.
+/// **Java**: `BasicClientStats.onClusterNameUpdated`, which `RequestBasedMetadata.discoverD2Service`
+/// calls with the discovered cluster.
+#[derive(Clone, Debug)]
+pub(crate) struct ClusterNameDimension(Arc<ArcSwap<String>>);
+
+impl ClusterNameDimension {
+    /// A dimension reading `cluster`, which the metadata swaps on each discovery.
+    pub(crate) fn new(cluster: Arc<ArcSwap<String>>) -> Self {
+        Self(cluster)
+    }
+
+    /// A dimension no discovery updates, reporting [`UNKNOWN_CLUSTER_NAME`].
+    pub(crate) fn unknown() -> Self {
+        Self(Arc::new(ArcSwap::from_pointee(String::new())))
+    }
+
+    /// The cluster to record, or [`UNKNOWN_CLUSTER_NAME`] before discovery.
+    pub(crate) fn value(&self) -> String {
+        let cluster = self.0.load();
+        if cluster.is_empty() {
+            UNKNOWN_CLUSTER_NAME.to_string()
+        } else {
+            (**cluster).clone()
+        }
+    }
+}
 
 /// HTTP status codes used for health tracking and metrics dimensions.
 pub(crate) const SC_OK: i32 = 200;
@@ -396,6 +433,62 @@ mod status_mapping_tests {
         let app = app_http_status_from_error(&VeniceError::Timeout);
         assert_eq!(app, SC_INTERNAL_SERVER_ERROR as u16);
         assert_ne!(app, SC_GONE as u16);
+    }
+
+    /// Every metric Java tags with the store's cluster carries it, and the ones Java leaves it off
+    /// do not. The per-replica metrics carry the cluster the request was routed in.
+    #[test]
+    fn metrics_carry_the_cluster_where_java_does() {
+        use super::test_util::TEST_CLUSTER_NAME;
+        let (reader, provider) = super::test_metrics::setup_test_metrics();
+        let _instruments = super::test_util::record_every_instrument(
+            &crate::config::ClientConfig::for_test(),
+            &provider,
+        );
+        // **Java**: ClusterMetricEntity, RoutingMetricEntity and RetryManagerMetricEntity
+        // declare no cluster dimension.
+        let without_cluster = [
+            METRIC_VERSION_UPDATE_FAILURE_COUNT,
+            METRIC_VERSION_CURRENT,
+            METRIC_INSTANCE_ERROR_COUNT,
+            METRIC_HELIX_GROUP_COUNT,
+            METRIC_HELIX_GROUP_CALL_COUNT,
+            METRIC_HELIX_GROUP_CALL_TIME,
+            METRIC_RETRY_RATE_LIMIT_TARGET_TOKENS,
+            METRIC_RETRY_RATE_LIMIT_REMAINING_TOKENS,
+            METRIC_RETRY_RATE_LIMIT_REJECTION_COUNT,
+        ];
+        let per_replica = [
+            METRIC_ROUTE_CALL_COUNT,
+            METRIC_ROUTE_CALL_TIME,
+            METRIC_ROUTE_PENDING_COUNT,
+            METRIC_ROUTE_REJECTION_RATIO,
+        ];
+        let mut checked = std::collections::HashSet::new();
+        for (metric, attributes) in super::test_metrics::data_point_attributes(&reader) {
+            let cluster = attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == DIM_CLUSTER_NAME)
+                .map(|attribute| attribute.value.to_string());
+            let expected = if without_cluster.contains(&metric.as_str()) {
+                None
+            } else if per_replica.contains(&metric.as_str()) {
+                Some("cluster")
+            } else {
+                Some(TEST_CLUSTER_NAME)
+            };
+            assert_eq!(cluster.as_deref(), expected, "{metric}");
+            checked.insert(metric);
+        }
+        for metric in [
+            METRIC_CALL_TIME,
+            METRIC_METADATA_STALENESS,
+            METRIC_RETRY_REQUEST_WIN_COUNT,
+            METRIC_REQUEST_FANOUT_COUNT,
+            METRIC_REQUEST_REJECTION_COUNT,
+        ] {
+            assert!(checked.contains(metric), "{metric} was not recorded");
+        }
     }
 
     /// Enum-valued dimensions carry Java's values: `VeniceDimensionInterface.getDimensionValue()`

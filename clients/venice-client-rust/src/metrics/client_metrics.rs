@@ -10,30 +10,34 @@
 //!
 //! | Metric name | Type | Dimensions |
 //! |-------------|------|------------|
-//! | `venice.fast_client.call_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
+//! | `venice.fast_client.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
 //! | `venice.fast_client.call_time` | Histogram | (same) |
-//! | `venice.fast_client.request.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.response.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
+//! | `venice.fast_client.request.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.response.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
 //! | `venice.fast_client.route.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
 //! | `venice.fast_client.route.call_time` | Histogram | (same) |
 //! | `venice.fast_client.route.request.pending_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name` |
 //! | `venice.fast_client.route.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.request.rejection_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.request.fanout_count` | Histogram | `venice.store.name`, `venice.request.method`, `venice.request.fanout_type` |
-//! | `venice.fast_client.request.serialization_time` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.call_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
-//! | `venice.fast_client.retry.request.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.response.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.request.win_count` | Counter | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.call_submission_to_handling_time` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.transport_time` | Histogram | `venice.store.name`, `venice.request.method`, `http.response.status_code_category` |
-//! | `venice.fast_client.response.decompression_time` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.response.deserialization_time` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.response.batch_stream_progress_time` | Histogram | `venice.store.name`, `venice.request.method`, `venice.stream.progress` |
+//! | `venice.fast_client.request.rejection_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.request.fanout_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.fanout_type` |
+//! | `venice.fast_client.request.serialization_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.retry.request.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.response.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.request.win_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.call_submission_to_handling_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.transport_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `http.response.status_code_category` |
+//! | `venice.fast_client.response.decompression_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.response.deserialization_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.response.batch_stream_progress_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.stream.progress` |
 //!
 //! The `route.*` metrics are recorded only when the client's configuration turns them on, which
 //! it does not by default (Java's `ClientConfig.disableRouteMetrics`).
+//!
+//! `venice.cluster.name` is the store's Venice cluster, read when each sample is recorded, and
+//! Java's `unknown_cluster` until discovery names it. The `route.*` metrics take the cluster the
+//! request was routed in.
 //!
 //! **Java reference**: `com.linkedin.venice.fastclient.StatsAvroGenericStoreClient`
 
@@ -122,6 +126,9 @@ pub(crate) struct ClientMetrics {
     /// **Java**: `StatsAvroGenericStoreClient.clusterRouteStats`, null when
     /// `ClientConfig.isRouteMetricsDisabled()`
     route_metrics_enabled: bool,
+    /// The store's cluster, on every metric but the per-replica ones, which take the cluster the
+    /// request was routed in.
+    cluster: ClusterNameDimension,
 }
 
 impl ClientMetrics {
@@ -269,7 +276,14 @@ impl ClientMetrics {
             store_name: Arc::from(store_name),
             names,
             route_metrics_enabled: true,
+            cluster: ClusterNameDimension::unknown(),
         }
+    }
+
+    /// These metrics, carrying `cluster` as the cluster dimension.
+    pub(crate) fn with_cluster_name(mut self, cluster: ClusterNameDimension) -> Self {
+        self.cluster = cluster;
+        self
     }
 
     /// These metrics, recording the per-replica `route.*` metrics only when `enabled`.
@@ -311,6 +325,7 @@ impl ClientMetrics {
     ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -330,6 +345,7 @@ impl ClientMetrics {
     pub(crate) fn record_request_rejection_ratio(&self, request_type: RequestType, ratio: f64) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -356,6 +372,7 @@ impl ClientMetrics {
     ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -382,6 +399,7 @@ impl ClientMetrics {
     ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -417,6 +435,7 @@ impl ClientMetrics {
 
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -465,6 +484,7 @@ impl ClientMetrics {
         };
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -492,6 +512,7 @@ impl ClientMetrics {
     ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -517,6 +538,7 @@ impl ClientMetrics {
     ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -542,6 +564,7 @@ impl ClientMetrics {
     ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -585,6 +608,7 @@ impl ClientMetrics {
     ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -601,6 +625,7 @@ impl ClientMetrics {
     pub(crate) fn record_retry_request_key_count(&self, request_type: RequestType, key_count: u64) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -620,6 +645,7 @@ impl ClientMetrics {
     ) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -637,6 +663,7 @@ impl ClientMetrics {
     pub(crate) fn record_retry_request_win(&self, request_type: RequestType) {
         let attrs = [
             KeyValue::new(self.names.dim_store_name, self.store_name.to_string()),
+            KeyValue::new(self.names.dim_cluster_name, self.cluster.value()),
             KeyValue::new(
                 self.names.dim_request_method,
                 request_type.dimension_value(),
@@ -813,9 +840,11 @@ impl ClientRequestMetricsGuard {
         let status_str = outcome.http_status.to_string();
         let status_category = http_status_code_category(outcome.http_status);
         let store_name = self.metrics.store_name.to_string();
+        let cluster = self.metrics.cluster.value();
 
         let attrs = [
             KeyValue::new(self.metrics.names.dim_store_name, store_name.clone()),
+            KeyValue::new(self.metrics.names.dim_cluster_name, cluster.clone()),
             KeyValue::new(
                 self.metrics.names.dim_request_method,
                 self.request_type.dimension_value(),
@@ -834,10 +863,11 @@ impl ClientRequestMetricsGuard {
         self.metrics.inner.call_count.add(1, &attrs);
         self.metrics.inner.call_time.record(latency_ms, &attrs);
 
-        // Key count metrics use only store_name + request_method dimensions
-        // (no status dimensions), matching Java's BasicClientMetricEntity.REQUEST_KEY_COUNT.
+        // Key count metrics use only the store, cluster and request method (no status
+        // dimensions), matching Java's BasicClientMetricEntity.REQUEST_KEY_COUNT.
         let key_count_attrs = [
             KeyValue::new(self.metrics.names.dim_store_name, store_name),
+            KeyValue::new(self.metrics.names.dim_cluster_name, cluster),
             KeyValue::new(
                 self.metrics.names.dim_request_method,
                 self.request_type.dimension_value(),

@@ -282,7 +282,8 @@ impl AvroGenericStoreClient {
         let config = config.into();
         let transport_client: Arc<dyn TransportClient> =
             Arc::clone(&config.http_client) as Arc<dyn TransportClient>;
-        let client_metrics = Self::client_metrics_for(&config, config.metrics_settings().meter());
+        let client_metrics =
+            Self::client_metrics_for(&config, &metadata, config.metrics_settings().meter());
         Ok(Self {
             metadata,
             config,
@@ -302,7 +303,8 @@ impl AvroGenericStoreClient {
         transport_client: Arc<dyn TransportClient>,
     ) -> Self {
         let config = config.into();
-        let client_metrics = Self::client_metrics_for(&config, config.metrics_settings().meter());
+        let client_metrics =
+            Self::client_metrics_for(&config, &metadata, config.metrics_settings().meter());
         Self {
             metadata,
             config,
@@ -322,7 +324,7 @@ impl AvroGenericStoreClient {
         meter: opentelemetry::metrics::Meter,
     ) -> Self {
         let config = config.into();
-        let client_metrics = Self::client_metrics_for(&config, meter);
+        let client_metrics = Self::client_metrics_for(&config, &metadata, meter);
         Self {
             metadata,
             config,
@@ -331,9 +333,10 @@ impl AvroGenericStoreClient {
         }
     }
 
-    /// The client's metrics under `config`, recording into `meter`.
+    /// The client's metrics under `config` for the store `metadata` serves, recording into `meter`.
     fn client_metrics_for(
         config: &ClientConfig,
+        metadata: &RequestBasedMetadata,
         meter: opentelemetry::metrics::Meter,
     ) -> ClientMetrics {
         ClientMetrics::with_meter_and_names(
@@ -342,6 +345,7 @@ impl AvroGenericStoreClient {
             config.metrics_settings().names(),
         )
         .with_route_metrics(!config.disable_route_metrics)
+        .with_cluster_name(metadata.cluster_name_dimension())
     }
 
     /// Get a reference to the store metadata.

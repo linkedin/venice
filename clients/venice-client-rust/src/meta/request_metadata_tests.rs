@@ -3460,10 +3460,14 @@ async fn metadata_follows_a_store_to_its_new_cluster() {
         .build()
         .unwrap();
     let metadata = RequestBasedMetadata::from_config(config).await.unwrap();
+    // The metrics' cluster dimension reads the same cluster, Java's placeholder until discovery.
+    let cluster_dimension = metadata.cluster_name_dimension();
+    assert_eq!(cluster_dimension.value(), "unknown_cluster");
     metadata.discover_d2_service().await.unwrap();
     metadata.update_cache(false).await.unwrap();
     assert_eq!(metadata.get_batch_get_limit(), 100);
     assert_eq!(metadata.get_cluster_name(), "cluster-a");
+    assert_eq!(cluster_dimension.value(), "cluster-a");
 
     discovery.move_to("cluster-b", "venice-server-b");
     *source.metadata_status.lock().unwrap() = Some(404);
@@ -3477,6 +3481,12 @@ async fn metadata_follows_a_store_to_its_new_cluster() {
         "served by the new cluster"
     );
     assert_eq!(metadata.get_cluster_name(), "cluster-b");
+    assert_eq!(cluster_dimension.value(), "cluster-b");
+    assert_eq!(
+        metadata.get_cluster_metrics().cluster_for_test(),
+        "cluster-b",
+        "the staleness gauge reports the new cluster"
+    );
 }
 
 /// A refresh fetches a ZstdWithDict dictionary from a replica of the version that the
