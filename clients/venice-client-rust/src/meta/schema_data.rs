@@ -124,13 +124,70 @@ impl SchemaData {
         self.max_value_schema_id
     }
 
-    /// Find schema ID by comparing schema structure
+    /// The id of `schema` among the value schemas with the same parsing canonical form, which
+    /// ignores defaults and docs, so several can share it: the largest id among the exact
+    /// matches, defaults and docs included, else the largest id among them all. This gives the
+    /// same id as Java's `AvroSchemaUtils.getSchemaIdCanonicalMatch`.
     pub(crate) fn get_schema_id(&self, schema: &Schema) -> Option<i32> {
-        for (id, entry) in &self.value_schemas {
-            if entry.get_schema() == schema {
-                return Some(*id);
-            }
+        let canonical_matches: Vec<(i32, &Schema)> = self
+            .value_schemas
+            .iter()
+            .filter(|(_, entry)| entry.get_schema() == schema)
+            .map(|(id, entry)| (*id, entry.get_schema()))
+            .collect();
+        let full = serde_json::to_value(schema).ok();
+        canonical_matches
+            .iter()
+            .filter(|(_, candidate)| full.is_some() && serde_json::to_value(candidate).ok() == full)
+            .map(|(id, _)| *id)
+            .max()
+            .or_else(|| canonical_matches.iter().map(|(id, _)| *id).max())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record_schema(default: i32) -> String {
+        format!(
+            r#"{{"type":"record","name":"R","fields":[{{"name":"f","type":"int","default":{default}}}]}}"#
+        )
+    }
+
+    /// Java's `getSchemaIdCanonicalMatch`: the largest id among exact matches, else the largest
+    /// id among canonical matches.
+    #[test]
+    fn schema_id_follows_the_canonical_match_rule() {
+        let mut schemas = SchemaData::new("store".to_string());
+        for (id, default) in [(1, 1), (2, 2), (3, 1)] {
+            let schema_str = record_schema(default);
+            let schema = Schema::parse_str(&schema_str).unwrap();
+            schemas.add_value_schema(SchemaEntry::new(id, schema_str, schema));
         }
-        None
+        let lookup =
+            |schema_str: &str| schemas.get_schema_id(&Schema::parse_str(schema_str).unwrap());
+
+        assert_eq!(lookup(&record_schema(1)), Some(3), "largest exact match");
+        assert_eq!(lookup(&record_schema(2)), Some(2), "the only exact match");
+        assert_eq!(
+            lookup(&record_schema(5)),
+            Some(3),
+            "largest canonical match"
+        );
+        assert_eq!(lookup(r#""string""#), None);
+
+        let mut single = SchemaData::new("store".to_string());
+        let schema_str = record_schema(1);
+        single.add_value_schema(SchemaEntry::new(
+            7,
+            schema_str.clone(),
+            Schema::parse_str(&schema_str).unwrap(),
+        ));
+        assert_eq!(
+            single.get_schema_id(&Schema::parse_str(&record_schema(9)).unwrap()),
+            Some(7),
+            "the only canonical match, whatever its default"
+        );
     }
 }

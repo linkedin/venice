@@ -1344,10 +1344,12 @@ impl RequestBasedMetadata {
         self.schemas.load().value_schema_str_arc(id)
     }
 
-    /// Get schema ID for a given schema
+    /// The id of a value schema. Schemas that differ only in defaults or docs share a canonical
+    /// form, so this follows Java's rule for choosing among them: an exact match first, and the
+    /// largest id.
     ///
     /// **Java method**: `public int getValueSchemaId(Schema schema)`
-    /// (RequestBasedMetadata.java lines 739-742)
+    /// (RequestBasedMetadata.java lines 1124-1127)
     ///
     /// Lock-free: loads the current snapshot via atomic Arc swap.
     pub fn get_value_schema_id(&self, schema: &Schema) -> Option<i32> {
