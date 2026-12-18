@@ -700,15 +700,23 @@ impl AvroGenericStoreClient {
                         request_context.base_mut().set_decompression_time(
                             decompression_start.elapsed().as_secs_f64() * 1000.0,
                         );
-                        // **Java**: V value = tryToDeserialize(deserializer, data, response.getSchemaId(), key); (line 253)
-                        // under the captured execution context (ExecutionContextUtils.wrap)
-                        call_context.run(|| {
+                        // **Java**: V value = tryToDeserialize(deserializer, data, response.getSchemaId(), key);
+                        // under the captured execution context (ExecutionContextUtils.wrap), timed
+                        // into requestContext.responseDeserializationTime.
+                        let deserialization_start = Instant::now();
+                        let read_result = call_context.run(|| {
                             read(EntityResponse {
                                 avro_key: request_context.get_serialized_key().to_vec(),
                                 venice_avro_schema_id: response.schema_id,
                                 avro_value: decompressed_data,
                             })
-                        })
+                        });
+                        request_context
+                            .base_mut()
+                            .set_response_deserialization_time(
+                                deserialization_start.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        read_result
                     }
                     Err(e) => Err(e),
                 };
@@ -820,6 +828,16 @@ impl AvroGenericStoreClient {
                     self.client_metrics.record_response_decompression_time(
                         RequestType::SingleGet,
                         decompression_time,
+                    );
+                }
+
+                // **Java**: clientStats.recordResponseDeserializationTime(requestContext.responseDeserializationTime);
+                let deserialization_time =
+                    request_context.base().get_response_deserialization_time();
+                if deserialization_time > 0.0 {
+                    self.client_metrics.record_response_deserialization_time(
+                        RequestType::SingleGet,
+                        deserialization_time,
                     );
                 }
             }

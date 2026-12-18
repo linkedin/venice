@@ -2358,6 +2358,59 @@ async fn a_healthy_request_records_its_timings() {
     );
 }
 
+/// A single get records the time it spends reading the value as `response.deserialization_time`,
+/// as Java's single get times `getDataRecordDeserializer` and `tryToDeserialize` into
+/// `responseDeserializationTime`.
+#[tokio::test]
+async fn a_single_get_records_its_deserialization_time() {
+    const STORE: &str = "single_get_deserialization_time_store";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let client = make_batch_get_client_with_store_name_and_meter(
+        STORE,
+        Arc::new(ValueTransportClient(b"value".to_vec())),
+        meter,
+    )
+    .await;
+
+    // A read that takes a measurable time, so the recorded sample is certain to be positive.
+    let read = |entity: EntityResponse| -> VeniceResult<Vec<u8>> {
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(entity.avro_value.to_vec())
+    };
+    client
+        .get_read(
+            &VeniceKey::from_string("key".to_string()),
+            &CallContext::empty(),
+            &read,
+        )
+        .await
+        .expect("the read succeeds");
+
+    let samples = |reader| {
+        (
+            crate::metrics::test_metrics::get_histogram_count_with_dimension(
+                reader,
+                crate::metrics::METRIC_RESPONSE_DESERIALIZATION_TIME,
+                crate::metrics::DIM_STORE_NAME,
+                STORE,
+            ),
+            crate::metrics::test_metrics::get_histogram_sum_with_dimension(
+                reader,
+                crate::metrics::METRIC_RESPONSE_DESERIALIZATION_TIME,
+                crate::metrics::DIM_STORE_NAME,
+                STORE,
+            ),
+        )
+    };
+    let (count, sum) = samples(&reader);
+    assert_eq!(count, 1);
+    assert!(sum >= 2.0, "the read's time is recorded, got {sum} ms");
+}
+
 /// A single get whose value does not read fails, as a value that fails to deserialize does in
 /// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
 /// and the route, which answered, stays healthy.

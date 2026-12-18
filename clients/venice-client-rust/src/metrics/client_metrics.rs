@@ -530,9 +530,9 @@ impl ClientMetrics {
     /// **Java equivalent**: `ClientStats.recordResponseDeserializationTime(double)`
     /// (`ClientStats.java` line 268), called from
     /// `StatsAvroGenericStoreClient.recordRequestMetrics()` (line 182-184).
-    /// - Batch-get: time to deserialize the Avro response into records, accumulated
-    ///   via `MultiKeyRequestContext.deserialization_ns_accumulator`.
-    /// - Single-get: not applicable in Rust (raw bytes returned at this layer).
+    /// - Single-get: time to read the value, as Java times `tryToDeserialize`.
+    /// - Batch-get and compute: time to deserialize each route's response and read its values,
+    ///   accumulated via `MultiKeyRequestContext.deserialization_ns_accumulator`.
     pub(crate) fn record_response_deserialization_time(
         &self,
         request_type: RequestType,
