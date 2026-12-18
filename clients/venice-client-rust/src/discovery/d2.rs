@@ -53,12 +53,15 @@ impl D2Service {
     /// Records are merged in order, so a later record for the same URI replaces an earlier one.
     /// Hosts banned by the service or by the cluster are skipped. Of the remaining hosts, only
     /// those with the first scheme in `prioritizedSchemes` that has any hosts are kept; a service
-    /// that lists no schemes has no usable hosts, as in rest.li. Without a cluster record there
-    /// are no usable hosts either: rest.li fails such requests (`PEGA_1008`).
+    /// that lists no schemes has no usable hosts, as in rest.li. Unless `https` says the client
+    /// can send `https` requests, the `https` scheme is passed over, as rest.li passes it over
+    /// when SSL is not enabled. Without a cluster record there are no usable hosts either:
+    /// rest.li fails such requests (`PEGA_1008`).
     pub(crate) fn endpoints<'a>(
         &self,
         cluster: Option<&D2Cluster>,
         records: impl IntoIterator<Item = &'a D2Uris>,
+        https: bool,
     ) -> EndpointSet {
         let Some(cluster) = cluster else {
             return EndpointSet::default();
@@ -78,6 +81,11 @@ impl D2Service {
             .collect();
         let path = self.service_path();
         for scheme in self.prioritized_schemes.iter().flatten() {
+            // Java: SimpleLoadBalancerState.getStrategiesForService skips "https" when SSL is not
+            // enabled.
+            if !https && is_https(scheme) {
+                continue;
+            }
             let set = EndpointSet::new(
                 weights
                     .iter()
@@ -102,8 +110,8 @@ impl D2Service {
         }
     }
 
-    /// One line for error messages and logs.
-    pub(crate) fn describe(&self, cluster: Option<&D2Cluster>) -> String {
+    /// One line for error messages and logs. `https` is as for [`Self::endpoints`].
+    pub(crate) fn describe(&self, cluster: Option<&D2Cluster>, https: bool) -> String {
         let cluster_bans = match cluster {
             Some(cluster) => format!(
                 "{} banned by the cluster",
@@ -111,10 +119,15 @@ impl D2Service {
             ),
             None => "no cluster record".to_string(),
         };
+        let schemes = self.prioritized_schemes.as_deref().unwrap_or_default();
+        let skipped = if !https && schemes.iter().any(|scheme| is_https(scheme)) {
+            " (https skipped: the HTTP client cannot send https requests)"
+        } else {
+            ""
+        };
         format!(
-            "cluster '{}', schemes {:?}, {} banned by the service, {cluster_bans}",
+            "cluster '{}', schemes {schemes:?}{skipped}, {} banned by the service, {cluster_bans}",
             self.cluster_name,
-            self.prioritized_schemes.as_deref().unwrap_or_default(),
             self.banned.as_ref().map_or(0, Vec::len)
         )
     }
@@ -192,6 +205,10 @@ fn has_scheme(uri: &str, scheme: &str) -> bool {
         .is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme))
 }
 
+fn is_https(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("https")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,7 +259,7 @@ mod tests {
         service: &D2Service,
         records: impl IntoIterator<Item = &'a D2Uris>,
     ) -> EndpointSet {
-        service.endpoints(Some(&D2Cluster::default()), records)
+        service.endpoints(Some(&D2Cluster::default()), records, true)
     }
 
     fn hosts(set: &EndpointSet) -> Vec<(String, f64)> {
@@ -256,7 +273,7 @@ mod tests {
     fn records_written_by_restli_resolve_to_their_hosts() {
         let discovery = service(DISCOVERY_SERVICE);
         assert_eq!(discovery.cluster_name, "venice-discovery_d2_cluster");
-        let set = discovery.endpoints(Some(&cluster(DISCOVERY_CLUSTER)), [&uris(ROUTER_URI)]);
+        let set = discovery.endpoints(Some(&cluster(DISCOVERY_CLUSTER)), [&uris(ROUTER_URI)], true);
         assert_eq!(hosts(&set), [("http://127.0.0.1:17777".to_string(), 1.0)]);
 
         let server = service(SERVER_SERVICE);
@@ -264,6 +281,7 @@ mod tests {
         let set = server.endpoints(
             Some(&cluster(SERVER_CLUSTER)),
             [&uris(SERVER_URI_1), &uris(SERVER_URI_2)],
+            true,
         );
         assert_eq!(
             hosts(&set),
@@ -283,6 +301,25 @@ mod tests {
             hosts(&endpoints(&secure, &both)),
             [("https://127.0.0.1:17443".to_string(), 1.0)]
         );
+        // A client that cannot send https requests uses the next scheme, as rest.li does when SSL
+        // is not enabled.
+        let no_tls = secure.endpoints(Some(&D2Cluster::default()), &both, false);
+        assert_eq!(
+            hosts(&no_tls),
+            [("http://127.0.0.1:17080".to_string(), 1.0)]
+        );
+        let https_only =
+            service(r#"{"clusterName":"c","path":"/","prioritizedSchemes":["https"]}"#);
+        assert!(
+            https_only
+                .endpoints(Some(&D2Cluster::default()), &both, false)
+                .is_empty()
+        );
+        assert!(
+            https_only
+                .describe(None, false)
+                .contains("https skipped: the HTTP client cannot send https requests")
+        );
         // Without the https host, the http host is used.
         assert_eq!(
             hosts(&endpoints(&secure, [&uris(SECURE_HTTP_URI)])),
@@ -298,7 +335,7 @@ mod tests {
         let none = service(r#"{"clusterName":"c","path":"/"}"#);
         assert!(endpoints(&none, [&uris(ROUTER_URI)]).is_empty());
         assert!(
-            none.describe(Some(&D2Cluster::default()))
+            none.describe(Some(&D2Cluster::default()), true)
                 .contains("schemes []")
         );
     }
@@ -324,17 +361,17 @@ mod tests {
         let record = [uris(SERVER_URI_1), uris(SERVER_URI_2)];
         let banned = cluster(SERVER_CLUSTER_BANNED);
         assert_eq!(
-            hosts(&server.endpoints(Some(&banned), &record)),
+            hosts(&server.endpoints(Some(&banned), &record, true)),
             [("http://127.0.0.1:17001".to_string(), 1.0)]
         );
         // A host is skipped when either record bans it.
         let svc = service(
             r#"{"clusterName":"c","path":"/","prioritizedSchemes":["http"],"banned":["http://127.0.0.1:17001"]}"#,
         );
-        assert!(svc.endpoints(Some(&banned), &record).is_empty());
+        assert!(svc.endpoints(Some(&banned), &record, true).is_empty());
         // rest.li reads cluster bans only from `bannedUris`.
         let other_field = cluster(r#"{"banned":["http://127.0.0.1:17002"]}"#);
-        assert_eq!(server.endpoints(Some(&other_field), &record).len(), 2);
+        assert_eq!(server.endpoints(Some(&other_field), &record, true).len(), 2);
     }
 
     #[test]
@@ -342,10 +379,10 @@ mod tests {
         let server = service(SERVER_SERVICE);
         assert!(
             server
-                .endpoints(None, [&uris(SERVER_URI_1), &uris(SERVER_URI_2)])
+                .endpoints(None, [&uris(SERVER_URI_1), &uris(SERVER_URI_2)], true)
                 .is_empty()
         );
-        assert!(server.describe(None).contains("no cluster record"));
+        assert!(server.describe(None, true).contains("no cluster record"));
     }
 
     #[test]

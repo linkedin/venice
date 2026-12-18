@@ -172,14 +172,17 @@ impl ZkD2ServiceTransportFactory {
     /// Like [`ServiceTransportFactory::create`], returning the concrete transport type.
     ///
     /// Fails if the service is not registered. A registered service whose cluster has no hosts yet
-    /// is not an error: requests fail until hosts are announced.
+    /// is not an error: requests fail until hosts are announced. Hosts with an `https` URI are
+    /// used only if `http_client` can send `https` requests
+    /// ([`supports_https`](TransportClient::supports_https)).
     pub async fn create_transport(
         &self,
         service_name: &str,
         http_client: Arc<dyn TransportClient>,
     ) -> VeniceResult<Arc<ServiceTransportClient>> {
         validate_service_name(service_name)?;
-        let snapshot = self.read_service(service_name).await?;
+        let https = http_client.supports_https();
+        let snapshot = self.read_service(service_name, https).await?;
         let Some(service) = &snapshot.service else {
             return Err(VeniceError::ServiceDiscovery(format!(
                 "service '{service_name}' is not registered under {}/services",
@@ -191,7 +194,7 @@ impl ZkD2ServiceTransportFactory {
                 "D2 service '{service_name}' has no usable hosts yet ({} announced; {}); requests \
                  fail until hosts appear",
                 snapshot.announced,
-                service.describe(snapshot.cluster.as_ref())
+                service.describe(snapshot.cluster.as_ref(), https)
             );
         }
         let shared = Arc::new(ArcSwap::from_pointee(snapshot.endpoints));
@@ -199,6 +202,7 @@ impl ZkD2ServiceTransportFactory {
             service_name.to_string(),
             Arc::downgrade(&shared),
             snapshot.watches,
+            https,
         ));
         Ok(Arc::new(
             ServiceTransportClient::new(service_name, shared, http_client)
@@ -213,6 +217,7 @@ impl ZkD2ServiceTransportFactory {
         service_name: String,
         target: Weak<ArcSwap<EndpointSet>>,
         watches: Watches,
+        https: bool,
     ) {
         let mut pending = Some(watches);
         let mut backoff = MIN_BACKOFF;
@@ -256,7 +261,7 @@ impl ZkD2ServiceTransportFactory {
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
             }
-            let read = self.read_service(&service_name).await;
+            let read = self.read_service(&service_name, https).await;
             let Some(shared) = target.upgrade() else {
                 return;
             };
@@ -322,9 +327,9 @@ impl ZkD2ServiceTransportFactory {
 
     /// Reads the service through the factory's session, opening a new session and reading again
     /// if a request shows that the session is gone.
-    async fn read_service(&self, service_name: &str) -> VeniceResult<Snapshot> {
+    async fn read_service(&self, service_name: &str, https: bool) -> VeniceResult<Snapshot> {
         let client = self.client().await?;
-        match self.read(&client, service_name).await {
+        match self.read(&client, service_name, https).await {
             Err(ReadError::SessionGone(error)) => {
                 log::info!(
                     "ZooKeeper session {} is gone ({error}); opening a new one",
@@ -332,7 +337,7 @@ impl ZkD2ServiceTransportFactory {
                 );
                 self.discard(client.session_id()).await;
                 let client = self.client().await?;
-                Ok(self.read(&client, service_name).await?)
+                Ok(self.read(&client, service_name, https).await?)
             }
             read => Ok(read?),
         }
@@ -342,10 +347,16 @@ impl ZkD2ServiceTransportFactory {
     /// watches on all three.
     ///
     /// A missing service record, cluster record or host list is not an error here: it yields no
-    /// hosts and a watch that fires when the node is created.
-    async fn read(&self, client: &zk::Client, service_name: &str) -> Result<Snapshot, ReadError> {
+    /// hosts and a watch that fires when the node is created. `https` says whether the transport
+    /// can send `https` requests (see [`D2Service::endpoints`]).
+    async fn read(
+        &self,
+        client: &zk::Client,
+        service_name: &str,
+        https: bool,
+    ) -> Result<Snapshot, ReadError> {
         for _ in 0..READ_ATTEMPTS {
-            if let Some(snapshot) = self.try_read(client, service_name).await? {
+            if let Some(snapshot) = self.try_read(client, service_name, https).await? {
                 return Ok(snapshot);
             }
         }
@@ -362,6 +373,7 @@ impl ZkD2ServiceTransportFactory {
         &self,
         client: &zk::Client,
         service_name: &str,
+        https: bool,
     ) -> Result<Option<Snapshot>, ReadError> {
         let service_path = format!("{}/services/{service_name}", self.inner.base_path);
         let (bytes, service_watch) = match client.get_and_watch_data(&service_path).await {
@@ -420,7 +432,7 @@ impl ZkD2ServiceTransportFactory {
             }
         }
         Ok(Some(Snapshot {
-            endpoints: service.endpoints(cluster.as_ref(), &records),
+            endpoints: service.endpoints(cluster.as_ref(), &records, https),
             announced: records.len(),
             service: Some(service),
             cluster,
@@ -521,6 +533,7 @@ impl ServiceTransportFactory for ZkD2ServiceTransportFactory {
 mod tests {
     use super::*;
     use crate::discovery::endpoints::tests::RecordingHttp;
+    use crate::transport::HyperHttpClient;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -574,6 +587,17 @@ mod tests {
         /// Writes what Venice's D2ConfigUtils writes for a service: the cluster record, unless it
         /// exists, and the service record.
         async fn register_service(&self, service: &str, cluster: &str) {
+            self.register_service_with_schemes(service, cluster, &["http"])
+                .await;
+        }
+
+        /// Like [`Self::register_service`], with these `prioritizedSchemes`.
+        async fn register_service_with_schemes(
+            &self,
+            service: &str,
+            cluster: &str,
+            schemes: &[&str],
+        ) {
             let cluster_path = format!("{}/clusters/{cluster}", self.root);
             let bytes = cluster_record(cluster, &[]);
             match self
@@ -588,7 +612,7 @@ mod tests {
             let record = json!({
                 "canaryConfigs": null, "canaryDistributionStrategy": null, "path": "/",
                 "degraderProperties": {"degrader.minCallCount": "10"}, "backupRequests": [],
-                "prioritizedSchemes": ["http"], "serviceName": service, "banned": [],
+                "prioritizedSchemes": schemes, "serviceName": service, "banned": [],
                 "clusterName": cluster, "loadBalancerStrategyList": ["degraderV3", "degraderV2"],
                 "transportClientProperties": {"http.requestTimeout": "10000"},
                 "relativeStrategyProperties": {}, "serviceMetadataProperties": {},
@@ -870,6 +894,46 @@ mod tests {
 
         registry.set_cluster_bans("svc_d2_cluster", &[]).await;
         wait_for_hosts(&transport, &both).await;
+        registry.remove().await;
+    }
+
+    /// As rest.li skips the `https` scheme when SSL is not enabled, a transport whose HTTP client
+    /// cannot send `https` requests uses the service's next scheme.
+    #[tokio::test]
+    async fn https_hosts_are_skipped_for_an_http_client_without_tls() {
+        let Some(address) = zk_address() else { return };
+        let registry = Registry::new(&address).await;
+        registry
+            .register_service_with_schemes("svc", "svc_d2_cluster", &["https", "http"])
+            .await;
+        for uri in ["https://127.0.0.1:17443", "http://127.0.0.1:17001"] {
+            registry.announce("svc_d2_cluster", uri, 1.0).await;
+        }
+        let factory = registry.factory(&address).await;
+        // RecordingHttp keeps the default: it can send `https` requests.
+        let any_scheme = factory
+            .create_transport("svc", Arc::new(RecordingHttp::default()))
+            .await
+            .unwrap();
+        assert_eq!(hosts(&any_scheme), [host("https://127.0.0.1:17443", 1.0)]);
+
+        let without_tls = factory
+            .create_transport("svc", Arc::new(HyperHttpClient::new_insecure()))
+            .await
+            .unwrap();
+        assert_eq!(hosts(&without_tls), [host("http://127.0.0.1:17001", 1.0)]);
+        // Also when the transport reads the service again.
+        registry
+            .announce("svc_d2_cluster", "http://127.0.0.1:17002", 1.0)
+            .await;
+        wait_for_hosts(
+            &without_tls,
+            &[
+                host("http://127.0.0.1:17001", 1.0),
+                host("http://127.0.0.1:17002", 1.0),
+            ],
+        )
+        .await;
         registry.remove().await;
     }
 
