@@ -2411,6 +2411,75 @@ async fn a_single_get_records_its_deserialization_time() {
     assert!(sum >= 2.0, "the read's time is recorded, got {sum} ms");
 }
 
+/// A request that fails before Java's stats layer could see it records no `call_count`. Java's
+/// `DispatchingAvroGenericStoreClient` throws synchronously when metadata is not ready and when
+/// `metadata.routeRequest` fails (it serializes the key and picks the partition), so
+/// `StatsAvroGenericStoreClient.recordMetrics` never runs.
+#[tokio::test]
+async fn a_request_that_fails_before_dispatch_records_no_call() {
+    // (case, metadata ready, partitioner installed, key schema)
+    let cases = [
+        ("metadata not ready", false, true, "\"string\""),
+        ("key does not serialize", true, true, "\"int\""),
+        ("no partitioner for the version", true, false, "\"string\""),
+    ];
+    for (case, ready, partitioner, key_schema) in cases {
+        let store = format!("unrecorded_{}", case.replace(' ', "_"));
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        let mut config = ClientConfig::for_test();
+        config.store_name = store.clone();
+        let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+            config.clone(),
+            Arc::new(ValueTransportClient(vec![])),
+        ));
+        if ready {
+            metadata.set_ready_with_version(1);
+        }
+        if partitioner {
+            metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+        }
+        metadata.set_key_schema_for_test(key_schema);
+        metadata.insert_replicas_for_test(1, 0, vec!["http://host1:8080".to_string()]);
+        metadata.update_helix_group_info_for_test(HashMap::from([(
+            "http://host1:8080".to_string(),
+            0,
+        )]));
+        metadata.init_multi_get_schemas_for_test();
+        let client = AvroGenericStoreClient::new_with_transport_and_meter(
+            metadata,
+            config,
+            Arc::new(BatchGetTransportClient::new(&[])),
+            meter,
+        );
+
+        let single = client
+            .get(
+                &VeniceKey::from_string("key".to_string()),
+                &CallContext::empty(),
+            )
+            .await;
+        assert!(single.is_err(), "{case}: the single get must fail");
+        let keys: HashSet<VeniceKey<String>> = ["key1"]
+            .iter()
+            .map(|s| VeniceKey::from_string(s.to_string()))
+            .collect();
+        let batch = client.stream_batch_get(keys, &test_context()).await;
+        assert!(batch.is_err(), "{case}: the batch get must fail");
+
+        let calls = crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            crate::metrics::METRIC_CALL_COUNT,
+            crate::metrics::DIM_STORE_NAME,
+            &store,
+        );
+        assert_eq!(calls, 0, "{case}");
+    }
+}
+
 /// A single get whose value does not read fails, as a value that fails to deserialize does in
 /// Java: the caller-facing metric reports an unhealthy request with Java's app-level fallback,
 /// and the route, which answered, stays healthy.

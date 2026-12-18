@@ -71,6 +71,7 @@ pub mod test_util;
 
 pub(crate) use client_metrics::AbandonSignal;
 pub(crate) use client_metrics::ClientMetrics;
+pub(crate) use client_metrics::ClientRequestMetricsGuard;
 #[cfg(test)]
 pub(crate) use client_metrics::take_call_submission_records_for_test;
 pub(crate) use cluster_metrics::ClusterMetrics;

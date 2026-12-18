@@ -18,9 +18,10 @@ use crate::config::ClientConfig;
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::RequestBasedMetadata;
 use crate::metrics::{
-    AbandonSignal, ClientMetrics, FanoutType, RejectionReason, RequestOutcome, RouteRequestOutcome,
-    SC_BAD_GATEWAY, SC_GONE, SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS,
-    app_http_status_from_error, route_http_status_from_error, route_metric_name,
+    AbandonSignal, ClientMetrics, ClientRequestMetricsGuard, FanoutType, RejectionReason,
+    RequestOutcome, RouteRequestOutcome, SC_BAD_GATEWAY, SC_GONE, SC_INTERNAL_SERVER_ERROR,
+    SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS, app_http_status_from_error,
+    route_http_status_from_error, route_metric_name,
 };
 use crate::schema::deserialize_multi_get_response;
 use crate::schema::{compute_protocol_schemas, deserialize_compute_response};
@@ -185,6 +186,22 @@ pub(crate) struct RoutingDecision {
     /// The Helix group it was drawn from, or `-1` when Helix routing is not in use. The sibling
     /// passes this to `get_helix_group_id`, which then steps to a different group.
     pub(crate) helix_group_id: i32,
+}
+
+/// `result`, abandoning `guard` when it is an error.
+///
+/// For the steps Java's `DispatchingAvroGenericStoreClient` runs before handing the request on:
+/// `verifyMetadataInitialized()` and `metadata.routeRequest(...)`, which serializes the key and
+/// picks the partition, throw synchronously, so `StatsAvroGenericStoreClient.recordMetrics` never
+/// runs and the request records no `call_count`.
+fn unrecorded_on_error<T>(
+    guard: &mut ClientRequestMetricsGuard,
+    result: VeniceResult<T>,
+) -> VeniceResult<T> {
+    if result.is_err() {
+        guard.abandon();
+    }
+    result
 }
 
 impl Default for SelectedRoute {
@@ -449,15 +466,21 @@ impl AvroGenericStoreClient {
 
         // 1. Verify metadata initialized
         // **Java**: verifyMetadataInitialized(); (line 181)
-        self.verify_metadata_initialized()?;
+        unrecorded_on_error(&mut metrics_guard, self.verify_metadata_initialized())?;
 
         // 2. Create request context and serialize the key upfront
         // **Java**: requestContext.key = key; (line 182)
         let serialization_start = Instant::now();
-        let key_serializer = self.metadata.build_key_serializer().await?;
+        let key_serializer = unrecorded_on_error(
+            &mut metrics_guard,
+            self.metadata.build_key_serializer().await,
+        )?;
         let transcode_start = matches!(key_serializer, crate::client::KeySerializer::Transcoder(_))
             .then(Instant::now);
-        let serialized = key.serialize_for_routing(&key_serializer)?;
+        let serialized = unrecorded_on_error(
+            &mut metrics_guard,
+            key.serialize_for_routing(&key_serializer),
+        )?;
         let transcode_time_ns = transcode_start
             .map(|s| s.elapsed().as_nanos() as i64)
             .unwrap_or(0);
@@ -494,7 +517,10 @@ impl AvroGenericStoreClient {
         // 3. Route the request: sets current_version, request_id, helix_group_id,
         // partition_id, and route on the context via the configured routing strategy.
         // **Java**: metadata.routeRequest(requestContext, keySerializer); (line 188)
-        self.metadata.route_request(&mut request_context).await?;
+        unrecorded_on_error(
+            &mut metrics_guard,
+            self.metadata.route_request(&mut request_context).await,
+        )?;
 
         // **Java**: if (requestContext.hasNonAvailablePartition()) { ... } (line 189)
         if request_context.base().has_non_available_partition() {
@@ -1749,9 +1775,11 @@ impl AvroGenericStoreClient {
         ));
 
         // Java: verifyMetadataInitialized(); (line 350)
-        self.verify_metadata_initialized()?;
+        unrecorded_on_error(&mut metrics_guard, self.verify_metadata_initialized())?;
 
-        // Java: if (keyCnt > metadata.getBatchGetLimit()) { ... } (lines 352-357)
+        // Java: if (keyCnt > metadata.getBatchGetLimit()) { ... } (lines 352-357). Java
+        // completes the callback with the exception rather than throwing, so the stats layer
+        // records it, as the guard's drop does here.
         let key_count = keys.len();
         let batch_limit = self.metadata.get_batch_get_limit();
         if i32::try_from(key_count).unwrap_or(i32::MAX) > batch_limit {
@@ -1767,10 +1795,16 @@ impl AvroGenericStoreClient {
         request_context.set_keys(keys);
 
         // Java: metadata.routeRequest(multiKeyRequestContext, keySerializer); (line 366)
-        let key_serializer = self.metadata.build_key_serializer().await?;
-        self.metadata
-            .route_batch_request(&mut request_context, &key_serializer)
-            .await?;
+        let key_serializer = unrecorded_on_error(
+            &mut metrics_guard,
+            self.metadata.build_key_serializer().await,
+        )?;
+        unrecorded_on_error(
+            &mut metrics_guard,
+            self.metadata
+                .route_batch_request(&mut request_context, &key_serializer)
+                .await,
+        )?;
 
         // **Java**: StatsAvroGenericStoreClient records the original request's fan-out
         // (`recordFanoutSize`) and, when a retry was sent, the retry's (`recordRetryFanoutSize`),
