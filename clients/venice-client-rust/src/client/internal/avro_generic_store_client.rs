@@ -2289,9 +2289,10 @@ impl AvroGenericStoreClient {
                             });
                             if is_rate_exceeded {
                                 // Send RateExceeded through the channel so the retry
-                                // layer can detect 429 and suppress retry. The keys stay
-                                // unresolved so the caller can distinguish a quota
-                                // rejection from a genuine key-not-found.
+                                // layer can tell a quota rejection from other failures:
+                                // an original that finishes with one is not retried. The
+                                // keys stay unresolved so the caller can distinguish a
+                                // quota rejection from a genuine key-not-found.
                                 // **Java**: savedException.compareAndSet(null, exceptionToSave.get())
                                 // in getStreamingCallback.onCompletion
                                 // (RetriableAvroGenericStoreClient.java lines 563-570)

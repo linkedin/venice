@@ -494,7 +494,8 @@ impl<'a, K: VeniceKeyBound, V> SettledKeys<'a, K, V> {
 }
 
 /// How a multi-key request with long-tail retry ends once no attempt is still answering for it:
-/// `result` holds the keys settled, and `error` the first failure either attempt reported.
+/// `result` holds the keys settled, and `error` and `saw_rate_exceeded` the failure it ends with if
+/// keys remain, that of the attempt that finished last when a retry ran.
 fn settle_multi_key_request<K, V>(
     mut result: MultiKeyRetryResult<K, V>,
     total_key_count: usize,
@@ -508,6 +509,10 @@ fn settle_multi_key_request<K, V>(
     // rejection outranks any aggregate error captured alongside it, so this is checked before
     // the two branches below: store-level shedding keys off `RateExceeded`, and an aggregate
     // error carries the rejection only as text, so returning that is recorded as an accept.
+    // Java keeps an attempt's first route failure, so a 429 that follows another failure is lost
+    // there; keeping it is a deliberate difference, which follows what Java's own comment says it
+    // intends: a 429 from any route cancels the retry and ends the request
+    // (`RetriableAvroGenericStoreClient.java` lines 457-460).
     // A request that allows partial success keeps the keys answered so far, as Java's streaming
     // callback has already received them.
     if saw_rate_exceeded && settled < total_key_count {
@@ -643,27 +648,29 @@ async fn run_to_completion<R: Send + 'static>(
 }
 
 /// Hand a retry attempt's answers to the race as they arrive, and say how the attempt ended: with
-/// its first error when it answered no key at all, otherwise fine.
+/// [`VeniceError::RateExceeded`] when the servers rejected one of its routes for read quota,
+/// otherwise with its first error, otherwise fine.
 ///
-/// A route failure later in the retry's fan-out cannot take back keys it already answered, so its
-/// error is reported only when the retry answered nothing; a key neither attempt settled is still
-/// caught by the race's completion check. **Java**: the retry's callback completes each record into
-/// the original request as it arrives (`RetriableAvroGenericStoreClient.java` line 536), whatever
-/// the retry's other routes do afterwards.
+/// The answers the retry delivered stand whatever its other routes do afterwards, and the error
+/// only decides how the request ends if keys remain and the retry is the last attempt to finish.
+/// A 429 is reported whatever error came before it, as the original's is (see
+/// `settle_multi_key_request`). **Java**: the retry's callback completes each record into the
+/// original request as it arrives (`RetriableAvroGenericStoreClient.java` line 536), and its
+/// `onCompletion` saves the attempt's first route failure (lines 553-563).
 async fn forward_retry_answers<K, V>(
     mut rx: tokio::sync::mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
     answers: RetryAnswers<K, V>,
 ) -> VeniceResult<()> {
-    let mut answered_any = false;
+    let mut rate_exceeded = false;
     let mut first_error: Option<VeniceError> = None;
     while let Some(item) = rx.recv().await {
         match item {
             Ok(answer) => {
-                answered_any = true;
                 // The race stops listening once every key is settled. The attempt still runs to
                 // its end, so its routes' trackers see it through.
                 let _ = answers.send(answer);
             }
+            Err(VeniceError::RateExceeded) => rate_exceeded = true,
             Err(e) => {
                 // Keep draining rather than abandoning the fan-out: this attempt's other routes
                 // may still deliver keys, and Java's `onRecordReceived` completes them regardless
@@ -672,9 +679,12 @@ async fn forward_retry_answers<K, V>(
             }
         }
     }
+    if rate_exceeded {
+        return Err(VeniceError::RateExceeded);
+    }
     match first_error {
-        Some(e) if !answered_any => Err(e),
-        _ => Ok(()),
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -1109,7 +1119,9 @@ impl RetriableAvroGenericStoreClient {
     /// 4. Merging results (first response per key wins)
     ///
     /// Unlike single-key `get()`, there is no error-retry path — only long-tail retry
-    /// on a timer. 429 (rate-exceeded) from any route suppresses retry entirely.
+    /// on a timer. An original that has finished with a 429 (rate-exceeded) from any route is
+    /// not retried; a route's 429 while the original's other routes are still running is not
+    /// known to Java's retry task yet, so the pending keys are retried as usual.
     ///
     /// The caller provides:
     /// - `original_rx`: a receiver from the original streaming request
@@ -1135,7 +1147,7 @@ impl RetriableAvroGenericStoreClient {
     /// | `is_retry_allowed_n(pending.len())`        | `multiKeyLongTailRetryManager.isRetryAllowed(size)` (344) |
     /// | `retry_fn(pending_keys, retry_answers)`    | `streamingRequestExecutor.trigger(retryCtx, ...)` (352) |
     /// | `settle` drops a key's later answer        | `pendingKeysFuture.remove(key)` returns null (533)      |
-    /// | 429 → skip retry                           | `finalRequestCompletionFuture.completeExceptionally` (340) |
+    /// | 429 from a finished original → skip retry  | `finalRequestCompletionFuture.completeExceptionally` (404, 573) |
     /// | drain `rx` after retry fires               | original callback continues populating pending map      |
     /// | `retry_answers_rx.recv()` in the select    | `getStreamingCallback` for the retry delivers into the same map (419) |
     ///
@@ -1289,30 +1301,28 @@ impl RetriableAvroGenericStoreClient {
             return Ok(MultiKeyRetryResult::settled_by(settled));
         }
 
-        // 429 check: if any route returned rate-exceeded, skip retry entirely.
-        // **Java**: `if (isExceptionCausedByTooManyRequests(throwable)) { finalRequestCompletionFuture.completeExceptionally(throwable); return; }`
-        // (lines 337-341)
-        // 429 check: always propagate as error, matching Java's
-        // `finalRequestCompletionFuture.completeExceptionally(throwable)` (line 340).
-        if saw_rate_exceeded {
+        // A 429 skips the retry once the original has finished with it. Java's retry task reads
+        // the 429 from `savedException`, which the original's `onCompletion` saves only when all of
+        // its routes are done (`RetriableAvroGenericStoreClient.java` lines 400-405,
+        // `DispatchingAvroGenericStoreClient.java` lines 607-650). While another of the original's
+        // routes is still running, the retry task does not know of the 429 yet, so the pending
+        // keys, the rejected route's included, are retried below like any others, and the
+        // original's other routes keep answering.
+        //
+        // `settle_multi_key_request` prefers the 429 over any other error, the signal store-level
+        // shedding keys off, and keeps the answered keys of a request that allows partial success.
+        if saw_rate_exceeded && original_closed {
             debug!("RateExceeded error 429 detected, skipping multi-key retry");
-            // Prefer the 429 over any generic error that arrived alongside it. Store-level
-            // shedding matches on the error variant, and the orchestrator's "At least one route
-            // did not complete" carries the quota rejection only as text, so returning that
-            // instead is recorded as an accept and shedding never engages on the batch path.
-            // Java instead completes with whichever exception the attempt itself ended on, so a
-            // 429 that arrives alongside another failure can be lost there; this is a deliberate
-            // divergence in favour of the shedding signal, not a port of that behaviour.
-            //
-            // A request that allows partial success keeps the keys answered so far, as Java's
-            // streaming callback has already received them when the 429 completes the request.
-            if is_partial_success_allowed {
-                return Ok(MultiKeyRetryResult {
-                    rate_exceeded: true,
+            return settle_multi_key_request(
+                MultiKeyRetryResult {
+                    original_drained: true,
                     ..MultiKeyRetryResult::settled_by(settled)
-                });
-            }
-            return Err(VeniceError::RateExceeded);
+                },
+                total_key_count,
+                saw_rate_exceeded,
+                original_error,
+                is_partial_success_allowed,
+            );
         }
 
         // Budget check.
@@ -1373,12 +1383,15 @@ impl RetriableAvroGenericStoreClient {
         let retry_handle = tokio::spawn(retry_fn(pending_keys, retry_answers));
         let mut retry_guard = AbortOnDrop::new(retry_handle.abort_handle());
         tokio::pin!(retry_handle);
-        let mut original_drained = false;
+        // An original that finished before the retry was sent has nothing left to deliver.
+        let mut original_drained = original_closed;
         // Every answer so far came from the original. Counted apart from the settled keys, since
         // the original's answer for a key the retry settled first still counts here.
         let mut original_answered = settled.len();
         let mut retry_answering = true;
         let mut retry_finished = false;
+        // Whether the retry finished after the original, which decides the request's error.
+        let mut retry_finished_last = false;
         let mut retry_resolved_keys: u64 = 0;
         let mut retry_error: Option<VeniceError> = None;
 
@@ -1430,8 +1443,11 @@ impl RetriableAvroGenericStoreClient {
                 retry_result = &mut retry_handle, if !retry_answering && !retry_finished => {
                     retry_finished = true;
                     match retry_result {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => {
+                            retry_finished_last = original_drained;
+                        }
                         Ok(Err(e)) => {
+                            retry_finished_last = original_drained;
                             retry_error = Some(e);
                         }
                         Err(join_err) => {
@@ -1464,6 +1480,20 @@ impl RetriableAvroGenericStoreClient {
         }
 
         retry_guard.disarm();
+        // Keys that remain end the request with the failure of the attempt that finished last: a
+        // 429 if any of its routes got one, which outranks an aggregate error it reported
+        // alongside (see `settle_multi_key_request`), otherwise its error. The other attempt's
+        // error stands in only when the last one reported none, as a route that fails in a
+        // request allowing partial success reports nothing. **Java**: each attempt's
+        // `onCompletion` takes its first route failure, the first to complete keeps it in
+        // `savedException`, and the second ends the request with its own
+        // (`RetriableAvroGenericStoreClient.java` lines 553-574).
+        let retry_rate_exceeded = matches!(retry_error, Some(VeniceError::RateExceeded));
+        let (rate_exceeded, error) = if retry_finished_last {
+            (retry_rate_exceeded, retry_error.or(original_error))
+        } else {
+            (saw_rate_exceeded, original_error.or(retry_error))
+        };
         settle_multi_key_request(
             MultiKeyRetryResult {
                 original_drained,
@@ -1473,8 +1503,8 @@ impl RetriableAvroGenericStoreClient {
                 ..MultiKeyRetryResult::settled_by(settled)
             },
             total_key_count,
-            saw_rate_exceeded,
-            original_error.or(retry_error),
+            rate_exceeded,
+            error,
             is_partial_success_allowed,
         )
     }
