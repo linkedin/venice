@@ -16,12 +16,11 @@ use crate::client::request_context::{
 };
 use crate::config::ClientConfig;
 use crate::error::{VeniceError, VeniceResult};
-use crate::meta::RequestBasedMetadata;
+use crate::meta::{RequestBasedMetadata, RequestTracker};
 use crate::metrics::{
     AbandonSignal, ClientMetrics, ClientRequestMetricsGuard, FanoutType, RejectionReason,
-    RequestOutcome, RouteRequestOutcome, SC_BAD_GATEWAY, SC_GONE, SC_INTERNAL_SERVER_ERROR,
-    SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS, app_http_status_from_error,
-    route_http_status_from_error, route_metric_name,
+    RequestOutcome, RouteRequestOutcome, SC_BAD_GATEWAY, SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND,
+    SC_OK, app_http_status_from_error, route_http_status_from_error, route_metric_name,
 };
 use crate::schema::deserialize_multi_get_response;
 use crate::schema::{compute_protocol_schemas, deserialize_compute_response};
@@ -206,6 +205,250 @@ fn unrecorded_on_error<T>(
         guard.abandon();
     }
     result
+}
+
+/// Race `exchange` against `tracker`'s routing timeout.
+///
+/// At `routing_request_default_timeout_ms` the caller gets `RoutingTimeout` while the exchange
+/// keeps running in a detached task, and its late response is discarded. Java completes the
+/// transport future with SC_GONE at that point but does not cancel the R2 request, which has no
+/// cancel hook (InstanceHealthMonitor.java:217-232, R2TransportClient.java:42). Dropping the
+/// exchange instead would reset its HTTP/2 stream or close its HTTP/1.1 connection on a replica
+/// that is already slow. The transport's own timeout (`HttpClientOptions::request_timeout` for the
+/// built-in client) still bounds the detached exchange.
+///
+/// `biased` polls the exchange first, so a response that already arrived wins over a timeout that
+/// fired in the same wakeup.
+async fn race_routing_timeout<F>(
+    exchange: F,
+    tracker: &mut RequestTracker,
+) -> VeniceResult<TransportClientResponse>
+where
+    F: std::future::Future<Output = VeniceResult<TransportClientResponse>> + Send + 'static,
+{
+    let mut exchange = Box::pin(exchange);
+    tokio::select! {
+        biased;
+        result = &mut exchange => result,
+        _ = tracker.timed_out() => {
+            tokio::spawn(async move {
+                let _ = exchange.await;
+            });
+            Err(VeniceError::RoutingTimeout)
+        }
+    }
+}
+
+/// The caller-facing outcome of a single get whose transport returned `response`, counting a
+/// returned value as read: a healthy 200 or 404, or the failure's app-level status.
+fn single_get_outcome(response: &VeniceResult<TransportClientResponse>) -> RequestOutcome {
+    match response {
+        // Java: healthy request with keyCount>=1 → HTTP 200
+        Ok(_) => RequestOutcome {
+            is_healthy: true,
+            http_status: SC_OK as u16,
+            request_key_count: 1,
+            response_key_count: 1,
+        },
+        // Java: healthy request with keyCount=0 → HTTP 404
+        Err(VeniceError::KeyNotFound) => RequestOutcome {
+            is_healthy: true,
+            http_status: SC_NOT_FOUND as u16,
+            request_key_count: 1,
+            response_key_count: 0,
+        },
+        // The caller-facing metric takes Java's app-level status: a routing timeout's 410, a
+        // 429, a server's own status, or 500 for a failure that carries none.
+        Err(e) => RequestOutcome {
+            is_healthy: false,
+            http_status: app_http_status_from_error(e),
+            request_key_count: 1,
+            response_key_count: 0,
+        },
+    }
+}
+
+/// Record a healthy single get's timings, each only when positive, as
+/// `StatsAvroGenericStoreClient.recordRequestMetrics` does.
+fn record_single_get_timings(
+    metrics: &ClientMetrics,
+    serialization_ms: f64,
+    submission_to_handling_ms: f64,
+    decompression_ms: f64,
+    deserialization_ms: f64,
+) {
+    // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
+    if serialization_ms > 0.0 {
+        metrics.record_request_serialization_time(RequestType::SingleGet, serialization_ms);
+    }
+    // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
+    if submission_to_handling_ms > 0.0 {
+        metrics.record_call_submission_to_handling_time(
+            RequestType::SingleGet,
+            submission_to_handling_ms,
+        );
+    }
+    // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
+    if decompression_ms > 0.0 {
+        metrics.record_response_decompression_time(RequestType::SingleGet, decompression_ms);
+    }
+    // **Java**: clientStats.recordResponseDeserializationTime(requestContext.responseDeserializationTime);
+    if deserialization_ms > 0.0 {
+        metrics.record_response_deserialization_time(RequestType::SingleGet, deserialization_ms);
+    }
+}
+
+/// The part of a single get that runs in its own task: the HTTP exchange, its routing timeout,
+/// and what is recorded from the transport's result alone.
+struct SingleGetExchange {
+    transport: Arc<dyn TransportClient>,
+    url: String,
+    route: String,
+    call_context: CallContext,
+    request_tracker: RequestTracker,
+    metrics_guard: ClientRequestMetricsGuard,
+    abandon_signal: Option<AbandonSignal>,
+    client_metrics: ClientMetrics,
+    metadata: Arc<RequestBasedMetadata>,
+    cluster_name: String,
+    /// When the request was routed: Java's `nanoTsBeforeSendingRequest`.
+    start_time: Instant,
+    serialization_time_ms: f64,
+    transcode_time_ns: i64,
+}
+
+/// What a [`SingleGetExchange`] hands back to its caller.
+struct SingleGetExchangeOutcome {
+    response: VeniceResult<TransportClientResponse>,
+    metrics_guard: ClientRequestMetricsGuard,
+    /// Java's `requestSubmissionToResponseHandlingTime`, in milliseconds.
+    submission_to_handling_ms: f64,
+    /// Whether this attempt records metrics; see `AbandonSignal::is_marked`.
+    record_metrics: bool,
+}
+
+impl SingleGetExchange {
+    async fn run(self, outcome_tx: tokio::sync::oneshot::Sender<SingleGetExchangeOutcome>) {
+        let Self {
+            transport,
+            url,
+            route,
+            call_context,
+            mut request_tracker,
+            metrics_guard,
+            abandon_signal,
+            client_metrics,
+            metadata,
+            cluster_name,
+            start_time,
+            serialization_time_ms,
+            transcode_time_ns,
+        } = self;
+
+        // The route's own timer, started at its send, so `route.call_time` is this route's
+        // latency. Java does not time a route this way: `recordPerRouteMetrics` measures every
+        // route from the request's first send to when its callback runs after the request
+        // completes, so Java's route times are close to the request's latency.
+        let route_start = Instant::now();
+
+        // **Java**: CompletableFuture<TransportClientResponse> transportFuture = transportClient.get(url);
+        let exchange = async move { transport.get_with_context(&url, &call_context).await };
+        let response = race_routing_timeout(exchange, &mut request_tracker).await;
+
+        // See `AbandonSignal::is_marked`: a discarded attempt records nothing.
+        let record_metrics = !abandon_signal.as_ref().is_some_and(|s| s.is_marked());
+
+        // Record time spent inside the transport layer (wire + hyper body collect), captured
+        // as soon as the transport returns.
+        if record_metrics {
+            client_metrics.record_transport_time(
+                RequestType::SingleGet,
+                route_start.elapsed().as_secs_f64() * 1000.0,
+                &response,
+            );
+        }
+        // **Java**: requestContext.requestSubmissionToResponseHandlingTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeSendingRequest); (line 232-233)
+        let submission_to_handling_ms = start_time.elapsed().as_micros() as f64 / 1000.0;
+
+        // **Java**: routeRequestFutureFinal.complete(SC_OK) or complete(SC_NOT_FOUND), or
+        // completeExceptionally(throwable). The route's own status must reach the health monitor
+        // and the per-instance load controller, which both key off it: a routing timeout has to
+        // arrive as SC_GONE for the delayed pending-counter reset, and a 529 has to arrive as 529
+        // for shedding to engage. A value that later fails to read leaves the route healthy.
+        let (route_http_status, route_is_healthy) = match &response {
+            Ok(_) => (SC_OK as u16, true),
+            Err(e) => (
+                route_http_status_from_error(e),
+                matches!(e, VeniceError::KeyNotFound),
+            ),
+        };
+        request_tracker.complete(route_http_status as i32);
+
+        // **Java**: StatsAvroGenericStoreClient.recordPerRouteMetrics()
+        let health_monitor = metadata.get_instance_health_monitor();
+        client_metrics.record_route_request(|| RouteRequestOutcome {
+            cluster_name,
+            route_name: route_metric_name(&route),
+            request_type: RequestType::SingleGet,
+            http_status: route_http_status,
+            is_healthy: route_is_healthy,
+            latency_ms: route_start.elapsed().as_secs_f64() * 1000.0,
+            pending_request_count: health_monitor.get_pending_request_counter(&route),
+            rejection_ratio: health_monitor.get_rejection_ratio(&route),
+        });
+
+        if record_metrics {
+            // **Java**: clusterStats.recordBlockedInstanceCount / recordUnhealthyInstanceCount /
+            // recordOverloadedInstanceCount, once per caller-visible request from
+            // StatsAvroGenericStoreClient.recordPerRouteMetrics -- which sits above the retry
+            // layer and so never sees an individual attempt.
+            metadata.get_cluster_metrics().record_instance_error_counts(
+                health_monitor.get_blocked_instance_count(),
+                health_monitor.get_unhealthy_instance_count(),
+                health_monitor.get_overloaded_instance_count(),
+            );
+
+            // **Rust-only**: Report the key transcoding time to the metadata extension.
+            // transcode_time_ns is 0 without a key transcoder.
+            if transcode_time_ns > 0
+                && let Some(extension) = metadata.extension()
+            {
+                extension.on_request_transcoded(
+                    RequestType::SingleGet,
+                    transcode_time_ns as f64 / 1_000_000.0,
+                );
+            }
+        }
+
+        let outcome = SingleGetExchangeOutcome {
+            response,
+            metrics_guard,
+            submission_to_handling_ms,
+            record_metrics,
+        };
+        if let Err(SingleGetExchangeOutcome {
+            response,
+            mut metrics_guard,
+            ..
+        }) = outcome_tx.send(outcome)
+        {
+            // The caller dropped the read. Java's stats layer records a read when it completes,
+            // whatever its caller did, so this records it: the transport's outcome, with a
+            // returned value counted as read since no one is left to read it.
+            let outcome = single_get_outcome(&response);
+            let healthy = outcome.is_healthy;
+            metrics_guard.complete(outcome);
+            if record_metrics && healthy {
+                record_single_get_timings(
+                    &client_metrics,
+                    serialization_time_ms,
+                    submission_to_handling_ms,
+                    -1.0,
+                    -1.0,
+                );
+            }
+        }
+    }
 }
 
 impl Default for SelectedRoute {
@@ -606,7 +849,7 @@ impl AvroGenericStoreClient {
 
         // 5. Make transport request with tracking health
         // **Java**: routeRequestFuture = metadata.trackHealthBasedOnRequestToInstance(route, version, partitionId, transportFuture);
-        let mut request_tracker = self
+        let request_tracker = self
             .metadata
             .track_health_based_on_request_to_instance(&route);
         // Mark this route as in-use so speculative retry queries pick a different replica.
@@ -619,106 +862,73 @@ impl AvroGenericStoreClient {
             .get_route_request_map_mut()
             .insert(route.clone(), Box::pin(std::future::ready(0)));
 
-        // The route's own timer, started at its send, so `route.call_time` is this route's
-        // latency. Java does not time a route this way: `recordPerRouteMetrics` measures every
-        // route from the request's first send to when its callback runs after the request
-        // completes, so Java's route times are close to the request's latency.
-        let route_start = Instant::now();
-
-        // **Java**: CompletableFuture<TransportClientResponse> transportFuture = transportClient.get(url);
-        // Race the transport call against `request_tracker.timed_out()` so a stuck route fails
-        // at `routing_request_default_timeout_ms` rather than the much larger transport-level
-        // `request_timeout`, matching Java's `transportFuture.completeExceptionally(SC_GONE)`
-        // (InstanceHealthMonitor.java).
-        //
-        // `biased` polls the transport first so a response that already arrived wins the race
-        // rather than being discarded in favour of a timeout that fired in the same wakeup.
-        let response_result = tokio::select! {
-            biased;
-            result = self.transport_client.get_with_context(&url, call_context) => result,
-            _ = request_tracker.timed_out() => Err(VeniceError::RoutingTimeout),
+        // 6. Send the request. The exchange runs in its own task, as each multi-key route does, so
+        // a caller that drops this read neither cancels the request nor completes its tracker
+        // early. Java's caller cannot cancel the R2 request either: it keeps running, keeps its
+        // replica's pending slot, and lets the routing timeout mark a hung replica suspicious
+        // (InstanceHealthMonitor.java:214-238). The task records what follows from the transport's
+        // result alone, and records the caller-facing outcome itself if the caller has gone.
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(
+            SingleGetExchange {
+                transport: Arc::clone(&self.transport_client),
+                url,
+                route: route.clone(),
+                call_context: call_context.clone(),
+                request_tracker,
+                metrics_guard,
+                abandon_signal: abandon_signal.cloned(),
+                client_metrics: self.client_metrics.clone(),
+                metadata: Arc::clone(&self.metadata),
+                cluster_name: request_context
+                    .base()
+                    .get_server_cluster_name()
+                    .unwrap_or("")
+                    .to_string(),
+                start_time,
+                serialization_time_ms,
+                transcode_time_ns,
+            }
+            .run(outcome_tx),
+        );
+        let Ok(SingleGetExchangeOutcome {
+            response,
+            mut metrics_guard,
+            submission_to_handling_ms,
+            record_metrics,
+        }) = outcome_rx.await
+        else {
+            // Only a panic ends the exchange without an outcome; its guard recorded the request.
+            return Err(VeniceError::ClientException(format!(
+                "The single get sent to route {route} ended without a response"
+            )));
         };
 
-        // See `AbandonSignal::is_marked`: a discarded attempt records nothing.
-        let record_metrics = !abandon_signal.is_some_and(|s| s.is_marked());
-
-        // Record time spent inside the transport layer (wire + hyper body collect).
-        // Captured immediately after the transport await returns so subsequent
-        // venice-client processing does not contaminate the measurement.
-        if record_metrics {
-            self.client_metrics.record_transport_time(
-                RequestType::SingleGet,
-                route_start.elapsed().as_secs_f64() * 1000.0,
-                &response_result,
-            );
-        }
-
-        // Record submission-to-response-handling time
         // **Java**: requestContext.requestSubmissionToResponseHandlingTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeSendingRequest); (line 232-233)
-        let elapsed_ms = start_time.elapsed().as_micros() as f64 / 1000.0;
         request_context
             .base_mut()
-            .set_request_submission_to_response_handling_time(elapsed_ms);
+            .set_request_submission_to_response_handling_time(submission_to_handling_ms);
 
-        // 6. Handle response
+        // 7. Handle response
         // **Java**: transportFuture.whenCompleteAsync((response, throwable) -> { ... (line 231)
-        let (route_http_status, route_is_healthy, result) = match response_result {
+        let transport_outcome = single_get_outcome(&response);
+        let result = match response {
             // Key not found (HTTP 404): server has no value for this key
             // **Java**: else if (response == null) { routeRequestFutureFinal.complete(SC_NOT_FOUND); valueFuture.complete(null); } (line 237-239)
             Err(VeniceError::KeyNotFound) => {
-                request_tracker.complete(SC_NOT_FOUND);
-                // Java: healthy request with keyCount=0 → HTTP 404
-                metrics_guard.complete(RequestOutcome {
-                    is_healthy: true,
-                    http_status: SC_NOT_FOUND as u16,
-                    request_key_count: 1,
-                    response_key_count: 0,
-                });
-                (SC_NOT_FOUND as u16, true, Ok(None))
+                metrics_guard.complete(transport_outcome);
+                Ok(None)
             }
-            Err(VeniceError::RoutingTimeout) => {
-                // Route exceeded `routing_request_default_timeout_ms` before responding.
-                // **Java**: transportFuture.completeExceptionally(new VeniceClientHttpException("Request timed out", SC_GONE)) (InstanceHealthMonitor.java)
-                let http_status = SC_GONE as u16;
-                request_tracker.complete(SC_GONE);
-                metrics_guard.complete(RequestOutcome {
-                    is_healthy: false,
-                    http_status,
-                    request_key_count: 1,
-                    response_key_count: 0,
-                });
-                (http_status, false, Err(VeniceError::RoutingTimeout))
-            }
-            Err(VeniceError::RateExceeded) => {
-                // HTTP 429: rate-limited by server. Propagate as-is so the retry layer
-                // can detect it without string matching.
-                // **Java**: VeniceClientRateExceededException propagated through the future
-                let http_status = SC_TOO_MANY_REQUESTS as u16;
-                request_tracker.complete(SC_TOO_MANY_REQUESTS);
-                metrics_guard.complete(RequestOutcome {
-                    is_healthy: false,
-                    http_status,
-                    request_key_count: 1,
-                    response_key_count: 0,
-                });
-                (http_status, false, Err(VeniceError::RateExceeded))
+            // A routing timeout (**Java**: `transportFuture.completeExceptionally(new
+            // VeniceClientHttpException("Request timed out", SC_GONE))`) and a 429 (**Java**:
+            // `VeniceClientRateExceededException`) reach the caller as they are, so the retry
+            // layer can tell them apart without string matching.
+            Err(e @ (VeniceError::RoutingTimeout | VeniceError::RateExceeded)) => {
+                metrics_guard.complete(transport_outcome);
+                Err(e)
             }
             Err(e) => {
-                // **Java**: routeRequestFutureFinal.completeExceptionally(throwable); (line 235)
-                // The server's own status must reach the health monitor and the per-instance
-                // load controller, which both key off it: a `RoutingTimeout` has to arrive as
-                // SC_GONE for the delayed pending-counter reset, and a 529 has to arrive as 529
-                // for shedding to engage.
-                let route_status = route_http_status_from_error(&e);
-                request_tracker.complete(route_status as i32);
-                // The caller-facing metric takes Java's app-level fallback, which differs from
-                // the route metrics' for a failure that carries no status of its own.
-                metrics_guard.complete(RequestOutcome {
-                    is_healthy: false,
-                    http_status: app_http_status_from_error(&e),
-                    request_key_count: 1,
-                    response_key_count: 0,
-                });
+                metrics_guard.complete(transport_outcome);
                 // **Java**: LOGGER.error("Received exception while sending request to route: {}", requestContext.route, e); (line 268)
                 error!(
                     "Received exception while sending request to route {}: {}",
@@ -728,21 +938,17 @@ impl AvroGenericStoreClient {
                 // Java hands the caller its `VeniceClientHttpException` with the status intact, so
                 // a server status is propagated rather than flattened into a transport error. A
                 // transport timeout stays a `Timeout`, as it does on a multi-key route.
-                let err = match e {
+                Err(match e {
                     e @ (VeniceError::HttpStatus { .. } | VeniceError::Timeout) => e,
                     e => VeniceError::TransportError(anyhow::anyhow!(
                         "Transport error for route {}: {}",
                         route,
                         e
                     )),
-                };
-                (route_status, false, Err(err))
+                })
             }
             Ok(response) => {
-                // **Java**: routeRequestFutureFinal.complete(SC_OK); (line 242)
-                request_tracker.complete(SC_OK);
-
-                // 7. Decompress the value, then read it. Java completes the route with SC_OK
+                // 8. Decompress the value, then read it. Java completes the route with SC_OK
                 // first and, when either step throws, fails only the value future (lines
                 // 297-330), so the route stays healthy while this attempt fails. A retry layer
                 // above then makes an error retry instead of returning an unreadable value.
@@ -783,17 +989,10 @@ impl AvroGenericStoreClient {
                     Ok(value) => {
                         // **Java**: requestContext.successRequestKeyCount.incrementAndGet(); (line 256)
                         request_context.base().increment_success_key_count();
-
                         // Java: healthy request with keyCount>=1 → HTTP 200
-                        metrics_guard.complete(RequestOutcome {
-                            is_healthy: true,
-                            http_status: SC_OK as u16,
-                            request_key_count: 1,
-                            response_key_count: 1,
-                        });
-
+                        metrics_guard.complete(transport_outcome);
                         // **Java**: valueFuture.complete(value); (line 257)
-                        (SC_OK as u16, true, Ok(Some(value)))
+                        Ok(Some(value))
                     }
                     Err(e) => {
                         // **Java**: valueFuture.completeExceptionally(e); (line 330). The caller
@@ -808,97 +1007,25 @@ impl AvroGenericStoreClient {
                             "Failed to read the value returned by route {}: {}",
                             route, e
                         );
-                        (SC_OK as u16, true, Err(e))
+                        Err(e)
                     }
                 }
             }
         };
 
-        // 7. Record per-route metrics
-        // **Java**: StatsAvroGenericStoreClient.recordPerRouteMetrics() (line 244)
-        let health_monitor = self.metadata.get_instance_health_monitor();
-        self.client_metrics
-            .record_route_request(|| RouteRequestOutcome {
-                cluster_name: request_context
+        // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics records these four in its
+        // healthy branch only, each only when positive. A failed request, a routing timeout
+        // included, records none of them.
+        if record_metrics && result.is_ok() {
+            record_single_get_timings(
+                &self.client_metrics,
+                serialization_time_ms,
+                request_context
                     .base()
-                    .get_server_cluster_name()
-                    .unwrap_or("")
-                    .to_string(),
-                route_name: route_metric_name(&route),
-                request_type: RequestType::SingleGet,
-                http_status: route_http_status,
-                is_healthy: route_is_healthy,
-                latency_ms: route_start.elapsed().as_secs_f64() * 1000.0,
-                pending_request_count: health_monitor.get_pending_request_counter(&route),
-                rejection_ratio: health_monitor.get_rejection_ratio(&route),
-            });
-
-        if record_metrics {
-            // **Java**: clusterStats.recordBlockedInstanceCount / recordUnhealthyInstanceCount /
-            // recordOverloadedInstanceCount, once per caller-visible request from
-            // StatsAvroGenericStoreClient.recordPerRouteMetrics -- which sits above the retry
-            // layer and so never sees an individual attempt.
-            self.metadata
-                .get_cluster_metrics()
-                .record_instance_error_counts(
-                    health_monitor.get_blocked_instance_count(),
-                    health_monitor.get_unhealthy_instance_count(),
-                    health_monitor.get_overloaded_instance_count(),
-                );
-
-            // **Rust-only**: Report the key transcoding time to the metadata extension.
-            // transcode_time_ns is 0 without a key transcoder (timing skipped above).
-            if transcode_time_ns > 0
-                && let Some(extension) = self.metadata.extension()
-            {
-                extension.on_request_transcoded(
-                    RequestType::SingleGet,
-                    transcode_time_ns as f64 / 1_000_000.0,
-                );
-            }
-
-            // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics records these four in
-            // its healthy branch only, each only when positive. A failed request, a routing
-            // timeout included, records none of them.
-            if result.is_ok() {
-                // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
-                if serialization_time_ms > 0.0 {
-                    self.client_metrics.record_request_serialization_time(
-                        RequestType::SingleGet,
-                        serialization_time_ms,
-                    );
-                }
-
-                // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
-                let submission_to_handling = request_context
-                    .base()
-                    .get_request_submission_to_response_handling_time();
-                if submission_to_handling > 0.0 {
-                    self.client_metrics.record_call_submission_to_handling_time(
-                        RequestType::SingleGet,
-                        submission_to_handling,
-                    );
-                }
-
-                // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
-                let decompression_time = request_context.base().get_decompression_time();
-                if decompression_time > 0.0 {
-                    self.client_metrics.record_response_decompression_time(
-                        RequestType::SingleGet,
-                        decompression_time,
-                    );
-                }
-
-                // **Java**: clientStats.recordResponseDeserializationTime(requestContext.responseDeserializationTime);
-                let deserialization_time =
-                    request_context.base().get_response_deserialization_time();
-                if deserialization_time > 0.0 {
-                    self.client_metrics.record_response_deserialization_time(
-                        RequestType::SingleGet,
-                        deserialization_time,
-                    );
-                }
-            }
+                    .get_request_submission_to_response_handling_time(),
+                request_context.base().get_decompression_time(),
+                request_context.base().get_response_deserialization_time(),
+            );
         }
 
         result
@@ -2020,15 +2147,21 @@ impl AvroGenericStoreClient {
 
                     // Transport call; convert transport error to RouteResponseResult
                     // so all failure paths share the same handling below. Raced against
-                    // `request_tracker.timed_out()` so a stuck route fails at
+                    // the routing timeout so a stuck route fails at
                     // `routing_request_default_timeout_ms` rather than the much larger
-                    // transport-level `request_timeout` (InstanceHealthMonitor.java).
-                    // `biased` lets an already-arrived response win the race.
-                    let transport_result = tokio::select! {
-                        biased;
-                        result = transport.post_with_context(&url, &call_context, headers, body) => result,
-                        _ = request_tracker.timed_out() => Err(VeniceError::RoutingTimeout),
+                    // transport-level `request_timeout`, while its POST keeps running, as
+                    // Java's does (see `race_routing_timeout`).
+                    let exchange = {
+                        let url = url.clone();
+                        let call_context = call_context.clone();
+                        async move {
+                            transport
+                                .post_with_context(&url, &call_context, headers, body)
+                                .await
+                        }
                     };
+                    let transport_result =
+                        race_routing_timeout(exchange, &mut request_tracker).await;
 
                     // Java records this in transportFuture.whenComplete before
                     // dispatching to the route response handler.

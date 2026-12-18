@@ -179,10 +179,11 @@ async fn test_get_returns_value_end_to_end() {
 
 /// A route that never responds must fail `get()` at `routing_request_default_timeout_ms`
 /// (matching Java's `transportFuture.completeExceptionally(SC_GONE)` at
-/// InstanceHealthMonitor.java), not the much larger transport-level `request_timeout`
-/// — and the in-flight transport call must actually be cancelled, not merely abandoned.
+/// InstanceHealthMonitor.java), not the much larger transport-level `request_timeout`. The
+/// exchange itself keeps running, as Java's R2 request does: dropping it would reset the stream or
+/// close the connection of a replica that is already slow.
 #[tokio::test(start_paused = true)]
-async fn test_get_routing_timeout_fires_and_cancels_transport() {
+async fn test_get_routing_timeout_fires_and_leaves_the_exchange_running() {
     let (transport, cancelled) = NeverCompletingTransportClient::new();
     let config = ClientConfig::builder()
         .store_name("test_store")
@@ -208,11 +209,10 @@ async fn test_get_routing_timeout_fires_and_cancels_transport() {
         "a routing timeout must mark the instance suspicious for the heartbeat loop"
     );
 
-    // Give the aborted task's Drop a chance to run.
     tokio::task::yield_now().await;
     assert!(
-        cancelled.load(Ordering::SeqCst),
-        "transport task must be cancelled, not left running/detached"
+        !cancelled.load(Ordering::SeqCst),
+        "the routing timeout must fail the caller without cancelling the exchange"
     );
 
     // The pending-request counter is what tells the routing layer an instance is in trouble, and
@@ -226,6 +226,75 @@ async fn test_get_routing_timeout_fires_and_cancels_transport() {
             .get_pending_request_counter("http://host1:8080"),
         1,
         "a routing timeout must hold the pending slot for the reset delay"
+    );
+}
+
+/// A caller that drops a single get does not cancel its exchange, as the caller of a Java read
+/// cannot: the request stays pending, the routing timeout still marks the replica suspicious and
+/// holds its pending slot, and the caller-facing metric records the request's real outcome, the
+/// routing timeout's 410, rather than a 500 for the dropped read.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_single_get_keeps_its_exchange_and_records_its_outcome() {
+    const STORE: &str = "dropped_single_get_store";
+    const HOST: &str = "http://host1:8080";
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let (transport, cancelled) = NeverCompletingTransportClient::new();
+    let config = ClientConfig::builder()
+        .store_name(STORE)
+        .routing_request_default_timeout(Duration::from_millis(30))
+        .build()
+        .expect("Failed to build test config");
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(ValueTransportClient(vec![])),
+    ));
+    metadata.set_ready_with_version(1);
+    metadata.insert_version_partitioner(1, 1, Arc::new(DefaultVenicePartitioner::new()));
+    metadata.set_key_schema_for_test("\"string\"");
+    metadata.insert_replicas_for_test(1, 0, vec![HOST.to_string()]);
+    metadata.update_helix_group_info_for_test(HashMap::from([(HOST.to_string(), 0)]));
+    let client = AvroGenericStoreClient::new_with_transport_and_meter(
+        metadata,
+        config,
+        Arc::new(transport),
+        meter,
+    );
+    let monitor = client.metadata.get_instance_health_monitor();
+    let key = VeniceKey::from_string("key".to_string());
+
+    // The caller gives up long before the routing timeout.
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(5), client.get(&key, &test_context())).await;
+    assert!(dropped.is_err(), "the read must still be in flight");
+    tokio::task::yield_now().await;
+    assert!(
+        !cancelled.load(Ordering::SeqCst),
+        "dropping the caller must not cancel the exchange"
+    );
+    assert_eq!(
+        monitor.get_pending_request_counter(HOST),
+        1,
+        "the request is still pending"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        monitor.is_instance_suspicious(HOST),
+        "the routing timeout must still mark the replica suspicious"
+    );
+    assert_eq!(
+        monitor.get_pending_request_counter(HOST),
+        1,
+        "SC_GONE holds the pending slot for the reset delay"
+    );
+    assert_eq!(
+        (app_calls(&reader, "410"), app_calls(&reader, "500")),
+        (1, 0),
+        "the dropped read records the routing timeout's 410, not a 500"
     );
 }
 
@@ -1311,8 +1380,7 @@ async fn test_stream_batch_get_with_receiver_empty_keys() {
 
 #[tokio::test(start_paused = true)]
 async fn test_stream_batch_get_with_receiver_abort_preserves_route_health_tracking() {
-    let (transport, started, started_changed, dropped, dropped_changed) =
-        HangingPostTransportClient::new();
+    let (transport, started, started_changed, dropped, _) = HangingPostTransportClient::new();
     let config = ClientConfig::builder()
         .store_name("test_store")
         .routing_request_default_timeout(Duration::from_millis(30))
@@ -1360,17 +1428,11 @@ async fn test_stream_batch_get_with_receiver_abort_preserves_route_health_tracki
     );
 
     tokio::time::sleep(Duration::from_millis(30)).await;
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !dropped.load(Ordering::Acquire) {
-            let changed = dropped_changed.notified();
-            if dropped.load(Ordering::Acquire) {
-                break;
-            }
-            changed.await;
-        }
-    })
-    .await
-    .expect("the routing timeout should cancel the detached transport work");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(
+        !dropped.load(Ordering::Acquire),
+        "the routing timeout must leave the route's exchange running, as Java's R2 request does"
+    );
     assert!(
         health_monitor.is_instance_suspicious("http://host1:8080"),
         "the detached route must still mark the slow host suspicious"
@@ -3781,11 +3843,10 @@ async fn test_stream_batch_get_with_receiver_timeout_leaves_keys_unresolved() {
 
 /// Like the test above, but for a route that never responds at all rather than one whose
 /// transport call fails synchronously: this must fire `routing_request_default_timeout_ms`
-/// rather than waiting out the far larger transport `request_timeout`, must leave the keys
-/// unresolved (same contract as above), and must actually cancel the in-flight POST rather
-/// than leave it running — cancellation here comes from dropping the losing `select!` branch.
+/// rather than waiting out the far larger transport `request_timeout` and must leave the keys
+/// unresolved (same contract as above). The POST itself keeps running, as Java's R2 request does.
 #[tokio::test(start_paused = true)]
-async fn test_stream_batch_get_with_receiver_routing_timeout_cancels_transport() {
+async fn test_stream_batch_get_with_receiver_routing_timeout_leaves_the_exchange_running() {
     let (transport, cancelled) = NeverCompletingTransportClient::new();
     let config = ClientConfig::builder()
         .store_name("test_store")
@@ -3824,8 +3885,8 @@ async fn test_stream_batch_get_with_receiver_routing_timeout_cancels_transport()
 
     tokio::task::yield_now().await;
     assert!(
-        cancelled.load(Ordering::SeqCst),
-        "transport future must be cancelled when the routing timeout wins the race"
+        !cancelled.load(Ordering::SeqCst),
+        "the routing timeout must fail the route without cancelling its POST"
     );
 }
 
