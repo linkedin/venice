@@ -11,7 +11,7 @@
 
 use super::{RequestRetryType, SharedTokenBucket};
 use crate::client::request_context::RequestType;
-use crate::metrics::{MetricNames, MetricsSettings};
+use crate::metrics::{MetricNames, MetricsSettings, UNIT_NUMBER};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 
@@ -76,6 +76,7 @@ impl RetryManagerStats {
 
         let rejection_count = meter
             .u64_counter(names.retry_rate_limit_rejection_count)
+            .with_unit(UNIT_NUMBER)
             .with_description("Number of rejected retry operations")
             .init();
 
@@ -86,6 +87,7 @@ impl RetryManagerStats {
         let attrs_for_target = base_attrs.clone();
         let target_tokens_gauge = meter
             .i64_observable_gauge(names.retry_rate_limit_target_tokens)
+            .with_unit(UNIT_NUMBER)
             .with_description("Rate limit for retry operations (tokens per second)")
             .with_callback(move |observer| {
                 let bucket = bucket_for_target
@@ -105,6 +107,7 @@ impl RetryManagerStats {
         let attrs_for_remaining = base_attrs.clone();
         let remaining_tokens_gauge = meter
             .i64_observable_gauge(names.retry_rate_limit_remaining_tokens)
+            .with_unit(UNIT_NUMBER)
             .with_description("Number of remaining retry operations in the current time window")
             .with_callback(move |observer| {
                 let bucket = bucket_for_remaining

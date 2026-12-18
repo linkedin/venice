@@ -593,19 +593,10 @@ mod status_mapping_tests {
             METRIC_METADATA_STALENESS,
             METRIC_HELIX_GROUP_CALL_TIME,
         ];
-        // The retry manager's rate-limit instruments are defined in its own module.
-        let defined_elsewhere = [
-            METRIC_RETRY_RATE_LIMIT_TARGET_TOKENS,
-            METRIC_RETRY_RATE_LIMIT_REMAINING_TOKENS,
-            METRIC_RETRY_RATE_LIMIT_REJECTION_COUNT,
-        ];
         let metrics = super::test_metrics::metric_scopes_and_units(&reader);
         let mut checked = std::collections::HashSet::new();
         for (scope, metric, unit) in metrics {
             assert_eq!(scope, "venice.fast_client", "{metric}");
-            if defined_elsewhere.contains(&metric.as_str()) {
-                continue;
-            }
             let expected = if milliseconds.contains(&metric.as_str()) {
                 "MILLISECOND"
             } else {
@@ -614,7 +605,7 @@ mod status_mapping_tests {
             assert_eq!(unit, expected, "{metric}");
             checked.insert(metric);
         }
-        assert_eq!(checked.len(), 28, "metrics checked: {checked:?}");
+        assert_eq!(checked.len(), 31, "metrics checked: {checked:?}");
     }
 
     /// Enum-valued dimensions carry Java's values: `VeniceDimensionInterface.getDimensionValue()`
