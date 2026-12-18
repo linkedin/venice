@@ -1289,6 +1289,51 @@ async fn test_start_completes_successfully() {
     start_task.abort();
 }
 
+/// Hangs the first metadata fetch and serves the mock metadata after that.
+struct MockHangFirstMetadataClient {
+    inner: MockMetadataHttpClient,
+    metadata_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl TransportClient for MockHangFirstMetadataClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/metadata/")
+            && self.metadata_calls.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            std::future::pending::<()>().await;
+        }
+        self.inner.get(request_path).await
+    }
+}
+
+/// Java's refresh() schedules the next refresh whatever happened (RequestBasedMetadata.java lines
+/// 870-876). A start() dropped during the initial refresh, here by a timeout, still leaves the
+/// refresh loop running, and the loop makes the metadata ready.
+#[tokio::test(start_paused = true)]
+async fn a_start_dropped_during_the_initial_refresh_still_leaves_the_refresh_loop() {
+    let client: Arc<dyn TransportClient> = Arc::new(MockHangFirstMetadataClient {
+        inner: MockMetadataHttpClient {
+            return_discovery: true,
+        },
+        metadata_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+        ClientConfig::for_test_no_warmup(),
+        client.clone(),
+    );
+    metadata.set_metadata_transport_client(client);
+
+    let start = tokio::time::timeout(Duration::from_secs(1), metadata.start()).await;
+    assert!(start.is_err(), "the first metadata fetch hangs");
+    assert!(!metadata.is_ready());
+
+    tokio::time::timeout(Duration::from_secs(30), metadata.wait_until_ready())
+        .await
+        .expect("the refresh loop makes the metadata ready");
+    metadata.close().await;
+}
+
 #[tokio::test]
 async fn test_close_clears_caches() {
     let config = ClientConfig::for_test_no_warmup();

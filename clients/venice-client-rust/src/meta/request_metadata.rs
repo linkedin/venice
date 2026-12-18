@@ -1133,22 +1133,30 @@ impl RequestBasedMetadata {
         // Java: discoverD2Service() (line 198)
         self.discover_d2_service().await?;
 
-        // 2. Initial metadata fetch
-        // Java: refresh() (line 202). A configuration error ends start() instead of waiting for
+        // 2. Start the periodic refresh, held until the initial refresh below has finished. Java's
+        // refresh() schedules the next one whatever happened (RequestBasedMetadata.java lines
+        // 870-876), so the loop also runs when start() is dropped before the initial refresh
+        // finishes, for example by a timeout around it. It keeps retrying a failed initial
+        // refresh until the metadata is ready. A second start() reuses the loop the first one
+        // started.
+        let (initial_refresh_done, initial_refresh) = tokio::sync::oneshot::channel::<()>();
+        let started_loop = self.start_refresh_loop_after(Some(initial_refresh)).await;
+
+        // 3. Initial metadata fetch
+        // Java: refresh() (line 272). A configuration error ends start() instead of waiting for
         // metadata that will not come, as Java's start() throws a ConfigurationException when
-        // the servers refuse the store's metadata (HTTP 403). The loop below retries any other
-        // failure.
+        // the servers refuse the store's metadata (HTTP 403).
         match self.refresh_internal().await {
-            Err(e @ VeniceError::ConfigError(_)) => return Err(e),
+            Err(e @ VeniceError::ConfigError(_)) => {
+                if started_loop {
+                    self.stop_refresh_loop().await;
+                }
+                return Err(e);
+            }
             Err(e) => self.log_refresh_failure(&e),
             Ok(()) => {}
         }
-
-        // 3. Start periodic refresh in background BEFORE waiting for ready.
-        // If the initial refresh_internal() failed (e.g. dictionary fetch 404),
-        // the background loop will keep retrying until is_ready becomes true.
-        // A second start() reuses the loop the first one started.
-        self.start_refresh_loop().await;
+        drop(initial_refresh_done);
 
         // 4. Wait for ready
         // Java: isReadyLatch.await() (line 211)
@@ -2578,6 +2586,16 @@ impl RequestBasedMetadata {
     /// Starts at most one loop: a call while a loop is running, or after `close()`, does
     /// nothing.
     pub async fn start_refresh_loop(&self) {
+        self.start_refresh_loop_after(None).await;
+    }
+
+    /// Start the background refresh loop unless one is running or the client is closed, and
+    /// return whether this call started it. With a `gate`, the loop waits until the gate's
+    /// sender is used or dropped before it schedules its first refresh.
+    async fn start_refresh_loop_after(
+        &self,
+        gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> bool {
         // Held until the new task is stored, so `stop_refresh_loop` either sees no loop and
         // `closed` already set, or sees and stops this one.
         let mut refresh_task = self.refresh_task.write().await;
@@ -2586,11 +2604,14 @@ impl RequestBasedMetadata {
                 .as_ref()
                 .is_some_and(|task| !task.is_finished())
         {
-            return;
+            return false;
         }
         let metadata_clone = Self::clone_for_task(self);
 
         let task = tokio::spawn(async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             loop {
                 tokio::time::sleep(Duration::from_secs(
                     metadata_clone.next_refresh_delay_secs(),
@@ -2604,6 +2625,7 @@ impl RequestBasedMetadata {
 
         *self.refresh_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
         *refresh_task = Some(task);
+        true
     }
 
     /// Stop the background refresh loop without awaiting.
