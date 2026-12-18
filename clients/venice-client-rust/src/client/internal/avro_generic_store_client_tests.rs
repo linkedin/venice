@@ -3918,6 +3918,68 @@ async fn test_stream_batch_get_with_receiver_rate_exceeded_surfaces_error() {
     );
 }
 
+/// A stream carries a single `RateExceeded` item, however many of its routes the servers reject
+/// for read quota, as the user guide and the streaming methods promise.
+#[tokio::test]
+async fn test_a_stream_sends_one_rate_exceeded_item_for_several_rejected_routes() {
+    /// Rejects every POST for read quota, counting them.
+    struct CountingRateExceededTransport(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl TransportClient for CountingRateExceededTransport {
+        async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+            RateExceededPostTransportClient.get(request_path).await
+        }
+        async fn post(
+            &self,
+            request_path: &str,
+            headers: HashMap<String, String>,
+            body: Vec<u8>,
+        ) -> VeniceResult<TransportClientResponse> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            RateExceededPostTransportClient
+                .post(request_path, headers, body)
+                .await
+        }
+        async fn post_with_context(
+            &self,
+            request_path: &str,
+            _ctx: &CallContext,
+            headers: HashMap<String, String>,
+            body: Vec<u8>,
+        ) -> VeniceResult<TransportClientResponse> {
+            self.post(request_path, headers, body).await
+        }
+    }
+
+    let transport = Arc::new(CountingRateExceededTransport(Default::default()));
+    let client = make_routable_client(2, transport.clone()).await;
+    client.metadata.init_multi_get_schemas_for_test();
+    let keys: HashSet<VeniceKey<String>> = (0..16)
+        .map(|i| VeniceKey::from_string(format!("key{i}")))
+        .collect();
+
+    let mut handle = client
+        .stream_batch_get_with_receiver(keys, &test_context())
+        .await
+        .unwrap();
+    let mut items = Vec::new();
+    while let Some(item) = handle.rx.recv().await {
+        items.push(item);
+    }
+    handle.task.await.expect("the stream ends cleanly");
+
+    assert_eq!(
+        transport.0.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the keys go to two routes"
+    );
+    assert!(
+        matches!(items.as_slice(), [Err(VeniceError::RateExceeded)]),
+        "{items:?}"
+    );
+}
+
 /// A panicked response-handler `spawn_blocking` task maps to a route-level
 /// `ClientException`.
 #[tokio::test]

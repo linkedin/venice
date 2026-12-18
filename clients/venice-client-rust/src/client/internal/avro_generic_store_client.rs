@@ -2082,6 +2082,8 @@ impl AvroGenericStoreClient {
             // error counts.
             let mut route_sent = false;
             let partial_success_allowed = request_context.is_partial_success_allowed();
+            // One `RateExceeded` item per request, however many of its routes are rejected.
+            let rate_exceeded_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let route_results: Arc<tokio::sync::Mutex<Vec<bool>>> =
                 Arc::new(tokio::sync::Mutex::new(vec![false; routes.len()]));
             let success_key_counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2143,6 +2145,7 @@ impl AvroGenericStoreClient {
                 let route_response_handler = Arc::clone(&route_response_handler);
                 let route_abandon_signal = abandon_signal_for_task.clone();
                 let shared_route_failure = Arc::clone(&shared_route_failure);
+                let rate_exceeded_sent = Arc::clone(&rate_exceeded_sent);
                 let response_timestamp_recorder = response_timestamp_recorder.clone();
                 let streaming_tracker = Arc::clone(&streaming_tracker);
                 let store_name = store_name.clone();
@@ -2292,7 +2295,11 @@ impl AvroGenericStoreClient {
                                 // **Java**: savedException.compareAndSet(null, exceptionToSave.get())
                                 // in getStreamingCallback.onCompletion
                                 // (RetriableAvroGenericStoreClient.java lines 563-570)
-                                let _ = tx.send(Err(VeniceError::RateExceeded)).await;
+                                if !rate_exceeded_sent
+                                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    let _ = tx.send(Err(VeniceError::RateExceeded)).await;
+                                }
                             } else {
                                 // Emit nothing for this route's keys, matching Java's
                                 // `batchGetTransportRequestCompletionHandler`, which returns
