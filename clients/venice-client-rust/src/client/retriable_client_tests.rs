@@ -767,7 +767,6 @@ fn test_threshold_lookup() {
 #[test]
 fn test_parse_range_based_threshold_empty() {
     let t = RangeBasedRetryThreshold::parse("").unwrap();
-    assert!(t.is_empty());
     assert_eq!(t.threshold_for_key_count(1), None);
 }
 
@@ -2003,7 +2002,7 @@ async fn test_constructor_multi_key_manager_created_when_batch_get_enabled() {
         config.clone(),
         Arc::new(FixedTransport(vec![])),
     ));
-    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config).unwrap();
     assert!(client.multi_key_long_tail_retry_manager.is_some());
 }
 
@@ -2025,7 +2024,7 @@ async fn test_constructor_multi_key_manager_created_when_compute_enabled() {
         config.clone(),
         Arc::new(FixedTransport(vec![])),
     ));
-    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config).unwrap();
     assert!(client.multi_key_long_tail_retry_manager.is_some());
 }
 
@@ -2049,7 +2048,7 @@ async fn test_constructor_builds_every_retry_whatever_the_flags() {
         config.clone(),
         Arc::new(FixedTransport(vec![])),
     ));
-    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config).unwrap();
     assert!(client.single_key_long_tail_retry_manager.is_some());
     assert!(client.multi_key_long_tail_retry_manager.is_some());
     assert!(client.batch_get_retry_threshold_map.is_some());
@@ -2076,7 +2075,7 @@ async fn test_constructor_flat_threshold_priority_over_range_based() {
         config.clone(),
         Arc::new(FixedTransport(vec![])),
     ));
-    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config).unwrap();
     // Flat threshold is set → range-based map should be None
     assert!(client.batch_get_retry_threshold_map.is_none());
     assert_eq!(
@@ -2114,7 +2113,7 @@ async fn test_constructor_range_based_threshold_when_flat_is_zero() {
         config.clone(),
         Arc::new(FixedTransport(vec![])),
     ));
-    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config).unwrap();
     // Range-based map should be populated
     assert!(client.batch_get_retry_threshold_map.is_some());
     // get_batch_get_retry_threshold should use range-based lookup
@@ -2147,7 +2146,7 @@ async fn test_constructor_compute_threshold_parsed() {
         config.clone(),
         Arc::new(FixedTransport(vec![])),
     ));
-    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
+    let client = RetriableAvroGenericStoreClient::new(delegate, &config).unwrap();
     assert!(client.compute_retry_threshold_map.is_some());
     // get_compute_retry_threshold should use range-based lookup
     assert_eq!(
@@ -2175,7 +2174,7 @@ fn retry_client_with_advertised_policy(
         config.clone(),
         Arc::new(FixedTransport(vec![])),
     ));
-    RetriableAvroGenericStoreClient::new(delegate, &config)
+    RetriableAvroGenericStoreClient::new(delegate, &config).unwrap()
 }
 
 /// The cluster's advertised thresholds replace the default batch-get range, but not a fixed
@@ -2757,32 +2756,50 @@ fn test_parse_non_numeric_threshold_value() {
 // threshold-map construction.
 // -------------------------------------------------------------------------
 
-/// An empty range spec parses to an empty map, and the constructor then leaves the threshold
-/// unset. `ClientConfigBuilder::build` rejects an empty spec, so this is only reachable by
-/// assigning the public field directly -- which is what this test does, since the constructor
-/// must still degrade rather than panic on a config that never went through validation.
+/// A config that would leave long-tail retry silently off is an error, as in Java, even when it
+/// never went through `ClientConfigBuilder::build`, which checks it too: the fields are public. A
+/// zero single-get threshold is an error only while single-get retry is on, as Java checks it.
+///
+/// **Java**: `ClientConfig.java:217-219` rejects a single-get threshold that is not positive, and
+/// `BatchGetConfigUtils.parseRetryThresholdForBatchGet` throws on an empty or malformed range when
+/// the constructor parses it (`RetriableAvroGenericStoreClient.java:111-112`,
+/// `BatchGetRetryThresholdResolver`).
 #[tokio::test]
-async fn test_new_with_empty_batch_get_range_spec_disables_retry() {
+async fn test_new_rejects_a_config_that_would_switch_retry_off() {
     use crate::config::ClientConfig;
 
-    let mut config = ClientConfig::builder()
+    let base = ClientConfig::builder()
         .store_name("t")
-        .long_tail_retry_enabled_for_batch_get(true)
-        // Flat threshold zero forces the range-based path.
+        // Flat threshold zero hands batch get to the range.
         .long_tail_retry_threshold_for_batch_get_micros(0)
         .build()
         .unwrap();
-    config.long_tail_range_based_retry_threshold_for_batch_get = String::new();
+    let delegate = make_delegate(Arc::new(FixedTransport(vec![]))).await;
+    let build = |config: &ClientConfig| {
+        RetriableAvroGenericStoreClient::new(Arc::clone(&delegate), config).map(|_| ())
+    };
+    assert!(build(&base).is_ok());
 
-    let transport = Arc::new(SequentialTransportClient::new(
-        Duration::ZERO,
-        false,
-        Duration::ZERO,
-        false,
-    ));
-    let delegate = make_delegate(transport).await;
-    let client = RetriableAvroGenericStoreClient::new(delegate, &config);
-    assert!(client.get_batch_get_retry_threshold(10).is_none());
+    let mut empty_batch_range = base.clone();
+    empty_batch_range.long_tail_range_based_retry_threshold_for_batch_get = String::new();
+    let mut malformed_compute_range = base.clone();
+    malformed_compute_range.long_tail_range_based_retry_threshold_for_compute = "1-10".to_string();
+    let mut zero_single_get_threshold = base.clone();
+    zero_single_get_threshold.long_tail_retry_threshold_for_single_get = Duration::ZERO;
+    for (case, config) in [
+        ("empty batch-get range", &empty_batch_range),
+        ("malformed compute range", &malformed_compute_range),
+        ("zero single-get threshold", &zero_single_get_threshold),
+    ] {
+        assert!(
+            matches!(build(config), Err(VeniceError::ConfigError(_))),
+            "{case}: {:?}",
+            build(config)
+        );
+    }
+
+    zero_single_get_threshold.long_tail_retry_enabled_for_single_get = false;
+    assert!(build(&zero_single_get_threshold).is_ok());
 }
 
 // -------------------------------------------------------------------------

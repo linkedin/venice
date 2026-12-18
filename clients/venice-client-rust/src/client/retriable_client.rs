@@ -50,14 +50,14 @@ pub(crate) struct RangeBasedRetryThreshold {
     thresholds: BTreeMap<usize, Duration>,
 }
 
-/// Reject a malformed range-based retry threshold at config time. Java's
+/// Reject a malformed range-based retry threshold. Java's
 /// `BatchGetConfigUtils.parseRetryThresholdForBatchGet` throws, failing client construction;
 /// parsing it lazily and logging would leave long-tail retry silently switched off.
 pub(crate) fn validate_range_based_retry_threshold(spec: &str) -> VeniceResult<()> {
-    // An empty spec parses to an empty map, which the constructor turns into "no range-based
-    // retry" -- silently disabling long-tail retry for a client that asked for it. Java's
+    // An empty spec parses to an empty map, which would leave the operation it configures without
+    // a threshold, so with long-tail retry silently off. Java's
     // `BatchGetConfigUtils.parseRetryThresholdForBatchGet` throws on it, so reject it here
-    // rather than at parse time, where the empty map is the legitimate no-config default.
+    // rather than at parse time, which returns an empty map for it.
     if spec.trim().is_empty() {
         return Err(VeniceError::ConfigError(
             "range-based retry threshold is empty; long-tail retry would be silently disabled"
@@ -248,11 +248,20 @@ impl RangeBasedRetryThreshold {
             .next_back()
             .map(|(_, &dur)| dur)
     }
+}
 
-    /// Returns true if no thresholds are configured.
-    fn is_empty(&self) -> bool {
-        self.thresholds.is_empty()
-    }
+/// Parse a client's range-based retry threshold, rejecting an empty or malformed range, which
+/// would otherwise leave long-tail retry off for the operation it configures.
+///
+/// **Java**: `BatchGetConfigUtils.parseRetryThresholdForBatchGet`, which throws on both.
+fn parse_retry_range(label: &str, spec: &str) -> VeniceResult<RangeBasedRetryThreshold> {
+    validate_range_based_retry_threshold(spec)
+        .and_then(|()| RangeBasedRetryThreshold::parse(spec))
+        .map_err(|e| {
+            VeniceError::ConfigError(format!(
+                "invalid {label} range-based retry threshold {spec:?}: {e}"
+            ))
+        })
 }
 
 /// Java's `\s`: space, tab, line feed, vertical tab, form feed and carriage return.
@@ -499,9 +508,30 @@ impl RetriableAvroGenericStoreClient {
     /// [`AvroFastClient`](crate::client::AvroFastClient) builds this client, as they decide in
     /// Java's `ClientFactory` (`ClientFactory.java:113-115`).
     ///
+    /// # Errors
+    /// * [`VeniceError::ConfigError`] — a setting would leave long-tail retry silently off: a
+    ///   zero `long_tail_retry_threshold_for_single_get` while single-get retry is enabled, as
+    ///   Java's `ClientConfig` rejects it (`ClientConfig.java:217-219`), or an empty or malformed
+    ///   range for batch get (when it has no fixed threshold) or compute, which Java's
+    ///   `BatchGetConfigUtils.parseRetryThresholdForBatchGet` throws on when the constructor
+    ///   parses it. `ClientConfigBuilder::build` checks these too, but `ClientConfig`'s fields
+    ///   are public.
+    ///
     /// **Java constructor**: `RetriableAvroGenericStoreClient(InternalAvroStoreClient, ClientConfig, TimeoutProcessor)`
     /// (`RetriableAvroGenericStoreClient.java` lines 64-113)
-    pub fn new(delegate: Arc<AvroGenericStoreClient>, config: &ClientConfig) -> Self {
+    pub fn new(delegate: Arc<AvroGenericStoreClient>, config: &ClientConfig) -> VeniceResult<Self> {
+        // **Java**: `ClientConfig.java:217-219` checks the threshold only while single-get retry
+        // is enabled.
+        if config.long_tail_retry_enabled_for_single_get
+            && config.long_tail_retry_threshold_for_single_get.is_zero()
+        {
+            return Err(VeniceError::ConfigError(
+                "long_tail_retry_threshold_for_single_get must be positive while single-get \
+                 long-tail retry is enabled, but got 0"
+                    .to_string(),
+            ));
+        }
+
         // --- Retry managers ---
         // **Java**: lines 88-104 — both created whatever the flags say.
         let metrics_settings = config.metrics_settings();
@@ -531,39 +561,21 @@ impl RetriableAvroGenericStoreClient {
                 // Flat threshold set — range-based map left empty (Java: new TreeMap<>())
                 None
             } else {
-                match RangeBasedRetryThreshold::parse(
+                Some(parse_retry_range(
+                    "batch-get",
                     &config.long_tail_range_based_retry_threshold_for_batch_get,
-                ) {
-                    Ok(t) if !t.is_empty() => Some(t),
-                    Ok(_) => None,
-                    Err(e) => {
-                        warn!(
-                            "Failed to parse batch-get range-based retry threshold: {e}. \
-                             Batch-get retry will be disabled."
-                        );
-                        None
-                    }
-                }
+                )?)
             };
 
         // --- Compute thresholds ---
         // **Java**: lines 111-112 — always range-based, no flat threshold option, and parsed
         // whatever the compute flag says.
-        let compute_retry_threshold_map = match RangeBasedRetryThreshold::parse(
+        let compute_retry_threshold_map = Some(parse_retry_range(
+            "compute",
             &config.long_tail_range_based_retry_threshold_for_compute,
-        ) {
-            Ok(t) if !t.is_empty() => Some(t),
-            Ok(_) => None,
-            Err(e) => {
-                warn!(
-                    "Failed to parse compute range-based retry threshold: {e}. \
-                     Compute retry will be disabled."
-                );
-                None
-            }
-        };
+        )?);
 
-        Self {
+        Ok(Self {
             delegate,
             // Phase 1
             long_tail_retry_threshold_for_single_get: config
@@ -576,7 +588,7 @@ impl RetriableAvroGenericStoreClient {
             compute_retry_threshold_map,
             batch_get_retry_range_explicit: config.batch_get_retry_range_explicit,
             compute_retry_range_explicit: config.compute_retry_range_explicit,
-        }
+        })
     }
 
     /// Look up the retry threshold for a batch-get with the given key count.

@@ -105,15 +105,23 @@ impl AvroFastClient {
         let config = config.into();
         let metadata = Arc::new(RequestBasedMetadata::from_config(config.clone()).await?);
         let inner = Arc::new(AvroGenericStoreClient::new(metadata, config.clone())?);
-        Ok(Self::from_store_client(inner, &config))
+        Self::from_store_client(inner, &config)
     }
 
     /// Wrap an existing dispatching client, adding the retry client when any
     /// long-tail retry flag in `config` is enabled. The retry client then retries single gets,
     /// batch gets and compute alike, whichever flags are set.
     ///
+    /// # Errors
+    /// * [`VeniceError::ConfigError`] — the retry settings in `config` would leave long-tail
+    ///   retry silently off, as Java's `ClientConfig` and `RetriableAvroGenericStoreClient`
+    ///   reject them: see [`RetriableAvroGenericStoreClient::new`]
+    ///
     /// **Java**: `ClientFactory.buildGenericStoreClient` (`ClientFactory.java:113-115`)
-    pub fn from_store_client(inner: Arc<AvroGenericStoreClient>, config: &ClientConfig) -> Self {
+    pub fn from_store_client(
+        inner: Arc<AvroGenericStoreClient>,
+        config: &ClientConfig,
+    ) -> VeniceResult<Self> {
         let retry_client = if config.long_tail_retry_enabled_for_single_get
             || config.long_tail_retry_enabled_for_batch_get
             || config.long_tail_retry_enabled_for_compute
@@ -121,7 +129,7 @@ impl AvroFastClient {
             Some(RetriableAvroGenericStoreClient::new(
                 Arc::clone(&inner),
                 config,
-            ))
+            )?)
         } else {
             None
         };
@@ -129,14 +137,14 @@ impl AvroFastClient {
         let metadata = Arc::clone(inner.metadata());
         let generic_read: ValueRead<EntityResponse, AvroValue> =
             Arc::new(move |entity: EntityResponse| decode_entity_response(&metadata, &entity));
-        Self {
+        Ok(Self {
             inner,
             retry_client,
             store_load_controller: StoreLoadController::from_config(config).map(Arc::new),
             compute_result_schemas: ResultSchemaCache::default(),
             projection_field_validation_enabled: config.projection_field_validation_enabled,
             generic_read,
-        }
+        })
     }
 
     /// Start the client — performs service discovery and the initial metadata

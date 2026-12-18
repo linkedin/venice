@@ -411,7 +411,7 @@ fn make_client_with_meter(
         ),
         None => AvroGenericStoreClient::new_with_transport(metadata, config.clone(), transport),
     });
-    AvroFastClient::from_store_client(inner, &config)
+    AvroFastClient::from_store_client(inner, &config).expect("valid retry config")
 }
 
 fn config_with_retry_flags(single_get: bool, batch_get: bool, compute: bool) -> ClientConfig {
@@ -1896,7 +1896,7 @@ async fn compute_on_a_client_that_has_not_started_fails_as_reads_do() {
         config.clone(),
         transport.clone(),
     ));
-    let client = AvroFastClient::from_store_client(inner, &config);
+    let client = AvroFastClient::from_store_client(inner, &config).expect("valid retry config");
 
     let err = client
         .compute()
