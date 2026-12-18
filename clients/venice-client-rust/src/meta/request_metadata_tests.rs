@@ -1068,6 +1068,71 @@ impl TransportClient for MockMetadataHttpClient {
     }
 }
 
+/// Serves the mock metadata with one version record changed.
+struct MockVersionPropertiesClient {
+    inner: MockMetadataHttpClient,
+    partition_count: i32,
+    compression_strategy: i32,
+}
+
+#[async_trait]
+impl TransportClient for MockVersionPropertiesClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if !request_path.contains("/metadata/") {
+            return self.inner.get(request_path).await;
+        }
+        let mut response: MetadataResponseRecord =
+            serde_json::from_slice(&mock_metadata_body("\"int\"")).unwrap();
+        let properties = response.version_properties.as_mut().unwrap();
+        properties.partition_count = self.partition_count;
+        properties.compression_strategy = self.compression_strategy;
+        Ok(TransportClientResponse::new(
+            INVALID_VALUE_SCHEMA_ID,
+            CompressionStrategy::NoOp,
+            serde_json::to_vec(&response).unwrap(),
+        ))
+    }
+}
+
+/// A version with no partitions can't be routed, and one with a compression strategy this client
+/// does not know can't be read. Java fails the refresh on the latter (RequestBasedMetadata.java
+/// lines 528-529). Both fail it here, before anything about the version is recorded.
+#[tokio::test]
+async fn a_version_with_no_partitions_or_an_unknown_compression_fails_the_refresh() {
+    for (partition_count, compression_strategy, expected) in [
+        (0, CompressionStrategy::NoOp as i32, "partition count"),
+        (-1, CompressionStrategy::NoOp as i32, "partition count"),
+        (2, 42, "compression strategy"),
+    ] {
+        let client: Arc<dyn TransportClient> = Arc::new(MockVersionPropertiesClient {
+            inner: MockMetadataHttpClient {
+                return_discovery: true,
+            },
+            partition_count,
+            compression_strategy,
+        });
+        let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+            ClientConfig::for_test_no_warmup(),
+            client.clone(),
+        );
+        metadata.set_metadata_transport_client(client);
+        metadata.discover_d2_service().await.unwrap();
+        let version_before = metadata.current_version.load(Ordering::Acquire);
+        match metadata.update_cache(false).await {
+            Err(VeniceError::InvalidMetadataResponse(msg)) => {
+                assert!(msg.contains(expected), "{msg}")
+            }
+            other => panic!("expected InvalidMetadataResponse, got {other:?}"),
+        }
+        assert_eq!(
+            metadata.current_version.load(Ordering::Acquire),
+            version_before
+        );
+        assert!(metadata.version_partition_count_map.is_empty());
+        assert!(metadata.version_compression_strategy_map.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn test_update_cache_success() {
     let config = ClientConfig::for_test_no_warmup();

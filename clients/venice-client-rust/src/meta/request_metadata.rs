@@ -1682,6 +1682,26 @@ impl RequestBasedMetadata {
         let fetched_current_version = version_properties.current_version;
         let partition_count = version_properties.partition_count;
 
+        // A version with no partitions can't be routed, and a compression strategy this client
+        // does not know would fail every read of the version. Java fails the refresh on the latter
+        // (`CompressionStrategy.valueOf`, RequestBasedMetadata.java lines 528-529). Both are
+        // checked before anything is recorded, so the client stays on the metadata it has.
+        if partition_count <= 0 {
+            return Err(VeniceError::InvalidMetadataResponse(format!(
+                "version {fetched_current_version} has partition count {partition_count}"
+            )));
+        }
+        let compression_strategy = CompressionStrategy::from_i32(
+            version_properties.compression_strategy,
+        )
+        .ok_or_else(|| {
+            VeniceError::InvalidMetadataResponse(format!(
+                "version {fetched_current_version} uses compression strategy {}, which this \
+                 client does not know",
+                version_properties.compression_strategy
+            ))
+        })?;
+
         // 3. Update batch get limit
         // Java: batchGetLimit.set(metadataResponse.getBatchGetLimit()) (line 398)
         self.batch_get_limit
@@ -1692,9 +1712,6 @@ impl RequestBasedMetadata {
 
         // 4. Record the compression strategy for this version. A ZstdWithDict dictionary is
         // fetched below, from the replicas this response names.
-        let compression_strategy =
-            CompressionStrategy::from_i32(version_properties.compression_strategy)
-                .unwrap_or(CompressionStrategy::NoOp);
         self.version_compression_strategy_map
             .insert(fetched_current_version, compression_strategy);
         // Java: versionStorageModeMap.put(fetchedCurrentVersion, decodeStorageMode(...))
