@@ -351,24 +351,35 @@ impl RejectionReason {
     }
 }
 
-/// Extract the hostname from a route URL.
+/// The `venice.route.name` value for the replica at `route_url`: the URL's host, with its dots
+/// replaced by underscores.
 ///
-/// Mirrors Java's `new URL(instanceUrl).getHost()` in `ClusterRouteStats.getRouteStats()`.
-/// Parses `https://host:port/...` or `http://host:port/...` and returns `host`.
-/// Falls back to the full input on parse failure.
-pub(crate) fn extract_hostname(route_url: &str) -> &str {
-    // Try to parse as a URL and extract the host portion.
-    if let Some(after_scheme) = route_url.find("://").map(|i| &route_url[i + 3..]) {
-        // Take everything before the first '/' or ':' after the scheme.
-        let host = after_scheme
-            .split(&['/', ':'][..])
-            .next()
-            .unwrap_or(after_scheme);
-        if !host.is_empty() {
-            return host;
-        }
-    }
-    route_url
+/// **Java**: `ClusterRouteStats.getRouteStats` takes `new URL(instanceUrl).getHost()`, or the whole
+/// URL when it does not parse, and `RouteStats` names the route with
+/// `StatsUtils.convertHostnameToMetricName`, which replaces `.` with `_`. An IPv6 host keeps its
+/// brackets, as `URL.getHost()` returns it.
+pub(crate) fn route_metric_name(route_url: &str) -> String {
+    url_host(route_url).replace('.', "_")
+}
+
+/// The host of `route_url`, or all of it when it is not a `scheme://host...` URL.
+fn url_host(route_url: &str) -> &str {
+    let Some((_, rest)) = route_url.split_once("://") else {
+        return route_url;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host_and_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if host_and_port.starts_with('[') {
+        // An IPv6 literal contains colons, so it ends at its closing bracket, not the first colon.
+        host_and_port
+            .find(']')
+            .map_or(host_and_port, |end| &host_and_port[..=end])
+    } else {
+        host_and_port.split(':').next().unwrap_or(host_and_port)
+    };
+    if host.is_empty() { route_url } else { host }
 }
 
 /// Map an HTTP status code to its category bucket (`"1xx"` – `"5xx"`).

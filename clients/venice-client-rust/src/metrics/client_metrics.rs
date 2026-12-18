@@ -927,7 +927,7 @@ impl Drop for ClientRequestMetricsGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::extract_hostname;
+    use crate::metrics::route_metric_name;
 
     /// A failed route must publish the status the health monitor acted on. Flattening every
     /// failure to 503 hides a routing timeout, which is reported through the status dimensions of
@@ -944,7 +944,7 @@ mod tests {
 
         metrics.record_route_request(|| RouteRequestOutcome {
             cluster_name: "cluster".to_string(),
-            route_name: extract_hostname("http://host1:8080").to_string(),
+            route_name: route_metric_name("http://host1:8080"),
             request_type: RequestType::MultiGetStreaming,
             http_status: route_http_status_from_error(&VeniceError::RoutingTimeout),
             is_healthy: false,
@@ -1123,45 +1123,29 @@ mod tests {
         );
     }
 
-    // -- extract_hostname tests --
+    // -- route name tests --
 
+    /// The route is named by the URL's host with its dots replaced by underscores, as Java's
+    /// `ClusterRouteStats` does with `new URL(instanceUrl).getHost()` and
+    /// `StatsUtils.convertHostnameToMetricName`. An IPv6 host keeps its brackets, as
+    /// `URL.getHost()` returns it, and an input that is not a URL is used whole.
     #[test]
-    fn test_extract_hostname_https() {
-        assert_eq!(extract_hostname("https://host1:8080/path"), "host1");
-    }
-
-    #[test]
-    fn test_extract_hostname_http() {
-        assert_eq!(
-            extract_hostname("http://myhost:1690/storage/store"),
-            "myhost"
-        );
-    }
-
-    #[test]
-    fn test_extract_hostname_no_port() {
-        assert_eq!(extract_hostname("https://host1/path"), "host1");
-    }
-
-    #[test]
-    fn test_extract_hostname_d2_url() {
-        assert_eq!(
-            extract_hostname("d2://venice-server-example"),
-            "venice-server-example"
-        );
-    }
-
-    #[test]
-    fn test_extract_hostname_no_scheme() {
-        assert_eq!(extract_hostname("host1:8080"), "host1:8080");
-    }
-
-    #[test]
-    fn test_extract_hostname_full_url() {
-        assert_eq!(
-            extract_hostname("https://venice-server-1.example.com:1690/storage/store"),
-            "venice-server-1.example.com"
-        );
+    fn test_route_name_is_the_host_with_dots_replaced() {
+        for (route, expected) in [
+            ("https://host1:8080/path", "host1"),
+            ("http://myhost:1690/storage/store", "myhost"),
+            ("https://host1/path", "host1"),
+            (
+                "https://venice-server-1.example.com:1690/storage/store",
+                "venice-server-1_example_com",
+            ),
+            ("http://10.0.0.1:1690", "10_0_0_1"),
+            ("http://[::1]:8080/storage", "[::1]"),
+            ("http://[2001:db8::1]", "[2001:db8::1]"),
+            ("host1.example.com:8080", "host1_example_com:8080"),
+        ] {
+            assert_eq!(route_metric_name(route), expected, "{route}");
+        }
     }
 
     // -- record_route_request tests --

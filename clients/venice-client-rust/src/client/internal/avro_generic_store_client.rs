@@ -20,7 +20,7 @@ use crate::meta::RequestBasedMetadata;
 use crate::metrics::{
     AbandonSignal, ClientMetrics, FanoutType, RejectionReason, RequestOutcome, RouteRequestOutcome,
     SC_GONE, SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS,
-    app_http_status_from_error, extract_hostname, route_http_status_from_error,
+    app_http_status_from_error, route_http_status_from_error, route_metric_name,
 };
 use crate::schema::deserialize_multi_get_response;
 use crate::schema::{compute_protocol_schemas, deserialize_compute_response};
@@ -758,7 +758,7 @@ impl AvroGenericStoreClient {
                     .get_server_cluster_name()
                     .unwrap_or("")
                     .to_string(),
-                route_name: extract_hostname(&route).to_string(),
+                route_name: route_metric_name(&route),
                 request_type: RequestType::SingleGet,
                 http_status: route_http_status,
                 is_healthy: route_is_healthy,
@@ -2020,7 +2020,7 @@ impl AvroGenericStoreClient {
                             route_results.lock().await[route_index] = true;
                             client_metrics.record_route_request(|| RouteRequestOutcome {
                                 cluster_name,
-                                route_name: extract_hostname(&route_for_metrics).to_string(),
+                                route_name: route_metric_name(&route_for_metrics),
                                 request_type,
                                 http_status: SC_OK as u16,
                                 is_healthy: true,
@@ -2070,7 +2070,7 @@ impl AvroGenericStoreClient {
                             // `VeniceResponseStatusCategory.FAIL`.
                             client_metrics.record_route_request(|| RouteRequestOutcome {
                                 cluster_name: cluster_name.clone(),
-                                route_name: extract_hostname(&route_for_metrics).to_string(),
+                                route_name: route_metric_name(&route_for_metrics),
                                 request_type,
                                 http_status: route_http_status as u16,
                                 is_healthy: false,
@@ -2107,7 +2107,7 @@ impl AvroGenericStoreClient {
                             route_results.lock().await[route_index] = false;
                             client_metrics.record_route_request(|| RouteRequestOutcome {
                                 cluster_name: cluster_name.clone(),
-                                route_name: extract_hostname(&route_for_metrics).to_string(),
+                                route_name: route_metric_name(&route_for_metrics),
                                 request_type,
                                 http_status: status as u16,
                                 is_healthy: false,
