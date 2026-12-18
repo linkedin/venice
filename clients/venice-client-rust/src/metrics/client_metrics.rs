@@ -1,43 +1,9 @@
 //! Application-level OpenTelemetry metrics for Venice Fast Client.
 //!
-//! These metrics are the Rust equivalent of Java's `StatsAvroGenericStoreClient`
-//! metrics, recorded once per user-facing request (not per HTTP round-trip).
-//!
-//! They use the Java fast client's metric names and dimensions, so that
-//! dashboards, alerts, and pre-aggregation rules work identically for Rust and
-//! Java clients. Names are listed here in the default `snake_case` format; see
-//! [`MetricNamingFormat`](super::MetricNamingFormat).
-//!
-//! | Metric name | Type | Dimensions |
-//! |-------------|------|------------|
-//! | `venice.fast_client.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
-//! | `venice.fast_client.call_time` | Histogram | (same), `venice.request.key_count_bucket` |
-//! | `venice.fast_client.request.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.response.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.route.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
-//! | `venice.fast_client.route.call_time` | Histogram | (same) |
-//! | `venice.fast_client.route.request.pending_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name` |
-//! | `venice.fast_client.route.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.request.rejection_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.request.fanout_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.fanout_type` |
-//! | `venice.fast_client.request.serialization_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.retry_type` |
-//! | `venice.fast_client.retry.request.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.response.key_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.request.win_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.call_submission_to_handling_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.transport_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `http.response.status_code_category` |
-//! | `venice.fast_client.response.decompression_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.response.deserialization_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
-//! | `venice.fast_client.response.batch_stream_progress_time` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.stream.progress` |
-//!
-//! The `route.*` metrics are recorded only when the client's configuration turns them on, which
-//! it does not by default (Java's `ClientConfig.disableRouteMetrics`).
-//!
-//! `venice.cluster.name` is the store's Venice cluster, read when each sample is recorded, and
-//! Java's `unknown_cluster` until discovery names it. The `route.*` metrics take the cluster the
-//! request was routed in.
+//! These are the per-store request, route and retry metrics Java's `StatsAvroGenericStoreClient`
+//! records, plus the client's own `transport_time`. The metrics module's documentation lists
+//! each one with its unit and dimensions, and says how the client's recording differs from
+//! Java's.
 //!
 //! **Java reference**: `com.linkedin.venice.fastclient.StatsAvroGenericStoreClient`
 
@@ -111,9 +77,9 @@ struct ClientMetricsInner {
 
 /// Application-level metrics for a Venice Fast Client instance.
 ///
-/// One `ClientMetrics` is created per `AvroGenericStoreClient` and records
-/// `CallCount` and `CallTime` once per user-facing request, matching Java's
-/// `StatsAvroGenericStoreClient.recordRequestMetrics()`.
+/// One `ClientMetrics` is created per `AvroGenericStoreClient` and records each attempt's
+/// `call_count` and `call_time`, as Java's `StatsAvroGenericStoreClient.recordRequestMetrics()`
+/// records each read's; an attempt marked by its [`AbandonSignal`] records nothing.
 #[derive(Clone)]
 pub(crate) struct ClientMetrics {
     inner: Arc<ClientMetricsInner>,

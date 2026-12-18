@@ -17,49 +17,133 @@
 //! Times are in `MILLISECOND` and everything else in `NUMBER`, Java's unit
 //! strings.
 //!
-//! ## Application-level metrics (`ClientMetrics`)
+//! ## Metrics
 //!
-//! Equivalent to Java's `StatsAvroGenericStoreClient` — recorded once per
-//! user-facing request (`get`, `batch_get`, `stream_batch_get`) with the same
-//! store and request-type dimensions as the Java fast client's metrics.
+//! Names are shown in the default `snake_case` format.
 //!
-//! | Metric | Type | Dimensions |
-//! |--------|------|------------|
-//! | `venice.fast_client.call_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
-//! | `venice.fast_client.call_time` | Histogram | (same) |
-//! | `venice.fast_client.request.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.response.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.route.call_count` | Counter | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
-//! | `venice.fast_client.route.call_time` | Histogram | (same) |
-//! | `venice.fast_client.route.request.pending_count` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name` |
-//! | `venice.fast_client.route.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.request.rejection_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.request.rejection_ratio` | Histogram | `venice.store.name`, `venice.request.method`, `venice.request.rejection_reason` |
-//! | `venice.fast_client.store.version.update_failure_count` | Counter | `venice.store.name` |
-//! | `venice.fast_client.store.version.current` | Gauge | `venice.store.name` |
-//! | `venice.fast_client.metadata.staleness_duration` | Gauge (ms) | `venice.store.name` |
-//! | `venice.fast_client.request.fanout_count` | Histogram | `venice.store.name`, `venice.request.method`, `venice.request.fanout_type` |
-//! | `venice.fast_client.instance.error_count` | Histogram | `venice.store.name`, `venice.instance.error_type` |
-//! | `venice.fast_client.request.serialization_time` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.rate_limit.target_tokens` | Gauge | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
-//! | `venice.fast_client.retry.rate_limit.remaining_tokens` | Gauge | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
-//! | `venice.fast_client.retry.rate_limit.rejection_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
-//! | `venice.fast_client.retry.call_count` | Counter | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
-//! | `venice.fast_client.retry.request.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.response.key_count` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.retry.request.win_count` | Counter | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.call_submission_to_handling_time` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.transport_time` | Histogram | `venice.store.name`, `venice.request.method`, `http.response.status_code_category` |
-//! | `venice.fast_client.response.decompression_time` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.response.deserialization_time` | Histogram | `venice.store.name`, `venice.request.method` |
-//! | `venice.fast_client.response.batch_stream_progress_time` | Histogram | `venice.store.name`, `venice.request.method`, `venice.stream.progress` |
-//! | `venice.fast_client.helix_group.count` | Histogram | `venice.store.name` |
-//! | `venice.fast_client.helix_group.call_count` | Counter | `venice.store.name`, `venice.helix_group.id` |
-//! | `venice.fast_client.helix_group.call_time` | Histogram | `venice.store.name`, `venice.helix_group.id` |
+//! | Metric | Type | Unit | Dimensions |
+//! |--------|------|------|------------|
+//! | `venice.fast_client.call_count` | Counter | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
+//! | `venice.fast_client.call_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category`, `venice.request.key_count_bucket` |
+//! | `venice.fast_client.request.key_count` | Histogram | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.response.key_count` | Histogram | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.request.serialization_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.call_submission_to_handling_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.transport_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `http.response.status_code_category` |
+//! | `venice.fast_client.response.decompression_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.response.deserialization_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.response.batch_stream_progress_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.stream.progress` |
+//! | `venice.fast_client.request.fanout_count` | Histogram | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.fanout_type` |
+//! | `venice.fast_client.request.rejection_count` | Counter | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.request.rejection_ratio` | Histogram | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.route.call_count` | Counter | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
+//! | `venice.fast_client.route.call_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.response.status_code_category`, `http.response.status_code`, `http.response.status_code_category` |
+//! | `venice.fast_client.route.request.pending_count` | Histogram | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name` |
+//! | `venice.fast_client.route.request.rejection_ratio` | Histogram | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.route.name`, `venice.request.rejection_reason` |
+//! | `venice.fast_client.retry.call_count` | Counter | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.retry.request.key_count` | Histogram | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.response.key_count` | Histogram | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.request.win_count` | Counter | `NUMBER` | `venice.store.name`, `venice.cluster.name`, `venice.request.method` |
+//! | `venice.fast_client.retry.rate_limit.target_tokens` | Gauge | `NUMBER` | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.retry.rate_limit.remaining_tokens` | Gauge | `NUMBER` | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.retry.rate_limit.rejection_count` | Counter | `NUMBER` | `venice.store.name`, `venice.request.method`, `venice.request.retry_type` |
+//! | `venice.fast_client.store.version.current` | Gauge | `NUMBER` | `venice.store.name` |
+//! | `venice.fast_client.store.version.update_failure_count` | Counter | `NUMBER` | `venice.store.name` |
+//! | `venice.fast_client.metadata.staleness_duration` | Gauge | `MILLISECOND` | `venice.store.name`, `venice.cluster.name` |
+//! | `venice.fast_client.instance.error_count` | Histogram | `NUMBER` | `venice.store.name`, `venice.instance.error_type` |
+//! | `venice.fast_client.helix_group.count` | Histogram | `NUMBER` | `venice.store.name` |
+//! | `venice.fast_client.helix_group.call_count` | Counter | `NUMBER` | `venice.store.name`, `venice.helix_group.id` |
+//! | `venice.fast_client.helix_group.call_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.helix_group.id` |
+//!
+//! The client records `call_count`, `call_time`, the key counts and the serialization,
+//! submission-to-handling, decompression and deserialization times for each attempt of a read,
+//! below its retry layer, where Java's `StatsAvroGenericStoreClient` records them once per read,
+//! above it. The side of a long-tail retry race the client discards records nothing, but a
+//! single get whose first attempt fails and whose error retry answers it is recorded twice.
+//! `transport_time`, the time an attempt spends in the HTTP transport, has no Java counterpart.
+//!
+//! The per-replica `route.*` metrics are off by default, as in Java;
+//! [`ClientConfigBuilder::disable_route_metrics`](crate::config::ClientConfigBuilder::disable_route_metrics)
+//! with `false` turns them on.
+//!
+//! `venice.cluster.name` is the store's Venice cluster, read when each sample is recorded, and
+//! Java's `unknown_cluster` until discovery names it. The `route.*` metrics take the cluster the
+//! request was routed in.
 //!
 //! Time spent in a [`KeyTranscoder`](crate::client::KeyTranscoder) is not
 //! recorded here; it is reported to the store's
 //! [`MetadataExtension`](crate::meta::MetadataExtension) instead.
+//!
+//! ## Histogram aggregation
+//!
+//! The client sets no aggregation on its histograms, so on a meter provider without views
+//! they get the SDK's default explicit buckets (0, 5, 10, 25, ... milliseconds), which put
+//! every read faster than 5 ms in one bucket. Java aggregates its latency and key-count
+//! histograms as base-2 exponential histograms (at most 370 buckets, scale 5) when it builds
+//! its own meter provider, which it does by default, and gives its other histograms no
+//! buckets, only their minimum, maximum, count and sum. Views on the application's meter
+//! provider do the same here:
+//!
+//! ```
+//! use opentelemetry_sdk::metrics::{Aggregation, Instrument, SdkMeterProvider, Stream, new_view};
+//! use venice_client::metrics::*;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! // Java's `MetricType.HISTOGRAM` metrics, and the client's own transport time.
+//! let exponential = [
+//!     METRIC_CALL_TIME,
+//!     METRIC_REQUEST_KEY_COUNT,
+//!     METRIC_RESPONSE_KEY_COUNT,
+//!     METRIC_ROUTE_CALL_TIME,
+//!     METRIC_REQUEST_SERIALIZATION_TIME,
+//!     METRIC_CALL_SUBMISSION_TO_HANDLING_TIME,
+//!     METRIC_TRANSPORT_TIME,
+//!     METRIC_RESPONSE_DECOMPRESSION_TIME,
+//!     METRIC_RESPONSE_DESERIALIZATION_TIME,
+//!     METRIC_RESPONSE_BATCH_STREAM_PROGRESS_TIME,
+//! ];
+//! // Java's `MetricType.MIN_MAX_COUNT_SUM_AGGREGATIONS` metrics.
+//! let min_max_count_sum = [
+//!     METRIC_REQUEST_FANOUT_COUNT,
+//!     METRIC_REQUEST_REJECTION_RATIO,
+//!     METRIC_ROUTE_PENDING_COUNT,
+//!     METRIC_ROUTE_REJECTION_RATIO,
+//!     METRIC_INSTANCE_ERROR_COUNT,
+//!     METRIC_RETRY_REQUEST_KEY_COUNT,
+//!     METRIC_RETRY_RESPONSE_KEY_COUNT,
+//!     METRIC_HELIX_GROUP_COUNT,
+//!     METRIC_HELIX_GROUP_CALL_TIME,
+//! ];
+//! let mut builder = SdkMeterProvider::builder();
+//! for name in exponential {
+//!     let aggregation = Aggregation::Base2ExponentialHistogram {
+//!         max_size: 370,
+//!         max_scale: 5,
+//!         record_min_max: true,
+//!     };
+//!     builder = builder.with_view(new_view(
+//!         Instrument::new().name(name),
+//!         Stream::new().aggregation(aggregation),
+//!     )?);
+//! }
+//! for name in min_max_count_sum {
+//!     let aggregation = Aggregation::ExplicitBucketHistogram {
+//!         boundaries: Vec::new(),
+//!         record_min_max: true,
+//!     };
+//!     builder = builder.with_view(new_view(
+//!         Instrument::new().name(name),
+//!         Stream::new().aggregation(aggregation),
+//!     )?);
+//! }
+//! // Add the application's reader or exporter, then install the provider.
+//! opentelemetry::global::set_meter_provider(builder.build());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! With another [`MetricNamingFormat`], match each name as
+//! [`MetricNamingFormat::transform`] renders it.
 
 mod client_metrics;
 mod cluster_metrics;
