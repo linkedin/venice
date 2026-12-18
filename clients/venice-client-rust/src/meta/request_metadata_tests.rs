@@ -1334,6 +1334,57 @@ async fn a_start_dropped_during_the_initial_refresh_still_leaves_the_refresh_loo
     metadata.close().await;
 }
 
+/// Serves the mock metadata, panicking on the metadata fetch with index `panic_on`.
+struct MockPanickingMetadataClient {
+    inner: MockMetadataHttpClient,
+    panic_on: usize,
+    metadata_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl TransportClient for MockPanickingMetadataClient {
+    async fn get(&self, request_path: &str) -> VeniceResult<TransportClientResponse> {
+        if request_path.contains("/metadata/")
+            && self.metadata_calls.fetch_add(1, Ordering::SeqCst) == self.panic_on
+        {
+            panic!("the transport panicked");
+        }
+        self.inner.get(request_path).await
+    }
+}
+
+/// Java catches every exception a refresh throws, so the periodic refresh goes on
+/// (RequestBasedMetadata.java lines 867-868). A refresh that panics, here in the transport, fails
+/// only that refresh, whether it is start()'s initial refresh or a later one.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_that_panics_fails_only_that_refresh() {
+    for panic_on in [0, 1] {
+        let client = Arc::new(MockPanickingMetadataClient {
+            inner: MockMetadataHttpClient {
+                return_discovery: true,
+            },
+            panic_on,
+            metadata_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let metadata = RequestBasedMetadata::set_cluster_discovery_client(
+            ClientConfig::for_test_no_warmup(),
+            Arc::clone(&client) as Arc<dyn TransportClient>,
+        );
+        metadata.set_metadata_transport_client(Arc::clone(&client) as Arc<dyn TransportClient>);
+
+        tokio::time::timeout(Duration::from_secs(30), metadata.start())
+            .await
+            .expect("start() finishes once a refresh succeeds")
+            .expect("start() succeeds");
+        tokio::time::sleep(Duration::from_secs(DEFAULT_REFRESH_INTERVAL_SECS * 2 + 1)).await;
+        assert!(
+            client.metadata_calls.load(Ordering::SeqCst) >= 3,
+            "panic_on {panic_on}: the refresh loop must keep refreshing"
+        );
+        metadata.close().await;
+    }
+}
+
 #[tokio::test]
 async fn test_close_clears_caches() {
     let config = ClientConfig::for_test_no_warmup();

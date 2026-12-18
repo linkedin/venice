@@ -51,8 +51,11 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
@@ -60,6 +63,22 @@ use tokio::task::JoinHandle;
 /// Request ID generator for routing
 /// Java: `private static final AtomicLong REQUEST_ID_GENERATOR = new AtomicLong();` (line 35)
 static REQUEST_ID_GENERATOR: AtomicI64 = AtomicI64::new(0);
+
+/// A future that returns a panic in the future it wraps as `Err`, so a refresh that panics fails
+/// the way one that errors does. The crate has no `futures` dependency for its `catch_unwind`.
+struct CatchUnwind<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for CatchUnwind<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(panic) => Poll::Ready(Err(panic)),
+        }
+    }
+}
 
 /// The warmup timeout to use. Java falls back to its 20-second default for a timeout that is not
 /// positive (RequestBasedMetadata.java lines 184-186); a zero one would end every warmup at once.
@@ -1146,7 +1165,7 @@ impl RequestBasedMetadata {
         // Java: refresh() (line 272). A configuration error ends start() instead of waiting for
         // metadata that will not come, as Java's start() throws a ConfigurationException when
         // the servers refuse the store's metadata (HTTP 403).
-        match self.refresh_internal().await {
+        match self.refresh_catching_panics().await {
             Err(e @ VeniceError::ConfigError(_)) => {
                 if started_loop {
                     self.stop_refresh_loop().await;
@@ -2163,6 +2182,26 @@ impl RequestBasedMetadata {
         Ok(())
     }
 
+    /// `refresh_internal`, with a panic in it returned as a failed refresh. Java catches every
+    /// exception a refresh throws, so the periodic refresh does not break on one
+    /// (RequestBasedMetadata.java lines 867-868). A refresh runs application code: the
+    /// partitioner, transport and extension factories, and the transport and its middleware.
+    async fn refresh_catching_panics(&self) -> VeniceResult<()> {
+        match CatchUnwind(Box::pin(self.refresh_internal())).await {
+            Ok(result) => result,
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("a payload that is not a string");
+                Err(VeniceError::ClientException(format!(
+                    "the refresh panicked: {message}"
+                )))
+            }
+        }
+    }
+
     /// The store-level configuration the cache holds now.
     ///
     /// **Java method**: `private StoreConfigSnapshot buildStoreConfigSnapshot()`
@@ -2617,7 +2656,7 @@ impl RequestBasedMetadata {
                     metadata_clone.next_refresh_delay_secs(),
                 ))
                 .await;
-                if let Err(e) = metadata_clone.refresh_internal().await {
+                if let Err(e) = metadata_clone.refresh_catching_panics().await {
                     metadata_clone.log_refresh_failure(&e);
                 }
             }
