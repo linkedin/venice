@@ -805,8 +805,8 @@ impl ClientConfigBuilder {
         // Build InstanceHealthMonitorConfig from builder fields as the single source
         // of truth for health monitoring defaults. ClientConfig fields are derived from
         // this config, eliminating duplicated default resolution.
-        // Java: InstanceHealthMonitorConfig.builder().setClient(this.r2Client).build()
-        // (ClientConfig.java lines 213-218)
+        // Java: InstanceHealthMonitorConfig.builder().setClient(monitorClient).build()
+        // (ClientConfig.java lines 250-257)
         // A malformed range-based threshold would otherwise be discovered lazily and silently
         // switch long-tail retry off. Java throws from the retry client's constructor instead,
         // which parses both ranges and which `ClientFactory` builds when any of the three retry
@@ -855,7 +855,7 @@ impl ClientConfigBuilder {
         }
 
         // Java rejects a threshold that is not positive while single-get retry is enabled
-        // (ClientConfig.java lines 217-222). A zero threshold would retry every single get at once.
+        // (ClientConfig.java lines 218-224). A zero threshold would retry every single get at once.
         if self.long_tail_retry_enabled_for_single_get.unwrap_or(true)
             && self
                 .long_tail_retry_threshold_for_single_get
@@ -2069,7 +2069,7 @@ mod partitioner_factory_tests {
     }
 
     /// Java rejects a single-get threshold that is not positive while single-get retry is on
-    /// (ClientConfig.java lines 217-222).
+    /// (ClientConfig.java lines 218-224).
     #[test]
     fn zero_single_get_retry_threshold_is_rejected_while_retry_is_on() {
         let err = ClientConfig::test_builder()

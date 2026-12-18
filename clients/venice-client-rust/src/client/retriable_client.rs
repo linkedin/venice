@@ -45,8 +45,10 @@ pub(crate) struct RangeBasedRetryThreshold {
     /// Lookup via `BTreeMap::range(..=n).next_back()` to find the entry whose
     /// lower bound is ≤ the requested key count.
     ///
-    /// **Java field**: `TreeMap<Integer, Integer> batchGetLongTailRetryThresholdMap`
-    /// (`RetriableAvroGenericStoreClient.java` line 61)
+    /// **Java fields**: `NavigableMap<Integer, Integer> localThresholdsMs`
+    /// (`BatchGetRetryThresholdResolver.java` line 21) for batch get and
+    /// `TreeMap<Integer, Integer> computeLongTailRetryThresholdMap`
+    /// (`RetriableAvroGenericStoreClient.java` line 64) for compute
     thresholds: BTreeMap<usize, Duration>,
 }
 
@@ -96,7 +98,7 @@ impl RangeBasedRetryThreshold {
             let segment = segment.trim();
             // Split on `:` to get [range, threshold]
             // **Java**: singleRetryThresholdParts = singleRetryThreshold.split(":\\s*")
-            // (BatchGetConfigUtils.java line 43)
+            // (BatchGetConfigUtils.java line 80)
             let parts: Vec<&str> = segment.splitn(2, ':').collect();
             if parts.len() != 2 {
                 return Err(VeniceError::ConfigError(format!(
@@ -112,7 +114,7 @@ impl RangeBasedRetryThreshold {
 
             // Split range on `-` to get [lower, upper]
             // **Java**: keyRange = parts[0].split("-\\s*")
-            // (BatchGetConfigUtils.java line 49)
+            // (BatchGetConfigUtils.java line 87)
             let range_str = parts[0].trim();
             let range_parts: Vec<&str> = range_str.splitn(2, '-').collect();
             if range_parts.len() != 2 {
@@ -130,7 +132,7 @@ impl RangeBasedRetryThreshold {
             let upper: Option<usize> = if upper_str.is_empty() {
                 // Unbounded: `"201-:"` → upper is None (represents MAX)
                 // **Java**: `upperBound = MAX_KEY_COUNT` when second part is empty
-                // (BatchGetConfigUtils.java line 58)
+                // (BatchGetConfigUtils.java line 96)
                 None
             } else {
                 Some(upper_str.parse().map_err(|_| {
@@ -152,12 +154,12 @@ impl RangeBasedRetryThreshold {
         }
 
         // Sort by lower bound.
-        // **Java**: retryThresholdList.sort(...) (BatchGetConfigUtils.java lines 21-36)
+        // **Java**: retryThresholdList.sort(...) (BatchGetConfigUtils.java lines 58-73)
         entries.sort_by_key(|&(lower, _, _)| lower);
 
         // Validate contiguous ranges starting from 1.
         // **Java**: previousUpperBound starts at 0, each lower must == previousUpperBound + 1
-        // (BatchGetConfigUtils.java lines 39-68)
+        // (BatchGetConfigUtils.java lines 76-107)
         let mut previous_upper: usize = 0;
         let mut thresholds = BTreeMap::new();
         for (i, &(lower, upper, threshold_ms)) in entries.iter().enumerate() {
@@ -173,7 +175,7 @@ impl RangeBasedRetryThreshold {
                 None => {
                     // Unbounded — must be the last entry.
                     // **Java**: `upperBound == MAX_KEY_COUNT` must be last
-                    // (BatchGetConfigUtils.java line 65)
+                    // (BatchGetConfigUtils.java lines 101-104)
                     if !is_last {
                         return Err(VeniceError::ConfigError(
                             "Unbounded range must be the last entry in retry config".to_string(),
@@ -183,7 +185,7 @@ impl RangeBasedRetryThreshold {
                 Some(u) => {
                     if is_last {
                         // **Java**: last entry must have upperBound == MAX_KEY_COUNT
-                        // (BatchGetConfigUtils.java lines 65-68)
+                        // (BatchGetConfigUtils.java lines 112-115)
                         return Err(VeniceError::ConfigError(
                             "Last range in retry config must be unbounded (e.g. '201-:1000')"
                                 .to_string(),
@@ -240,8 +242,9 @@ impl RangeBasedRetryThreshold {
     /// Returns the threshold for the range containing `key_count`, or `None` if
     /// the map is empty or `key_count` is below the smallest lower bound.
     ///
-    /// **Java equivalent**: `batchGetLongTailRetryThresholdMap.floorEntry(numKeys).getValue()`
-    /// (`RetriableAvroGenericStoreClient.java` line 306)
+    /// **Java equivalent**: `localThresholdsMs.floorEntry(numKeys).getValue()`
+    /// (`BatchGetRetryThresholdResolver.java` lines 46-53), and the same lookup in
+    /// `computeLongTailRetryThresholdMap` for compute (`RetriableAvroGenericStoreClient.java` line 594)
     pub(crate) fn threshold_for_key_count(&self, key_count: usize) -> Option<Duration> {
         self.thresholds
             .range(..=key_count)
@@ -311,29 +314,29 @@ pub struct RetriableAvroGenericStoreClient {
     /// Threshold for triggering long-tail retry on single-get operations.
     ///
     /// **Java field**: `longTailRetryThresholdForSingleGetInMicroSeconds`
-    /// (`RetriableAvroGenericStoreClient.java` line 55)
+    /// (`RetriableAvroGenericStoreClient.java` line 50)
     long_tail_retry_threshold_for_single_get: Duration,
 
     /// Token-bucket retry manager for single-key long-tail retries. [`new`](Self::new) always
     /// creates one; `None` leaves the retries unbudgeted.
     ///
     /// **Java field**: `singleKeyLongTailRetryManager`
-    /// (`RetriableAvroGenericStoreClient.java` line 59)
+    /// (`RetriableAvroGenericStoreClient.java` line 61)
     single_key_long_tail_retry_manager: Option<Arc<RetryManager>>,
 
     // --- Multi-key (Phase 2) ---
     /// Flat threshold for batch-get long-tail retry (priority 1 over range-based).
     /// If > 0, this takes precedence and `batch_get_retry_threshold_map` is unused.
     ///
-    /// **Java field**: `longTailRetryThresholdForBatchGetInMicroSeconds`
-    /// (`RetriableAvroGenericStoreClient.java` line 56)
+    /// **Java field**: `BatchGetRetryThresholdResolver.fixedThresholdInMicroSeconds`
+    /// (`BatchGetRetryThresholdResolver.java` line 18)
     long_tail_retry_threshold_for_batch_get: Duration,
 
     /// Parsed range-based thresholds for batch-get (priority 2).
     /// Used when `long_tail_retry_threshold_for_batch_get` is zero, and `None` when it is not.
     ///
-    /// **Java field**: `batchGetLongTailRetryThresholdMap`
-    /// (`RetriableAvroGenericStoreClient.java` line 61)
+    /// **Java field**: `BatchGetRetryThresholdResolver.localThresholdsMs`
+    /// (`BatchGetRetryThresholdResolver.java` line 21)
     batch_get_retry_threshold_map: Option<RangeBasedRetryThreshold>,
 
     /// Token-bucket retry manager for multi-key long-tail retries.
@@ -341,14 +344,14 @@ pub struct RetriableAvroGenericStoreClient {
     /// `None` leaves the retries unbudgeted.
     ///
     /// **Java field**: `multiKeyLongTailRetryManager`
-    /// (`RetriableAvroGenericStoreClient.java` line 60)
+    /// (`RetriableAvroGenericStoreClient.java` line 62)
     multi_key_long_tail_retry_manager: Option<Arc<RetryManager>>,
 
     /// Parsed range-based thresholds for compute. [`new`](Self::new) always parses them, as Java
     /// does whatever the compute flag says.
     ///
     /// **Java field**: `computeLongTailRetryThresholdMap`
-    /// (`RetriableAvroGenericStoreClient.java` line 62)
+    /// (`RetriableAvroGenericStoreClient.java` line 64)
     compute_retry_threshold_map: Option<RangeBasedRetryThreshold>,
 
     /// Whether the batch-get range was set explicitly, so the cluster's advertised thresholds
@@ -686,16 +689,16 @@ impl RetriableAvroGenericStoreClient {
     /// # Errors
     /// * [`VeniceError::ConfigError`] — a retry setting Java rejects: a zero
     ///   `long_tail_retry_threshold_for_single_get` while single-get retry is enabled
-    ///   (`ClientConfig.java:217-219`), a `retry_budget_percentage` outside [0.0, 1.0]
+    ///   (`ClientConfig.java:218-224`), a `retry_budget_percentage` outside [0.0, 1.0]
     ///   (`ClientConfig.java:288-290`), or an empty or malformed range for batch get (when it has
     ///   no fixed threshold) or compute, which `BatchGetConfigUtils.parseRetryThresholdForBatchGet`
     ///   throws on when Java's constructor parses it. `ClientConfig`'s fields are public, so a
     ///   config can reach here without the builder's checks.
     ///
     /// **Java constructor**: `RetriableAvroGenericStoreClient(InternalAvroStoreClient, ClientConfig, TimeoutProcessor)`
-    /// (`RetriableAvroGenericStoreClient.java` lines 64-113)
+    /// (`RetriableAvroGenericStoreClient.java` lines 68-113)
     pub fn new(delegate: Arc<AvroGenericStoreClient>, config: &ClientConfig) -> VeniceResult<Self> {
-        // **Java**: `ClientConfig.java:217-219` checks the threshold only while single-get retry
+        // **Java**: `ClientConfig.java:218-224` checks the threshold only while single-get retry
         // is enabled.
         if config.long_tail_retry_enabled_for_single_get
             && config.long_tail_retry_threshold_for_single_get.is_zero()
@@ -1117,7 +1120,7 @@ impl RetriableAvroGenericStoreClient {
     ///   returned when the race ends.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.retryStreamingMultiKeyRequest`
-    /// (`RetriableAvroGenericStoreClient.java` lines 306-418)
+    /// (`RetriableAvroGenericStoreClient.java` lines 363-503)
     ///
     /// ## Line-by-line Java mapping
     ///
@@ -1451,7 +1454,7 @@ impl RetriableAvroGenericStoreClient {
         // answered keys for it records the request's success as well, where Java records the
         // request once, as a success: the final future completes normally once every key is
         // delivered, which also clears the partial response exception of a request that allows
-        // partial success (`RetriableAvroGenericStoreClient.java` lines 486-488).
+        // partial success (`RetriableAvroGenericStoreClient.java` lines 487-488).
         let original_failed_a_route =
             original_error.is_some() || original_answered < total_key_count;
         let retry_abandoned = !retry_finished
@@ -1483,7 +1486,7 @@ impl RetriableAvroGenericStoreClient {
     /// (to avoid cloning keys when retry is not configured).
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
-    /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
+    /// (`RetriableAvroGenericStoreClient.java` lines 303-324)
     async fn batch_get_with_retry<K: VeniceKeyBound, T: Send + 'static>(
         &self,
         keys: HashSet<K>,
@@ -1509,7 +1512,7 @@ impl RetriableAvroGenericStoreClient {
         }
 
         // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
-        // (RetriableAvroGenericStoreClient.java line 391)
+        // (RetriableAvroGenericStoreClient.java lines 475-477)
         if let Some(ref mgr) = self.multi_key_long_tail_retry_manager {
             mgr.record_requests(keys.len() as i64);
         }
@@ -1517,7 +1520,7 @@ impl RetriableAvroGenericStoreClient {
         // Create original context and fire original request.
         // **Java**: `new BatchGetRequestContext<>(keys.size(), true)` +
         // `streamingRequestExecutor.trigger(requestContext, keys, originalCallback)`
-        // (RetriableAvroGenericStoreClient.java lines 65, 381)
+        // (`InternalAvroStoreClient.java` line 70, `RetriableAvroGenericStoreClient.java` line 465)
         let num_keys = keys.len();
         let mut original_ctx =
             BatchGetRequestContext::<K>::new(num_keys, is_partial_success_allowed);
@@ -1649,7 +1652,7 @@ impl RetriableAvroGenericStoreClient {
     /// with a separate `non_existing_keys` field.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
-    /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
+    /// (`RetriableAvroGenericStoreClient.java` lines 303-324)
     pub async fn batch_get<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,
@@ -1670,7 +1673,7 @@ impl RetriableAvroGenericStoreClient {
     ) -> VeniceResult<HashMap<K, T>> {
         let call_context = &self.delegate.call_context(ctx);
         // **Java**: `getLongTailRetryThresholdForBatchGetInMicroSeconds(keys.size())`
-        // (RetriableAvroGenericStoreClient.java line 262-263)
+        // (RetriableAvroGenericStoreClient.java lines 312-313)
         match self.get_batch_get_retry_threshold(keys.len()) {
             Some(threshold) => {
                 let retry_client = self.clone();
@@ -1693,7 +1696,7 @@ impl RetriableAvroGenericStoreClient {
     /// Streaming batch-get with long-tail retry, returning a `VeniceResponseMap`.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
-    /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
+    /// (`RetriableAvroGenericStoreClient.java` lines 303-324)
     pub async fn stream_batch_get<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,
@@ -1746,7 +1749,7 @@ impl RetriableAvroGenericStoreClient {
     /// `stream_batch_get_with_receiver`, which streams each route's keys as the route completes.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.streamingBatchGet(BatchGetRequestContext, Set, StreamingCallback)`
-    /// (`RetriableAvroGenericStoreClient.java` lines 257-271)
+    /// (`RetriableAvroGenericStoreClient.java` lines 303-324)
     pub async fn stream_batch_get_with_receiver<K: VeniceKeyBound>(
         &self,
         keys: HashSet<K>,
@@ -1798,7 +1801,7 @@ impl RetriableAvroGenericStoreClient {
     /// Partial success is not allowed: a key that neither attempt settles fails the call.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.compute(...)`
-    /// (`RetriableAvroGenericStoreClient.java` lines 273-298)
+    /// (`RetriableAvroGenericStoreClient.java` lines 326-355)
     /// which delegates to `retryStreamingMultiKeyRequest` (lines 306-418)
     #[doc(hidden)]
     pub async fn compute<K: VeniceKeyBound>(
@@ -1834,7 +1837,7 @@ impl RetriableAvroGenericStoreClient {
     ) -> VeniceResult<HashMap<K, T>> {
         let call_context = &self.delegate.call_context(ctx);
         // **Java**: `getLongTailRetryThresholdForComputeInMicroSeconds(keys.size())`
-        // (RetriableAvroGenericStoreClient.java line 281)
+        // (RetriableAvroGenericStoreClient.java line 338)
         let threshold = match self.get_compute_retry_threshold(keys.len()) {
             Some(t) => t,
             None => {
@@ -1974,7 +1977,7 @@ impl RetriableAvroGenericStoreClient {
     ) -> VeniceResult<MultiKeyRetryResult<K, T>> {
         let num_keys = keys.len();
         // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
-        // (RetriableAvroGenericStoreClient.java line 391)
+        // (RetriableAvroGenericStoreClient.java lines 475-477)
         if let Some(ref mgr) = self.multi_key_long_tail_retry_manager {
             mgr.record_requests(keys.len() as i64);
         }
@@ -1984,7 +1987,7 @@ impl RetriableAvroGenericStoreClient {
         let orig_compute = compute_request_bytes.clone();
 
         // **Java**: `streamingRequestExecutor.trigger(requestContext, keys, originalCallback)`
-        // (RetriableAvroGenericStoreClient.java line 381)
+        // (RetriableAvroGenericStoreClient.java line 465)
         let mut original_ctx = crate::client::request_context::ComputeRequestContext::<K>::new(
             keys.len(),
             is_partial_success_allowed,
@@ -2041,7 +2044,7 @@ impl RetriableAvroGenericStoreClient {
 
         // Build retry closure with replica exclusion.
         // **Java**: `requestContextConstructor.construct(pendingKeys.size())`
-        // (RetriableAvroGenericStoreClient.java line 347)
+        // (RetriableAvroGenericStoreClient.java line 411)
         let retry_delegate = Arc::clone(&self.delegate);
         let retry_li = call_context.clone();
         let compute_retry_metadata_for_metrics = Arc::clone(&compute_retry_metadata);
@@ -2134,10 +2137,9 @@ impl RetriableAvroGenericStoreClient {
     /// Drain remaining items from a streaming receiver, settling each key it answers and keeping
     /// the first error.
     ///
-    /// **Java equivalent**: The original `getStreamingCallback.onRecordReceived` continues
-    /// to populate `pendingKeysFuture` concurrently; errors are captured via
-    /// `savedException` in `onCompletion` (line 459).
-    /// (`RetriableAvroGenericStoreClient.java` lines 428-438)
+    /// **Java equivalent**: each attempt's `getStreamingCallback` keeps settling keys as their
+    /// records arrive (`onRecordReceived`), and its `onCompletion` saves the first error in
+    /// `savedException` (`RetriableAvroGenericStoreClient.java` lines 520-543, 563).
     async fn drain_receiver<K, V>(
         rx: &mut tokio::sync::mpsc::Receiver<VeniceResult<(K, Option<V>)>>,
         settled: &mut SettledKeys<'_, K, V>,

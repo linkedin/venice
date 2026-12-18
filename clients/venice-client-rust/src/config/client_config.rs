@@ -30,7 +30,7 @@ pub const DEFAULT_CLUSTER_DISCOVERY_D2_SERVICE_NAME: &str = "venice-discovery";
 
 /// Default timeout for connection warmup in seconds.
 /// **Java**: `public static final long DEFAULT_CONN_WARMUP_TIMEOUT_IN_SECONDS_DEFAULT = 20`
-/// (RequestBasedMetadata.java line 76)
+/// (RequestBasedMetadata.java line 91)
 pub const DEFAULT_CONN_WARMUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Constants from Java implementation
@@ -40,26 +40,26 @@ pub const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 60;
 /// Default enforcement window for the long-tail retry budget token bucket (1 minute).
 ///
 /// **Java**: `ClientConfig.ClientConfigBuilder.longTailRetryBudgetEnforcementWindowInMs = 60000`
-/// (ClientConfig.java line 461)
+/// (ClientConfig.java line 604)
 pub const DEFAULT_LONG_TAIL_RETRY_BUDGET_ENFORCEMENT_WINDOW_MS: u64 = 60_000;
 
 /// Default fraction of request QPS allowed as retries (10%).
 ///
 /// **Java**: `ClientConfig.ClientConfigBuilder.retryBudgetPercentage = 0.1d`
-/// (ClientConfig.java line 470)
+/// (ClientConfig.java line 613)
 pub const DEFAULT_RETRY_BUDGET_PERCENTAGE: f64 = 0.1;
 
 /// Default range-based long-tail retry thresholds for batch-get (key-count range → ms).
 ///
 /// **Java**: `ClientConfig.LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_BATCH_GET_IN_MILLI_SECONDS`
-/// (`ClientConfig.java` line 478)
+/// (`ClientConfig.java` lines 39-40)
 pub const DEFAULT_LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_BATCH_GET: &str =
     "1-12:8,13-20:30,21-150:50,151-500:100,501-:500";
 
 /// Default range-based long-tail retry thresholds for compute (key-count range → ms).
 ///
 /// **Java**: `ClientConfig.LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_COMPUTE_IN_MILLI_SECONDS`
-/// (`ClientConfig.java` line 481)
+/// (`ClientConfig.java` lines 42-43)
 pub const DEFAULT_LONG_TAIL_RANGE_BASED_RETRY_THRESHOLD_FOR_COMPUTE: &str =
     "1-12:8,13-20:30,21-150:50,151-500:100,501-:500";
 
@@ -148,7 +148,7 @@ pub struct ClientConfig {
     /// An empty or malformed value then fails client construction, as in Java.
     ///
     /// **Java field**: `ClientConfig.longTailRangeBasedRetryThresholdForBatchGetInMilliSeconds`
-    /// (`ClientConfig.java` line 457)
+    /// (`ClientConfig.java` line 87)
     pub long_tail_range_based_retry_threshold_for_batch_get: String,
 
     /// Range-based long-tail retry thresholds for compute operations.
@@ -156,7 +156,7 @@ pub struct ClientConfig {
     /// Java.
     ///
     /// **Java field**: `ClientConfig.longTailRangeBasedRetryThresholdForComputeInMilliSeconds`
-    /// (`ClientConfig.java` line 459)
+    /// (`ClientConfig.java` line 88)
     pub long_tail_range_based_retry_threshold_for_compute: String,
 
     /// Whether [`long_tail_range_based_retry_threshold_for_batch_get`](Self::long_tail_range_based_retry_threshold_for_batch_get)
@@ -186,7 +186,7 @@ pub struct ClientConfig {
     /// Creates the transports for the cluster discovery service and the
     /// discovered server service. Required for `ServerBased` metadata fetch mode.
     ///
-    /// **Java field**: `private final D2Client d2Client` (ClientConfig.java line 80)
+    /// **Java field**: `private final D2Client d2Client` (ClientConfig.java line 94)
     pub service_transport_factory: Option<Arc<dyn ServiceTransportFactory>>,
 
     /// HTTP client for direct HTTP/HTTPS requests (health checks, connection warmup, etc.).
@@ -239,7 +239,7 @@ pub struct ClientConfig {
     // Routing configuration
     /// Client routing strategy type
     ///
-    /// **Java field**: `private final ClientRoutingStrategyType clientRoutingStrategyType` (ClientConfig.java line 47)
+    /// **Java field**: `private final ClientRoutingStrategyType clientRoutingStrategyType` (ClientConfig.java line 54)
     ///
     /// Determines the high-level routing strategy:
     /// - `LeastLoaded`: Use least-loaded routing based on pending requests (default, as in Java)

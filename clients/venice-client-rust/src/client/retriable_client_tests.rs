@@ -680,7 +680,7 @@ async fn test_429_before_long_tail_retry_no_hang() {
 // -------------------------------------------------------------------------
 
 /// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGet`
-/// (`BatchGetConfigUtilsTest.java` lines 12-31)
+/// (`BatchGetConfigUtilsTest.java` lines 45-66)
 #[test]
 fn test_parse_range_based_threshold() {
     let t = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200:80,201-:1000").unwrap();
@@ -692,7 +692,7 @@ fn test_parse_range_based_threshold() {
 }
 
 /// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGet` (unordered)
-/// (`BatchGetConfigUtilsTest.java` lines 26-31)
+/// (`BatchGetConfigUtilsTest.java` lines 59-65)
 #[test]
 fn test_parse_range_based_threshold_unordered() {
     let t = RangeBasedRetryThreshold::parse("51-200:80,11-50:50,201-:1000,1-10:20").unwrap();
@@ -703,7 +703,7 @@ fn test_parse_range_based_threshold_unordered() {
 }
 
 /// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithKeyRangeGap`
-/// (`BatchGetConfigUtilsTest.java` lines 34-38)
+/// (`BatchGetConfigUtilsTest.java` lines 68-72)
 #[test]
 fn test_parse_range_based_threshold_gap() {
     let result = RangeBasedRetryThreshold::parse("1-10:20,51-200:80,201-:1000");
@@ -711,7 +711,7 @@ fn test_parse_range_based_threshold_gap() {
 }
 
 /// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithWithInvalidFormat`
-/// (`BatchGetConfigUtilsTest.java` lines 40-44)
+/// (`BatchGetConfigUtilsTest.java` lines 74-78)
 #[test]
 fn test_parse_range_based_threshold_invalid_format() {
     // "51-:80" has unbounded upper but is not the last entry
@@ -720,7 +720,7 @@ fn test_parse_range_based_threshold_invalid_format() {
 }
 
 /// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithoutStartingFrom1`
-/// (`BatchGetConfigUtilsTest.java` lines 52-56)
+/// (`BatchGetConfigUtilsTest.java` lines 86-90)
 #[test]
 fn test_parse_range_based_threshold_not_starting_from_1() {
     let result = RangeBasedRetryThreshold::parse("2-10:20,11-50:50,51-200:80,201-:1000");
@@ -728,7 +728,7 @@ fn test_parse_range_based_threshold_not_starting_from_1() {
 }
 
 /// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithoutUnlimitedKeyCount`
-/// (`BatchGetConfigUtilsTest.java` lines 58-62)
+/// (`BatchGetConfigUtilsTest.java` lines 92-96)
 #[test]
 fn test_parse_range_based_threshold_no_unbounded() {
     let result = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200:80,201-500:1000");
@@ -738,7 +738,7 @@ fn test_parse_range_based_threshold_no_unbounded() {
 /// Lookup returns correct threshold for various key counts.
 ///
 /// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGet`
-/// (`BatchGetConfigUtilsTest.java` lines 21-23) — floorEntry lookups
+/// (`BatchGetConfigUtilsTest.java` lines 55-57) — floorEntry lookups
 #[test]
 fn test_threshold_lookup() {
     let t = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200:80,201-:1000").unwrap();
@@ -774,7 +774,7 @@ fn test_parse_range_based_threshold_empty() {
 /// Invalid separator (double colon).
 ///
 /// **Java equivalent**: `BatchGetConfigUtilsTest.testParseRetryThresholdForBatchGetWithInvalidSeparator`
-/// (`BatchGetConfigUtilsTest.java` lines 46-50)
+/// (`BatchGetConfigUtilsTest.java` lines 80-84)
 #[test]
 fn test_parse_range_based_threshold_invalid_separator() {
     let result = RangeBasedRetryThreshold::parse("1-10:20,11-50:50,51-200::80,201-:1000");
@@ -885,7 +885,7 @@ fn test_parse_server_policy_boundaries() {
 /// First call (original) uses `original_*` settings, second call (retry) uses `retry_*`.
 ///
 /// **Java equivalent**: anonymous `DispatchingAvroGenericStoreClient` subclass returned by
-/// `prepareDispatchingClient()` (`RetriableAvroGenericStoreClientTest.java` line 168)
+/// `prepareDispatchingClient()` (`RetriableAvroGenericStoreClientTest.java` line 204)
 struct BatchGetSequentialTransport {
     call_count: AtomicUsize,
     original_delay: Duration,
@@ -1412,7 +1412,7 @@ async fn test_batch_get_429_suppresses_retry() {
 ///
 /// Equivalent to single-key `test_budget_exhausted_and_original_fails` but for batch_get.
 /// **Java**: `multiKeyLongTailRetryManager.isRetryAllowed(pendingKeysFuture.keySet().size())`
-/// (`RetriableAvroGenericStoreClient.java` line 344) returns false.
+/// (`RetriableAvroGenericStoreClient.java` line 408) returns false.
 #[tokio::test(start_paused = true)]
 async fn test_batch_get_budget_exhausted_waits_for_original() {
     let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
@@ -2330,7 +2330,7 @@ impl TransportClient for HostTrackingTransport {
 /// original's replica excluded.
 ///
 /// **Java equivalent**: Replica exclusion via `copyStateToRetryRequestContext`
-/// copying `routesForPartition` (MultiKeyRequestContext.java line 129).
+/// copying `routesForPartition` (MultiKeyRequestContext.java lines 149-154).
 #[tokio::test(start_paused = true)]
 async fn test_batch_get_retry_uses_different_replica() {
     let response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
@@ -2762,7 +2762,7 @@ fn test_parse_non_numeric_threshold_value() {
 /// `ClientConfigBuilder::build`, which checks it too: the fields are public. A zero single-get
 /// threshold is an error only while single-get retry is on, as Java checks it.
 ///
-/// **Java**: `ClientConfig.java:217-219` rejects a single-get threshold that is not positive, and
+/// **Java**: `ClientConfig.java:218-224` rejects a single-get threshold that is not positive, and
 /// lines 288-290 a retry budget outside [0.0, 1.0]. `BatchGetConfigUtils.parseRetryThresholdForBatchGet`
 /// throws on an empty or malformed range when the constructor parses it
 /// (`RetriableAvroGenericStoreClient.java:111-112`, `BatchGetRetryThresholdResolver`).
@@ -4615,7 +4615,7 @@ async fn make_retriable_client_with_spent_multi_key_budget() -> RetriableAvroGen
 ///
 /// **Java**: the dispatcher records the route failure in the request context
 /// (`MultiKeyRequestContext.markCompleteExceptionally`), the original's `onCompletion` saves it as
-/// `savedException` (`RetriableAvroGenericStoreClient.java:553`), and the retry task then retries
+/// `savedException` (`RetriableAvroGenericStoreClient.java:563`), and the retry task then retries
 /// without asking the budget (line 407).
 #[tokio::test(start_paused = true)]
 async fn test_a_partial_route_failure_is_retried_without_a_budget_token() {
