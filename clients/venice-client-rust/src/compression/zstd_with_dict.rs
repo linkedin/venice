@@ -31,15 +31,21 @@ impl ZstdWithDictCompressor {
     ///
     /// Pre-builds the encoder and decoder dictionaries for reuse across calls.
     ///
-    /// **Java equivalent**: `new ZstdWithDictCompressor(byte[] dictionary, int level)`
-    pub fn new(dictionary: Vec<u8>, level: i32) -> Self {
-        let encoder_dict = zstd::dict::EncoderDictionary::copy(&dictionary, level);
-        let decoder_dict = zstd::dict::DecoderDictionary::copy(&dictionary);
-        Self {
+    /// # Errors
+    ///
+    /// Returns an error if zstd cannot load the dictionary, for instance one that starts with
+    /// the zstd dictionary magic number but whose tables are corrupt.
+    ///
+    /// **Java equivalent**: `new ZstdWithDictCompressor(byte[] dictionary, int level)`, which
+    /// throws there (zstd-jni's `ZstdDictCompress` throws "ZSTD_createCDict failed").
+    pub fn new(dictionary: Vec<u8>, level: i32) -> VeniceResult<Self> {
+        let encoder_dict = zstd::dict::EncoderDictionary::try_copy(&dictionary, level)?;
+        let decoder_dict = zstd::dict::DecoderDictionary::try_copy(&dictionary)?;
+        Ok(Self {
             dictionary,
             encoder_dict,
             decoder_dict,
-        }
+        })
     }
 
     /// Returns the raw dictionary bytes.
@@ -107,7 +113,7 @@ mod tests {
     #[test]
     fn test_compress_roundtrip() {
         let dict = make_test_dictionary();
-        let c = ZstdWithDictCompressor::new(dict, 3);
+        let c = ZstdWithDictCompressor::new(dict, 3).unwrap();
         let data = b"hello venice zstd with dict";
         let compressed = c.compress(data).unwrap();
         let decompressed = c.decompress(&compressed).unwrap();
@@ -117,7 +123,7 @@ mod tests {
     #[test]
     fn test_compress_with_prefix() {
         let dict = make_test_dictionary();
-        let c = ZstdWithDictCompressor::new(dict, 3);
+        let c = ZstdWithDictCompressor::new(dict, 3).unwrap();
         let data = b"prefix zstd test";
         let out = c.compress_with_prefix(data, 4).unwrap();
         assert_eq!(&out[..4], &[0u8; 4]);
@@ -128,7 +134,7 @@ mod tests {
     #[test]
     fn test_decompress_slice() {
         let dict = make_test_dictionary();
-        let c = ZstdWithDictCompressor::new(dict, 3);
+        let c = ZstdWithDictCompressor::new(dict, 3).unwrap();
         let data = b"slice test";
         let compressed = c.compress(data).unwrap();
         let mut wrapped = vec![0u8; 4];
@@ -140,7 +146,7 @@ mod tests {
     #[test]
     fn test_decompress_and_prepend_schema_header() {
         let dict = make_test_dictionary();
-        let c = ZstdWithDictCompressor::new(dict, 3);
+        let c = ZstdWithDictCompressor::new(dict, 3).unwrap();
         let data = b"schema header zstd";
         let compressed = c.compress(data).unwrap();
         let out = c
@@ -152,7 +158,7 @@ mod tests {
 
     #[test]
     fn test_compression_strategy() {
-        let c = ZstdWithDictCompressor::new(vec![], 3);
+        let c = ZstdWithDictCompressor::new(vec![], 3).unwrap();
         assert_eq!(c.compression_strategy(), CompressionStrategy::ZstdWithDict);
     }
 }

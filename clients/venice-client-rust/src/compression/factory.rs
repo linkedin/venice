@@ -83,6 +83,8 @@ impl CompressorFactory {
     /// Creates (or returns the cached) ZSTD-with-dictionary compressor for `kafka_topic`
     /// at the specified compression `level`.
     ///
+    /// Fails, and caches nothing, when the dictionary is empty or zstd cannot load it.
+    ///
     /// **Java equivalent**: `createVersionSpecificCompressorIfNotExist(CompressionStrategy, String, byte[], int)`
     pub fn create_version_specific_compressor_if_not_exist_with_level(
         &self,
@@ -98,13 +100,15 @@ impl CompressorFactory {
                         "Null/empty dictionary with ZSTD_WITH_DICT compression strategy is not supported.".to_string(),
                     ));
                 }
+                // Built before it is inserted, so a dictionary zstd cannot load fails this call and
+                // is not cached. **Java**: `computeIfAbsent` records no mapping when the mapping
+                // function throws.
                 let entry = self
                     .version_specific
                     .entry(resource_name.to_string())
-                    .or_insert_with(|| {
-                        Arc::new(ZstdWithDictCompressor::new(dictionary.to_vec(), level))
-                            as Arc<dyn VeniceCompressor>
-                    });
+                    .or_try_insert_with(|| {
+                        self.create_compressor_with_dictionary(dictionary.to_vec(), level)
+                    })?;
                 Ok(Arc::clone(&*entry))
             }
             _ => self.get_compressor(strategy),
@@ -139,13 +143,17 @@ impl CompressorFactory {
 
     /// Creates a new (uncached) ZSTD-with-dictionary compressor.
     ///
+    /// # Errors
+    ///
+    /// Returns an error if zstd cannot load the dictionary; see [`ZstdWithDictCompressor::new`].
+    ///
     /// **Java equivalent**: `createCompressorWithDictionary(byte[] dictionary, int level)`
     pub fn create_compressor_with_dictionary(
         &self,
         dictionary: Vec<u8>,
         level: i32,
-    ) -> Arc<dyn VeniceCompressor> {
-        Arc::new(ZstdWithDictCompressor::new(dictionary, level)) as Arc<dyn VeniceCompressor>
+    ) -> VeniceResult<Arc<dyn VeniceCompressor>> {
+        Ok(Arc::new(ZstdWithDictCompressor::new(dictionary, level)?) as Arc<dyn VeniceCompressor>)
     }
 }
 
@@ -264,6 +272,25 @@ mod tests {
     }
 
     #[test]
+    fn test_create_version_specific_corrupt_dict_fails_without_caching() {
+        let factory = CompressorFactory::new();
+        // A dictionary cut short in transit: zstd reads its magic number and then cannot load
+        // the entropy tables that should follow.
+        let mut dict = make_test_dictionary();
+        dict.truncate(16);
+        assert!(
+            factory
+                .create_version_specific_compressor_if_not_exist(
+                    CompressionStrategy::ZstdWithDict,
+                    "corrupt_topic",
+                    &dict,
+                )
+                .is_err()
+        );
+        assert!(!factory.version_specific_compressor_exists("corrupt_topic"));
+    }
+
+    #[test]
     fn test_get_version_specific_compressor_missing() {
         let factory = CompressorFactory::new();
         assert!(
@@ -277,7 +304,7 @@ mod tests {
     fn test_create_compressor_with_dictionary() {
         let factory = CompressorFactory::new();
         let dict = make_test_dictionary();
-        let c = factory.create_compressor_with_dictionary(dict, 3);
+        let c = factory.create_compressor_with_dictionary(dict, 3).unwrap();
         assert_eq!(c.compression_strategy(), CompressionStrategy::ZstdWithDict);
     }
 
