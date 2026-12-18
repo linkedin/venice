@@ -1158,9 +1158,8 @@ impl AvroGenericStoreClient {
         call_context: &CallContext,
         read: ValueRead<Vec<u8>, T>,
     ) -> VeniceResult<HashMap<K, T>> {
-        if keys.is_empty() {
-            return Ok(HashMap::new());
-        }
+        // An empty key set takes the same path, as in Java: `compute` verifies metadata and
+        // `multiKeyStreamingRequest` completes with no route, which the stats layer records.
         let mut ctx = ComputeRequestContext::<K>::new(keys.len(), false);
         if body_transcode_time_ns > 0 {
             ctx.inner_mut()
@@ -1222,10 +1221,7 @@ impl AvroGenericStoreClient {
         call_context: &CallContext,
         read: ValueRead<Vec<u8>, T>,
     ) -> VeniceResult<StreamingHandle<K, T>> {
-        if keys.is_empty() {
-            let (_tx, rx) = mpsc::channel(1);
-            return Ok(StreamingHandle::new(rx, tokio::spawn(async {})));
-        }
+        // An empty key set takes the same path, as in `compute_read`.
         let mut ctx = ComputeRequestContext::<K>::new(keys.len(), true);
         if body_transcode_time_ns > 0 {
             ctx.inner_mut()
@@ -1547,16 +1543,8 @@ impl AvroGenericStoreClient {
         // Verify metadata before schema lookups below.
         self.verify_metadata_initialized()?;
 
-        // If keys is empty, return an empty channel and the original context
-        // unchanged (no routing state to copy).
-        if keys.is_empty() {
-            let (_tx, rx) = mpsc::channel(1);
-            // Synthetic no-op spawn keeps the JoinHandle type uniform across all
-            // return paths. Cost is one tokio task slot for one tick.
-            let task = tokio::spawn(async {});
-            return Ok((rx, task, None));
-        }
-
+        // An empty key set takes the same path: Java's `multiKeyStreamingRequest` completes it
+        // with no route, and its stats layer records a healthy call with no keys.
         let key_count = keys.len();
 
         // Java: RequestHeadersProvider.getStreamingBatchGetHeaders(keys.size()) (line 303)

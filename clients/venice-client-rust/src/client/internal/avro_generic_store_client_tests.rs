@@ -3121,6 +3121,81 @@ async fn test_compute_empty_keys_returns_empty_map() {
     assert!(results.is_empty());
 }
 
+/// An empty compute checks that metadata is ready, as Java's `compute` reaches
+/// `verifyMetadataInitialized()` for an empty key set, so it fails before the client started
+/// rather than succeeding.
+#[tokio::test]
+async fn an_empty_compute_fails_before_metadata_is_ready() {
+    let config = ClientConfig::for_test();
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(ValueTransportClient(vec![])),
+    ));
+    let client = AvroGenericStoreClient::new_with_transport(
+        metadata,
+        config,
+        Arc::new(ComputeTransportClient::new(&[])),
+    );
+
+    let keys: HashSet<VeniceKey<String>> = HashSet::new();
+    let strict = client
+        .compute(keys.clone(), dummy_compute_request(), 1, 0, &test_context())
+        .await;
+    assert!(strict.is_err(), "compute: {strict:?}");
+    let streaming = client
+        .stream_compute_with_receiver(keys, dummy_compute_request(), 1, 0, &test_context())
+        .await;
+    assert!(streaming.is_err(), "streaming compute");
+}
+
+/// An empty batch get or compute records one healthy call with no keys, as Java's does: its
+/// request runs through `multiKeyStreamingRequest`, which completes with no route, and
+/// `StatsAvroGenericStoreClient` records it as healthy. With no key that had a value, the status
+/// is 404.
+#[tokio::test]
+async fn an_empty_multi_key_request_records_a_healthy_call() {
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let client = make_batch_get_client_with_store_name_and_meter(
+        "empty_multi_key_store",
+        Arc::new(BatchGetTransportClient::new(&[])),
+        meter,
+    )
+    .await;
+
+    let keys: HashSet<VeniceKey<String>> = HashSet::new();
+    let batch = client
+        .batch_get(keys.clone(), &test_context())
+        .await
+        .expect("an empty batch get succeeds");
+    assert!(batch.is_empty());
+    let computed = client
+        .compute(keys, dummy_compute_request(), 1, 0, &test_context())
+        .await
+        .expect("an empty compute succeeds");
+    assert!(computed.is_empty());
+
+    let calls = |method| {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            crate::metrics::METRIC_CALL_COUNT,
+            crate::metrics::DIM_REQUEST_METHOD,
+            method,
+        )
+    };
+    assert_eq!(
+        (calls("multi_get_streaming"), calls("compute_streaming")),
+        (1, 1)
+    );
+    assert_eq!(
+        (app_calls(&reader, "404"), app_calls(&reader, "200")),
+        (2, 0)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // compute() additional coverage
 // ---------------------------------------------------------------------------
