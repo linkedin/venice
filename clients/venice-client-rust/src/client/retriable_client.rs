@@ -1371,6 +1371,9 @@ impl RetriableAvroGenericStoreClient {
         let mut retry_guard = AbortOnDrop::new(retry_handle.abort_handle());
         tokio::pin!(retry_handle);
         let mut original_drained = false;
+        // Every answer so far came from the original. Counted apart from the settled keys, since
+        // the original's answer for a key the retry settled first still counts here.
+        let mut original_answered = settled.len();
         let mut retry_answering = true;
         let mut retry_finished = false;
         let mut retry_resolved_keys: u64 = 0;
@@ -1385,6 +1388,7 @@ impl RetriableAvroGenericStoreClient {
                         // settles it and the other is dropped. Counting a key twice would let the
                         // completion check reach the total while another key is still outstanding.
                         Some(Ok((key, answer))) => {
+                            original_answered += 1;
                             settled.settle(key, answer).await;
                         }
                         Some(Err(VeniceError::RateExceeded)) => {
@@ -1441,15 +1445,17 @@ impl RetriableAvroGenericStoreClient {
         // routes for keys the retry already answered; otherwise the original, which then answered
         // every key, records it.
         //
-        // The exception is an original that failed a route in a request that does not allow
-        // partial success. It has recorded the request as failed, so a retry that answered keys
-        // for it records the request's success as well, where Java records the request once, as
-        // a success. In a request that allows partial success Java records it as failed, from
-        // the original's partial response exception (`StatsAvroGenericStoreClient.java:160`), as
-        // the original's record alone does here.
+        // The exception is an original that failed a route: it reported an error, or its stream
+        // closed before it answered every key, which is all a failed route leaves in a request
+        // that allows partial success. It has recorded the request as failed, so a retry that
+        // answered keys for it records the request's success as well, where Java records the
+        // request once, as a success: the final future completes normally once every key is
+        // delivered, which also clears the partial response exception of a request that allows
+        // partial success (`RetriableAvroGenericStoreClient.java` lines 486-488).
+        let original_failed_a_route =
+            original_error.is_some() || original_answered < total_key_count;
         let retry_abandoned = !retry_finished
-            && (retry_resolved_keys == 0
-                || (original_drained && (is_partial_success_allowed || original_error.is_none())));
+            && (retry_resolved_keys == 0 || (original_drained && !original_failed_a_route));
         if retry_abandoned {
             retry_abandon_signal.mark();
         }

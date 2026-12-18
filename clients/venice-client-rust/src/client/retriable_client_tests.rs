@@ -3815,15 +3815,15 @@ async fn test_a_retried_request_returns_when_its_last_key_settles() {
 }
 
 /// An original that fails a route has recorded the request as failed by the time it is done.
-/// When the retry then answers that route's keys in a request that does not allow partial
-/// success, the retry's success is recorded too, rather than the request being recorded as
-/// failed alone: both attempts are recorded, the difference from Java's single record that the
-/// user guide lists. A stream allows partial success, and keeps the original's record alone, as
-/// Java records it as failed from the original's partial response, a 429 included.
+/// When the retry then answers that route's keys, the retry's success is recorded too, rather
+/// than the request being recorded as failed alone: both attempts are recorded, the difference
+/// from Java's single record that the user guide lists. A stream, which allows partial success,
+/// is no different, a 429 included.
 ///
 /// **Java**: `StatsAvroGenericStoreClient.recordRequestMetrics` (lines 137-173) records the
-/// request once, unhealthy when the final future failed or, with partial success allowed, the
-/// original's request context holds a partial response exception (line 160).
+/// request once, as healthy: the final future completes normally once every key is delivered,
+/// and `RetriableAvroGenericStoreClient` then clears the partial response exception (lines
+/// 486-488) that would otherwise make a request allowing partial success unhealthy (line 160).
 #[tokio::test(start_paused = true)]
 async fn test_a_failed_original_and_the_retry_that_answers_for_it_are_recorded() {
     const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
@@ -3832,9 +3832,9 @@ async fn test_a_failed_original_and_the_retry_that_answers_for_it_are_recorded()
     for (operation, rate_limited, expected) in [
         ("batch_get", false, (1, 1, 0)),
         ("compute", false, (1, 1, 0)),
-        ("stream", false, (0, 1, 0)),
+        ("stream", false, (1, 1, 0)),
         // The 429 arrives once the retry is out, so the retry still runs.
-        ("stream", true, (0, 0, 1)),
+        ("stream", true, (1, 0, 1)),
     ] {
         let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
         let meter = {
