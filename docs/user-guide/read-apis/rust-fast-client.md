@@ -177,9 +177,9 @@ a range of its own with `long_tail_range_based_retry_threshold_for_batch_get` or
 client retries.
 
 `client_routing_strategy_type(ClientRoutingStrategyType::HelixAssisted)` routes each request to a Helix group instead,
-choosing a group with low recent latency for batch gets and compute and avoiding the original request's group on a
-retry, or rotating through the groups with `least_loaded_routing_strategy_for_helix_group_routing(false)`. The Java
-client's latency-adaptive group selection is not supported.
+choosing for every read a group whose recent batch-get and compute latency is low and avoiding the original request's
+group on a retry, or rotating through the groups with `least_loaded_routing_strategy_for_helix_group_routing(false)`.
+The Java client's latency-adaptive group selection is not supported.
 
 Two load controllers, both off by default, react to overload in the client. `load_controller_enabled` sends fewer
 requests to a replica that answers with 529. `store_load_controller_enabled` sheds a share of reads while the store's
@@ -211,10 +211,11 @@ entirely.
 
 The client's background work runs on tasks it spawns on the Tokio runtime that `start()` runs on, where Java takes a
 `metadataRefreshExecutor`: the metadata refresh, every `metadata_refresh_interval` (60 seconds by default), the replica
-heartbeats, every `heartbeat_interval`, and connection warmup. `close()` stops the refresh and the heartbeats. A read
-decodes its values on the runtime it runs on, where Java takes a `deserializationExecutor`: a single get on the calling
-task, or with long-tail retry on the task the client runs each attempt on, and each batch-get and compute route on
-Tokio's blocking pool, which the runtime builder's `max_blocking_threads` sizes.
+heartbeats, every `heartbeat_interval`, and connection warmup. `close()` stops the refresh, the heartbeat rounds and the
+warmups; a heartbeat already sent ends on its own within `heartbeat_request_timeout`. A read decodes its values on the
+runtime it runs on, where Java takes a `deserializationExecutor`: a single get on the calling task, or with long-tail
+retry on the task the client runs each attempt on, and each batch-get and compute route on Tokio's blocking pool, which
+the runtime builder's `max_blocking_threads` sizes.
 
 `execution_context_provider` sets up the application's own context, such as a tracing span or thread-local values,
 around that decoding, as Java's `ExecutionContextProvider` does. The client captures the context once per read, on the
