@@ -1199,6 +1199,11 @@ impl AvroGenericStoreClient {
 
         while let Some(item) = rx.recv().await {
             match item {
+                // A route the servers reject for read quota leaves its keys out, as any failed
+                // route does here: Java completes a request that allows partial success normally
+                // (`DispatchingAvroGenericStoreClient.java` lines 629-650), with
+                // `isFullResponse` false (`InternalAvroStoreClient.java` lines 99-100).
+                Err(VeniceError::RateExceeded) => {}
                 Err(e) => {
                     loop_error = Some(e);
                     break;
@@ -2076,6 +2081,7 @@ impl AvroGenericStoreClient {
             // (`requestSentTimestampNS > 0`), so a request with no route records no instance
             // error counts.
             let mut route_sent = false;
+            let partial_success_allowed = request_context.is_partial_success_allowed();
             let route_results: Arc<tokio::sync::Mutex<Vec<bool>>> =
                 Arc::new(tokio::sync::Mutex::new(vec![false; routes.len()]));
             let success_key_counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2356,12 +2362,20 @@ impl AvroGenericStoreClient {
                                 rejection_ratio: health_monitor
                                     .get_rejection_ratio(&route_for_metrics),
                             });
-                            let _ = tx
-                                .send(Err(VeniceError::ClientException(format!(
-                                    "Venice backend error for store {} (HTTP {}): {}",
-                                    store_name, status, detail
-                                ))))
-                                .await;
+                            // A request that allows partial success fails this route like any other,
+                            // leaving the keys after the footer without an item.
+                            // **Java**: the footer completes the route's callback with its status
+                            // (`AbstractRecordStreamDecoder.java` line 190), which fails the route
+                            // (`DispatchingAvroGenericStoreClient.java` line 837), and such a request
+                            // then completes normally (lines 629-650).
+                            if !partial_success_allowed {
+                                let _ = tx
+                                    .send(Err(VeniceError::ClientException(format!(
+                                        "Venice backend error for store {} (HTTP {}): {}",
+                                        store_name, status, detail
+                                    ))))
+                                    .await;
+                            }
                         }
                     }
                 });

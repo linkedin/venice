@@ -1520,6 +1520,63 @@ async fn a_shed_streaming_read_arrives_as_one_rate_exceeded_item() {
     assert!((140..=200).contains(&shed), "shed {shed}");
 }
 
+/// The collected partial reads fail only when the store-level load controller sheds the request,
+/// as Java's do: a read the controller admits and the servers reject for read quota comes back as
+/// a map without the rejected keys, with `is_full_response` false. On the stream the two are the
+/// same `RateExceeded` item, so these reads shed before the stream exists.
+///
+/// **Java**: `LoadControlledAvroGenericStoreClient` fails a shed request (lines 53-57, 84-88), and
+/// a request that allows partial success completes normally whatever its routes did
+/// (`DispatchingAvroGenericStoreClient.java` lines 629-650).
+#[tokio::test(start_paused = true)]
+async fn a_collected_partial_read_fails_when_shed_but_not_on_a_rejected_route() {
+    let transport = FailingTransport::new(|| VeniceError::RateExceeded);
+    let client = make_client(store_controller_config(true, false), transport.clone());
+    // Single gets that fail on a 429 raise the controller's ratio.
+    gets_all_rate_exceeded(&client, 50).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let keys: HashSet<VeniceKey<String>> = HashSet::from([VeniceKey::from_string("k".to_string())]);
+    let compute = client.compute().project(["version"]);
+    let mut shed = 0;
+    for read in 0..200 {
+        let result = if read % 2 == 0 {
+            client
+                .stream_batch_get_typed::<_, EvolvedEntity>(
+                    keys.clone(),
+                    &evolved_entity_schema(),
+                    &NoContext,
+                )
+                .await
+                .map(|map| {
+                    (
+                        map.value_map.len(),
+                        map.non_existing_keys,
+                        map.is_full_response,
+                    )
+                })
+        } else {
+            compute
+                .streaming_execute(keys.clone(), &NoContext)
+                .await
+                .map(|map| {
+                    (
+                        map.value_map.len(),
+                        map.non_existing_keys,
+                        map.is_full_response,
+                    )
+                })
+        };
+        match result {
+            Err(VeniceError::RateExceeded) => shed += 1,
+            Ok(answered) => assert_eq!(answered, (0, Vec::new(), false), "read {read}"),
+            Err(e) => panic!("read {read}: {e:?}"),
+        }
+    }
+    assert_eq!(shed, 250 - transport.calls(), "only a shed read fails");
+    assert!((140..=200).contains(&shed), "shed {shed}");
+}
+
 /// A shed read is recorded as Java records it: a rejection with reason
 /// `THROTTLED_BY_LOAD_CONTROLLER`, a failed call with status `429`, and the ratio, which every
 /// read records.

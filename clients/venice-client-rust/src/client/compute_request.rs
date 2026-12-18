@@ -16,7 +16,7 @@ use apache_avro::types::Value as AvroValue;
 use dashmap::DashMap;
 use serde_json::{Map, Value as Json, json};
 
-use crate::client::avro_fast_client::{AvroFastClient, collect_response_map};
+use crate::client::avro_fast_client::AvroFastClient;
 use crate::client::compute_result::{COMPUTATION_ERROR_MAP_FIELD, ComputeResult};
 use crate::client::internal::types::ValueRead;
 use crate::client::types::{ResponseMap, StreamingHandle, VeniceKeyBound};
@@ -228,10 +228,11 @@ impl<'a> ComputeRequestBuilder<'a> {
     /// completes. A key the store does not have arrives with `None`.
     ///
     /// Partial success IS allowed, as for
-    /// [`AvroFastClient::stream_batch_get_entities_with_receiver`], so a failed route can leave its
-    /// keys without an item; compare the keys that arrived with the keys you asked for. A request
-    /// the store-level load controller sheds arrives as a single [`VeniceError::RateExceeded`]
-    /// item.
+    /// [`AvroFastClient::stream_batch_get_entities_with_receiver`], so a failed route leaves its
+    /// keys without an item, also when the server reports an error in its response; compare the
+    /// keys that arrived with the keys you asked for. A route the servers reject for read quota,
+    /// or a request the store-level load controller sheds, arrives as a single
+    /// [`VeniceError::RateExceeded`] item.
     ///
     /// Results are decoded inside their route, as in Java: a result that does not decode fails its
     /// route like any other route failure. The results decoded before it still arrive, and with
@@ -258,8 +259,9 @@ impl<'a> ComputeRequestBuilder<'a> {
 
     /// [`streaming_execute_with_receiver`](Self::streaming_execute_with_receiver), collected into a
     /// [`ResponseMap`]: the results found, the keys the store does not have, and whether every key
-    /// got an answer, which is false when a failed route left keys without one. Any error item
-    /// fails the call.
+    /// got an answer, which is false when a failed route left keys without one. As in Java, a
+    /// failed route does not fail the call, a read-quota rejection or an error the server reports
+    /// in its response included; a request the store-level load controller sheds does.
     ///
     /// **Java equivalent**: `ComputeRequestBuilder.streamingExecute(Set<K>)`
     pub async fn streaming_execute<K: VeniceKeyBound>(
@@ -267,9 +269,17 @@ impl<'a> ComputeRequestBuilder<'a> {
         keys: HashSet<K>,
         ctx: &impl RequestExtension,
     ) -> VeniceResult<ResponseMap<K, ComputeResult>> {
-        let key_count = keys.len();
-        let handle = self.streaming_execute_with_receiver(keys, ctx).await?;
-        collect_response_map(handle, key_count, "compute").await
+        let prepared = self.prepare()?;
+        self.client
+            .collect_compute_read(
+                keys,
+                prepared.request,
+                prepared.value_schema_id,
+                0,
+                ctx,
+                prepared.result_schema.read(),
+            )
+            .await
     }
 
     /// Check the request against the store's latest value schema and encode it.

@@ -3412,7 +3412,11 @@ async fn test_stream_compute_reports_every_key_of_a_completed_route() {
     assert_eq!(missing.len(), 3);
 }
 
-/// A route that ends in a server error settles only the keys it answered before the error.
+/// A route that ends in a server error settles only the keys it answered before the error, and in
+/// a request that allows partial success it fails like any other route, without an error item.
+/// **Java**: the footer fails its route (`AbstractRecordStreamDecoder.java` line 190,
+/// `DispatchingAvroGenericStoreClient.java` line 837), and such a request completes normally
+/// (lines 629-650).
 #[tokio::test]
 async fn test_stream_compute_leaves_the_rest_of_a_failed_route_unsettled() {
     let mut body = encode_compute_response(&[(0, b"good_data".to_vec())]);
@@ -3439,10 +3443,7 @@ async fn test_stream_compute_leaves_the_rest_of_a_failed_route_unsettled() {
 
     assert_eq!(found.len(), 1);
     assert!(missing.is_empty(), "{missing:?}");
-    assert!(
-        matches!(errors.as_slice(), [VeniceError::ClientException(msg)] if msg.contains("late error")),
-        "{errors:?}"
-    );
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// Route-aware compute transport: matches the request URL against a map of

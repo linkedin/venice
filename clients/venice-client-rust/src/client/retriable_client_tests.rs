@@ -3632,6 +3632,68 @@ async fn make_three_partition_client(
     (client, [key_on(0), key_on(1), key_on(2)])
 }
 
+/// A route the servers reject for read quota leaves its keys out of a collected streaming batch
+/// get, with and without long-tail retry, and the keys the other routes answered still come back.
+///
+/// **Java**: a request that allows partial success completes normally whatever its routes did
+/// (`DispatchingAvroGenericStoreClient.java` lines 629-650, `RetriableAvroGenericStoreClient.java`
+/// lines 479-502), so `streamingBatchGet(keys)` returns the map with `isFullResponse` false.
+#[tokio::test(start_paused = true)]
+async fn test_a_partial_batch_get_keeps_the_other_routes_keys_on_a_429() {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    for retry in [false, true] {
+        let (_reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        // `b`'s route is rejected before the threshold, which also cancels the retry.
+        let transport = HostDelayTransport {
+            delays: HashMap::from(
+                [
+                    "http://host1:8080",
+                    "http://host2:8080",
+                    "http://host3:8080",
+                    "http://host4:8080",
+                    "http://host5:8080",
+                ]
+                .map(|host| (host, T / 2)),
+            ),
+            failing: &[],
+            rate_limited: &["http://host2:8080"],
+            compute: false,
+        };
+        let (client, [a, b, c]) = make_three_partition_client(transport, meter).await;
+        let keys = HashSet::from([a.clone(), b.clone(), c.clone()]);
+        let response = if retry {
+            client.stream_batch_get(keys, &test_context()).await
+        } else {
+            client
+                .delegate
+                .stream_batch_get(keys, &test_context())
+                .await
+        }
+        .unwrap_or_else(|e| panic!("retry {retry}: {e:?}"));
+
+        let values: HashMap<VeniceKey<String>, Vec<u8>> = response
+            .value_map
+            .into_iter()
+            .map(|(k, e)| (k, e.avro_value.to_vec()))
+            .collect();
+        assert_eq!(
+            values,
+            HashMap::from([
+                (a.clone(), b"http://host1:8080".to_vec()),
+                (c.clone(), b"http://host4:8080".to_vec()),
+            ]),
+            "retry {retry}"
+        );
+        assert!(response.non_existing_keys.is_empty(), "retry {retry}");
+        assert!(!response.is_full_response, "retry {retry}");
+        assert!(!values.contains_key(&b));
+    }
+}
+
 /// A streaming caller gets each key's first answer as soon as either attempt has it: the
 /// original's before the threshold, and the retry's while the retry's other routes are still out.
 /// The stream closes when the last key settles, without waiting for the original's slow routes.

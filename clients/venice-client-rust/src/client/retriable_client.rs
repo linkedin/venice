@@ -1710,10 +1710,10 @@ impl RetriableAvroGenericStoreClient {
             "batch_get_with_retry",
         )
         .await?;
-        // Without retry, the collected stream fails on the 429's error item.
-        if result.rate_exceeded {
-            return Err(VeniceError::RateExceeded);
-        }
+        // A 429 that left keys unanswered leaves them out of the map, as any failed route does in
+        // a request that allows partial success.
+        // **Java**: the final future's exception reaches the caller only when a request context
+        // did not complete acceptably (lines 479-502), and one that allows partial success does.
         let non_existing_keys: Vec<K> = result.non_existing.into_iter().collect();
         let is_full = result.answered.len() + non_existing_keys.len() == total_keys;
         Ok(VeniceResponseMap {

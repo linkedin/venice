@@ -410,8 +410,9 @@ impl AvroFastClient {
     /// [`stream_batch_get_typed_with_receiver`](Self::stream_batch_get_typed_with_receiver),
     /// collected into a [`ResponseMap`]: the values found, the keys the store does not have, and
     /// whether every key got an answer, which is false when a failed route left keys without one.
-    /// Any error item fails the call, as it does for
-    /// [`stream_batch_get_entities`](Self::stream_batch_get_entities).
+    /// As for [`stream_batch_get_entities`](Self::stream_batch_get_entities), a failed route does
+    /// not fail the call, a read-quota rejection included; a request the store-level load
+    /// controller sheds does.
     pub async fn stream_batch_get_typed<K, V>(
         &self,
         keys: HashSet<K>,
@@ -423,10 +424,14 @@ impl AvroFastClient {
         V: DeserializeOwned + Send + 'static,
     {
         let key_count = keys.len();
-        let handle = self
-            .stream_batch_get_typed_with_receiver(keys, reader_schema, ctx)
-            .await?;
-        collect_response_map(handle, key_count, "stream_batch_get_typed").await
+        let read = self.typed_read(reader_schema)?;
+        // Shed before the stream exists, so that a shed fails the call while a route's 429 only
+        // leaves its keys out: on the stream the two are the same item.
+        self.load_controlled(RequestType::MultiGetStreaming, key_count, async move {
+            let handle = self.dispatch_stream_read(keys, ctx, read).await?;
+            collect_response_map(handle, key_count, "stream_batch_get_typed").await
+        })
+        .await
     }
 
     /// Single-key get returning the raw [`EntityResponse`] (undecoded Avro
@@ -774,35 +779,87 @@ impl AvroFastClient {
         read: ValueRead<Vec<u8>, T>,
     ) -> VeniceResult<StreamingHandle<K, T>> {
         let key_count = keys.len();
-        self.load_controlled_stream(RequestType::ComputeStreaming, key_count, async move {
-            match self.retry_client.as_ref() {
-                Some(retry) => {
-                    retry
-                        .stream_compute_with_receiver_read(
-                            keys,
-                            compute_request_bytes,
-                            value_schema_id,
-                            body_transcode_time_ns,
-                            ctx,
-                            read,
-                        )
-                        .await
-                }
-                None => {
-                    self.inner
-                        .stream_compute_with_receiver_read(
-                            keys,
-                            compute_request_bytes,
-                            value_schema_id,
-                            body_transcode_time_ns,
-                            &self.inner.call_context(ctx),
-                            read,
-                        )
-                        .await
-                }
-            }
+        self.load_controlled_stream(
+            RequestType::ComputeStreaming,
+            key_count,
+            self.dispatch_stream_compute_read(
+                keys,
+                compute_request_bytes,
+                value_schema_id,
+                body_transcode_time_ns,
+                ctx,
+                read,
+            ),
+        )
+        .await
+    }
+
+    /// [`stream_compute_read`](Self::stream_compute_read), collected into a [`ResponseMap`]. A
+    /// failed route leaves its keys out, a read-quota rejection included, and a request the
+    /// store-level load controller sheds fails.
+    pub(crate) async fn collect_compute_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<ResponseMap<K, T>> {
+        let key_count = keys.len();
+        // Shed before the stream exists, as in `stream_batch_get_typed`.
+        self.load_controlled(RequestType::ComputeStreaming, key_count, async move {
+            let handle = self
+                .dispatch_stream_compute_read(
+                    keys,
+                    compute_request_bytes,
+                    value_schema_id,
+                    body_transcode_time_ns,
+                    ctx,
+                    read,
+                )
+                .await?;
+            collect_response_map(handle, key_count, "compute").await
         })
         .await
+    }
+
+    /// A streaming compute whose results `read` turns into `T` inside their routes.
+    async fn dispatch_stream_compute_read<K: VeniceKeyBound, T: Send + 'static>(
+        &self,
+        keys: HashSet<K>,
+        compute_request_bytes: Vec<u8>,
+        value_schema_id: i32,
+        body_transcode_time_ns: i64,
+        ctx: &impl RequestExtension,
+        read: ValueRead<Vec<u8>, T>,
+    ) -> VeniceResult<StreamingHandle<K, T>> {
+        match self.retry_client.as_ref() {
+            Some(retry) => {
+                retry
+                    .stream_compute_with_receiver_read(
+                        keys,
+                        compute_request_bytes,
+                        value_schema_id,
+                        body_transcode_time_ns,
+                        ctx,
+                        read,
+                    )
+                    .await
+            }
+            None => {
+                self.inner
+                    .stream_compute_with_receiver_read(
+                        keys,
+                        compute_request_bytes,
+                        value_schema_id,
+                        body_transcode_time_ns,
+                        &self.inner.call_context(ctx),
+                        read,
+                    )
+                    .await
+            }
+        }
     }
 
     /// Run one request through the store-level load controller when it is enabled: shed it as a
@@ -1029,8 +1086,15 @@ fn decode_with_writer_schema(
     })
 }
 
-/// Collect a stream into a [`ResponseMap`]: the values found, the keys the store does not have,
-/// and whether every one of the `key_count` keys got an answer. Any error item fails the call.
+/// Collect the stream of a request that allows partial success into a [`ResponseMap`]: the values
+/// found, the keys the store does not have, and whether every one of the `key_count` keys got an
+/// answer. A route the servers reject for read quota leaves its keys out, as any failed route
+/// does, and any other error item fails the call. Callers shed before dispatch, since on the
+/// stream a shed request is the same item as a route's 429.
+///
+/// **Java**: a request that allows partial success completes normally whatever its routes did
+/// (`DispatchingAvroGenericStoreClient.java` lines 629-650), and the collected future gets
+/// `isFullResponse` false (`InternalAvroStoreClient.java` lines 99-100).
 pub(crate) async fn collect_response_map<K: VeniceKeyBound, V>(
     handle: StreamingHandle<K, V>,
     key_count: usize,
@@ -1046,6 +1110,7 @@ pub(crate) async fn collect_response_map<K: VeniceKeyBound, V>(
                 value_map.insert(key, value);
             }
             Ok((key, None)) => non_existing_keys.push(key),
+            Err(VeniceError::RateExceeded) => {}
             Err(e) => {
                 first_error.get_or_insert(e);
             }
