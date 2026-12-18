@@ -543,10 +543,8 @@ impl StoreLoadController {
         }
         Some(Self {
             core: LoadControllerCore::new(
-                config.store_load_controller_window_size.as_secs(),
-                config
-                    .store_load_controller_rejection_ratio_update_interval
-                    .as_secs(),
+                whole_secs_rounded_up(config.store_load_controller_window_size),
+                whole_secs_rounded_up(config.store_load_controller_rejection_ratio_update_interval),
                 config.store_load_controller_max_rejection_ratio,
                 config.store_load_controller_accept_multiplier,
                 0,
@@ -596,6 +594,20 @@ impl StoreLoadController {
     #[cfg(test)]
     pub(crate) fn rejection_ratio(&self) -> f64 {
         self.core.rejection_ratio(self.now_ms())
+    }
+}
+
+/// `duration` in whole seconds, rounded up.
+///
+/// Java's store controller settings are `int` seconds. `ClientConfig` holds durations and its
+/// fields are public, so a part of a second can bypass the builder. Rounding down would turn an
+/// update interval under a second into zero, which recomputes the ratio on every request.
+fn whole_secs_rounded_up(duration: std::time::Duration) -> u64 {
+    let secs = duration.as_secs();
+    if duration.subsec_nanos() == 0 {
+        secs
+    } else {
+        secs.saturating_add(1)
     }
 }
 
@@ -1244,5 +1256,26 @@ mod tests {
 
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         assert_eq!(controller.rejection_ratio(), 0.0);
+    }
+
+    /// `ClientConfig`'s store settings are public durations, so a part of a second can bypass
+    /// the builder. Java takes whole seconds; rounding down would turn a 500 ms update interval
+    /// into zero, which recomputes the ratio on every request, so it is rounded up instead.
+    #[test]
+    fn test_store_settings_with_a_part_of_a_second_round_up() {
+        let mut config = store_config(true);
+        config.store_load_controller_window_size = std::time::Duration::from_millis(2_500);
+        config.store_load_controller_rejection_ratio_update_interval =
+            std::time::Duration::from_millis(500);
+        let controller = StoreLoadController::from_config(&config).unwrap();
+        assert_eq!(
+            controller.core.requests.bucket_ms * TEHUTI_DEFAULT_SAMPLES,
+            3 * 1000 * TEHUTI_DEFAULT_SAMPLES,
+            "a 2.5 s window"
+        );
+        assert_eq!(
+            controller.core.update_interval_ms, 1000,
+            "a 500 ms update interval"
+        );
     }
 }
