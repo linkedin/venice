@@ -35,6 +35,7 @@
 mod batch_get_request_context;
 mod get_request_context;
 
+pub(crate) use batch_get_request_context::MultiKeyTimingSource;
 pub use batch_get_request_context::{
     BatchGetRequestContext, ComputeRequestContext, KeyInfo, MultiKeyRequestContext,
 };

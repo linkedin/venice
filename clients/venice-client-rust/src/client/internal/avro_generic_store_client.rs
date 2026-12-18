@@ -12,15 +12,16 @@ use crate::client::StreamingHandle;
 use crate::client::VeniceKeyBound;
 use crate::client::request_context::{
     BatchGetRequestContext, ComputeRequestContext, GetRequestContext, KeyInfo,
-    MultiKeyRequestContext, RequestType,
+    MultiKeyRequestContext, MultiKeyTimingSource, RequestType,
 };
 use crate::config::ClientConfig;
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::{RequestBasedMetadata, RequestTracker};
 use crate::metrics::{
-    AbandonSignal, ClientMetrics, ClientRequestMetricsGuard, FanoutType, RejectionReason,
-    RequestOutcome, RouteRequestOutcome, SC_BAD_GATEWAY, SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND,
-    SC_OK, app_http_status_from_error, route_http_status_from_error, route_metric_name,
+    AbandonSignal, ClientMetrics, ClientRequestMetricsGuard, FanoutType, OriginalProgress,
+    RejectionReason, RequestOutcome, RequestTimings, RouteRequestOutcome, SC_BAD_GATEWAY,
+    SC_INTERNAL_SERVER_ERROR, SC_NOT_FOUND, SC_OK, app_http_status_from_error,
+    route_http_status_from_error, route_metric_name,
 };
 use crate::schema::deserialize_multi_get_response;
 use crate::schema::{compute_protocol_schemas, deserialize_compute_response};
@@ -158,9 +159,37 @@ pub struct AvroGenericStoreClient {
 /// The first route failure of a multi-key fan-out: the message the caller is given and the
 /// app-level status its metrics report. Java derives both from one `partialResponseException`,
 /// so they are captured together rather than raced for independently.
+#[derive(Debug)]
 struct RouteFailure {
     message: String,
     app_status: u16,
+}
+
+/// What a read's multi-key original has done so far, which the read's recorder reads when the read
+/// completes: its routes' times, rolled up as the request's own completion does, and its first
+/// route failure.
+#[derive(Debug)]
+struct MultiKeyOriginalProgress {
+    timings: MultiKeyTimingSource,
+    first_route_failure: Arc<OnceLock<RouteFailure>>,
+}
+
+impl OriginalProgress for MultiKeyOriginalProgress {
+    fn timings(&self) -> RequestTimings {
+        let timings = self.timings.roll_up();
+        RequestTimings {
+            serialization_ms: timings.serialization_ms,
+            submission_to_handling_ms: timings.submission_to_handling_ms.unwrap_or_default(),
+            decompression_ms: timings.decompression_ms,
+            deserialization_ms: timings.deserialization_ms,
+        }
+    }
+
+    fn first_route_failure_status(&self) -> Option<u16> {
+        self.first_route_failure
+            .get()
+            .map(|failure| failure.app_status)
+    }
 }
 
 /// The replica an in-flight speculative attempt selected, published so its sibling can avoid it.
@@ -203,6 +232,20 @@ fn unrecorded_on_error<T>(
 ) -> VeniceResult<T> {
     if result.is_err() {
         guard.abandon();
+    }
+    result
+}
+
+/// Return `result`, leaving a read's original unrecorded if it failed: the original failed before
+/// its metrics guard exists, and so before it was dispatched (see [`unrecorded_on_error`]).
+fn unrecorded_original_on_error<T>(
+    abandon_signal: Option<&AbandonSignal>,
+    result: VeniceResult<T>,
+) -> VeniceResult<T> {
+    if result.is_err()
+        && let Some(original) = abandon_signal.and_then(AbandonSignal::original)
+    {
+        original.mark_unrecorded();
     }
     result
 }
@@ -268,36 +311,6 @@ fn single_get_outcome(response: &VeniceResult<TransportClientResponse>) -> Reque
     }
 }
 
-/// Record a healthy single get's timings, each only when positive, as
-/// `StatsAvroGenericStoreClient.recordRequestMetrics` does.
-fn record_single_get_timings(
-    metrics: &ClientMetrics,
-    serialization_ms: f64,
-    submission_to_handling_ms: f64,
-    decompression_ms: f64,
-    deserialization_ms: f64,
-) {
-    // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
-    if serialization_ms > 0.0 {
-        metrics.record_request_serialization_time(RequestType::SingleGet, serialization_ms);
-    }
-    // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
-    if submission_to_handling_ms > 0.0 {
-        metrics.record_call_submission_to_handling_time(
-            RequestType::SingleGet,
-            submission_to_handling_ms,
-        );
-    }
-    // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
-    if decompression_ms > 0.0 {
-        metrics.record_response_decompression_time(RequestType::SingleGet, decompression_ms);
-    }
-    // **Java**: clientStats.recordResponseDeserializationTime(requestContext.responseDeserializationTime);
-    if deserialization_ms > 0.0 {
-        metrics.record_response_deserialization_time(RequestType::SingleGet, deserialization_ms);
-    }
-}
-
 /// The part of a single get that runs in its own task: the HTTP exchange, its routing timeout,
 /// and what is recorded from the transport's result alone.
 struct SingleGetExchange {
@@ -323,8 +336,6 @@ struct SingleGetExchangeOutcome {
     metrics_guard: ClientRequestMetricsGuard,
     /// Java's `requestSubmissionToResponseHandlingTime`, in milliseconds.
     submission_to_handling_ms: f64,
-    /// Whether this attempt records metrics; see `AbandonSignal::is_marked`.
-    record_metrics: bool,
 }
 
 impl SingleGetExchange {
@@ -355,12 +366,14 @@ impl SingleGetExchange {
         let exchange = async move { transport.get_with_context(&url, &call_context).await };
         let response = race_routing_timeout(exchange, &mut request_tracker).await;
 
-        // See `AbandonSignal::is_marked`: a discarded attempt records nothing.
-        let record_metrics = !abandon_signal.as_ref().is_some_and(|s| s.is_marked());
+        // See `AbandonSignal`: a discarded attempt records no transport or transcoding time.
+        let discarded = abandon_signal
+            .as_ref()
+            .is_some_and(AbandonSignal::is_marked);
 
         // Record time spent inside the transport layer (wire + hyper body collect), captured
         // as soon as the transport returns.
-        if record_metrics {
+        if !discarded {
             client_metrics.record_transport_time(
                 RequestType::SingleGet,
                 route_start.elapsed().as_secs_f64() * 1000.0,
@@ -397,34 +410,38 @@ impl SingleGetExchange {
             rejection_ratio: health_monitor.get_rejection_ratio(&route),
         });
 
-        if record_metrics {
-            // **Java**: clusterStats.recordBlockedInstanceCount / recordUnhealthyInstanceCount /
-            // recordOverloadedInstanceCount, once per caller-visible request from
-            // StatsAvroGenericStoreClient.recordPerRouteMetrics -- which sits above the retry
-            // layer and so never sees an individual attempt.
+        // **Java**: clusterStats.recordBlockedInstanceCount / recordUnhealthyInstanceCount /
+        // recordOverloadedInstanceCount, once per caller-visible request from
+        // StatsAvroGenericStoreClient.recordPerRouteMetrics, which sits above the retry layer and
+        // reads the original's request context. A read's original records them whichever attempt
+        // answered the read, and its retry leaves them to it.
+        if abandon_signal
+            .as_ref()
+            .is_none_or(|signal| signal.original().is_some())
+        {
             metadata.get_cluster_metrics().record_instance_error_counts(
                 health_monitor.get_blocked_instance_count(),
                 health_monitor.get_unhealthy_instance_count(),
                 health_monitor.get_overloaded_instance_count(),
             );
+        }
 
-            // **Rust-only**: Report the key transcoding time to the metadata extension.
-            // transcode_time_ns is 0 without a key transcoder.
-            if transcode_time_ns > 0
-                && let Some(extension) = metadata.extension()
-            {
-                extension.on_request_transcoded(
-                    RequestType::SingleGet,
-                    transcode_time_ns as f64 / 1_000_000.0,
-                );
-            }
+        // **Rust-only**: Report the key transcoding time to the metadata extension.
+        // transcode_time_ns is 0 without a key transcoder.
+        if !discarded
+            && transcode_time_ns > 0
+            && let Some(extension) = metadata.extension()
+        {
+            extension.on_request_transcoded(
+                RequestType::SingleGet,
+                transcode_time_ns as f64 / 1_000_000.0,
+            );
         }
 
         let outcome = SingleGetExchangeOutcome {
             response,
             metrics_guard,
             submission_to_handling_ms,
-            record_metrics,
         };
         if let Err(SingleGetExchangeOutcome {
             response,
@@ -434,17 +451,19 @@ impl SingleGetExchange {
         {
             // The caller dropped the read. Java's stats layer records a read when it completes,
             // whatever its caller did, so this records it: the transport's outcome, with a
-            // returned value counted as read since no one is left to read it.
+            // returned value counted as read since no one is left to read it. An attempt of a read
+            // with long-tail retry records nothing here (see `ReadRecorder`).
             let outcome = single_get_outcome(&response);
             let healthy = outcome.is_healthy;
             metrics_guard.complete(outcome);
-            if record_metrics && healthy {
-                record_single_get_timings(
-                    &client_metrics,
-                    serialization_time_ms,
-                    submission_to_handling_ms,
-                    -1.0,
-                    -1.0,
+            if abandon_signal.is_none() && healthy {
+                client_metrics.record_request_timings(
+                    RequestType::SingleGet,
+                    &RequestTimings {
+                        serialization_ms: serialization_time_ms,
+                        submission_to_handling_ms,
+                        ..RequestTimings::default()
+                    },
                 );
             }
         }
@@ -536,8 +555,9 @@ impl Drop for RouteSlotGuard<'_> {
 /// What `RetriableAvroGenericStoreClient`'s long-tail-retry race supplies to one attempt.
 #[derive(Default)]
 pub(crate) struct SpeculativeAttempt<'a> {
-    /// Marks this attempt as the discarded side of the race, so it records no app-level
-    /// metrics and a single caller-visible request yields one `CallCount`.
+    /// Marks this attempt as one side of the race, so it records none of the read's app-level
+    /// metrics, which the read records once (see `ReadRecorder`), and is marked if the race
+    /// discards it.
     pub(crate) abandon_signal: Option<&'a AbandonSignal>,
 
     /// Slot to publish this attempt's selected replica into.
@@ -745,6 +765,12 @@ impl AvroGenericStoreClient {
             .map(|s| s.elapsed().as_nanos() as i64)
             .unwrap_or(0);
         let serialization_time_ms = serialization_start.elapsed().as_secs_f64() * 1000.0;
+        // A read's original attempt leaves its timings for the read's recorder as it measures
+        // them, as Java's original writes them into the request context its stats layer reads.
+        let original = abandon_signal.and_then(AbandonSignal::original);
+        if let Some(original) = original {
+            original.set_serialization_ms(serialization_time_ms);
+        }
         let mut request_context: GetRequestContext<K> = GetRequestContext::new();
         request_context.set_key(key.clone());
         request_context.set_serialized_key(serialized);
@@ -895,7 +921,6 @@ impl AvroGenericStoreClient {
             response,
             mut metrics_guard,
             submission_to_handling_ms,
-            record_metrics,
         }) = outcome_rx.await
         else {
             // Only a panic ends the exchange without an outcome; its guard recorded the request.
@@ -908,6 +933,9 @@ impl AvroGenericStoreClient {
         request_context
             .base_mut()
             .set_request_submission_to_response_handling_time(submission_to_handling_ms);
+        if let Some(original) = original {
+            original.set_submission_to_handling_ms(submission_to_handling_ms);
+        }
 
         // 7. Handle response
         // **Java**: transportFuture.whenCompleteAsync((response, throwable) -> { ... (line 286)
@@ -961,9 +989,13 @@ impl AvroGenericStoreClient {
                 ) {
                     Ok(decompressed_data) => {
                         // **Java**: requestContext.decompressionTime = LatencyUtils.getElapsedTimeFromNSToMS(nanoTsBeforeDecompression); (line 306)
-                        request_context.base_mut().set_decompression_time(
-                            decompression_start.elapsed().as_secs_f64() * 1000.0,
-                        );
+                        let decompression_ms = decompression_start.elapsed().as_secs_f64() * 1000.0;
+                        request_context
+                            .base_mut()
+                            .set_decompression_time(decompression_ms);
+                        if let Some(original) = original {
+                            original.set_decompression_ms(decompression_ms);
+                        }
                         // **Java**: V value = tryToDeserialize(deserializer, data, response.getSchemaId(), key);
                         // under the captured execution context (ExecutionContextUtils.wrap), timed
                         // into requestContext.responseDeserializationTime.
@@ -975,11 +1007,18 @@ impl AvroGenericStoreClient {
                                 avro_value: decompressed_data,
                             })
                         });
-                        request_context
-                            .base_mut()
-                            .set_response_deserialization_time(
-                                deserialization_start.elapsed().as_secs_f64() * 1000.0,
-                            );
+                        // **Java**: `responseDeserializationTime` is set only once the value is
+                        // read, so a value that does not read leaves it unset (lines 309-311).
+                        if read_result.is_ok() {
+                            let deserialization_ms =
+                                deserialization_start.elapsed().as_secs_f64() * 1000.0;
+                            request_context
+                                .base_mut()
+                                .set_response_deserialization_time(deserialization_ms);
+                            if let Some(original) = original {
+                                original.set_deserialization_ms(deserialization_ms);
+                            }
+                        }
                         read_result
                     }
                     Err(e) => Err(e),
@@ -1015,16 +1054,19 @@ impl AvroGenericStoreClient {
 
         // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics records these four in its
         // healthy branch only, each only when positive. A failed request, a routing timeout
-        // included, records none of them.
-        if record_metrics && result.is_ok() {
-            record_single_get_timings(
-                &self.client_metrics,
-                serialization_time_ms,
-                request_context
-                    .base()
-                    .get_request_submission_to_response_handling_time(),
-                request_context.base().get_decompression_time(),
-                request_context.base().get_response_deserialization_time(),
+        // included, records none of them. A read with long-tail retry records them once, from its
+        // original (see `ReadRecorder`).
+        if abandon_signal.is_none() && result.is_ok() {
+            self.client_metrics.record_request_timings(
+                RequestType::SingleGet,
+                &RequestTimings {
+                    serialization_ms: serialization_time_ms,
+                    submission_to_handling_ms: request_context
+                        .base()
+                        .get_request_submission_to_response_handling_time(),
+                    decompression_ms: request_context.base().get_decompression_time(),
+                    deserialization_ms: request_context.base().get_response_deserialization_time(),
+                },
             );
         }
 
@@ -1398,7 +1440,7 @@ impl AvroGenericStoreClient {
     )> {
         // Verify metadata before schema lookups — schemas depend on metadata being ready.
         // Java: verifyMetadataInitialized(); (called before schema access)
-        self.verify_metadata_initialized()?;
+        unrecorded_original_on_error(abandon_signal, self.verify_metadata_initialized())?;
 
         let key_count = keys.len();
 
@@ -1418,7 +1460,8 @@ impl AvroGenericStoreClient {
         // The compute protocol schemas are embedded copies of the Venice
         // protocol definitions, parsed once per process. Each closure below
         // holds its own `Arc` so it owns its captured state.
-        let compute_schemas = compute_protocol_schemas()?;
+        let compute_schemas =
+            unrecorded_original_on_error(abandon_signal, compute_protocol_schemas())?;
         let request_schemas = Arc::clone(&compute_schemas);
         let response_schemas = compute_schemas;
 
@@ -1676,7 +1719,7 @@ impl AvroGenericStoreClient {
         Option<BatchGetRequestContext<K>>,
     )> {
         // Verify metadata before schema lookups below.
-        self.verify_metadata_initialized()?;
+        unrecorded_original_on_error(abandon_signal, self.verify_metadata_initialized())?;
 
         // An empty key set takes the same path: Java's `multiKeyStreamingRequest` completes it
         // with no route, and its stats layer records a healthy call with no keys.
@@ -1690,22 +1733,24 @@ impl AvroGenericStoreClient {
         );
         request_headers.insert(HEADER_KEY_COUNT.to_string(), key_count.to_string());
 
-        let request_schema = self
-            .metadata
-            .get_multi_get_request_schema()
-            .ok_or_else(|| {
+        let request_schema = unrecorded_original_on_error(
+            abandon_signal,
+            self.metadata.get_multi_get_request_schema().ok_or_else(|| {
                 VeniceError::SchemaError(
                     "MultiGetRouterRequestKeyV1 schema not initialized".to_string(),
                 )
-            })?;
-        let response_schema = self
-            .metadata
-            .get_multi_get_response_schema()
-            .ok_or_else(|| {
-                VeniceError::SchemaError(
-                    "MultiGetResponseRecordV1 schema not initialized".to_string(),
-                )
-            })?;
+            }),
+        )?;
+        let response_schema = unrecorded_original_on_error(
+            abandon_signal,
+            self.metadata
+                .get_multi_get_response_schema()
+                .ok_or_else(|| {
+                    VeniceError::SchemaError(
+                        "MultiGetResponseRecordV1 schema not initialized".to_string(),
+                    )
+                }),
+        )?;
 
         // Request serializer: multi-get key records
         let request_serializer = move |route_keys: &[KeyInfo<K>]| -> VeniceResult<Vec<u8>> {
@@ -1918,13 +1963,14 @@ impl AvroGenericStoreClient {
         // Track streaming progress (TTFR, P50, P90) for batch stream progress time metric.
         // Created before metadata verification and routing to match Java's
         // StreamingResponseTracker (created in StatsAvroGenericStoreClient.streamingBatchGet()
-        // before delegating to the dispatching client). Shares the guard's abandon signal so a
-        // discarded attempt's progress stays out of the metric.
-        let streaming_tracker = Arc::new(self.client_metrics.create_streaming_response_tracker(
-            request_type,
-            keys.len(),
-            abandon_signal,
-        ));
+        // before delegating to the dispatching client). An attempt of a read with long-tail retry
+        // tracks nothing: the read's own tracker follows the keys its caller receives.
+        let streaming_tracker = abandon_signal.is_none().then(|| {
+            Arc::new(
+                self.client_metrics
+                    .create_streaming_response_tracker(request_type, keys.len()),
+            )
+        });
 
         // Java: verifyMetadataInitialized(); (line 534)
         unrecorded_on_error(&mut metrics_guard, self.verify_metadata_initialized())?;
@@ -2026,11 +2072,10 @@ impl AvroGenericStoreClient {
             });
             // **Java**: `if (requestContext.noAvailableReplica) clientStats
             // .recordNoAvailableReplicaRequest()` in StatsAvroGenericStoreClient, which sits above
-            // the retry layer and reads only the original request's context. A retry attempt, or
-            // one the race discarded, records nothing, so one caller request counts once.
-            if !request_context.base().is_retry_request()
-                && !abandon_signal.is_some_and(|s| s.is_marked())
-            {
+            // the retry layer and reads only the original request's context, whichever attempt
+            // answered the read. A retry attempt records nothing, so one caller request counts
+            // once.
+            if !request_context.base().is_retry_request() {
                 self.client_metrics
                     .record_request_rejection(request_type, RejectionReason::NoReplicasAvailable);
             }
@@ -2147,7 +2192,7 @@ impl AvroGenericStoreClient {
                 let shared_route_failure = Arc::clone(&shared_route_failure);
                 let rate_exceeded_sent = Arc::clone(&rate_exceeded_sent);
                 let response_timestamp_recorder = response_timestamp_recorder.clone();
-                let streaming_tracker = Arc::clone(&streaming_tracker);
+                let streaming_tracker = streaming_tracker.clone();
                 let store_name = store_name.clone();
 
                 let tx = tx.clone();
@@ -2246,7 +2291,9 @@ impl AvroGenericStoreClient {
                     {
                         for (key, value) in std::mem::take(items) {
                             let _ = tx.send(Ok((key, value))).await;
-                            streaming_tracker.record_received();
+                            if let Some(tracker) = &streaming_tracker {
+                                tracker.record_received();
+                            }
                         }
                         success_key_counter
                             .fetch_add(*success_key_count, std::sync::atomic::Ordering::Relaxed);
@@ -2259,7 +2306,9 @@ impl AvroGenericStoreClient {
                         } => {
                             for (key, value) in items {
                                 let _ = tx.send(Ok((key, value))).await;
-                                streaming_tracker.record_received();
+                                if let Some(tracker) = &streaming_tracker {
+                                    tracker.record_received();
+                                }
                             }
                             success_key_counter
                                 .fetch_add(success_key_count, std::sync::atomic::Ordering::Relaxed);
@@ -2342,7 +2391,9 @@ impl AvroGenericStoreClient {
                             // Send any items produced before the footer
                             for (key, value) in items {
                                 let _ = tx.send(Ok((key, value))).await;
-                                streaming_tracker.record_received();
+                                if let Some(tracker) = &streaming_tracker {
+                                    tracker.record_received();
+                                }
                             }
                             let footer_msg = format!(
                                 "Venice backend error for store {} (HTTP {}): {}",
@@ -2388,6 +2439,18 @@ impl AvroGenericStoreClient {
                     }
                 });
                 route_tasks.push(route_task);
+            }
+
+            // A read's original hands its routes to the read's recorder, which reads them when the
+            // read completes, whether or not the original is done by then.
+            if let Some(original) = abandon_signal_for_task
+                .as_ref()
+                .and_then(AbandonSignal::original)
+            {
+                original.set_progress(Box::new(MultiKeyOriginalProgress {
+                    timings: request_context.timing_source(),
+                    first_route_failure: Arc::clone(&shared_route_failure),
+                }));
             }
 
             // Wait for all routes to complete.
@@ -2453,22 +2516,29 @@ impl AvroGenericStoreClient {
                 });
             }
 
-            // See `AbandonSignal::is_marked`: a discarded attempt records nothing.
-            if !abandon_marked() {
-                // **Java**: clusterStats.recordBlockedInstanceCount /
-                // recordUnhealthyInstanceCount / recordOverloadedInstanceCount, once per
-                // caller-visible request from
-                // StatsAvroGenericStoreClient.recordPerRouteMetrics -- which sits above the
-                // retry layer and so never sees an individual attempt, and records them only
-                // once a route was sent.
-                if route_sent {
-                    metadata.get_cluster_metrics().record_instance_error_counts(
-                        health_monitor.get_blocked_instance_count(),
-                        health_monitor.get_unhealthy_instance_count(),
-                        health_monitor.get_overloaded_instance_count(),
-                    );
-                }
+            // An attempt that carries no signal is the read itself. One that carries a signal
+            // without original stats is a read's retry, which leaves what the stats layer records
+            // from the original's context to its original.
+            let is_retry_attempt = abandon_signal_for_task
+                .as_ref()
+                .is_some_and(|signal| signal.original().is_none());
 
+            // **Java**: clusterStats.recordBlockedInstanceCount /
+            // recordUnhealthyInstanceCount / recordOverloadedInstanceCount, once per
+            // caller-visible request from StatsAvroGenericStoreClient.recordPerRouteMetrics,
+            // which sits above the retry layer and reads the original's request context, and
+            // records them only once a route was sent. A read's original records them whichever
+            // attempt answered the read.
+            if route_sent && !is_retry_attempt {
+                metadata.get_cluster_metrics().record_instance_error_counts(
+                    health_monitor.get_blocked_instance_count(),
+                    health_monitor.get_unhealthy_instance_count(),
+                    health_monitor.get_overloaded_instance_count(),
+                );
+            }
+
+            // See `AbandonSignal`: a discarded attempt reports no transcoding time.
+            if !abandon_marked() {
                 // **Rust-only**: Report the request's transcoding time to the metadata
                 // extension. A positive value means route_batch_request timed a key transcoder
                 // (the `time_transcode` guard) or a compute caller reported body transcoding.
@@ -2479,46 +2549,25 @@ impl AvroGenericStoreClient {
                     extension
                         .on_request_transcoded(request_type, transcode_ns as f64 / 1_000_000.0);
                 }
+            }
 
-                // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics records these four
-                // in its healthy branch only, each only when positive.
-                if !any_route_failed {
-                    // **Java**: clientStats.recordRequestSerializationTime(requestContext.requestSerializationTime);
-                    let serialization_time =
-                        request_context.base().get_request_serialization_time();
-                    if serialization_time > 0.0 {
-                        client_metrics
-                            .record_request_serialization_time(request_type, serialization_time);
-                    }
-
-                    // **Java**: clientStats.recordRequestSubmissionToResponseHandlingTime(requestContext.requestSubmissionToResponseHandlingTime);
-                    let submission_to_handling = request_context
-                        .base()
-                        .get_request_submission_to_response_handling_time();
-                    if submission_to_handling > 0.0 {
-                        client_metrics.record_call_submission_to_handling_time(
-                            request_type,
-                            submission_to_handling,
-                        );
-                    }
-
-                    // **Java**: clientStats.recordResponseDecompressionTime(requestContext.decompressionTime);
-                    let decompression_time = request_context.base().get_decompression_time();
-                    if decompression_time > 0.0 {
-                        client_metrics
-                            .record_response_decompression_time(request_type, decompression_time);
-                    }
-
-                    // **Java**: clientStats.recordResponseDeserializationTime(requestContext.responseDeserializationTime);
-                    let deserialization_time =
-                        request_context.base().get_response_deserialization_time();
-                    if deserialization_time > 0.0 {
-                        client_metrics.record_response_deserialization_time(
-                            request_type,
-                            deserialization_time,
-                        );
-                    }
-                }
+            // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics records these four in its
+            // healthy branch only, each only when positive. A read with long-tail retry records
+            // them once, from its original (see `ReadRecorder`).
+            if abandon_signal_for_task.is_none() && !any_route_failed {
+                client_metrics.record_request_timings(
+                    request_type,
+                    &RequestTimings {
+                        serialization_ms: request_context.base().get_request_serialization_time(),
+                        submission_to_handling_ms: request_context
+                            .base()
+                            .get_request_submission_to_response_handling_time(),
+                        decompression_ms: request_context.base().get_decompression_time(),
+                        deserialization_ms: request_context
+                            .base()
+                            .get_response_deserialization_time(),
+                    },
+                );
             }
 
             // Java: if (failedOverall && !requestContext.isPartialSuccessAllowed) { ... } (lines 438-451)

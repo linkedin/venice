@@ -18,7 +18,8 @@ use opentelemetry::metrics::{Counter, Histogram};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::time::Instant;
 
 #[cfg(test)]
@@ -77,9 +78,10 @@ struct ClientMetricsInner {
 
 /// Application-level metrics for a Venice Fast Client instance.
 ///
-/// One `ClientMetrics` is created per `AvroGenericStoreClient` and records each attempt's
-/// `call_count` and `call_time`, as Java's `StatsAvroGenericStoreClient.recordRequestMetrics()`
-/// records each read's; an attempt marked by its [`AbandonSignal`] records nothing.
+/// One `ClientMetrics` is created per `AvroGenericStoreClient` and records each read's
+/// `call_count` and `call_time` once, as Java's `StatsAvroGenericStoreClient.recordRequestMetrics()`
+/// does: a read without long-tail retry through its own metrics guard, and one with it through
+/// its [`ReadRecorder`], while its attempts, which carry an [`AbandonSignal`], record none.
 #[derive(Clone)]
 pub(crate) struct ClientMetrics {
     inner: Arc<ClientMetricsInner>,
@@ -274,9 +276,8 @@ impl ClientMetrics {
     /// Start tracking a client-level request for `request_key_count` keys. Returns a guard whose
     /// `complete()` or `Drop` records `CallCount` and `CallTime`.
     ///
-    /// `abandon_signal` names the [`AbandonSignal`] governing this attempt, if it is one side of a
-    /// long-tail-retry race: the discarded side records nothing, so a request the race decides by
-    /// a clean success produces one `CallCount`.
+    /// `abandon_signal` is the [`AbandonSignal`] of an attempt of a read with long-tail retry. Such
+    /// an attempt records nothing, as the read's [`ReadRecorder`] records the read once.
     pub(crate) fn start_request(
         &self,
         request_type: RequestType,
@@ -288,8 +289,35 @@ impl ClientMetrics {
             request_type,
             request_key_count: request_key_count as u64,
             start: Instant::now(),
-            recorded: false,
-            abandoned: abandon_signal.map(AbandonSignal::flag),
+            recorded: abandon_signal.is_some(),
+            retried: abandon_signal.cloned(),
+        }
+    }
+
+    /// Record a healthy request's serialization, submission-to-handling, decompression and
+    /// deserialization times, each only when it is positive.
+    ///
+    /// **Java**: `StatsAvroGenericStoreClient.recordRequestMetrics` records these four in its
+    /// healthy branch, each only when positive (`StatsAvroGenericStoreClient.java` lines 175-188).
+    pub(crate) fn record_request_timings(
+        &self,
+        request_type: RequestType,
+        timings: &RequestTimings,
+    ) {
+        if timings.serialization_ms > 0.0 {
+            self.record_request_serialization_time(request_type, timings.serialization_ms);
+        }
+        if timings.submission_to_handling_ms > 0.0 {
+            self.record_call_submission_to_handling_time(
+                request_type,
+                timings.submission_to_handling_ms,
+            );
+        }
+        if timings.decompression_ms > 0.0 {
+            self.record_response_decompression_time(request_type, timings.decompression_ms);
+        }
+        if timings.deserialization_ms > 0.0 {
+            self.record_response_deserialization_time(request_type, timings.deserialization_ms);
         }
     }
 
@@ -566,14 +594,8 @@ impl ClientMetrics {
         &self,
         request_type: RequestType,
         key_count: usize,
-        abandon_signal: Option<&AbandonSignal>,
     ) -> StreamingResponseTracker {
-        StreamingResponseTracker::new(
-            self.clone(),
-            request_type,
-            key_count,
-            abandon_signal.map(AbandonSignal::flag),
-        )
+        StreamingResponseTracker::new(self.clone(), request_type, key_count)
     }
 
     /// Record a retry call count increment.
@@ -744,52 +766,233 @@ impl ClientMetrics {
     }
 }
 
-/// Shared flag marking a speculative attempt as the discarded side of a long-tail-retry race.
+/// Marks an attempt as one side of a read with long-tail retry.
 ///
-/// Both attempts run to completion, so without this the loser's app-level `CallCount`/`CallTime`
-/// would be attributed to what the caller sees as a single request. The racing layer calls
-/// [`mark`](Self::mark) on the attempt whose result it threw away; that attempt's
-/// [`ClientRequestMetricsGuard`] then records nothing.
+/// The read's [`ReadRecorder`] records its request metrics once, above its attempts, as Java's
+/// `StatsAvroGenericStoreClient` does above its retry layer. An attempt that carries a signal
+/// records none of them: `call_count`, `call_time`, the key counts, the streaming progress times,
+/// and the serialization, submission-to-handling, decompression and deserialization times. The
+/// signal of the read's original attempt, made with [`for_original`](Self::for_original), carries
+/// the [`OriginalAttemptStats`] the original leaves for the recorder, as Java's original attempt
+/// writes into the request context its stats layer reads.
 ///
-/// This suppresses the winner-decided case only. An attempt that has already recorded before the
-/// race resolves cannot be retracted, so a request whose first attempt fails and whose second
-/// succeeds still reports both. Java has no such gap because its app-level stats sit above the
-/// retry layer (`StatsAvroGenericStoreClient`) and never observe an individual attempt; closing it
-/// here means moving that accounting up as well.
+/// The racing layer also calls [`mark`](Self::mark) on an attempt the read no longer waits on: a
+/// single get's attempt that lost the race, or a multi-key attempt still running once every key is
+/// settled. That attempt then records no `transport_time` for what it still has out and reports no
+/// transcoding time to the metadata extension: its timings describe work the caller did not wait
+/// on, and a losing attempt that runs to its routing timeout would otherwise report a ~1s
+/// `transport_time` for a read the caller saw served in milliseconds. If both attempts of a
+/// multi-key read are still running then, only one is marked: the original if the retry settled a
+/// key, the retry otherwise. The other's late routes still record their `transport_time`.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct AbandonSignal(Arc<AtomicBool>);
+pub(crate) struct AbandonSignal {
+    discarded: Arc<AtomicBool>,
+    original: Option<Arc<OriginalAttemptStats>>,
+}
 
 impl AbandonSignal {
+    /// The signal of a read's retry.
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
+    /// The signal of a read's original attempt, which leaves what the read's recorder needs in
+    /// `stats`.
+    pub(crate) fn for_original(stats: Arc<OriginalAttemptStats>) -> Self {
+        Self {
+            discarded: Arc::default(),
+            original: Some(stats),
+        }
+    }
+
     pub(crate) fn mark(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.discarded.store(true, Ordering::SeqCst);
     }
 
-    /// Whether the racing layer has discarded this attempt's result. An attempt that reads
-    /// `true` must record no per-request metrics: its timings describe work the caller never
-    /// waited on, and a losing attempt that runs to its routing timeout would otherwise report
-    /// a ~1s `TransportTime` for a request the caller saw served in milliseconds.
+    /// Whether the racing layer has discarded this attempt's result.
     pub(crate) fn is_marked(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.discarded.load(Ordering::SeqCst)
     }
 
-    fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0)
+    /// What the read's original attempt leaves for the read's recorder, or `None` for its retry.
+    pub(crate) fn original(&self) -> Option<&OriginalAttemptStats> {
+        self.original.as_deref()
+    }
+}
+
+/// A request's serialization, submission-to-handling, decompression and deserialization times,
+/// in milliseconds. A time that is not positive was not measured and is not recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RequestTimings {
+    pub(crate) serialization_ms: f64,
+    pub(crate) submission_to_handling_ms: f64,
+    pub(crate) decompression_ms: f64,
+    pub(crate) deserialization_ms: f64,
+}
+
+/// What a multi-key original attempt has done so far, which the read's [`ReadRecorder`] reads
+/// when the read completes.
+pub(crate) trait OriginalProgress: std::fmt::Debug + Send + Sync {
+    /// The original's times, rolled up from its routes as they stand.
+    fn timings(&self) -> RequestTimings;
+    /// The app-level status of the original's first route failure, if one of its routes failed.
+    fn first_route_failure_status(&self) -> Option<u16>;
+}
+
+/// What the original attempt of a read with long-tail retry leaves for the read's
+/// [`ReadRecorder`].
+///
+/// A single get's original sets its times as it measures them. A multi-key original hands over
+/// its routes once it has sent them, through [`set_progress`](Self::set_progress), and the
+/// recorder rolls them up when the read completes.
+///
+/// **Java**: the original attempt runs in the request context `StatsAvroGenericStoreClient`
+/// reads once the read completes, so the read's timings, and the first route failure of a
+/// request that allows partial success, are the original's as they stand then: the retry layer
+/// rolls up a multi-key original's routes at that point, whether or not the original is done
+/// (`RetriableAvroGenericStoreClient.java` line 483). A retry runs in a context of its own
+/// (`GetRequestContext.createRetryRequestContext`; line 411 for a multi-key read), so nothing it
+/// measures reaches the stats layer.
+#[derive(Debug, Default)]
+pub(crate) struct OriginalAttemptStats {
+    /// A single get's four times, as `f64` bits; zero is not set.
+    serialization_ms: AtomicU64,
+    submission_to_handling_ms: AtomicU64,
+    decompression_ms: AtomicU64,
+    deserialization_ms: AtomicU64,
+    /// A multi-key original's routes, once it has sent them.
+    progress: OnceLock<Box<dyn OriginalProgress>>,
+    /// Set when the original ended before it was dispatched.
+    unrecorded: AtomicBool,
+}
+
+impl OriginalAttemptStats {
+    pub(crate) fn set_serialization_ms(&self, ms: f64) {
+        self.serialization_ms.store(ms.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_submission_to_handling_ms(&self, ms: f64) {
+        self.submission_to_handling_ms
+            .store(ms.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_decompression_ms(&self, ms: f64) {
+        self.decompression_ms.store(ms.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_deserialization_ms(&self, ms: f64) {
+        self.deserialization_ms
+            .store(ms.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Hand over a multi-key original's routes, once it has sent them.
+    pub(crate) fn set_progress(&self, progress: Box<dyn OriginalProgress>) {
+        let _ = self.progress.set(progress);
+    }
+
+    /// The original's times so far.
+    pub(crate) fn timings(&self) -> RequestTimings {
+        if let Some(progress) = self.progress.get() {
+            return progress.timings();
+        }
+        let load = |bits: &AtomicU64| f64::from_bits(bits.load(Ordering::Relaxed));
+        RequestTimings {
+            serialization_ms: load(&self.serialization_ms),
+            submission_to_handling_ms: load(&self.submission_to_handling_ms),
+            decompression_ms: load(&self.decompression_ms),
+            deserialization_ms: load(&self.deserialization_ms),
+        }
+    }
+
+    /// The app-level status of a multi-key original's first route failure so far.
+    pub(crate) fn first_route_failure_status(&self) -> Option<u16> {
+        self.progress
+            .get()
+            .and_then(|progress| progress.first_route_failure_status())
+    }
+
+    /// Record that the original ended before it was dispatched, so a read that fails records
+    /// nothing.
+    pub(crate) fn mark_unrecorded(&self) {
+        self.unrecorded.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the original ended before it was dispatched.
+    pub(crate) fn is_unrecorded(&self) -> bool {
+        self.unrecorded.load(Ordering::SeqCst)
+    }
+}
+
+/// Records a read with long-tail retry once, above its attempts.
+///
+/// **Java**: `StatsAvroGenericStoreClient` sits above the retry layer and records each read once,
+/// from the retry layer's own future (`recordRequestMetrics`, lines 137-240): `call_count` and
+/// `call_time` with the read's outcome, timed from the read's start, the request key count with
+/// all of its keys, the response key count, and, for a healthy read, the timings its original
+/// attempt left in the request context they share.
+pub(crate) struct ReadRecorder {
+    request_type: RequestType,
+    guard: ClientRequestMetricsGuard,
+    original: Arc<OriginalAttemptStats>,
+}
+
+impl ReadRecorder {
+    /// Start timing a read of `key_count` keys.
+    pub(crate) fn start(
+        metrics: &ClientMetrics,
+        request_type: RequestType,
+        key_count: usize,
+    ) -> Self {
+        Self {
+            request_type,
+            guard: metrics.start_request(request_type, key_count, None),
+            original: Arc::default(),
+        }
+    }
+
+    /// The signal for the read's original attempt.
+    pub(crate) fn original_signal(&self) -> AbandonSignal {
+        AbandonSignal::for_original(Arc::clone(&self.original))
+    }
+
+    /// What the read's original attempt has left so far.
+    pub(crate) fn original(&self) -> &OriginalAttemptStats {
+        &self.original
+    }
+
+    /// Record the read, which ended with `outcome`. A read that failed after its original attempt
+    /// failed before it was dispatched records nothing: Java's dispatching client throws those
+    /// failures from the call itself, past the stats layer.
+    pub(crate) fn record(mut self, outcome: RequestOutcome) {
+        if !outcome.is_healthy && self.original.is_unrecorded() {
+            self.guard.abandon();
+            return;
+        }
+        let healthy = outcome.is_healthy;
+        self.guard.complete(outcome);
+        if healthy {
+            self.guard
+                .metrics
+                .record_request_timings(self.request_type, &self.original.timings());
+        }
+    }
+}
+
+impl Drop for ReadRecorder {
+    /// A read that ends without an outcome, as when its task panics, records the guard's unhealthy
+    /// fallback, unless its original attempt was never dispatched.
+    fn drop(&mut self) {
+        if self.original.is_unrecorded() {
+            self.guard.abandon();
+        }
     }
 }
 
 /// RAII guard that records `CallCount` and `CallTime` when the request completes.
 ///
 /// Call `complete()` with the outcome to record accurate status dimensions. If the guard is
-/// dropped without `complete()`, it records an unhealthy 500 as a fallback.
-///
-/// Both paths yield to [`AbandonSignal`]: an attempt whose sibling already answered the caller
-/// records nothing, so a request the race decides by a clean success produces one `CallCount`.
-/// A race decided by the first attempt *failing* still records both, since neither attempt is
-/// discarded.
+/// dropped without `complete()`, it records an unhealthy 500 as a fallback. The guard of an
+/// attempt of a read with long-tail retry records neither (see [`AbandonSignal`]).
 pub(crate) struct ClientRequestMetricsGuard {
     metrics: ClientMetrics,
     request_type: RequestType,
@@ -797,8 +1000,8 @@ pub(crate) struct ClientRequestMetricsGuard {
     request_key_count: u64,
     start: Instant,
     recorded: bool,
-    /// Set when this guard belongs to one side of a long-tail-retry race.
-    abandoned: Option<Arc<AtomicBool>>,
+    /// The signal of an attempt of a read with long-tail retry, whose guard records nothing.
+    retried: Option<AbandonSignal>,
 }
 
 impl ClientRequestMetricsGuard {
@@ -808,21 +1011,15 @@ impl ClientRequestMetricsGuard {
             return;
         }
         self.recorded = true;
-        if self.is_abandoned() {
-            return;
-        }
         self.record(outcome);
     }
 
-    fn is_abandoned(&self) -> bool {
-        self.abandoned
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-    }
-
-    /// Suppress this attempt's app-level metrics unconditionally, for an attempt that ends
-    /// before reaching a server and so is not an outcome the store produced.
+    /// Record nothing for this request, which ended before it was dispatched and so is not an
+    /// outcome the store produced. A read's original attempt tells the read's recorder so.
     pub(crate) fn abandon(&mut self) {
+        if let Some(original) = self.retried.as_ref().and_then(AbandonSignal::original) {
+            original.mark_unrecorded();
+        }
         self.recorded = true;
     }
 
@@ -902,9 +1099,6 @@ impl Drop for ClientRequestMetricsGuard {
     fn drop(&mut self) {
         if !self.recorded {
             self.recorded = true;
-            if self.is_abandoned() {
-                return;
-            }
             // Fallback: the caller did not call complete(). This is a caller-facing metric, so it
             // takes Java's app-level fallback rather than the route metrics' 503.
             self.record(RequestOutcome {

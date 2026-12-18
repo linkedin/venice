@@ -13,8 +13,7 @@
 
 use super::client_metrics::ClientMetrics;
 use crate::client::request_context::RequestType;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::time::Instant;
 
 /// Progress checkpoints for batch streaming response tracking.
@@ -59,18 +58,10 @@ pub(crate) struct StreamingResponseTracker {
     key_count_for_p50: u32,
     /// Threshold for P90 checkpoint.
     key_count_for_p90: u32,
-    /// Set once this attempt's result has been discarded, after which its progress is not
-    /// reported.
-    abandoned: Option<Arc<AtomicBool>>,
 }
 
 impl StreamingResponseTracker {
-    pub(super) fn new(
-        metrics: ClientMetrics,
-        request_type: RequestType,
-        key_count: usize,
-        abandoned: Option<Arc<AtomicBool>>,
-    ) -> Self {
+    pub(super) fn new(metrics: ClientMetrics, request_type: RequestType, key_count: usize) -> Self {
         Self {
             metrics,
             request_type,
@@ -81,14 +72,7 @@ impl StreamingResponseTracker {
             // Java's StreamingResponseTracker (same integer arithmetic).
             key_count_for_p50: (key_count / 2) as u32,
             key_count_for_p90: (key_count * 9 / 10) as u32,
-            abandoned,
         }
-    }
-
-    fn is_abandoned(&self) -> bool {
-        self.abandoned
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Record that one record has been received and check progress thresholds.
@@ -105,12 +89,6 @@ impl StreamingResponseTracker {
             || (current == self.key_count_for_p50 && self.key_count_for_p50 > 0)
             || (current == self.key_count_for_p90 && self.key_count_for_p90 > 0)
         {
-            // Checked at the threshold rather than on entry so the count still advances: the
-            // race is decided mid-stream, and an attempt that is abandoned after passing TTFR
-            // must not go on to report its P50 and P90.
-            if self.is_abandoned() {
-                return;
-            }
             let elapsed_ms = self.start.elapsed().as_secs_f64() * 1000.0;
 
             if current == 1 {
@@ -158,8 +136,7 @@ mod tests {
     #[test]
     fn test_streaming_response_tracker_ttfr() {
         let metrics = ClientMetrics::new("test_store");
-        let tracker =
-            metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 10, None);
+        let tracker = metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 10);
         // First record should trigger TTFR
         tracker.record_received();
         assert_eq!(tracker.received_key_count.load(Ordering::Relaxed), 1);
@@ -169,8 +146,7 @@ mod tests {
     fn test_streaming_response_tracker_thresholds() {
         let metrics = ClientMetrics::new("test_store");
         // 10 keys: P50 = 5, P90 = 9
-        let tracker =
-            metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 10, None);
+        let tracker = metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 10);
         assert_eq!(tracker.key_count_for_p50, 5);
         assert_eq!(tracker.key_count_for_p90, 9);
 
@@ -186,8 +162,7 @@ mod tests {
         // 2 keys: P50 = 2/2 = 1, which equals TTFR threshold.
         // Both TTFR and P50 fire on the 1st record (matching Java behavior).
         // P90 = 2*9/10 = 1, also fires on the 1st record.
-        let tracker =
-            metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 2, None);
+        let tracker = metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 2);
         assert_eq!(tracker.key_count_for_p50, 1);
         assert_eq!(tracker.key_count_for_p90, 1);
         // First record triggers TTFR, P50, and P90 simultaneously — no panic
@@ -200,8 +175,7 @@ mod tests {
     fn test_streaming_response_tracker_single_key() {
         let metrics = ClientMetrics::new("test_store");
         // 1 key: P50 = 0, P90 = 0 (thresholds never fire, only TTFR)
-        let tracker =
-            metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 1, None);
+        let tracker = metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 1);
         assert_eq!(tracker.key_count_for_p50, 0);
         assert_eq!(tracker.key_count_for_p90, 0);
         tracker.record_received();
@@ -211,8 +185,7 @@ mod tests {
     #[test]
     fn test_streaming_response_tracker_zero_keys() {
         let metrics = ClientMetrics::new("test_store");
-        let tracker =
-            metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 0, None);
+        let tracker = metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, 0);
         assert_eq!(tracker.key_count_for_p50, 0);
         assert_eq!(tracker.key_count_for_p90, 0);
     }
@@ -232,11 +205,9 @@ mod tests {
 
         let key_count = 100;
         let metrics = ClientMetrics::new("test_store");
-        let tracker = Arc::new(metrics.create_streaming_response_tracker(
-            RequestType::MultiGetStreaming,
-            key_count,
-            None,
-        ));
+        let tracker = Arc::new(
+            metrics.create_streaming_response_tracker(RequestType::MultiGetStreaming, key_count),
+        );
 
         let mut handles = Vec::new();
         for _ in 0..key_count {

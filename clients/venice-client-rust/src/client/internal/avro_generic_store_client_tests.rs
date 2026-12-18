@@ -2145,8 +2145,9 @@ async fn a_partial_batch_get_with_a_partition_without_replicas_reports_502() {
 
 /// Only the original multi-key request reports a partition with no replica, as in Java, whose
 /// stats layer sits above the retry layer and reads `noAvailableReplica` from the original
-/// request's context alone. A retry attempt, and an attempt the race already discarded, record
-/// no `NO_REPLICAS_AVAILABLE` rejection, so one caller request counts once.
+/// request's context once the read completes, whichever attempt answered it. A retry attempt
+/// records no `NO_REPLICAS_AVAILABLE` rejection, so one caller request counts once, and an
+/// original the race discarded still counts.
 #[tokio::test]
 async fn only_the_original_multi_key_request_reports_no_replicas() {
     const STORE: &str = "multi_key_no_replica_rejection_store";
@@ -2190,16 +2191,20 @@ async fn only_the_original_multi_key_request_reports_no_replicas() {
 
     let mut retry = MultiKeyRequestContext::new(16, true);
     retry.base_mut().set_retry_request(true);
-    run(BatchGetRequestContext::from_inner(retry), None).await;
+    run(
+        BatchGetRequestContext::from_inner(retry),
+        Some(AbandonSignal::new()),
+    )
+    .await;
     assert_eq!(rejections(), 0, "a retry attempt");
 
-    let discarded = AbandonSignal::new();
+    let discarded = AbandonSignal::for_original(Default::default());
     discarded.mark();
     run(BatchGetRequestContext::new(16, true), Some(discarded)).await;
-    assert_eq!(rejections(), 0, "an attempt the race discarded");
+    assert_eq!(rejections(), 1, "an original the race discarded");
 
     run(BatchGetRequestContext::new(16, true), None).await;
-    assert_eq!(rejections(), 1, "the original request");
+    assert_eq!(rejections(), 2, "a request without retry");
 }
 
 /// A healthy multi-key request publishes 200 when at least one key had a value and 404 when none

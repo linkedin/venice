@@ -261,11 +261,8 @@ The output differs from Java's in four ways:
   read's first request until the read completes, so its route times are close to the read's latency.
 - Java's `request.timeout.*` metrics, which Java records when the application's wait for a read times out, are not
   recorded.
-- The request metrics are recorded below the retry layer, by each attempt the client does not discard, where Java
-  records each request once, timed from its start. When the first of a request's two attempts to finish fails, both
-  attempts are recorded, and two attempts that finish at almost the same moment can also both be recorded. A request
-  that its retry answers is recorded by the retry, so it is timed from the retry's send, and a batch get or compute then
-  counts only the keys the retry asked for.
+- A single get that its retry answers is recorded with the value it returned, as a 200 with one response key. Java
+  records it as a 404 with none, because it counts the keys of the original attempt, which had not answered.
 
 The client sets no histogram aggregation. On a meter provider without views, the SDK's default buckets (0, 5, 10, 25 ms
 and up) put every read faster than 5 ms in one bucket. Java aggregates its latency and key-count histograms as base-2

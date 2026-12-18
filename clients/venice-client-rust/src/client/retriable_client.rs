@@ -19,12 +19,16 @@ use crate::client::{EntityResponse, StreamingHandle, VeniceResponseMap};
 use crate::config::ClientConfig;
 use crate::error::{VeniceError, VeniceResult};
 use crate::meta::retry_manager::{RequestRetryType, RetryManager};
-use crate::metrics::{AbandonSignal, ClientMetrics};
+use crate::metrics::{
+    AbandonSignal, ClientMetrics, ReadRecorder, RequestOutcome, SC_INTERNAL_SERVER_ERROR,
+    SC_NOT_FOUND, SC_OK, SC_TOO_MANY_REQUESTS, StreamingResponseTracker,
+    app_http_status_from_error,
+};
 use crate::transport::{CallContext, RequestExtension};
 use log::{debug, warn};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -386,13 +390,13 @@ struct MultiKeyRetryResult<K, V> {
     original_drained: bool,
     /// Whether a retry was actually dispatched. `original_drained == false` alone does not
     /// imply the retry answered the caller: the original can answer every key between the
-    /// timer firing and its stream closing, in which case no retry runs and the original's
-    /// metrics must still be recorded.
+    /// timer firing and its stream closing, in which case no retry runs, and the original, which
+    /// answered the read alone, is awaited rather than detached and marked discarded.
     retry_dispatched: bool,
     /// Whether the retry was the discarded side. The loop also ends when the original answers
     /// every key without its stream closing, so `original_drained == false` does not by itself
-    /// mean the retry won — marking the original in that case would discard both attempts and
-    /// leave the request with no metrics at all.
+    /// mean the retry won — marking the original in that case would mark both attempts discarded
+    /// and detach an original that answered every key.
     retry_abandoned: bool,
     /// Keys the retry actually resolved. Java increments `numKeysCompleted` only when the retry
     /// removes a still-pending key, so keys the original had already answered do not count.
@@ -445,15 +449,18 @@ struct SettledKeys<'a, K, V> {
     /// Keys sent to the streaming caller, whose answers are not kept.
     streamed: HashSet<K>,
     stream: Option<&'a ResultSender<K, V>>,
+    /// The read's progress, told of each key as it settles.
+    progress: Option<&'a ReadProgress>,
 }
 
 impl<'a, K: VeniceKeyBound, V> SettledKeys<'a, K, V> {
-    fn new(stream: Option<&'a ResultSender<K, V>>) -> Self {
+    fn new(stream: Option<&'a ResultSender<K, V>>, progress: Option<&'a ReadProgress>) -> Self {
         Self {
             answered: HashMap::new(),
             non_existing: HashSet::new(),
             streamed: HashSet::new(),
             stream,
+            progress,
         }
     }
 
@@ -473,6 +480,9 @@ impl<'a, K: VeniceKeyBound, V> SettledKeys<'a, K, V> {
         if self.contains(&key) {
             return false;
         }
+        if let Some(progress) = self.progress {
+            progress.received(answer.is_some());
+        }
         match self.stream {
             Some(stream) => {
                 self.streamed.insert(key.clone());
@@ -490,6 +500,201 @@ impl<'a, K: VeniceKeyBound, V> SettledKeys<'a, K, V> {
             },
         }
         true
+    }
+}
+
+/// What the caller of a multi-key read with long-tail retry has received so far, as each key
+/// settles.
+///
+/// **Java**: `StatsAvroGenericStoreClient` wraps the caller's callback above the retry layer in a
+/// `StatTrackingStreamingCallBack`, which tracks the read's streaming progress and counts the keys
+/// received with a value in the request's `successRequestKeyCount`
+/// (`StatsAvroGenericStoreClient.java` lines 338-345). The read records that count as its response
+/// key count, healthy or not.
+struct ReadProgress {
+    tracker: StreamingResponseTracker,
+    found: AtomicUsize,
+}
+
+impl ReadProgress {
+    fn new(metrics: &ClientMetrics, request_type: RequestType, key_count: usize) -> Self {
+        Self {
+            tracker: metrics.create_streaming_response_tracker(request_type, key_count),
+            found: AtomicUsize::new(0),
+        }
+    }
+
+    fn received(&self, found: bool) {
+        self.tracker.record_received();
+        if found {
+            self.found.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn found(&self) -> usize {
+        self.found.load(Ordering::Relaxed)
+    }
+}
+
+/// The request metrics outcome of a multi-key read with long-tail retry that `failed` or not,
+/// whose caller received `found` keys with a value.
+///
+/// **Java**: the read completes normally once its caller has every key, and is otherwise
+/// unhealthy (`RetriableAvroGenericStoreClient.java` lines 479-502). A read that allows partial
+/// success then completes with a partial response, and the stats layer reports the first route
+/// failure of its original attempt, or failing that the failure the read ended with
+/// (`setPartialResponseExceptionIfNull`; `StatsAvroGenericStoreClient.java` lines 158-164). Any
+/// other read fails with a `VeniceClientException` wrapping its failure, which reports 500
+/// (`BasicClientStats.getUnhealthyRequestHttpStatus`).
+fn multi_key_read_outcome<K, V>(
+    result: &VeniceResult<MultiKeyRetryResult<K, V>>,
+    failed: bool,
+    total_key_count: usize,
+    is_partial_success_allowed: bool,
+    found: usize,
+    original_failure_status: Option<u16>,
+) -> RequestOutcome {
+    let (is_healthy, http_status) = if !failed {
+        (true, if found > 0 { SC_OK } else { SC_NOT_FOUND } as u16)
+    } else if is_partial_success_allowed {
+        let status = original_failure_status.unwrap_or_else(|| match result {
+            Ok(result) if result.rate_exceeded => SC_TOO_MANY_REQUESTS as u16,
+            Err(e) => app_http_status_from_error(e),
+            Ok(_) => SC_INTERNAL_SERVER_ERROR as u16,
+        });
+        (false, status)
+    } else {
+        (false, SC_INTERNAL_SERVER_ERROR as u16)
+    };
+    RequestOutcome {
+        is_healthy,
+        http_status,
+        request_key_count: total_key_count as u64,
+        response_key_count: found as u64,
+    }
+}
+
+/// How a single get with long-tail retry ended, for its request metrics.
+#[derive(Clone, Copy, Debug)]
+enum GetAnswer {
+    Value,
+    Missing,
+    Failed,
+}
+
+impl GetAnswer {
+    fn of<T>(result: &VeniceResult<Option<T>>) -> Self {
+        match result {
+            Ok(Some(_)) => Self::Value,
+            Ok(None) => Self::Missing,
+            Err(_) => Self::Failed,
+        }
+    }
+
+    /// The read's outcome. **Java**: a failed read records 500 whatever failed, as
+    /// `CompletableFuture.allOf` hands the stats layer a `CompletionException`, which
+    /// `BasicClientStats.getUnhealthyRequestHttpStatus` does not unwrap
+    /// (`RetriableAvroGenericStoreClient.java` lines 263-275). A read its retry answers counts its
+    /// value, where Java counts the original's `successRequestKeyCount` and so records such a read
+    /// as a 404 with no response key.
+    fn outcome(self) -> RequestOutcome {
+        let (is_healthy, http_status, response_key_count) = match self {
+            Self::Value => (true, SC_OK, 1),
+            Self::Missing => (true, SC_NOT_FOUND, 0),
+            Self::Failed => (false, SC_INTERNAL_SERVER_ERROR, 0),
+        };
+        RequestOutcome {
+            is_healthy,
+            http_status: http_status as u16,
+            request_key_count: 1,
+            response_key_count,
+        }
+    }
+}
+
+/// The record of a single get with long-tail retry, shared by the retry layer and the task that
+/// runs the get's original attempt.
+///
+/// The retry layer records the read once it has its answer. A caller can stop waiting before then
+/// only while the retry layer runs in the caller's own future, before a retry is sent: the race and
+/// the error retry run in a task of their own. The read then ends with its original's answer, as
+/// no retry will be sent, so the original's task records it with that answer.
+struct SingleGetRecord {
+    state: std::sync::Mutex<SingleGetRecordState>,
+}
+
+struct SingleGetRecordState {
+    /// Taken by whoever records the read.
+    recorder: Option<ReadRecorder>,
+    /// The original's answer, once it has one.
+    original_answer: Option<GetAnswer>,
+    /// The retry layer stopped before recording the read.
+    caller_gone: bool,
+}
+
+impl SingleGetRecord {
+    fn new(recorder: ReadRecorder) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(SingleGetRecordState {
+                recorder: Some(recorder),
+                original_answer: None,
+                caller_gone: false,
+            }),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, SingleGetRecordState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Called by the original's task with its answer, which records the read if the retry layer
+    /// is gone.
+    fn original_answered(&self, answer: GetAnswer) {
+        let recorder = {
+            let mut state = self.state();
+            state.original_answer = Some(answer);
+            if state.caller_gone {
+                state.recorder.take()
+            } else {
+                None
+            }
+        };
+        if let Some(recorder) = recorder {
+            recorder.record(answer.outcome());
+        }
+    }
+}
+
+/// The retry layer's hold on a single get's record. Recording through it records the read;
+/// dropping it before then leaves the read to the original's task.
+struct SingleGetRecordOwner(Option<Arc<SingleGetRecord>>);
+
+impl SingleGetRecordOwner {
+    fn record<T>(mut self, result: &VeniceResult<Option<T>>) {
+        if let Some(record) = self.0.take() {
+            let recorder = record.state().recorder.take();
+            if let Some(recorder) = recorder {
+                recorder.record(GetAnswer::of(result).outcome());
+            }
+        }
+    }
+}
+
+impl Drop for SingleGetRecordOwner {
+    fn drop(&mut self) {
+        if let Some(record) = self.0.take() {
+            let recorded = {
+                let mut state = record.state();
+                state.caller_gone = true;
+                match state.original_answer {
+                    Some(answer) => state.recorder.take().map(|recorder| (recorder, answer)),
+                    None => None,
+                }
+            };
+            if let Some((recorder, answer)) = recorded {
+                recorder.record(answer.outcome());
+            }
+        }
     }
 }
 
@@ -764,10 +969,16 @@ impl RetriableAvroGenericStoreClient {
     /// Priority 2: the thresholds the store's cluster advertises, unless the local range was
     /// set explicitly.
     /// Priority 3: range-based lookup from `batch_get_retry_threshold_map`.
-    /// Returns `None`, so that the batch is not retried, only for a client built without a range.
+    /// Returns `None`, so that the batch is not retried, for an empty key set and for a client
+    /// built without a range.
     ///
     /// **Java method**: `BatchGetRetryThresholdResolver.getThresholdInMicroSeconds(int)`
     fn get_batch_get_retry_threshold(&self, num_keys: usize) -> Option<Duration> {
+        // **Java**: an empty key set goes to the dispatching client without retry
+        // (`RetriableAvroGenericStoreClient.streamingBatchGet`, lines 308-311).
+        if num_keys == 0 {
+            return None;
+        }
         if self.long_tail_retry_threshold_for_batch_get > Duration::ZERO {
             // **Java**: if (fixedThresholdInMicroSeconds > 0) return it
             return Some(self.long_tail_retry_threshold_for_batch_get);
@@ -780,10 +991,16 @@ impl RetriableAvroGenericStoreClient {
     ///
     /// No flat threshold option for compute: the cluster's advertised thresholds apply unless
     /// the local range was set explicitly, and the local range otherwise.
-    /// Returns `None`, so that the request is not retried, only for a client built without a range.
+    /// Returns `None`, so that the request is not retried, for an empty key set and for a client
+    /// built without a range.
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.getLongTailRetryThresholdForComputeInMicroSeconds(int)`
     fn get_compute_retry_threshold(&self, num_keys: usize) -> Option<Duration> {
+        // **Java**: an empty key set goes to the dispatching client without retry
+        // (`RetriableAvroGenericStoreClient.compute`, lines 334-337).
+        if num_keys == 0 {
+            return None;
+        }
         let local = self.compute_retry_threshold_map.as_ref()?;
         self.threshold_for(local, self.compute_retry_range_explicit, num_keys)
     }
@@ -838,6 +1055,10 @@ impl RetriableAvroGenericStoreClient {
         ctx: &impl RequestExtension,
         read: ValueRead<EntityResponse, T>,
     ) -> VeniceResult<Option<T>> {
+        // The read is recorded once, here, above its attempts (see `ReadRecorder`). Each attempt
+        // carries an `AbandonSignal` saying it is one side of the race, and records none of the
+        // read's request metrics.
+        let recorder = ReadRecorder::start(self.client_metrics(), RequestType::SingleGet, 1);
         let call_context = &self.delegate.call_context(ctx);
         debug!(
             "Retriable single-get: threshold={:?}, retry_manager={}",
@@ -853,10 +1074,9 @@ impl RetriableAvroGenericStoreClient {
 
         let threshold = self.long_tail_retry_threshold_for_single_get;
 
-        // Each attempt carries its own `AbandonSignal`: whichever one this layer discards
-        // records no app-level metrics, so a request the race decides by a clean success
-        // yields one `CallCount`.
-        let original_abandon_signal = AbandonSignal::new();
+        let original_abandon_signal = recorder.original_signal();
+        let record = SingleGetRecord::new(recorder);
+        let owner = SingleGetRecordOwner(Some(Arc::clone(&record)));
         let orig_delegate = Arc::clone(&self.delegate);
         let orig_key = key.clone();
         let orig_li = call_context.clone();
@@ -866,7 +1086,7 @@ impl RetriableAvroGenericStoreClient {
         let orig_route_slot = original_route.clone();
         let orig_read = Arc::clone(&read);
         let mut original_handle = tokio::spawn(async move {
-            orig_delegate
+            let result = orig_delegate
                 .get_speculative(
                     &orig_key,
                     &orig_li,
@@ -877,7 +1097,9 @@ impl RetriableAvroGenericStoreClient {
                     },
                     &*orig_read,
                 )
-                .await
+                .await;
+            record.original_answered(GetAnswer::of(&result));
+            result
         });
 
         // Race original request against the long-tail timer.
@@ -898,16 +1120,22 @@ impl RetriableAvroGenericStoreClient {
             let result = match join_result {
                 Ok(r) => r,
                 Err(join_err) => {
-                    return Err(VeniceError::ClientException(format!(
+                    let result = Err(VeniceError::ClientException(format!(
                         "Original get task failed: {join_err}"
                     )));
+                    owner.record(&result);
+                    return result;
                 }
             };
             return match result {
-                Ok(value) => Ok(value),
+                Ok(_) => {
+                    owner.record(&result);
+                    result
+                }
                 Err(VeniceError::RateExceeded) => {
                     // 429: do not retry.
                     // **Java**: if (isExceptionCausedByTooManyRequests(throwable)) abort retry
+                    owner.record(&result);
                     result
                 }
                 Err(_) => {
@@ -933,13 +1161,14 @@ impl RetriableAvroGenericStoreClient {
                     let call_context = call_context.clone();
                     run_to_completion(
                         async move {
+                            let error_retry_signal = AbandonSignal::new();
                             let error_retry_result = match retry_client
                                 .delegate
                                 .get_speculative(
                                     &key,
                                     &call_context,
                                     SpeculativeAttempt {
-                                        abandon_signal: None,
+                                        abandon_signal: Some(&error_retry_signal),
                                         publish_route: None,
                                         exclude_route: Some(&original_route),
                                     },
@@ -957,6 +1186,7 @@ impl RetriableAvroGenericStoreClient {
                                 Err(_) => result, // Retry also failed, return original error
                             };
                             retry_client.record_single_get_retry_metrics(&request_context);
+                            owner.record(&error_retry_result);
                             error_retry_result
                         },
                         "Error-retried get",
@@ -981,12 +1211,14 @@ impl RetriableAvroGenericStoreClient {
             // Budget exhausted — just wait for the original to complete.
             // **Java**: originalRequestFuture.whenComplete -> retryFuture.complete/completeExceptionally
             self.record_single_get_retry_metrics(&request_context);
-            return match original_handle.await {
+            let result = match original_handle.await {
                 Ok(result) => result,
                 Err(join_err) => Err(VeniceError::ClientException(format!(
                     "Original get task failed: {join_err}"
                 ))),
             };
+            owner.record(&result);
+            return result;
         }
 
         let retry_abandon_signal = AbandonSignal::new();
@@ -1015,14 +1247,13 @@ impl RetriableAvroGenericStoreClient {
         });
 
         // Once the retry is sent, the race runs in a task of its own, so a caller that stops
-        // waiting changes nothing about it: the request records what it would record if the
-        // caller still waited, retry metrics included. That is once when the first attempt to
-        // finish answers, as the other is then marked discarded, and by both attempts when the
-        // first to finish fails (see `AbandonSignal`). A get dropped before the threshold sends no
-        // retry, where Java's timer still sends one; running the race in its own task from the
-        // start would cost every single get another task.
+        // waiting changes nothing about it: the read is recorded once it has its answer, retry
+        // metrics included, as if the caller still waited. A get dropped before the threshold
+        // sends no retry, where Java's timer still sends one, and is recorded with its original's
+        // answer (see `SingleGetRecord`); running the race in its own task from the start would
+        // cost every single get another task.
         // **Java**: cancelling the caller's future does not reach the attempts under it, and
-        // `StatsAvroGenericStoreClient.recordRequestMetrics` records the request once, from the
+        // `StatsAvroGenericStoreClient.recordRequestMetrics` records the read once, from the
         // retry layer's own future (line 143).
         let retry_client = self.clone();
         run_to_completion(
@@ -1100,6 +1331,7 @@ impl RetriableAvroGenericStoreClient {
                     }
                 };
                 retry_client.record_single_get_retry_metrics(&request_context);
+                owner.record(&result);
                 result
             },
             "Retried get",
@@ -1127,6 +1359,8 @@ impl RetriableAvroGenericStoreClient {
     /// - `stream`: for a streaming caller, its end of the stream, which is sent each key's first
     ///   answer from either attempt as soon as it arrives. Without it the answers are kept and
     ///   returned when the race ends.
+    /// - `progress`: the read's progress, told of each key as it settles, which the read records
+    ///   (see [`ReadProgress`])
     ///
     /// **Java method**: `RetriableAvroGenericStoreClient.retryStreamingMultiKeyRequest`
     /// (`RetriableAvroGenericStoreClient.java` lines 363-503)
@@ -1167,6 +1401,7 @@ impl RetriableAvroGenericStoreClient {
         retry_abandon_signal: &AbandonSignal,
         is_partial_success_allowed: bool,
         stream: Option<&ResultSender<K, V>>,
+        progress: Option<&ReadProgress>,
     ) -> VeniceResult<MultiKeyRetryResult<K, V>>
     where
         K: VeniceKeyBound,
@@ -1174,7 +1409,7 @@ impl RetriableAvroGenericStoreClient {
         RetryFut: Future<Output = VeniceResult<()>> + Send + 'static,
     {
         let total_key_count = all_keys.len();
-        let mut settled = SettledKeys::new(stream);
+        let mut settled = SettledKeys::new(stream, progress);
         let mut saw_rate_exceeded = false;
         let mut original_error: Option<VeniceError> = None;
 
@@ -1382,9 +1617,6 @@ impl RetriableAvroGenericStoreClient {
         tokio::pin!(retry_handle);
         // An original that finished before the retry was sent has nothing left to deliver.
         let mut original_drained = original_closed;
-        // Every answer so far came from the original. Counted apart from the settled keys, since
-        // the original's answer for a key the retry settled first still counts here.
-        let mut original_answered = settled.len();
         let mut retry_answering = true;
         let mut retry_finished = false;
         // Whether the retry finished after the original, which decides the request's error.
@@ -1401,7 +1633,6 @@ impl RetriableAvroGenericStoreClient {
                         // settles it and the other is dropped. Counting a key twice would let the
                         // completion check reach the total while another key is still outstanding.
                         Some(Ok((key, answer))) => {
-                            original_answered += 1;
                             settled.settle(key, answer).await;
                         }
                         Some(Err(VeniceError::RateExceeded)) => {
@@ -1455,23 +1686,16 @@ impl RetriableAvroGenericStoreClient {
             }
         }
 
-        // One attempt records the request. An attempt that has finished may already have recorded
-        // it, so the other one is the discarded side. While both are still running, the retry
-        // records it if it settled any key, so the caller does not wait on the original's slow
-        // routes for keys the retry already answered; otherwise the original, which then answered
-        // every key, records it.
-        //
-        // The exception is an original that failed a route: it reported an error, or its stream
-        // closed before it answered every key, which is all a failed route leaves in a request
-        // that allows partial success. It has recorded the request as failed, so a retry that
-        // answered keys for it records the request's success as well, where Java records the
-        // request once, as a success: the final future completes normally once every key is
-        // delivered, which also clears the partial response exception of a request that allows
-        // partial success (`RetriableAvroGenericStoreClient.java` lines 487-488).
-        let original_failed_a_route =
-            original_error.is_some() || original_answered < total_key_count;
-        let retry_abandoned = !retry_finished
-            && (retry_resolved_keys == 0 || (original_drained && !original_failed_a_route));
+        // The race marks at most one attempt as the discarded side, which then records no
+        // transport time for what it still has out and reports no transcoding time (see
+        // `AbandonSignal`). The read is recorded once either way, by the retry layer (see
+        // `ReadRecorder`). An attempt that has finished is not marked. The retry is marked if it
+        // is still running and either settled no key, so the caller used none of its answers, or
+        // the original's stream has closed, so the loop ended because every key was settled and
+        // the read did not wait on what the retry still has out. Otherwise, while the original's
+        // stream is still open, the retry layer marks the original (see `retry_answered` in
+        // `batch_get_with_retry`).
+        let retry_abandoned = !retry_finished && (retry_resolved_keys == 0 || original_drained);
         if retry_abandoned {
             retry_abandon_signal.mark();
         }
@@ -1530,13 +1754,18 @@ impl RetriableAvroGenericStoreClient {
             self.multi_key_long_tail_retry_manager.is_some()
         );
 
-        // Empty keys: delegate directly, skip retry overhead.
-        if keys.is_empty() {
-            return Ok(MultiKeyRetryResult {
-                original_drained: true,
-                ..MultiKeyRetryResult::settled_by(SettledKeys::new(None))
-            });
-        }
+        // The read is recorded once, here, above its attempts (see `ReadRecorder`), with the
+        // progress its caller sees as each key settles.
+        let recorder = ReadRecorder::start(
+            self.client_metrics(),
+            RequestType::MultiGetStreaming,
+            keys.len(),
+        );
+        let progress = ReadProgress::new(
+            self.client_metrics(),
+            RequestType::MultiGetStreaming,
+            keys.len(),
+        );
 
         // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
         // (RetriableAvroGenericStoreClient.java lines 475-477)
@@ -1555,7 +1784,7 @@ impl RetriableAvroGenericStoreClient {
         // the retry context only when this is set.
         // **Java**: `requestContext.retryContext = new RetryContext<>()` (line 377)
         let retry_metadata = original_ctx.inner_mut().init_retry_context();
-        let original_abandon_signal = AbandonSignal::new();
+        let original_abandon_signal = recorder.original_signal();
         let (rx, initial_task, retry_ctx) = {
             let (rx, task, ctx) = self
                 .delegate
@@ -1629,6 +1858,7 @@ impl RetriableAvroGenericStoreClient {
                 &retry_abandon_signal,
                 is_partial_success_allowed,
                 stream,
+                Some(&progress),
             )
             .await;
 
@@ -1654,6 +1884,7 @@ impl RetriableAvroGenericStoreClient {
 
         // Record retry metrics.
         // **Java**: StatsAvroGenericStoreClient.recordRequestMetrics() lines 216-233
+        let failed = multi_key_request_failed(&result, num_keys) || initial_panic.is_err();
         self.record_multi_key_retry_metrics(
             RequestType::MultiGetStreaming,
             retry_metadata_for_metrics.is_retry_request_triggered(),
@@ -1662,8 +1893,17 @@ impl RetriableAvroGenericStoreClient {
             // is not a retry success, matching Java's `pendingKeysFuture.remove(key) != null`
             // guard around `numKeysCompleted`.
             result.as_ref().map_or(0, |r| r.retry_resolved_keys),
-            multi_key_request_failed(&result, num_keys) || initial_panic.is_err(),
+            failed,
         );
+        let outcome = multi_key_read_outcome(
+            &result,
+            failed,
+            num_keys,
+            is_partial_success_allowed,
+            progress.found(),
+            recorder.original().first_route_failure_status(),
+        );
+        recorder.record(outcome);
 
         initial_panic?;
         result
@@ -2003,6 +2243,18 @@ impl RetriableAvroGenericStoreClient {
         stream: Option<&ResultSender<K, T>>,
     ) -> VeniceResult<MultiKeyRetryResult<K, T>> {
         let num_keys = keys.len();
+        // The read is recorded once, here, above its attempts (see `ReadRecorder`), with the
+        // progress its caller sees as each key settles.
+        let recorder = ReadRecorder::start(
+            self.client_metrics(),
+            RequestType::ComputeStreaming,
+            num_keys,
+        );
+        let progress = ReadProgress::new(
+            self.client_metrics(),
+            RequestType::ComputeStreaming,
+            num_keys,
+        );
         // **Java**: `multiKeyLongTailRetryManager.recordRequests(numKeysInRequest)`
         // (RetriableAvroGenericStoreClient.java lines 475-477)
         if let Some(ref mgr) = self.multi_key_long_tail_retry_manager {
@@ -2033,7 +2285,7 @@ impl RetriableAvroGenericStoreClient {
         let (retry_ctx_tx, retry_ctx_rx) = tokio::sync::oneshot::channel();
         let (initial_task_tx, initial_task_rx) =
             tokio::sync::oneshot::channel::<Option<tokio::task::JoinHandle<()>>>();
-        let original_abandon_signal = AbandonSignal::new();
+        let original_abandon_signal = recorder.original_signal();
         let original_abandon_signal_inner = original_abandon_signal.clone();
         let orig_read = Arc::clone(&read);
 
@@ -2124,6 +2376,7 @@ impl RetriableAvroGenericStoreClient {
                 &retry_abandon_signal,
                 is_partial_success_allowed,
                 stream,
+                Some(&progress),
             )
             .await;
 
@@ -2146,6 +2399,7 @@ impl RetriableAvroGenericStoreClient {
         };
 
         // Record retry metrics.
+        let failed = multi_key_request_failed(&result, num_keys) || initial_panic.is_err();
         self.record_multi_key_retry_metrics(
             RequestType::ComputeStreaming,
             compute_retry_metadata_for_metrics.is_retry_request_triggered(),
@@ -2154,8 +2408,17 @@ impl RetriableAvroGenericStoreClient {
             // is not a retry success, matching Java's `pendingKeysFuture.remove(key) != null`
             // guard around `numKeysCompleted`.
             result.as_ref().map_or(0, |r| r.retry_resolved_keys),
-            multi_key_request_failed(&result, num_keys) || initial_panic.is_err(),
+            failed,
         );
+        let outcome = multi_key_read_outcome(
+            &result,
+            failed,
+            num_keys,
+            is_partial_success_allowed,
+            progress.found(),
+            recorder.original().first_route_failure_status(),
+        );
+        recorder.record(outcome);
 
         initial_panic?;
         result

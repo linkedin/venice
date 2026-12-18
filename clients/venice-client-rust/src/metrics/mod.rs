@@ -56,14 +56,14 @@
 //! | `venice.fast_client.helix_group.call_count` | Counter | `NUMBER` | `venice.store.name`, `venice.helix_group.id` |
 //! | `venice.fast_client.helix_group.call_time` | Histogram | `MILLISECOND` | `venice.store.name`, `venice.helix_group.id` |
 //!
-//! The client records `call_count`, `call_time`, the key counts and the serialization,
-//! submission-to-handling, decompression and deserialization times for each attempt of a read,
-//! below its retry layer, where Java's `StatsAvroGenericStoreClient` records them once per read,
-//! above it, timed from the read's start. The side of a long-tail retry race the client discards
-//! records nothing, so a read whose first attempt to finish answers is recorded once. When that
-//! attempt fails, both attempts are recorded. A read its retry answers is recorded by the retry:
-//! timed from the retry's send, and for a batch get or compute, with the keys the retry asked for.
-//! `transport_time`, the time an attempt spends in the HTTP transport, has no Java counterpart.
+//! The client records `call_count`, `call_time`, the key counts, the stream progress times and the
+//! serialization, submission-to-handling, decompression and deserialization times once per read,
+//! above its retry layer, as Java's `StatsAvroGenericStoreClient` does: timed from the read's
+//! start, with all of its keys, the values its caller received, and the times its original
+//! attempt had measured when the read completed. A single get that its retry answers counts the
+//! value it returned, where Java counts its original's and so records it as a 404 with no response
+//! key. `transport_time`, the time an attempt spends in the HTTP transport, has no Java
+//! counterpart.
 //!
 //! The per-replica `route.*` metrics are off by default, as in Java;
 //! [`ClientConfigBuilder::disable_route_metrics`](crate::config::ClientConfigBuilder::disable_route_metrics)
@@ -162,11 +162,15 @@ pub mod test_util;
 pub(crate) use client_metrics::AbandonSignal;
 pub(crate) use client_metrics::ClientMetrics;
 pub(crate) use client_metrics::ClientRequestMetricsGuard;
+pub(crate) use client_metrics::OriginalProgress;
+pub(crate) use client_metrics::ReadRecorder;
+pub(crate) use client_metrics::RequestTimings;
 #[cfg(test)]
 pub(crate) use client_metrics::take_call_submission_records_for_test;
 pub(crate) use cluster_metrics::ClusterMetrics;
 pub use naming::{DEFAULT_METER_NAME, MetricNamingFormat};
 pub(crate) use naming::{MetricNames, MetricsSettings};
+pub(crate) use streaming_response_tracker::StreamingResponseTracker;
 
 use crate::client::request_context::RequestType;
 use crate::error::VeniceError;

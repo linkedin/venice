@@ -136,6 +136,55 @@ impl ResponseReceivedTimestampRecorder {
     }
 }
 
+/// What [`MultiKeyRequestContext::complete`] rolls up, taken from a request once its routes are
+/// sent, so that what they add as they answer is read when it is rolled up.
+///
+/// Only the task that sends the routes writes their own times, before it waits on them, so those
+/// are taken as they stand. What the routes add as they answer goes to counters they share.
+///
+/// **Java**: `MultiKeyRequestContext.complete` (lines 123-147), which the retry layer calls on the
+/// original's context when the read completes, whether or not the original is done
+/// (`RetriableAvroGenericStoreClient.java` line 483).
+#[derive(Debug)]
+pub(crate) struct MultiKeyTimingSource {
+    route_decompression_ns: i64,
+    route_deserialization_ns: i64,
+    request_serialization_ns: i64,
+    first_request_sent_ns: i64,
+    first_response_received_ns: Arc<AtomicI64>,
+    decompression_ns: Arc<AtomicI64>,
+    deserialization_ns: Arc<AtomicI64>,
+}
+
+/// A multi-key request's times so far, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MultiKeyTimings {
+    pub(crate) decompression_ms: f64,
+    pub(crate) deserialization_ms: f64,
+    pub(crate) serialization_ms: f64,
+    /// From the first route sent to the first response, once a response arrived.
+    pub(crate) submission_to_handling_ms: Option<f64>,
+}
+
+impl MultiKeyTimingSource {
+    /// The request's times as they stand.
+    pub(crate) fn roll_up(&self) -> MultiKeyTimings {
+        let to_ms = |ns: i64| ns as f64 / 1_000_000.0;
+        let received = self.first_response_received_ns.load(Ordering::Relaxed);
+        MultiKeyTimings {
+            decompression_ms: to_ms(
+                self.route_decompression_ns + self.decompression_ns.load(Ordering::Relaxed),
+            ),
+            deserialization_ms: to_ms(
+                self.route_deserialization_ns + self.deserialization_ns.load(Ordering::Relaxed),
+            ),
+            serialization_ms: to_ms(self.request_serialization_ns),
+            submission_to_handling_ms: (self.first_request_sent_ns != -1 && received != -1)
+                .then(|| to_ms(received - self.first_request_sent_ns)),
+        }
+    }
+}
+
 impl<K> Default for RouteRequestContext<K> {
     fn default() -> Self {
         Self {
@@ -622,46 +671,50 @@ impl<K> MultiKeyRequestContext<K> {
         }
         self.completed = true;
 
-        let mut decompression_ns = 0i64;
-        let mut response_deserialization_ns = 0i64;
-        let mut record_deserialization_ns = 0i64;
-        let mut request_serialization_ns = 0i64;
-
-        for rrc in self.route_requests.values() {
-            decompression_ns += rrc.decompression_time_ns.load(Ordering::Relaxed);
-            response_deserialization_ns +=
-                rrc.response_deserialization_time_ns.load(Ordering::Relaxed);
-            record_deserialization_ns += rrc.record_deserialization_time_ns.load(Ordering::Relaxed);
-            request_serialization_ns += rrc.request_serialization_time_ns.load(Ordering::Relaxed);
-        }
-
-        // Include time accumulated by the handler closure
-        // (which can't access per-route RouteRequestContext directly).
-        decompression_ns += self.decompression_ns_accumulator.load(Ordering::Relaxed);
-        response_deserialization_ns += self.deserialization_ns_accumulator.load(Ordering::Relaxed);
-
+        let timings = self.timing_source().roll_up();
+        self.base.set_decompression_time(timings.decompression_ms);
         self.base
-            .set_decompression_time(decompression_ns as f64 / 1_000_000.0);
-        self.base.set_response_deserialization_time(
-            (response_deserialization_ns + record_deserialization_ns) as f64 / 1_000_000.0,
-        );
+            .set_response_deserialization_time(timings.deserialization_ms);
         self.base
-            .set_request_serialization_time(request_serialization_ns as f64 / 1_000_000.0);
+            .set_request_serialization_time(timings.serialization_ms);
 
         let sent = self.first_request_sent_ts.load(Ordering::Relaxed);
-        let received = self.first_response_received_ts.load(Ordering::Relaxed);
         if sent != -1 {
             self.base.set_request_sent_timestamp_ns(sent);
         }
-        if sent != -1 && received != -1 {
-            self.base.set_request_submission_to_response_handling_time(
-                (received - sent) as f64 / 1_000_000.0,
-            );
+        if let Some(submission_to_handling_ms) = timings.submission_to_handling_ms {
+            self.base
+                .set_request_submission_to_response_handling_time(submission_to_handling_ms);
         }
 
         // Run what was registered to fire when the request completes, such as the Helix group
         // routing strategy's latency recording. The `completed` guard keeps this to one run.
         self.base.complete_request();
+    }
+
+    /// What [`complete`](Self::complete) rolls up, with the times the routes add as they answer
+    /// read when it is rolled up. The routes' own times, and when the first was sent, are taken
+    /// as they stand, so this is taken once the routes are sent.
+    pub(crate) fn timing_source(&self) -> MultiKeyTimingSource {
+        let mut route_decompression_ns = 0;
+        let mut route_deserialization_ns = 0;
+        let mut request_serialization_ns = 0;
+        for rrc in self.route_requests.values() {
+            route_decompression_ns += rrc.decompression_time_ns.load(Ordering::Relaxed);
+            route_deserialization_ns +=
+                rrc.response_deserialization_time_ns.load(Ordering::Relaxed)
+                    + rrc.record_deserialization_time_ns.load(Ordering::Relaxed);
+            request_serialization_ns += rrc.request_serialization_time_ns.load(Ordering::Relaxed);
+        }
+        MultiKeyTimingSource {
+            route_decompression_ns,
+            route_deserialization_ns,
+            request_serialization_ns,
+            first_request_sent_ns: self.first_request_sent_ts.load(Ordering::Relaxed),
+            first_response_received_ns: Arc::clone(&self.first_response_received_ts),
+            decompression_ns: Arc::clone(&self.decompression_ns_accumulator),
+            deserialization_ns: Arc::clone(&self.deserialization_ns_accumulator),
+        }
     }
 
     /// Copy state needed to construct a retry request context.
@@ -952,6 +1005,53 @@ mod tests {
         assert!(ctx.base().get_decompression_time() > 0.0);
         assert!(ctx.base().get_response_deserialization_time() > 0.0);
         assert!(ctx.base().get_request_serialization_time() > 0.0);
+    }
+
+    /// A timing source taken once the routes are sent reads what they add as they answer, which
+    /// a read's recorder rolls up when the read completes, and rolls it up as `complete` does.
+    #[test]
+    fn test_timing_source_reads_what_the_routes_add_after_it_is_taken() {
+        let mut ctx = MultiKeyRequestContext::<Vec<u8>>::new(1, false);
+        ctx.add_key("r1".into(), b"k1".to_vec(), b"k1".to_vec(), 0);
+        ctx.record_request_serialization_time("r1", 3_000_000);
+        ctx.record_request_sent_timestamp();
+        let source = ctx.timing_source();
+        assert_eq!(source.roll_up().submission_to_handling_ms, None);
+
+        ctx.decompression_ns_accumulator()
+            .fetch_add(1_000_000, Ordering::Relaxed);
+        ctx.deserialization_ns_accumulator()
+            .fetch_add(2_000_000, Ordering::Relaxed);
+        ctx.record_response_received_timestamp();
+        let rolled_up = source.roll_up();
+        assert_eq!(
+            (
+                rolled_up.decompression_ms,
+                rolled_up.deserialization_ms,
+                rolled_up.serialization_ms,
+            ),
+            (1.0, 2.0, 3.0)
+        );
+        assert!(rolled_up.submission_to_handling_ms.is_some());
+
+        ctx.complete();
+        assert_eq!(
+            (
+                ctx.base().get_decompression_time(),
+                ctx.base().get_response_deserialization_time(),
+                ctx.base().get_request_serialization_time(),
+                Some(
+                    ctx.base()
+                        .get_request_submission_to_response_handling_time()
+                ),
+            ),
+            (
+                rolled_up.decompression_ms,
+                rolled_up.deserialization_ms,
+                rolled_up.serialization_ms,
+                rolled_up.submission_to_handling_ms,
+            )
+        );
     }
 
     // -----------------------------------------------------------------------

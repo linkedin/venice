@@ -1117,11 +1117,20 @@ async fn test_batch_get_completes_before_threshold() {
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
 }
 
-/// Empty key set short-circuits: returns empty results without touching transport or retry manager.
+/// An empty batch get goes to the dispatching client without retry, even with a flat batch-get
+/// threshold, which applies to every key count: it sends nothing and is recorded once, as a read
+/// of no keys that found none.
 ///
-/// Covers the early return in `batch_get_with_retry` for an empty key set.
+/// **Java**: `RetriableAvroGenericStoreClient.streamingBatchGet` hands an empty key set to the
+/// dispatching client (lines 308-311), whose `multiKeyStreamingRequest` completes it with no
+/// route, and the stats layer above records the read.
 #[tokio::test(start_paused = true)]
-async fn test_batch_get_empty_keys_short_circuits() {
+async fn test_an_empty_batch_get_goes_without_retry_and_is_recorded_once() {
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
     let transport = Arc::new(BatchGetSequentialTransport::new(
         Duration::ZERO,
         false,
@@ -1130,16 +1139,49 @@ async fn test_batch_get_empty_keys_short_circuits() {
         false,
         vec![],
     ));
-    let client =
-        make_batch_get_retriable_client(transport.clone(), LONG_TAIL_RETRY_THRESHOLD).await;
+    let client = make_batch_get_retriable_client_inner(
+        transport.clone(),
+        LONG_TAIL_RETRY_THRESHOLD,
+        Duration::from_secs(60),
+        "empty_batch_store",
+        Some(meter),
+    )
+    .await;
     let li = test_context();
-    let keys: HashSet<VeniceKey<String>> = HashSet::new();
+    let no_keys = HashSet::<VeniceKey<String>>::new;
 
-    let result = client.batch_get(keys, &li).await;
-    assert!(result.is_ok());
+    let result = client.batch_get(no_keys(), &li).await;
     assert!(result.unwrap().is_empty());
-    // No POST calls — empty keys returned immediately.
+    let response = client.stream_batch_get(no_keys(), &li).await.unwrap();
+    assert!(response.value_map.is_empty() && response.is_full_response);
+    let StreamingHandle { mut rx, task } = client
+        .stream_batch_get_with_receiver(no_keys(), &li)
+        .await
+        .unwrap();
+    assert!(rx.recv().await.is_none());
+    task.await.unwrap();
+
+    tokio::time::sleep(LONG_TAIL_RETRY_THRESHOLD * 10).await;
+    tokio::task::yield_now().await;
     assert_eq!(transport.call_count.load(Ordering::SeqCst), 0);
+    let calls = |status| {
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            crate::metrics::METRIC_CALL_COUNT,
+            crate::metrics::DIM_HTTP_STATUS_CODE,
+            status,
+        )
+    };
+    assert_eq!((calls("404"), calls("500")), (3, 0));
+    assert_eq!(
+        crate::metrics::test_metrics::get_u64_histogram_with_dimension(
+            &reader,
+            crate::metrics::METRIC_REQUEST_KEY_COUNT,
+            crate::metrics::DIM_STORE_NAME,
+            "empty_batch_store",
+        ),
+        (3, 0)
+    );
 }
 
 /// A batch route that trips `routing_request_default_timeout_ms` must leave its keys
@@ -2987,10 +3029,11 @@ async fn test_multi_key_post_timer_original_drained() {
 /// One caller-visible request must record exactly one app-level `CallCount`.
 ///
 /// Both attempts of a long-tail-retry race run to completion, but only one answers the caller.
-/// Without an `AbandonSignal` the discarded attempt records a second `CallCount`. Java records
-/// app-level stats above the retry layer, so it never sees the loser at all.
+/// The read is recorded once, above its attempts, so the discarded attempt records no second
+/// `CallCount`. Java records app-level stats above the retry layer, so it never sees the loser at
+/// all.
 ///
-/// Covers single-get and batch-get, which hold separate metrics guards. Each records into an
+/// Covers single-get and batch-get, which record through separate paths. Each records into an
 /// injected meter under a store name unique to this test, so the assertions see only its own
 /// counters.
 #[tokio::test(start_paused = true)]
@@ -3063,11 +3106,10 @@ async fn test_abandoned_speculative_attempt_is_not_counted_as_a_failed_request()
     );
     assert_eq!(
         call_count, 1,
-        "only the winning attempt may record a CallCount; the discarded attempt must not \
-         record a second one"
+        "the read records one CallCount; the discarded attempt must not record a second one"
     );
 
-    // Batch-get runs its own orchestrator, and therefore its own metrics guard.
+    // Batch-get runs its own orchestrator, and records through its own path.
     let batch_response = encode_multi_get_response(&[(0, b"value_a".to_vec(), 1)]);
     let batch_transport = Arc::new(BatchGetSequentialTransport::new(
         LONG_TAIL_RETRY_THRESHOLD * 20, // Original: slow, will be abandoned
@@ -3107,9 +3149,9 @@ async fn test_abandoned_speculative_attempt_is_not_counted_as_a_failed_request()
         "a batch whose retry answered the caller must record exactly one CallCount"
     );
 
-    // Stream progress is tracked per attempt rather than on the metrics guard, so the discarded
-    // attempt would otherwise contribute its own TTFR sample -- carrying the very latency the
-    // retry existed to avoid into the metric.
+    // Stream progress is tracked once per read, as its caller receives the keys, so the discarded
+    // attempt contributes no TTFR sample of its own, which would carry the very latency the retry
+    // existed to avoid into the metric.
     let progress_samples = crate::metrics::test_metrics::get_histogram_count_with_dimension(
         &reader,
         crate::metrics::METRIC_RESPONSE_BATCH_STREAM_PROGRESS_TIME,
@@ -3118,7 +3160,7 @@ async fn test_abandoned_speculative_attempt_is_not_counted_as_a_failed_request()
     );
     assert_eq!(
         progress_samples, 1,
-        "only the winning attempt may report stream progress"
+        "the read reports its stream progress once"
     );
 }
 
@@ -3276,29 +3318,15 @@ async fn test_a_partial_request_with_unanswered_keys_records_no_retry_win() {
     );
 }
 
-/// What one single get with long-tail retry records: the requests it sent, its `call_count` for
-/// 200 and 500, and its retry calls and wins. The caller gives up after `drop_after`, or waits for
-/// the answer when it is `None`.
-async fn record_single_get_with_retry(
-    original_delay: Duration,
-    original_fails: bool,
-    retry_delay: Duration,
-    retry_fails: bool,
-    drop_after: Option<Duration>,
-) -> (usize, (u64, u64), (u64, u64)) {
-    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
-    let meter = {
-        use opentelemetry::metrics::MeterProvider;
-        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
-    };
-    let transport = Arc::new(SequentialTransportClient::new(
-        original_delay,
-        original_fails,
-        retry_delay,
-        retry_fails,
-    ));
+/// A client with long-tail retry for single gets at [`LONG_TAIL_RETRY_THRESHOLD`], over one
+/// partition with two replicas, recording into `meter` under `store`.
+fn make_single_get_client(
+    transport: Arc<dyn TransportClient>,
+    store: &str,
+    meter: opentelemetry::metrics::Meter,
+) -> RetriableAvroGenericStoreClient {
     let config = ClientConfig::builder()
-        .store_name("dropped_get_store")
+        .store_name(store)
         .routing_request_default_timeout(Duration::from_secs(60))
         .client_routing_strategy_type(HELIX_ASSISTED_FOR_KNOWN_REPLICA)
         .build()
@@ -3314,12 +3342,9 @@ async fn record_single_get_with_retry(
     let replica2 = "http://host2:8080".to_string();
     metadata.insert_replicas_for_test(1, 0, vec![replica1.clone(), replica2.clone()]);
     metadata.update_helix_group_info_for_test(HashMap::from([(replica1, 0), (replica2, 0)]));
-    let client = RetriableAvroGenericStoreClient {
+    RetriableAvroGenericStoreClient {
         delegate: Arc::new(AvroGenericStoreClient::new_with_transport_and_meter(
-            metadata,
-            config,
-            transport.clone(),
-            meter,
+            metadata, config, transport, meter,
         )),
         long_tail_retry_threshold_for_single_get: LONG_TAIL_RETRY_THRESHOLD,
         single_key_long_tail_retry_manager: None,
@@ -3329,7 +3354,104 @@ async fn record_single_get_with_retry(
         batch_get_retry_range_explicit: false,
         compute_retry_range_explicit: false,
         compute_retry_threshold_map: None,
+    }
+}
+
+/// A single get whose original reads a value that does not decode, and whose error retry then
+/// answers, is recorded once, as healthy, with no deserialization time: the original's read
+/// failed, and the retry's times are not the read's.
+///
+/// Runs on the real clock, which the value's read takes time on, so a deserialization time that
+/// was kept would be recorded.
+///
+/// **Java**: `DispatchingAvroGenericStoreClient.get` sets the request context's
+/// `responseDeserializationTime` only once the value is read (lines 309-311), and the stats layer
+/// records the times of the original's context (`StatsAvroGenericStoreClient.java` lines 175-188).
+#[tokio::test]
+async fn test_a_value_its_original_could_not_read_leaves_the_read_no_deserialization_time() {
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
     };
+    let transport = Arc::new(SequentialTransportClient::new(
+        Duration::ZERO,
+        false,
+        Duration::ZERO,
+        false,
+    ));
+    let client = make_single_get_client(transport, "unreadable_value_store", meter);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read: ValueRead<EntityResponse, ()> = {
+        let reads = Arc::clone(&reads);
+        Arc::new(move |_| {
+            std::thread::sleep(Duration::from_millis(2));
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(VeniceError::DeserializationError(
+                    "the value does not decode".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    };
+
+    let result = client
+        .get_read(
+            &VeniceKey::from_string("key".to_string()),
+            &test_context(),
+            read,
+        )
+        .await;
+    assert!(matches!(result, Ok(Some(()))), "{result:?}");
+    assert_eq!(reads.load(Ordering::SeqCst), 2, "the error retry read it");
+
+    assert_eq!(
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            crate::metrics::METRIC_CALL_COUNT,
+            crate::metrics::DIM_HTTP_STATUS_CODE,
+            "200",
+        ),
+        1
+    );
+    assert_eq!(
+        crate::metrics::test_metrics::get_histogram_count_with_dimension(
+            &reader,
+            crate::metrics::METRIC_RESPONSE_DESERIALIZATION_TIME,
+            crate::metrics::DIM_STORE_NAME,
+            "unreadable_value_store",
+        ),
+        0
+    );
+}
+
+/// What one single get with long-tail retry records: the requests it sent, its `call_count` for
+/// 200 and 500, and its retry calls and wins; then its `call_time`, how many submission-to-handling
+/// times were recorded and their total, and how many times the instance error counts were
+/// recorded. The caller gives up after `drop_after`, or waits for the answer when it is `None`.
+async fn record_single_get_with_retry(
+    original_delay: Duration,
+    original_fails: bool,
+    retry_delay: Duration,
+    retry_fails: bool,
+    drop_after: Option<Duration>,
+) -> (
+    (usize, (u64, u64), (u64, u64)),
+    (Duration, (u64, Duration), usize),
+) {
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let transport = Arc::new(SequentialTransportClient::new(
+        original_delay,
+        original_fails,
+        retry_delay,
+        retry_fails,
+    ));
+    let client = make_single_get_client(transport.clone(), "dropped_get_store", meter);
 
     let key = VeniceKey::from_string("test_key".to_string());
     match drop_after {
@@ -3360,31 +3482,65 @@ async fn record_single_get_with_retry(
             "dropped_get_store",
         )
     };
+    let total = |name| {
+        let ms = crate::metrics::test_metrics::get_histogram_sum_with_dimension(
+            &reader,
+            name,
+            crate::metrics::DIM_STORE_NAME,
+            "dropped_get_store",
+        );
+        Duration::from_micros((ms * 1000.0).round() as u64)
+    };
     (
-        transport.call_count.load(Ordering::SeqCst),
-        (calls("200"), calls("500")),
         (
-            retry_count(crate::metrics::METRIC_RETRY_CALL_COUNT),
-            retry_count(crate::metrics::METRIC_RETRY_REQUEST_WIN_COUNT),
+            transport.call_count.load(Ordering::SeqCst),
+            (calls("200"), calls("500")),
+            (
+                retry_count(crate::metrics::METRIC_RETRY_CALL_COUNT),
+                retry_count(crate::metrics::METRIC_RETRY_REQUEST_WIN_COUNT),
+            ),
+        ),
+        (
+            total(crate::metrics::METRIC_CALL_TIME),
+            (
+                crate::metrics::test_metrics::get_histogram_count_with_dimension(
+                    &reader,
+                    crate::metrics::METRIC_CALL_SUBMISSION_TO_HANDLING_TIME,
+                    crate::metrics::DIM_STORE_NAME,
+                    "dropped_get_store",
+                ),
+                total(crate::metrics::METRIC_CALL_SUBMISSION_TO_HANDLING_TIME),
+            ),
+            client
+                .delegate
+                .metadata()
+                .get_cluster_metrics()
+                .instance_error_records_for_test(),
         ),
     )
 }
 
-/// A caller that drops a get once its retry is sent stops waiting but cancels nothing: the race
-/// runs on and records what an awaited get records, retry metrics included. The first attempt to
-/// answer wins and the request is recorded once; when the first attempt to finish fails, both
-/// attempts are recorded, as the user guide says, where Java records the request once. Dropped
-/// before its retry is sent, the get sends none, where Java's timer still fires one.
+/// A single get with long-tail retry is recorded once, whichever attempt answers it and whatever
+/// its caller does: with the answer it ended with, timed from its start, with its original's
+/// submission-to-handling time when it is healthy and the original has one, and with the instance
+/// error counts recorded once. A caller that drops the get once its retry is sent stops waiting but
+/// cancels nothing, so the race runs on and records what an awaited get records, retry metrics
+/// included. Dropped before its retry is sent, the get sends none, where Java's timer still fires
+/// one, and is recorded with its original's answer.
 ///
-/// **Java**: cancelling the caller's future does not reach the attempts under it, and
-/// `StatsAvroGenericStoreClient.recordRequestMetrics` records the request once, from the retry
-/// layer's own future (line 143), which a successful retry completes whatever the original does
-/// (`RetriableAvroGenericStoreClient.java` lines 189-204).
+/// **Java**: `StatsAvroGenericStoreClient` sits above the retry layer and records the read once,
+/// from the retry layer's own future (`recordRequestMetrics`, lines 137-240), timed from before
+/// it calls the retry layer, with the times and the per-route metrics of the original's request
+/// context, which the retry's context does not share. Cancelling the caller's future does not
+/// reach the attempts under it, and a successful retry completes the retry layer's future whatever
+/// the original does (`RetriableAvroGenericStoreClient.java` lines 189-204).
 #[tokio::test(start_paused = true)]
-async fn test_a_dropped_get_records_what_an_awaited_one_does() {
+async fn test_a_retried_get_is_recorded_once_whatever_its_caller_does() {
     const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    const NONE: (u64, Duration) = (0, Duration::ZERO);
     // (original delay, original fails, retry delay, retry fails, caller gives up after, whether
-    // the retry is sent by then, (requests sent, (200s, 500s), (retry calls, retry wins)))
+    // the retry is sent by then, ((requests sent, (200s, 500s), (retry calls, retry wins)),
+    // (call time, (submission-to-handling times, their total), instance error records)))
     let cases = [
         // Dropped before the threshold.
         (
@@ -3394,7 +3550,7 @@ async fn test_a_dropped_get_records_what_an_awaited_one_does() {
             false,
             T / 2,
             false,
-            (1, (1, 0), (0, 0)),
+            ((1, (1, 0), (0, 0)), (T * 3, (1, T * 3), 1)),
         ),
         // The original answers first.
         (
@@ -3404,9 +3560,10 @@ async fn test_a_dropped_get_records_what_an_awaited_one_does() {
             false,
             T * 2,
             true,
-            (2, (1, 0), (1, 0)),
+            ((2, (1, 0), (1, 0)), (T * 3, (1, T * 3), 1)),
         ),
-        // The retry answers first, and the original then answers or fails.
+        // The retry answers first, and the original then answers or fails, too late to give the
+        // read a submission-to-handling time.
         (
             T * 20,
             false,
@@ -3414,15 +3571,55 @@ async fn test_a_dropped_get_records_what_an_awaited_one_does() {
             false,
             T * 2,
             true,
-            (2, (1, 0), (1, 1)),
+            ((2, (1, 0), (1, 1)), (T * 3, NONE, 1)),
         ),
-        (T * 20, true, T * 2, false, T * 2, true, (2, (1, 0), (1, 1))),
-        // The first attempt to finish fails: both attempts are recorded.
-        (T * 2, true, T * 5, false, T * 3, true, (2, (1, 1), (1, 1))),
-        (T * 5, false, T, true, T * 3, true, (2, (1, 1), (1, 0))),
-        (T * 3, true, T * 5, true, T * 4, true, (2, (0, 2), (1, 0))),
+        (
+            T * 20,
+            true,
+            T * 2,
+            false,
+            T * 2,
+            true,
+            ((2, (1, 0), (1, 1)), (T * 3, NONE, 1)),
+        ),
+        // The first attempt to finish fails: the read is recorded with the answer it ends with.
+        (
+            T * 2,
+            true,
+            T * 5,
+            false,
+            T * 3,
+            true,
+            ((2, (1, 0), (1, 1)), (T * 6, (1, T * 2), 1)),
+        ),
+        (
+            T * 5,
+            false,
+            T,
+            true,
+            T * 3,
+            true,
+            ((2, (1, 0), (1, 0)), (T * 5, (1, T * 5), 1)),
+        ),
+        (
+            T * 3,
+            true,
+            T * 5,
+            true,
+            T * 4,
+            true,
+            ((2, (0, 1), (1, 0)), (T * 6, NONE, 1)),
+        ),
         // The original fails before the threshold, and its error retry answers.
-        (T / 2, true, T * 2, false, T, true, (2, (1, 1), (1, 1))),
+        (
+            T / 2,
+            true,
+            T * 2,
+            false,
+            T,
+            true,
+            ((2, (1, 0), (1, 1)), (T * 5 / 2, (1, T / 2), 1)),
+        ),
     ];
     for (
         original_delay,
@@ -3928,10 +4125,15 @@ async fn test_a_retried_stream_delivers_each_first_answer_as_it_arrives() {
 }
 
 /// A collected request answered partly by each attempt returns when its last key settles, without
-/// waiting for the original's slow routes, whichever attempt answered last.
+/// waiting for the original's slow routes, whichever attempt answered last. It is recorded once:
+/// timed from its start, with all of its keys and the values its caller received, its progress as
+/// its caller received the keys, its original's times as they stood when it completed, and the
+/// instance error counts recorded by its original.
 ///
 /// **Java**: the request completes once no key is pending (`RetriableAvroGenericStoreClient.java`
-/// lines 539-542), and nothing joins the original.
+/// lines 539-542), and nothing joins the original. The retry layer then rolls up the original's
+/// routes (line 483), and `StatsAvroGenericStoreClient`, above it, records the read from its
+/// start, with the progress its `StatTrackingStreamingCallBack` saw (lines 137-240, 338-345).
 #[tokio::test(start_paused = true)]
 async fn test_a_retried_request_returns_when_its_last_key_settles() {
     const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
@@ -3981,30 +4183,258 @@ async fn test_a_retried_request_returns_when_its_last_key_settles() {
             )
         };
         assert_eq!((calls("200"), calls("500")), (1, 0), "compute: {compute}");
+
+        let store = |metric| {
+            let count = crate::metrics::test_metrics::get_histogram_count_with_dimension(
+                &reader,
+                metric,
+                crate::metrics::DIM_STORE_NAME,
+                "three_partition_retry_store",
+            );
+            let ms = crate::metrics::test_metrics::get_histogram_sum_with_dimension(
+                &reader,
+                metric,
+                crate::metrics::DIM_STORE_NAME,
+                "three_partition_retry_store",
+            );
+            (count, Duration::from_micros((ms * 1000.0).round() as u64))
+        };
+        let keys = |metric| {
+            crate::metrics::test_metrics::get_u64_histogram_with_dimension(
+                &reader,
+                metric,
+                crate::metrics::DIM_STORE_NAME,
+                "three_partition_retry_store",
+            )
+        };
+        let progress = |checkpoint| {
+            let ms = crate::metrics::test_metrics::get_histogram_sum_with_dimension(
+                &reader,
+                crate::metrics::METRIC_RESPONSE_BATCH_STREAM_PROGRESS_TIME,
+                crate::metrics::DIM_STREAM_PROGRESS,
+                checkpoint,
+            );
+            (
+                crate::metrics::test_metrics::get_histogram_count_with_dimension(
+                    &reader,
+                    crate::metrics::METRIC_RESPONSE_BATCH_STREAM_PROGRESS_TIME,
+                    crate::metrics::DIM_STREAM_PROGRESS,
+                    checkpoint,
+                ),
+                Duration::from_micros((ms * 1000.0).round() as u64),
+            )
+        };
+        let case = format!("compute: {compute}");
+        assert_eq!(
+            store(crate::metrics::METRIC_CALL_TIME),
+            (1, T * 6),
+            "{case}"
+        );
+        assert_eq!(
+            keys(crate::metrics::METRIC_REQUEST_KEY_COUNT),
+            (1, 3),
+            "{case}"
+        );
+        assert_eq!(
+            keys(crate::metrics::METRIC_RESPONSE_KEY_COUNT),
+            (1, 3),
+            "{case}"
+        );
+        // The original's first response, `a`'s, came at T/2; its other routes were still out.
+        assert_eq!(
+            store(crate::metrics::METRIC_CALL_SUBMISSION_TO_HANDLING_TIME),
+            (1, T / 2),
+            "{case}"
+        );
+        // Three keys: the first and the 50th percentile on `a`, the 90th on `b`.
+        assert_eq!(progress("FirstRecord"), (1, T / 2), "{case}");
+        assert_eq!(progress("50thPercentileRecord"), (1, T / 2), "{case}");
+        assert_eq!(progress("90thPercentileRecord"), (1, T * 2), "{case}");
+        assert_eq!(
+            client
+                .delegate
+                .metadata()
+                .get_cluster_metrics()
+                .instance_error_records_for_test(),
+            1,
+            "{case}"
+        );
     }
 }
 
-/// An original that fails a route has recorded the request as failed by the time it is done.
-/// When the retry then answers that route's keys, the retry's success is recorded too, rather
-/// than the request being recorded as failed alone: both attempts are recorded, the difference
-/// from Java's single record that the user guide lists. A stream, which allows partial success,
-/// is no different, a 429 included.
+/// A retried read that fails is recorded once, with the failure Java reports for it: its
+/// original's first route failure when it allows partial success, which a later 429 from its
+/// retry does not replace, and 500 when it does not. It counts all of its keys and the values it
+/// received, and the instance error counts are recorded once, by its original.
+///
+/// **Java**: the stats layer reports the original's `partialResponseException`, which the retry
+/// layer sets only if the original left it unset (`setPartialResponseExceptionIfNull`;
+/// `RetriableAvroGenericStoreClient.java` lines 479-502, `StatsAvroGenericStoreClient.java` lines
+/// 158-164), and a read that does not allow partial success fails with a `VeniceClientException`,
+/// which reports 500 (`BasicClientStats.getUnhealthyRequestHttpStatus`).
+#[tokio::test(start_paused = true)]
+async fn test_a_failed_retried_read_is_recorded_once_with_its_originals_first_failure() {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    for partial in [true, false] {
+        let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let meter = {
+            use opentelemetry::metrics::MeterProvider;
+            meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+        };
+        // The original fails `b` before the threshold, and the retry's answer for `b` is a 429.
+        let transport = HostDelayTransport {
+            delays: HashMap::from([
+                ("http://host1:8080", T / 2),
+                ("http://host2:8080", T / 2),
+                ("http://host3:8080", T),
+                ("http://host4:8080", T * 3 / 2),
+                ("http://host5:8080", T * 20),
+            ]),
+            failing: &["http://host2:8080"],
+            rate_limited: &["http://host3:8080"],
+            compute: false,
+        };
+        let (client, [a, b, c]) = make_three_partition_client(transport, meter).await;
+        let keys = HashSet::from([a.clone(), b.clone(), c.clone()]);
+        if partial {
+            let response = client
+                .stream_batch_get(keys, &test_context())
+                .await
+                .unwrap();
+            assert!(!response.is_full_response);
+            assert_eq!(
+                response.value_map.keys().collect::<HashSet<_>>(),
+                HashSet::from([&a, &c])
+            );
+        } else {
+            let result = client.batch_get(keys, &test_context()).await;
+            assert!(result.is_err(), "{result:?}");
+        }
+
+        tokio::time::sleep(T * 40).await;
+        tokio::task::yield_now().await;
+        let calls = |status| {
+            crate::metrics::test_metrics::get_counter_value_with_dimension(
+                &reader,
+                crate::metrics::METRIC_CALL_COUNT,
+                crate::metrics::DIM_HTTP_STATUS_CODE,
+                status,
+            )
+        };
+        let keys = |metric| {
+            crate::metrics::test_metrics::get_u64_histogram_with_dimension(
+                &reader,
+                metric,
+                crate::metrics::DIM_STORE_NAME,
+                "three_partition_retry_store",
+            )
+        };
+        let case = format!("partial: {partial}");
+        assert_eq!(
+            (calls("200"), calls("429"), calls("500")),
+            (0, 0, 1),
+            "{case}"
+        );
+        assert_eq!(
+            keys(crate::metrics::METRIC_REQUEST_KEY_COUNT),
+            (1, 3),
+            "{case}"
+        );
+        assert_eq!(
+            keys(crate::metrics::METRIC_RESPONSE_KEY_COUNT),
+            (1, 2),
+            "{case}"
+        );
+        assert_eq!(
+            client
+                .delegate
+                .metadata()
+                .get_cluster_metrics()
+                .instance_error_records_for_test(),
+            1,
+            "{case}"
+        );
+    }
+}
+
+/// A retried read whose original fails before it is dispatched records nothing, here because the
+/// client's metadata is not ready, whatever the operation.
+///
+/// **Java**: the dispatching client throws such failures from the call itself, past the retry
+/// layer and the stats layer above it (`DispatchingAvroGenericStoreClient.verifyMetadataInitialized`).
+#[tokio::test(start_paused = true)]
+async fn test_a_retried_read_that_fails_before_it_is_dispatched_records_nothing() {
+    const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
+    let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
+    let meter = {
+        use opentelemetry::metrics::MeterProvider;
+        meter_provider.meter(crate::metrics::DEFAULT_METER_NAME)
+    };
+    let config = ClientConfig::builder()
+        .store_name("unready_store")
+        .build()
+        .expect("Failed to build test config");
+    // Not made ready.
+    let metadata = Arc::new(RequestBasedMetadata::set_cluster_discovery_client(
+        config.clone(),
+        Arc::new(FixedTransport(vec![])),
+    ));
+    let mut client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
+    client.delegate = Arc::new(AvroGenericStoreClient::new_with_transport_and_meter(
+        metadata,
+        config,
+        Arc::new(FixedTransport(vec![])),
+        meter,
+    ));
+    client.long_tail_retry_threshold_for_batch_get = T;
+    client.compute_retry_threshold_map =
+        Some(RangeBasedRetryThreshold::parse(&format!("1-:{}", T.as_millis())).unwrap());
+    let key = VeniceKey::from_string("key".to_string());
+    let keys = HashSet::from([key.clone()]);
+
+    let get = client.get(&key, &test_context()).await;
+    let batch_get = client.batch_get(keys.clone(), &test_context()).await;
+    let stream = client.stream_batch_get(keys.clone(), &test_context()).await;
+    let compute = client.compute(keys, vec![], 1, 0, &test_context()).await;
+    assert!(get.is_err(), "{get:?}");
+    assert!(batch_get.is_err(), "{batch_get:?}");
+    assert!(stream.is_err(), "{stream:?}");
+    assert!(compute.is_err(), "{compute:?}");
+
+    tokio::time::sleep(T * 10).await;
+    tokio::time::sleep(T * 10).await;
+    assert_eq!(
+        crate::metrics::test_metrics::get_counter_value_with_dimension(
+            &reader,
+            crate::metrics::METRIC_CALL_COUNT,
+            crate::metrics::DIM_STORE_NAME,
+            "unready_store",
+        ),
+        0
+    );
+}
+
+/// A read whose original fails a route, and whose retry then answers that route's keys, gives its
+/// caller every key, so it is recorded once, as healthy, whichever attempt finished first. A
+/// stream, which allows partial success, is no different, a 429 included. The retry's route that
+/// is still out once every key has settled records no transport time, as the read did not wait on
+/// it.
 ///
 /// **Java**: `StatsAvroGenericStoreClient.recordRequestMetrics` (lines 137-173) records the
 /// request once, as healthy: the final future completes normally once every key is delivered,
 /// and `RetriableAvroGenericStoreClient` then clears the partial response exception (lines
 /// 486-488) that would otherwise make a request allowing partial success unhealthy (line 160).
 #[tokio::test(start_paused = true)]
-async fn test_a_failed_original_and_the_retry_that_answers_for_it_are_recorded() {
+async fn test_a_read_its_retry_completes_after_a_failed_route_is_recorded_once_as_healthy() {
     const T: Duration = LONG_TAIL_RETRY_THRESHOLD;
     // The original fails `b` and answers `c` after the threshold, then is done; the retry answers
     // `b` after that, while its route for `c` is still out. Expected CallCounts: 200, 500, 429.
     for (operation, rate_limited, expected) in [
-        ("batch_get", false, (1, 1, 0)),
-        ("compute", false, (1, 1, 0)),
-        ("stream", false, (1, 1, 0)),
+        ("batch_get", false, (1, 0, 0)),
+        ("compute", false, (1, 0, 0)),
+        ("stream", false, (1, 0, 0)),
         // The 429 arrives once the retry is out, so the retry still runs.
-        ("stream", true, (1, 0, 1)),
+        ("stream", true, (1, 0, 0)),
     ] {
         let (reader, meter_provider) = crate::metrics::test_metrics::setup_test_metrics();
         let meter = {
@@ -4083,6 +4513,17 @@ async fn test_a_failed_original_and_the_retry_that_answers_for_it_are_recorded()
             expected,
             "{case}"
         );
+        // The original's three routes, and the retry's route for `b`; not its route for `c`.
+        assert_eq!(
+            crate::metrics::test_metrics::get_histogram_count_with_dimension(
+                &reader,
+                crate::metrics::METRIC_TRANSPORT_TIME,
+                crate::metrics::DIM_STORE_NAME,
+                "three_partition_retry_store",
+            ),
+            4,
+            "{case}"
+        );
     }
 }
 
@@ -4122,6 +4563,7 @@ async fn test_the_race_streams_each_first_answer_once() {
                 &AbandonSignal::new(),
                 true,
                 Some(&stream),
+                None,
             )
             .await
     });
@@ -4482,6 +4924,7 @@ async fn test_retry_confirmed_non_existing_key_resolves_the_request() {
             &abandon,
             true,
             None,
+            None,
         ),
     )
     .await
@@ -4499,7 +4942,7 @@ async fn test_retry_confirmed_non_existing_key_resolves_the_request() {
 /// `retry_streaming_multi_key_request` reports which attempt it discarded. The loop also ends
 /// when the original answers every key while the retry is still in flight, and `original_drained`
 /// stays false there — so callers cannot use that flag alone to decide the retry won. Getting this
-/// wrong marks both attempts as discarded and the request records no metrics at all.
+/// wrong marks both attempts as discarded and detaches an original that answered every key.
 #[tokio::test(start_paused = true)]
 async fn test_retry_still_in_flight_is_reported_as_the_discarded_attempt() {
     let client = make_retriable_client(Arc::new(FixedTransport(vec![]))).await;
@@ -4530,6 +4973,7 @@ async fn test_retry_still_in_flight_is_reported_as_the_discarded_attempt() {
             }),
             &abandon,
             true,
+            None,
             None,
         ),
     )
@@ -4612,6 +5056,7 @@ async fn test_original_failing_before_the_threshold_still_retries() {
             &abandon,
             true,
             None,
+            None,
         )
         .await
         .expect("the retry answered the key the failed route left pending");
@@ -4650,6 +5095,7 @@ async fn test_an_error_after_every_key_is_answered_does_not_fail_the_request() {
                 }),
                 &abandon,
                 partial,
+                None,
                 None,
             )
             .await
@@ -4692,6 +5138,7 @@ async fn test_a_partial_request_keeps_the_keys_answered_before_a_429() {
                 }),
                 &abandon,
                 partial,
+                None,
                 None,
             )
             .await;
@@ -4760,6 +5207,7 @@ async fn test_a_429_from_a_running_original_retries_the_pending_keys() {
                     &abandon,
                     partial,
                     None,
+                    None,
                 )
                 .await;
 
@@ -4823,6 +5271,7 @@ async fn test_a_429_after_the_retry_keeps_the_keys_answered_so_far() {
                 }),
                 &abandon,
                 partial,
+                None,
                 None,
             )
             .await;
@@ -4895,6 +5344,7 @@ async fn test_a_partial_route_failure_is_retried_without_a_budget_token() {
             &abandon,
             true,
             None,
+            None,
         )
         .await
         .expect("the retry answers the failed route's key");
@@ -4940,6 +5390,7 @@ async fn test_without_retry_budget_a_partial_request_keeps_its_answered_keys() {
                     }),
                     &abandon,
                     partial,
+                    None,
                     None,
                 )
                 .await;
@@ -5035,6 +5486,7 @@ async fn test_retry_does_not_claim_keys_the_original_already_answered() {
             }),
             &abandon,
             true,
+            None,
             None,
         )
         .await
@@ -5203,6 +5655,7 @@ async fn test_non_partial_batch_get_errors_when_only_some_keys_resolve() {
             // Partial success disallowed, as `batch_get` requires.
             false,
             None,
+            None,
         )
         .await;
 
@@ -5262,6 +5715,7 @@ async fn test_a_429_the_retry_gets_is_the_requests_quota_rejection() {
                     },
                     &abandon,
                     partial,
+                    None,
                     None,
                 )
                 .await;
@@ -5357,6 +5811,7 @@ async fn test_the_attempt_that_finishes_last_decides_the_requests_error() {
                     &abandon,
                     partial,
                     None,
+                    None,
                 )
                 .await;
 
@@ -5430,6 +5885,7 @@ async fn test_rate_exceeded_wins_over_the_generic_route_error() {
                 }),
                 &abandon,
                 false,
+                None,
                 None,
             )
             .await;
