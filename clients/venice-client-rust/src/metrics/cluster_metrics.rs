@@ -10,7 +10,7 @@
 //! | Metric name | Type | Dimensions |
 //! |-------------|------|------------|
 //! | `venice.fast_client.store.version.update_failure_count` | Counter | `venice.store.name` |
-//! | `venice.fast_client.store.version.current` | Gauge | `venice.store.name` |
+//! | `venice.fast_client.store.version.current` | ObservableGauge | `venice.store.name` |
 //! | `venice.fast_client.metadata.staleness_duration` | ObservableGauge (ms) | `venice.store.name`, `venice.cluster.name` |
 //! | `venice.fast_client.instance.error_count` | Histogram | `venice.store.name`, `venice.instance.error_type` |
 //!
@@ -26,9 +26,9 @@ use tokio::time::Instant;
 /// Inner storage for cluster-level OTel instruments.
 struct ClusterMetricsInner {
     version_update_failure_count: Counter<u64>,
-    version_current: opentelemetry::metrics::Gauge<i64>,
-    /// Handle for the ObservableGauge callback. Must be kept alive to prevent
-    /// the OTel SDK from deregistering the callback.
+    /// Handles for the ObservableGauge callbacks. Must be kept alive to prevent
+    /// the OTel SDK from deregistering the callbacks.
+    _version_current: opentelemetry::metrics::ObservableGauge<i64>,
     _metadata_staleness: opentelemetry::metrics::ObservableGauge<i64>,
     instance_error_count: Histogram<u64>,
 }
@@ -51,6 +51,12 @@ pub(crate) struct ClusterMetrics {
     ///
     /// **Java equivalent**: `FastClientStats.cacheTimeStampInMs`
     last_refresh_ms: Arc<AtomicI64>,
+
+    /// The version the store serves, or `-1` before the first version switch. Shared with the
+    /// `ObservableGauge` callback for `Store.Version.Current`.
+    ///
+    /// **Java equivalent**: `ClusterStats.currentVersion`, an `AtomicLong(-1)`
+    current_version: Arc<AtomicI64>,
 
     /// The cluster the staleness gauge reports, kept for tests to read.
     #[cfg(test)]
@@ -91,7 +97,22 @@ impl ClusterMetrics {
         names: &'static MetricNames,
     ) -> Self {
         let last_refresh_ms = Arc::new(AtomicI64::new(-1));
+        let current_version = Arc::new(AtomicI64::new(-1));
         let origin = Instant::now();
+
+        // **Java**: `ClusterStats` registers `STORE_VERSION_CURRENT` as an `ASYNC_GAUGE` reading
+        // `currentVersion`, so every collection reports the version the store serves, -1 before
+        // the first one. A synchronous gauge would report a version once, in the collection after
+        // the switch, and nothing until the next switch.
+        let version_for_gauge = Arc::clone(&current_version);
+        let version_attrs = [KeyValue::new(names.dim_store_name, store_name.to_string())];
+        let version_current = meter
+            .i64_observable_gauge(names.version_current)
+            .with_description("Current store version served by the client")
+            .with_callback(move |observer| {
+                observer.observe(version_for_gauge.load(Ordering::Acquire), &version_attrs);
+            })
+            .init();
 
         // Register ObservableGauge for metadata staleness.
         // The callback computes `now - cache_timestamp_ms` on each OTel scrape,
@@ -131,10 +152,7 @@ impl ClusterMetrics {
                     .u64_counter(names.version_update_failure_count)
                     .with_description("Count of version update failures for the store")
                     .init(),
-                version_current: meter
-                    .i64_gauge(names.version_current)
-                    .with_description("Current store version served by the client")
-                    .init(),
+                _version_current: version_current,
                 _metadata_staleness: metadata_staleness,
                 instance_error_count: meter
                     .u64_histogram(names.instance_error_count)
@@ -144,6 +162,7 @@ impl ClusterMetrics {
             store_name: Arc::from(store_name),
             names,
             last_refresh_ms,
+            current_version,
             origin,
             #[cfg(test)]
             cluster: cluster_for_test,
@@ -169,18 +188,14 @@ impl ClusterMetrics {
         self.inner.version_update_failure_count.add(1, &attrs);
     }
 
-    /// Update the current store version gauge.
+    /// Update the version the current store version gauge reports.
     ///
-    /// **Java equivalent**: `ClusterStats.updateCurrentVersion(int)` (line 137),
-    /// called from `RequestBasedMetadata.updateCache()` (line 499) after a
-    /// successful version switch. The Java implementation uses an `AsyncGauge`
-    /// backed by an `AtomicLong`; here we explicitly record to a `Gauge`.
+    /// **Java equivalent**: `ClusterStats.updateCurrentVersion(int)`, called from
+    /// `RequestBasedMetadata.updateCache()` after a successful version switch. As in Java, it
+    /// only sets the value; the gauge reads it at every collection.
     pub fn record_current_version(&self, version: i32) {
-        let attrs = [KeyValue::new(
-            self.names.dim_store_name,
-            self.store_name.to_string(),
-        )];
-        self.inner.version_current.record(version as i64, &attrs);
+        self.current_version
+            .store(i64::from(version), Ordering::Release);
     }
 
     /// Update the metadata cache timestamp.
@@ -248,12 +263,27 @@ mod tests {
         metrics.record_version_update_failure();
     }
 
+    /// `store.version.current` is observed at every collection, as Java's `ASYNC_GAUGE` over
+    /// `ClusterStats.currentVersion` is, and reads -1 until the first version. A gauge that is only
+    /// written on a version switch would be exported once after the switch and be absent for the
+    /// hours or days until the next one.
     #[test]
-    fn test_record_current_version() {
-        let metrics = ClusterMetrics::new("test_store");
-        metrics.record_current_version(1);
-        metrics.record_current_version(2);
-        metrics.record_current_version(-1);
+    fn test_current_version_is_reported_at_every_collection() {
+        use opentelemetry::metrics::MeterProvider;
+        let (reader, provider) = crate::metrics::test_metrics::setup_test_metrics();
+        let metrics = ClusterMetrics::with_meter_and_names(
+            "version_store",
+            ClusterNameDimension::unknown(),
+            provider.meter(DEFAULT_METER_NAME),
+            MetricsSettings::default().names(),
+        );
+        let reported =
+            || crate::metrics::test_metrics::get_i64_gauge_values(&reader, METRIC_VERSION_CURRENT);
+
+        assert_eq!(reported(), vec![-1], "before the first version");
+        metrics.record_current_version(5);
+        assert_eq!(reported(), vec![5]);
+        assert_eq!(reported(), vec![5], "a collection with no new version");
     }
 
     #[test]

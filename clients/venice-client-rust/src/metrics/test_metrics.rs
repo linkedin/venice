@@ -153,6 +153,18 @@ pub(crate) fn get_u64_histogram_with_dimension(
         .fold((0, 0), |(count, sum), dp| (count + dp.count, sum + dp.sum))
 }
 
+/// The values an `i64` gauge reports in one collection, in data point order.
+pub(crate) fn get_i64_gauge_values(reader: &TestMetricReader, metric_name: &str) -> Vec<i64> {
+    collect_metrics(reader)
+        .iter()
+        .flat_map(|sm| sm.metrics.iter())
+        .filter(|m| m.name == metric_name)
+        .filter_map(|m| m.data.as_any().downcast_ref::<Gauge<i64>>())
+        .flat_map(|data| data.data_points.iter())
+        .map(|dp| dp.value)
+        .collect()
+}
+
 /// The name and attributes of every data point the reader collects, whatever the instrument.
 pub(crate) fn data_point_attributes(
     reader: &TestMetricReader,
