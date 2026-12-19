@@ -151,6 +151,22 @@ public class VeniceControllerMultiClusterConfig {
     return getCommonConfig().getTopicCleanupDelayFactor();
   }
 
+  public int getTopicCleanupMaxOrphanRTTopicsPerCycle() {
+    return getCommonConfig().getTopicCleanupMaxOrphanRTTopicsPerCycle();
+  }
+
+  public boolean isOrphanTopicMarkerEnabled() {
+    return getCommonConfig().isOrphanTopicMarkerEnabled();
+  }
+
+  public boolean isParentOrphanTopicMarkerEnabled() {
+    return getCommonConfig().isParentOrphanTopicMarkerEnabled();
+  }
+
+  public long getOrphanTopicMarkerIntervalMs() {
+    return getCommonConfig().getOrphanTopicMarkerIntervalMs();
+  }
+
   public String getControllerClusterZkAddress() {
     return getCommonConfig().getControllerClusterZkAddress();
   }

@@ -3990,6 +3990,11 @@ public class VeniceParentHelixAdmin implements Admin {
     return getVeniceHelixAdmin().isRTTopicDeletionPermittedByAllControllers(clusterName, rtTopicName);
   }
 
+  @Override
+  public boolean isOrphanRealTimeTopic(String rtTopicName) {
+    return getVeniceHelixAdmin().isOrphanRealTimeTopic(rtTopicName);
+  }
+
   /**
    * @see VeniceHelixAdmin#isLeaderControllerFor(String)
    */
@@ -5693,6 +5698,7 @@ public class VeniceParentHelixAdmin implements Admin {
   public void removeStoreFromGraveyard(String clusterName, String storeName) {
     // Check parent data center to make sure store could be removed from graveyard.
     getVeniceHelixAdmin().checkKafkaTopicAndHelixResource(clusterName, storeName, true, false, false);
+    getVeniceHelixAdmin().checkRealTimeTopicsDeletedInParentFabrics(storeName);
     // Check all child data centers to make sure store is removed from graveyard there.
     Map<String, ControllerClient> controllerClientMap = getVeniceHelixAdmin().getControllerClientMap(clusterName);
     controllerClientMap.forEach((coloName, cc) -> {

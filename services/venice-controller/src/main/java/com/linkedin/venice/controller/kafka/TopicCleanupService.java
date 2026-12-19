@@ -32,6 +32,7 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -244,9 +245,22 @@ public class TopicCleanupService extends AbstractVeniceService {
    * The topic managers whose Kafka clusters should be scanned for deprecated topics. A parent controller
    * truncates topics across every parent fabric (see {@code VeniceHelixAdmin#truncateKafkaTopicInParentFabrics}),
    * so cleanup must also run against each parent fabric's Kafka cluster; otherwise topics truncated in the
-   * non-default fabrics would never be deleted. Every other deployment cleans up its single default cluster.
+   * non-default fabrics would never be deleted. Cleanup uses the default cluster if no parent manager is selected.
    */
   List<TopicManager> getTopicManagersForCleanup() {
+    List<TopicManager> topicManagers =
+        getTopicManagersToScan(admin, multiClusterConfigs, url -> Optional.of(getTopicManager(url)));
+    return topicManagers.isEmpty() ? Collections.singletonList(getTopicManager()) : topicManagers;
+  }
+
+  /**
+   * Uses the default manager for children and parents without configured fabrics. For parents with configured
+   * fabrics, only returns managers for those fabrics, which may be an empty list.
+   */
+  static List<TopicManager> getTopicManagersToScan(
+      Admin admin,
+      VeniceControllerMultiClusterConfig multiClusterConfigs,
+      Function<String, Optional<TopicManager>> topicManagerFactory) {
     Set<String> parentFabrics = multiClusterConfigs.getParentFabrics();
     if (admin.isParent() && !parentFabrics.isEmpty()) {
       Map<String, String> childDataCenterKafkaUrlMap = multiClusterConfigs.getChildDataCenterKafkaUrlMap();
@@ -254,20 +268,14 @@ public class TopicCleanupService extends AbstractVeniceService {
       for (String parentFabric: parentFabrics) {
         String kafkaBootstrapServers = childDataCenterKafkaUrlMap.get(parentFabric);
         if (kafkaBootstrapServers == null) {
-          // A misconfigured fabric without a Kafka URL must not crash the whole cleanup loop and stall topic
-          // deletion for every fabric; skip it and keep cleaning up the fabrics that are configured correctly.
-          LOGGER.warn(
-              "No Kafka bootstrap servers configured for parent fabric: {}. Skipping topic cleanup for it.",
-              parentFabric);
+          LOGGER.warn("No Kafka bootstrap servers configured for parent fabric: {}. Skipping it.", parentFabric);
           continue;
         }
-        topicManagers.add(getTopicManager(kafkaBootstrapServers));
+        topicManagerFactory.apply(kafkaBootstrapServers).ifPresent(topicManagers::add);
       }
-      if (!topicManagers.isEmpty()) {
-        return topicManagers;
-      }
+      return topicManagers;
     }
-    return Collections.singletonList(getTopicManager());
+    return Collections.singletonList(admin.getTopicManager());
   }
 
   void cleanupVeniceTopics(TopicManager topicManager) {
