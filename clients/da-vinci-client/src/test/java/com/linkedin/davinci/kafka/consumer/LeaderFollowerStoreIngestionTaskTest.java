@@ -3328,11 +3328,59 @@ public class LeaderFollowerStoreIngestionTaskTest {
       assertPromotionDoL(pcs, false, true, "quota completion while finalization is pending");
       return null;
     }).when(task.storageEngine).endBatchWrite(any());
-    KafkaMessageEnvelope envelope = new KafkaMessageEnvelope();
-    envelope.producerMetadata = new ProducerMetadata();
-    task.processEndOfPush(envelope, ApacheKafkaOffsetPosition.of(1), pcs, new EndOfPush(), null);
+    doAnswer(invocation -> {
+      assertFalse(pcs.isBatchPushFinalized());
+      return null;
+    }).when(mockStorageMetadataService).put(eq(topic), eq(0), eq(pcs.getOffsetRecord()));
+    processEopRecord(pcs);
     assertTrue(pcs.isBatchPushFinalized());
     assertPromotionDoL(pcs, true, false, "successful finalization");
+  }
+
+  private void processEopRecord(PartitionConsumptionState pcs) {
+    LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
+    task.addPartitionConsumptionState(0, pcs);
+    doNothing().when(task).validateMessage(any(), any(), any(), eq(pcs), anyBoolean());
+    ControlMessage control = new ControlMessage();
+    control.controlMessageType = ControlMessageType.END_OF_PUSH.getValue();
+    control.controlMessageUnion = new EndOfPush();
+    KafkaMessageEnvelope envelope = new KafkaMessageEnvelope();
+    envelope.messageType = MessageType.CONTROL_MESSAGE.getValue();
+    envelope.producerMetadata = new ProducerMetadata(new GUID(), 0, 0, 0L, 0L);
+    envelope.payloadUnion = control;
+    DefaultPubSubMessage record = new ImmutablePubSubMessage(
+        new KafkaKey(MessageType.CONTROL_MESSAGE, new byte[0]),
+        envelope,
+        pcs.getReplicaTopicPartition(),
+        ApacheKafkaOffsetPosition.of(1),
+        0,
+        0);
+    task.processConsumerRecord(record, null, 0, "bootStrapServers", System.nanoTime());
+  }
+
+  @Test
+  public void testFailedEopCheckpointAndDuplicateRetainDoL() throws InterruptedException {
+    setUp();
+    PartitionConsumptionState pcs = newPromotionPcs(false);
+    doThrow(new VeniceException("checkpoint failed")).doNothing()
+        .when(mockStorageMetadataService)
+        .put(anyString(), eq(0), eq(pcs.getOffsetRecord()));
+    Assert.assertThrows(VeniceException.class, () -> processEopRecord(pcs));
+    assertTrue(pcs.isEndOfPushReceived());
+    assertFalse(pcs.isBatchPushFinalized());
+    processEopRecord(pcs);
+    verify(mockStorageMetadataService, times(2)).put(anyString(), eq(0), eq(pcs.getOffsetRecord()));
+    assertPromotionDoL(pcs, false, true, "duplicate after failed checkpoint");
+  }
+
+  @Test
+  public void testSkippedEopCheckpointRetainsDoL() throws InterruptedException {
+    setUp();
+    PartitionConsumptionState pcs = newPromotionPcs(false);
+    doReturn(true).when(leaderFollowerStoreIngestionTask.storageEngine).isClosed();
+    processEopRecord(pcs);
+    assertTrue(pcs.isEndOfPushReceived());
+    assertPromotionDoL(pcs, false, true, "skipped checkpoint");
   }
 
   @Test
