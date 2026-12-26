@@ -24,6 +24,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -45,6 +46,7 @@ import com.linkedin.davinci.config.VeniceServerConfig;
 import com.linkedin.davinci.config.VeniceStoreVersionConfig;
 import com.linkedin.davinci.helix.LeaderFollowerPartitionStateModel;
 import com.linkedin.davinci.ingestion.LagType;
+import com.linkedin.davinci.notifier.VeniceNotifier;
 import com.linkedin.davinci.stats.AggHostLevelIngestionStats;
 import com.linkedin.davinci.stats.AggVersionedIngestionStats;
 import com.linkedin.davinci.stats.HostLevelIngestionStats;
@@ -72,6 +74,7 @@ import com.linkedin.venice.exceptions.VeniceTimeoutException;
 import com.linkedin.venice.exceptions.validation.MissingDataException;
 import com.linkedin.venice.kafka.protocol.ControlMessage;
 import com.linkedin.venice.kafka.protocol.Delete;
+import com.linkedin.venice.kafka.protocol.EndOfPush;
 import com.linkedin.venice.kafka.protocol.GUID;
 import com.linkedin.venice.kafka.protocol.KafkaMessageEnvelope;
 import com.linkedin.venice.kafka.protocol.LeaderMetadata;
@@ -81,6 +84,7 @@ import com.linkedin.venice.kafka.protocol.TopicSwitch;
 import com.linkedin.venice.kafka.protocol.enums.ControlMessageType;
 import com.linkedin.venice.kafka.protocol.enums.MessageType;
 import com.linkedin.venice.kafka.protocol.state.GlobalRtDivState;
+import com.linkedin.venice.kafka.protocol.state.StoreVersionState;
 import com.linkedin.venice.message.KafkaKey;
 import com.linkedin.venice.meta.HybridStoreConfig;
 import com.linkedin.venice.meta.MaterializedViewParameters;
@@ -150,6 +154,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -3295,6 +3300,216 @@ public class LeaderFollowerStoreIngestionTaskTest {
     verify(ctx.versionedStats, times(2))
         .recordAssembledSize(eq("testStore"), eq(3), eq(VeniceRecordType.REPLICATION_METADATA), eq(150L));
     verify(ctx.hostLevelStats, times(1)).recordAssembledRmdSize(eq(150L), eq(currentTimeMs));
+  }
+
+  @DataProvider(name = "postEopDolCases")
+  public Object[][] postEopDolCases() {
+    // Case, hybrid, finalized, custom lifecycle, version-level config, version incremental, store incremental,
+    // writer initialized, send DoL.
+    return new Object[][] { { "completed batch", false, true, false, true, false, false, false, false },
+        { "completed batch with writer", false, true, false, true, false, false, true, false },
+        { "batch before EOP", false, false, false, true, false, false, false, true },
+        { "custom lifecycle after EOP", false, true, true, true, false, false, false, true },
+        { "hybrid after EOP", true, true, false, true, false, false, false, true },
+        { "incremental version after EOP", false, true, false, true, true, false, false, true },
+        { "legacy incremental store after EOP", false, true, false, false, false, true, false, true },
+        { "batch version with incremental store", false, true, false, true, false, true, false, false },
+        { "legacy batch store after EOP", false, true, false, false, false, false, false, false } };
+  }
+
+  @Test(dataProvider = "postEopDolCases")
+  public void testLeaderPromotionSkipsDoLForCompletedBatchVersions(
+      String testCase,
+      boolean isHybrid,
+      boolean finalized,
+      boolean customLifecycle,
+      boolean useVersionLevelIncrementalPush,
+      boolean versionIncrementalPush,
+      boolean storeIncrementalPush,
+      boolean writerInitialized,
+      boolean expectDoL) throws InterruptedException {
+    setUp(isHybrid);
+    doReturn(customLifecycle).when(leaderFollowerStoreIngestionTask).isDaVinciClientCustomLifecycleEnabled();
+    Version version = mockStore.getVersion(1);
+    version.setUseVersionLevelIncrementalPushEnabled(useVersionLevelIncrementalPush);
+    version.setIncrementalPushEnabled(versionIncrementalPush);
+    doReturn(storeIncrementalPush).when(mockStore).isIncrementalPushEnabled();
+
+    PartitionConsumptionState pcs = newPromotionPcs(isHybrid);
+    if (finalized) {
+      pcs.getOffsetRecord().endOfPushReceived();
+      pcs.markBatchPushFinalized();
+      pcs.completionReported();
+    }
+    assertPromotionDoL(pcs, writerInitialized, expectDoL, testCase);
+  }
+
+  private PartitionConsumptionState newPromotionPcs(boolean hybrid) {
+    PubSubContext context = new PubSubContext.Builder().build();
+    OffsetRecord offset = new OffsetRecord(AvroProtocolDefinition.PARTITION_STATE.getSerializer(), context);
+    PubSubTopicPartition tp = new PubSubTopicPartitionImpl(leaderFollowerStoreIngestionTask.getVersionTopic(), 0);
+    return new PartitionConsumptionState(tp, offset, context, hybrid, false, false, false, "test-region");
+  }
+
+  private void assertPromotionDoL(
+      PartitionConsumptionState pcs,
+      boolean writerInitialized,
+      boolean expectDoL,
+      String testCase) throws InterruptedException {
+    doReturn(true).when(mockVeniceServerConfig).isLeaderHandoverUseDoLMechanismEnabledForUserStores();
+    PubSubTopicPartition topicPartition = pcs.getReplicaTopicPartition();
+    DolStamp previousStamp = new DolStamp(1L, "previous-writer");
+    pcs.setDolState(previousStamp);
+    leaderFollowerStoreIngestionTask.addPartitionConsumptionState(0, pcs);
+
+    VeniceWriter<byte[], byte[], byte[]> writer = mock(VeniceWriter.class);
+    doReturn("test-writer").when(writer).getWriterId();
+    CompletableFuture<PubSubProduceResult> produceFuture = new CompletableFuture<>();
+    doReturn(produceFuture).when(writer).sendDoLStamp(eq(topicPartition), any(), anyLong(), anyInt());
+    Lazy<VeniceWriter<byte[], byte[], byte[]>> lazyWriter = Lazy.of(() -> writer);
+    if (writerInitialized) {
+      lazyWriter.get();
+    }
+    leaderFollowerStoreIngestionTask.veniceWriter = lazyWriter;
+
+    LeaderFollowerPartitionStateModel.LeaderSessionIdChecker checker =
+        mock(LeaderFollowerPartitionStateModel.LeaderSessionIdChecker.class);
+    doReturn(true).when(checker).isSessionIdValid();
+    doReturn(2L).when(checker).getLeadershipTerm();
+    ConsumerAction action = new ConsumerAction(ConsumerActionType.STANDBY_TO_LEADER, topicPartition, 1, checker, true);
+    leaderFollowerStoreIngestionTask.processConsumerAction(action, mockStore);
+
+    assertEquals(pcs.getLeaderFollowerState(), LeaderFollowerStateType.IN_TRANSITION_FROM_STANDBY_TO_LEADER, testCase);
+    assertEquals(lazyWriter.isPresent(), writerInitialized || expectDoL, testCase);
+    if (expectDoL) {
+      verify(writer).closePartition(0);
+      verify(writer).sendDoLStamp(eq(topicPartition), any(), eq(2L), anyInt());
+      assertNotNull(pcs.getDolState(), testCase);
+      assertNotSame(pcs.getDolState(), previousStamp, testCase);
+    } else {
+      verifyNoInteractions(writer);
+      assertNull(pcs.getDolState(), testCase);
+    }
+  }
+
+  @Test
+  public void testQuotaCompletionDuringEndBatchWriteDoesNotSkipDoL() throws InterruptedException {
+    setUp();
+    PartitionConsumptionState pcs = newPromotionPcs(false);
+    LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
+    String topic = task.getVersionTopic().getName();
+    mockStore.getVersion(1).setStatus(VersionStatus.ONLINE);
+    doReturn(true).when(mockStore).isHybridStoreDiskQuotaEnabled();
+    doReturn(1L).when(mockStore).getStorageQuotaInByte();
+    IngestionNotificationDispatcher dispatcher = new IngestionNotificationDispatcher(
+        new ArrayDeque<>(Collections.singleton(mock(VeniceNotifier.class))),
+        topic,
+        () -> true,
+        ignored -> 100);
+    StorageUtilizationManager quota = new StorageUtilizationManager(
+        task.storageEngine,
+        mockStore,
+        topic,
+        1,
+        Collections.singletonMap(0, pcs),
+        true,
+        true,
+        false,
+        dispatcher,
+        (t, p) -> true,
+        (t, p) -> true);
+    doAnswer(invocation -> {
+      assertTrue(pcs.isEndOfPushReceived());
+      quota.enforcePartitionQuota(0, 2);
+      assertTrue(pcs.isCompletionReported());
+      assertFalse(pcs.isBatchPushFinalized());
+      assertPromotionDoL(pcs, false, true, "quota completion while finalization is pending");
+      return null;
+    }).when(task.storageEngine).endBatchWrite(any());
+    doAnswer(invocation -> {
+      assertFalse(pcs.isBatchPushFinalized());
+      return null;
+    }).when(mockStorageMetadataService).put(eq(topic), eq(0), eq(pcs.getOffsetRecord()));
+    processEopRecord(pcs);
+    assertTrue(pcs.isBatchPushFinalized());
+    assertPromotionDoL(pcs, true, false, "successful finalization");
+  }
+
+  private void processEopRecord(PartitionConsumptionState pcs) {
+    LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
+    task.addPartitionConsumptionState(0, pcs);
+    doNothing().when(task).validateMessage(any(), any(), any(), eq(pcs), anyBoolean());
+    ControlMessage control = new ControlMessage();
+    control.controlMessageType = ControlMessageType.END_OF_PUSH.getValue();
+    control.controlMessageUnion = new EndOfPush();
+    KafkaMessageEnvelope envelope = new KafkaMessageEnvelope();
+    envelope.messageType = MessageType.CONTROL_MESSAGE.getValue();
+    envelope.producerMetadata = new ProducerMetadata(new GUID(), 0, 0, 0L, 0L);
+    envelope.payloadUnion = control;
+    DefaultPubSubMessage record = new ImmutablePubSubMessage(
+        new KafkaKey(MessageType.CONTROL_MESSAGE, new byte[0]),
+        envelope,
+        pcs.getReplicaTopicPartition(),
+        ApacheKafkaOffsetPosition.of(1),
+        0,
+        0);
+    task.processConsumerRecord(record, null, 0, "bootStrapServers", System.nanoTime());
+  }
+
+  @Test
+  public void testFailedEopCheckpointAndDuplicateRetainDoL() throws InterruptedException {
+    setUp();
+    PartitionConsumptionState pcs = newPromotionPcs(false);
+    doThrow(new VeniceException("checkpoint failed")).doNothing()
+        .when(mockStorageMetadataService)
+        .put(anyString(), eq(0), eq(pcs.getOffsetRecord()));
+    Assert.assertThrows(VeniceException.class, () -> processEopRecord(pcs));
+    assertTrue(pcs.isEndOfPushReceived());
+    assertFalse(pcs.isBatchPushFinalized());
+    processEopRecord(pcs);
+    verify(mockStorageMetadataService, times(2)).put(anyString(), eq(0), eq(pcs.getOffsetRecord()));
+    assertPromotionDoL(pcs, false, true, "duplicate after failed checkpoint");
+  }
+
+  @Test
+  public void testSkippedEopCheckpointRetainsDoL() throws InterruptedException {
+    setUp();
+    PartitionConsumptionState pcs = newPromotionPcs(false);
+    doReturn(true).when(leaderFollowerStoreIngestionTask.storageEngine).isClosed();
+    processEopRecord(pcs);
+    assertTrue(pcs.isEndOfPushReceived());
+    assertPromotionDoL(pcs, false, true, "skipped checkpoint");
+  }
+
+  @Test
+  public void testFailedBatchFinalizationRetainsDoL() throws InterruptedException {
+    setUp();
+    PartitionConsumptionState pcs = newPromotionPcs(false);
+    LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
+    doThrow(new VeniceException("batch write failed")).when(task.storageEngine).endBatchWrite(any());
+    Assert.assertThrows(
+        VeniceException.class,
+        () -> task
+            .processEndOfPush(new KafkaMessageEnvelope(), ApacheKafkaOffsetPosition.of(1), pcs, new EndOfPush(), null));
+    assertTrue(pcs.isEndOfPushReceived());
+    assertFalse(pcs.isBatchPushFinalized());
+    assertPromotionDoL(pcs, true, true, "failed finalization");
+  }
+
+  @Test
+  public void testReadyCheckpointDoesNotSkipDoL() throws InterruptedException {
+    setUp();
+    LeaderFollowerStoreIngestionTask task = leaderFollowerStoreIngestionTask;
+    PartitionConsumptionState pcs = newPromotionPcs(false);
+    pcs.getOffsetRecord().checkpointLocalVtPosition(ApacheKafkaOffsetPosition.of(1));
+    pcs.getOffsetRecord().endOfPushReceived();
+    pcs.recordReadyToServeInOffsetRecord();
+    task.addPartitionConsumptionState(0, pcs);
+    doReturn(new StoreVersionState()).when(task.storageEngine).getStoreVersionState();
+    doReturn(true).when(task.storageEngine).checkDatabaseIntegrity(eq(0), any(), any());
+    doNothing().when(task).consumerSubscribe(any(), eq(pcs), any(), any());
+    task.validateAndSubscribePartition(null, pcs);
+    assertPromotionDoL(pcs, false, true, "restored checkpoint");
   }
 
   @Test

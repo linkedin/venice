@@ -2285,16 +2285,20 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
   }
 
   protected void updateOffsetMetadataAndSyncOffset(DataIntegrityValidator div, @Nonnull PartitionConsumptionState pcs) {
+    tryCheckpointOffset(div, pcs);
+  }
+
+  private boolean tryCheckpointOffset(DataIntegrityValidator div, @Nonnull PartitionConsumptionState pcs) {
     if (isGlobalRtDivEnabled()) {
       LOGGER.info("Skipping updateOffsetMetadataAndSyncOffset() because Global RT DIV is enabled.");
-      return;
+      return false;
     }
     int partition = pcs.getPartition();
     if (failedPartitions.contains(partition) || pcs.isErrorReported()) {
       // Never checkpoint an errored replica: its in-memory offset may point past a record that was never persisted.
       // Leaving the last good durable offset in place lets the failed record be re-read on restart.
       LOGGER.warn("Skipping offset checkpoint for errored replica: {}", pcs.getReplicaId());
-      return;
+      return false;
     }
     /**
      * Offset metadata and producer states must be updated at the same time in OffsetRecord; otherwise, one checkpoint
@@ -2313,7 +2317,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     }
     // update the offset metadata in the OffsetRecord.
     updateOffsetMetadataInOffsetRecord(pcs);
-    syncOffset(pcs);
+    return syncOffset(pcs);
   }
 
   /**
@@ -3478,6 +3482,8 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       return;
     }
 
+    boolean awaitingEop = record.getKey().isControlMessage() && !partitionConsumptionState.isEndOfPushReceived();
+    boolean processedNewEop = false;
     int recordSize = 0;
     try {
       recordSize = internalProcessConsumerRecord(
@@ -3486,6 +3492,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
           leaderProducedRecordContext,
           kafkaUrl,
           beforeProcessingRecordTimestampNs);
+      processedNewEop = awaitingEop && partitionConsumptionState.isEndOfPushReceived();
     } catch (FatalDataValidationException e) {
       int faultyPartition = record.getTopicPartition().getPartitionNumber();
       String errorMessage = FATAL_DATA_VALIDATION_ERROR + " for replica: " + partitionConsumptionState.getReplicaId()
@@ -3577,7 +3584,11 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
      * with the updated producer states maintained in {@link #drainerDiv}
      */
     if (shouldSyncOffset(partitionConsumptionState, record, leaderProducedRecordContext)) {
-      updateOffsetMetadataAndSyncOffset(partitionConsumptionState);
+      boolean checkpointed = tryCheckpointOffset(getDataIntegrityValidator(), partitionConsumptionState);
+      // A duplicate EOP must not turn a failed or skipped checkpoint into successful finalization.
+      if (processedNewEop && checkpointed) {
+        partitionConsumptionState.markBatchPushFinalized();
+      }
     }
   }
 
@@ -3699,12 +3710,13 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
    * This method flushes data partition on disk and syncs the underlying database with {@link OffsetRecord}.
    * Note that the updates for {@link OffsetRecord} is happened in {@link #updateOffsetMetadataInOffsetRecord}
    * @param pcs, the corresponding {@link PartitionConsumptionState} to sync with.
+   * @return true if the checkpoint was written, false if storage was already closed
    */
-  private void syncOffset(PartitionConsumptionState pcs) {
+  private boolean syncOffset(PartitionConsumptionState pcs) {
     int partition = pcs.getPartition();
     if (this.storageEngine.isClosed()) {
       LOGGER.warn("Storage engine has been closed. Could not execute sync offset for replica: {}", pcs.getReplicaId());
-      return;
+      return false;
     }
     // Flush data partition
     final AtomicReference<Map<String, String>> dbCheckpointingInfoReference = new AtomicReference<>();
@@ -3750,6 +3762,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
       }
       LOGGER.info(msg, position, percentage);
     }
+    return true;
   }
 
   private void updateOffsetLagInMetadata(PartitionConsumptionState ps) {
