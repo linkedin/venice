@@ -1108,10 +1108,9 @@ public class LeaderFollowerStoreIngestionTask extends StoreIngestionTask {
     boolean incrementalPushEnabled = version.isUseVersionLevelIncrementalPushEnabled()
         ? version.isIncrementalPushEnabled()
         : store.isIncrementalPushEnabled();
-    // EOP is set before endBatchWrite. For normal batch ingestion the volatile completion report publishes
-    // successful finalization. A custom seek can force completion without processing the batch.
+    // Neither EOP receipt nor a completion notification guarantees that endBatchWrite succeeded.
     if (partitionConsumptionState.isBatchOnly() && !incrementalPushEnabled && !isDaVinciClientCustomLifecycleEnabled()
-        && partitionConsumptionState.isCompletionReported() && partitionConsumptionState.isEndOfPushReceived()) {
+        && partitionConsumptionState.isBatchPushFinalized()) {
       return;
     }
 

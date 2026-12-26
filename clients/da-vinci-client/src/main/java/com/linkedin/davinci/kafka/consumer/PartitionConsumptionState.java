@@ -99,6 +99,8 @@ public class PartitionConsumptionState {
    */
   private long lagCaughtUpTimeInMs;
   private volatile boolean completionReported;
+  // Quota enforcement can report completion before the drainer finishes processing EOP.
+  private volatile boolean batchPushFinalized;
   private boolean isSubscribed;
   private boolean isDataRecoveryCompleted;
   private LeaderFollowerStateType leaderFollowerState;
@@ -774,6 +776,14 @@ public class PartitionConsumptionState {
 
   public void completionReported() {
     this.completionReported = true;
+  }
+
+  boolean isBatchPushFinalized() {
+    return batchPushFinalized;
+  }
+
+  void markBatchPushFinalized() {
+    batchPushFinalized = true;
   }
 
   public boolean isSubscribed() {

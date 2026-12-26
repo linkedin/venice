@@ -4149,6 +4149,7 @@ public abstract class StoreIngestionTask implements Runnable, Closeable {
     }
 
     verifyBatchPushRecordCount(partitionConsumptionState, headers);
+    partitionConsumptionState.markBatchPushFinalized();
   }
 
   /**
