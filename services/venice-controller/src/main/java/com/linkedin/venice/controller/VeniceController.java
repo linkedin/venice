@@ -22,6 +22,7 @@ import com.linkedin.venice.controller.server.VeniceControllerGrpcServiceImpl;
 import com.linkedin.venice.controller.server.VeniceControllerRequestHandler;
 import com.linkedin.venice.controller.stats.AddVersionLatencyStats;
 import com.linkedin.venice.controller.stats.AdminConsumptionStats;
+import com.linkedin.venice.controller.stats.CurrentVersionAgeStats;
 import com.linkedin.venice.controller.stats.DeferredVersionSwapStats;
 import com.linkedin.venice.controller.stats.DegradedModeStats;
 import com.linkedin.venice.controller.stats.DisabledPartitionStats;
@@ -107,6 +108,7 @@ public class VeniceController {
         DisabledPartitionStats.DisabledPartitionOtelMetricEntity.class,
         ErrorPartitionStats.ErrorPartitionOtelMetricEntity.class,
         SystemStoreHealthCheckStats.SystemStoreHealthCheckOtelMetricEntity.class,
+        CurrentVersionAgeStats.CurrentVersionAgeOtelMetricEntity.class,
         ProtocolVersionAutoDetectionStats.ProtocolVersionAutoDetectionOtelMetricEntity.class,
         PartitionHealthStats.PartitionHealthOtelMetricEntity.class,
         HeartbeatCheckerOtelMetricEntity.class,
