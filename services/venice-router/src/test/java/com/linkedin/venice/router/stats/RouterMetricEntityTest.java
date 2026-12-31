@@ -4,6 +4,7 @@ import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.HTTP_
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.HTTP_RESPONSE_STATUS_CODE_CATEGORY;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_CLUSTER_NAME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_MESSAGE_TYPE;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_OPERATION_OUTCOME;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_KEY_COUNT_BUCKET;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_METHOD;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_RETRY_ABORT_REASON;
@@ -175,4 +176,58 @@ public class RouterMetricEntityTest {
     }
   }
 
+  @Test
+  public void testSecurityOtelMetricEntities() {
+    Map<SecurityOtelMetricEntity, MetricEntityExpectation> map = new HashMap<>();
+    map.put(
+        SecurityOtelMetricEntity.CONNECTION_ACTIVE_COUNT,
+        new MetricEntityExpectation(
+            "connection.active_count",
+            MetricType.ASYNC_GAUGE,
+            MetricUnit.NUMBER,
+            "Number of active client connections to the router",
+            setOf(VENICE_CLUSTER_NAME)));
+    map.put(
+        SecurityOtelMetricEntity.CONNECTION_REJECTED_COUNT,
+        new MetricEntityExpectation(
+            "connection.rejected_count",
+            MetricType.ASYNC_COUNTER_FOR_HIGH_PERF_CASES,
+            MetricUnit.NUMBER,
+            "Count of client connections rejected because the router reached its connection limit",
+            setOf(VENICE_CLUSTER_NAME)));
+    map.put(
+        SecurityOtelMetricEntity.CONNECTION_NON_SSL_REQUEST_COUNT,
+        new MetricEntityExpectation(
+            "connection.non_ssl_request_count",
+            MetricType.ASYNC_COUNTER_FOR_HIGH_PERF_CASES,
+            MetricUnit.NUMBER,
+            "Count of requests received on connections without SSL",
+            setOf(VENICE_CLUSTER_NAME)));
+    map.put(
+        SecurityOtelMetricEntity.SSL_HANDSHAKE_COUNT,
+        new MetricEntityExpectation(
+            "connection.ssl_handshake.count",
+            MetricType.COUNTER,
+            MetricUnit.NUMBER,
+            "Count of completed SSL handshakes by outcome",
+            setOf(VENICE_CLUSTER_NAME, VENICE_OPERATION_OUTCOME)));
+    map.put(
+        SecurityOtelMetricEntity.SSL_HANDSHAKE_PENDING_COUNT,
+        new MetricEntityExpectation(
+            "connection.ssl_handshake.pending_count",
+            MetricType.ASYNC_GAUGE,
+            MetricUnit.NUMBER,
+            "Number of SSL handshakes started but not completed",
+            setOf(VENICE_CLUSTER_NAME)));
+    map.put(
+        SecurityOtelMetricEntity.SSL_HANDSHAKE_CUMULATIVE_FAILED_COUNT,
+        new MetricEntityExpectation(
+            "connection.ssl_handshake.cumulative_failed_count",
+            MetricType.ASYNC_GAUGE,
+            MetricUnit.NUMBER,
+            "Failed SSL handshakes since the router started, including connections closed during the handshake",
+            setOf(VENICE_CLUSTER_NAME)));
+    new ModuleMetricEntityTestFixture<>(SecurityOtelMetricEntity.class, map).assertAll();
+    assertTrue(RouterServer.getMetricEntityEnumClasses().contains(SecurityOtelMetricEntity.class));
+  }
 }
