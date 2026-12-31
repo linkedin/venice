@@ -78,6 +78,7 @@ import com.linkedin.venice.router.stats.RouteHttpRequestStats;
 import com.linkedin.venice.router.stats.RouterMetricEntity;
 import com.linkedin.venice.router.stats.RouterStats;
 import com.linkedin.venice.router.stats.RouterThrottleStats;
+import com.linkedin.venice.router.stats.SecurityOtelMetricEntity;
 import com.linkedin.venice.router.stats.SecurityStats;
 import com.linkedin.venice.router.stats.StaleVersionStats;
 import com.linkedin.venice.router.streaming.VeniceChunkedWriteHandler;
@@ -214,7 +215,7 @@ public class RouterServer extends AbstractVeniceService {
    * single source of truth used by both production aggregation and tests.
    */
   public static List<Class<? extends ModuleMetricEntityInterface>> getMetricEntityEnumClasses() {
-    return Arrays.asList(RouterMetricEntity.class, ThreadPoolOtelMetricEntity.class);
+    return Arrays.asList(RouterMetricEntity.class, ThreadPoolOtelMetricEntity.class, SecurityOtelMetricEntity.class);
   }
 
   public static final Collection<MetricEntity> ROUTER_SERVICE_METRIC_ENTITIES =
@@ -715,7 +716,7 @@ public class RouterServer extends AbstractVeniceService {
         .responseAggregationExecutor(responseAggregationExecutor)
         .build();
 
-    SecurityStats securityStats = new SecurityStats(this.metricsRepository, "security");
+    SecurityStats securityStats = new SecurityStats(this.metricsRepository, "security", config.getClusterName());
     RouterThrottleStats routerThrottleStats = new RouterThrottleStats(this.metricsRepository, "router_throttler_stats");
     routerEarlyThrottler = new EventThrottler(
         config.getMaxRouterReadCapacityCu(),
