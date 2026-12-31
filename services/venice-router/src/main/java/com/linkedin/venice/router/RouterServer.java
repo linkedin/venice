@@ -73,6 +73,7 @@ import com.linkedin.venice.router.stats.AdminOperationsStats;
 import com.linkedin.venice.router.stats.AggHostHealthStats;
 import com.linkedin.venice.router.stats.AggRouterHttpRequestStats;
 import com.linkedin.venice.router.stats.HealthCheckStats;
+import com.linkedin.venice.router.stats.HostHealthOtelMetricEntity;
 import com.linkedin.venice.router.stats.LongTailRetryStatsProvider;
 import com.linkedin.venice.router.stats.RouteHttpRequestStats;
 import com.linkedin.venice.router.stats.RouterMetricEntity;
@@ -214,7 +215,7 @@ public class RouterServer extends AbstractVeniceService {
    * single source of truth used by both production aggregation and tests.
    */
   public static List<Class<? extends ModuleMetricEntityInterface>> getMetricEntityEnumClasses() {
-    return Arrays.asList(RouterMetricEntity.class, ThreadPoolOtelMetricEntity.class);
+    return Arrays.asList(RouterMetricEntity.class, ThreadPoolOtelMetricEntity.class, HostHealthOtelMetricEntity.class);
   }
 
   public static final Collection<MetricEntity> ROUTER_SERVICE_METRIC_ENTITIES =

@@ -67,6 +67,9 @@ public class VeniceMetricsDimensionsTest {
         case VENICE_INSTANCE_ERROR_TYPE:
           assertEquals(dimension.getDimensionName(format), "venice.instance.error_type");
           break;
+        case VENICE_HOST_UNHEALTHY_REASON:
+          assertEquals(dimension.getDimensionName(format), "venice.host.unhealthy_reason");
+          break;
         case VENICE_HELIX_GROUP_ID:
           assertEquals(dimension.getDimensionName(format), "venice.helix_group.id");
           break;
@@ -282,6 +285,9 @@ public class VeniceMetricsDimensionsTest {
         case VENICE_INSTANCE_ERROR_TYPE:
           assertEquals(dimension.getDimensionName(format), "venice.instance.errorType");
           break;
+        case VENICE_HOST_UNHEALTHY_REASON:
+          assertEquals(dimension.getDimensionName(format), "venice.host.unhealthyReason");
+          break;
         case VENICE_HELIX_GROUP_ID:
           assertEquals(dimension.getDimensionName(format), "venice.helixGroup.id");
           break;
@@ -496,6 +502,9 @@ public class VeniceMetricsDimensionsTest {
           break;
         case VENICE_INSTANCE_ERROR_TYPE:
           assertEquals(dimension.getDimensionName(format), "Venice.Instance.ErrorType");
+          break;
+        case VENICE_HOST_UNHEALTHY_REASON:
+          assertEquals(dimension.getDimensionName(format), "Venice.Host.UnhealthyReason");
           break;
         case VENICE_HELIX_GROUP_ID:
           assertEquals(dimension.getDimensionName(format), "Venice.HelixGroup.Id");
