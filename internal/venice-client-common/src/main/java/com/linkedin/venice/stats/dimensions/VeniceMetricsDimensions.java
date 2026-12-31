@@ -65,6 +65,9 @@ public enum VeniceMetricsDimensions {
   /** Instance error type for blocked, unhealthy, and overloaded instances */
   VENICE_INSTANCE_ERROR_TYPE("venice.instance.error_type"),
 
+  /** {@link VeniceHostUnhealthyReason} Reason the router found a storage host unhealthy */
+  VENICE_HOST_UNHEALTHY_REASON("venice.host.unhealthy_reason"),
+
   /** Helix group id number */
   VENICE_HELIX_GROUP_ID("venice.helix_group.id"),
 

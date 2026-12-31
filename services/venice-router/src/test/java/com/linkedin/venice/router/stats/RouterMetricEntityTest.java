@@ -3,6 +3,7 @@ package com.linkedin.venice.router.stats;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.HTTP_RESPONSE_STATUS_CODE;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.HTTP_RESPONSE_STATUS_CODE_CATEGORY;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_CLUSTER_NAME;
+import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_HOST_UNHEALTHY_REASON;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_MESSAGE_TYPE;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_KEY_COUNT_BUCKET;
 import static com.linkedin.venice.stats.dimensions.VeniceMetricsDimensions.VENICE_REQUEST_METHOD;
@@ -137,6 +138,45 @@ public class RouterMetricEntityTest {
   @Test
   public void testMetricEntities() {
     new ModuleMetricEntityTestFixture<>(RouterMetricEntity.class, expectedDefinitions()).assertAll();
+  }
+
+  @Test
+  public void testHostHealthOtelMetricEntities() {
+    Map<HostHealthOtelMetricEntity, MetricEntityExpectation> map = new HashMap<>();
+    map.put(
+        HostHealthOtelMetricEntity.UNHEALTHY_CHECK_COUNT,
+        new MetricEntityExpectation(
+            "host_health.unhealthy_check_count",
+            MetricType.ASYNC_COUNTER_FOR_HIGH_PERF_CASES,
+            MetricUnit.NUMBER,
+            "Count of host health checks during request routing that found a storage host unhealthy, by reason",
+            setOf(VENICE_CLUSTER_NAME, VENICE_HOST_UNHEALTHY_REASON)));
+    map.put(
+        HostHealthOtelMetricEntity.UNHEALTHY_HOST_COUNT,
+        new MetricEntityExpectation(
+            "host_health.unhealthy_host_count",
+            MetricType.MIN_MAX_COUNT_SUM_AGGREGATIONS,
+            MetricUnit.NUMBER,
+            "Number of storage hosts the router has marked unhealthy, by reason",
+            setOf(VENICE_CLUSTER_NAME, VENICE_HOST_UNHEALTHY_REASON)));
+    map.put(
+        HostHealthOtelMetricEntity.UNHEALTHY_PENDING_QUEUE_DURATION,
+        new MetricEntityExpectation(
+            "host_health.unhealthy_pending_queue_duration",
+            MetricType.MIN_MAX_COUNT_SUM_AGGREGATIONS,
+            MetricUnit.MILLISECOND,
+            "Time a storage host stayed unhealthy because of too many pending requests",
+            setOf(VENICE_CLUSTER_NAME)));
+    map.put(
+        HostHealthOtelMetricEntity.LEAKED_PENDING_REQUEST_COUNT,
+        new MetricEntityExpectation(
+            "host_health.leaked_pending_request_count",
+            MetricType.COUNTER,
+            MetricUnit.NUMBER,
+            "Count of pending requests to storage hosts that never completed and were cleaned up",
+            setOf(VENICE_CLUSTER_NAME)));
+    new ModuleMetricEntityTestFixture<>(HostHealthOtelMetricEntity.class, map).assertAll();
+    assertTrue(RouterServer.getMetricEntityEnumClasses().contains(HostHealthOtelMetricEntity.class));
   }
 
   /**

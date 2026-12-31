@@ -10,7 +10,10 @@ public class AggHostHealthStats extends AbstractVeniceAggStats<HostHealthStats> 
     super(
         clusterName,
         metricsRepository,
-        (repo, hostName, cluster) -> new HostHealthStats(repo, StatsUtils.convertHostnameToMetricName(hostName)),
+        (repo, hostName, cluster) -> new HostHealthStats(
+            repo,
+            StatsUtils.convertHostnameToMetricName(hostName),
+            cluster),
         false);
   }
 
